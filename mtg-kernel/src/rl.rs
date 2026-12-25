@@ -12816,13 +12816,25 @@ fn public_card_for_viewer_v2(
 /// independent of payment order and of the hidden printed prefix.
 fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<AbilityUsePublicV4>) {
     use crate::state::AbilityKindV4;
-    let def = state.objects.get(id).card_def;
+    let object = state.objects.get(id);
+    let def = object.card_def;
     let printed = CARD_DEFS[usize::from(def)].activated_abilities.len() as u16;
+    // A copy effect (Saheeli, Sublime Artificer) changes the definition in
+    // place, and a granted slot follows the printed ones of its time. So the
+    // slots of a permanent that was ever a copy have mixed starts, and their
+    // numbers would count the hidden card's abilities. They become one entry.
+    let was_copy = crate::standard_cards_v1::had_card_def_matching(
+        state,
+        id,
+        object.zone_change_count,
+        |_| true,
+    );
+    let first = if was_copy { 0 } else { printed };
     // The Mana log records printed choices. Immediate Cauldron mana has
     // its own tracking. Turning face up (255) is a special action.
     uses.retain(|entry| {
         entry.ability_kind == AbilityKindV4::Activated
-            && (printed..u16::from(u8::MAX)).contains(&entry.ability_index)
+            && (first..u16::from(u8::MAX)).contains(&entry.ability_index)
     });
     if uses.is_empty() {
         return;
@@ -12830,7 +12842,7 @@ fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<Abi
     let used = |slot| uses.iter().any(|entry| entry.ability_index == slot);
     let lurker = u16::from(crate::eternal_cube_c7c_v1::LURKER_GRANTED_INDEX);
     let crew = u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
-    let ordinary = used(printed)
+    let ordinary = !was_copy && used(printed)
         || engine::resolved_activated_ability(def, printed as u8, state, id).is_some();
     let has_lurker =
         used(lurker) || crate::eternal_cube_c7c_v1::granted_lurker_ability(state, id).is_some();
@@ -12840,9 +12852,10 @@ fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<Abi
     let cauldron_start = crew_ordinal + u16::from(has_crew);
     for entry in uses.iter_mut() {
         entry.ability_index = match entry.ability_index {
-            slot if slot == printed => 0,
             slot if slot == lurker => u16::from(ordinary),
             slot if slot == crew => crew_ordinal,
+            _ if was_copy => cauldron_start,
+            slot if slot == printed => 0,
             // Cauldron reserves an equipment slot even when empty. Keep
             // donor gaps (including unused grants) after loss of the grant.
             // Across catalogs a second equipment grant can share this
@@ -12851,6 +12864,13 @@ fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<Abi
         };
     }
     uses.sort_unstable_by_key(|entry| entry.ability_index);
+    uses.dedup_by(|entry, kept| {
+        let same = entry.ability_index == kept.ability_index;
+        if same {
+            kept.uses = kept.uses.saturating_add(entry.uses);
+        }
+        same
+    });
 }
 
 fn public_cards_v2(

@@ -98,6 +98,91 @@ fn cube_flat_face_down_uses_hide_printed_history_only_from_non_lookers() {
     }
 }
 
+/// Swift Reconfiguration makes a face-down creature an artifact, so
+/// Saheeli's -2 can make it a copy until cleanup. The uses from before and
+/// from the time of the copy have slots with different starts. What the other
+/// player sees never depends on how many abilities the hidden card has.
+#[test]
+fn cube_flat_face_down_uses_across_a_copy_dont_count_the_hidden_abilities() {
+    use crate::effect::ExecCtx;
+    use crate::eternal_cube_c8b_v1::{begin_cleanup, saheeli_minus_two};
+    use crate::state::{AbilityKindV4, AbilitySourceContractV4, FaceDownV1, StackTargetContractV4};
+    let crew = u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    for controller in [PlayerId::P0, PlayerId::P1] {
+        let seen = |hidden: &str| {
+            let mut state = ready_state();
+            let mut enters = |name: &str| put(&mut state, controller, name, Zone::Battlefield);
+            let host = enters(hidden);
+            let swift = enters("Swift Reconfiguration");
+            let saheeli = enters("Saheeli, Sublime Artificer");
+            let model = enters("Walking Ballista");
+            state.objects.get_mut(host).v4.face_down_v1 = Some(FaceDownV1 {
+                disguised: true,
+                lookers: 1 << controller.index(),
+                hidden_by: None,
+                hidden_by_source: None,
+            });
+            let [aura, permanent] = [swift, host].map(|id| state.objects.get(id).zone_change_count);
+            state
+                .attach_object_exact(swift, aura, host, permanent)
+                .unwrap();
+            let own = state.objects.get(host).card_def;
+            // The second ability of a card in Agatha's Soul Cauldron.
+            let ping = |state: &mut GameState| {
+                let live = state.objects.get_mut(host);
+                let printed = CARD_DEFS[usize::from(live.card_def)]
+                    .activated_abilities
+                    .len() as u16;
+                live.v4
+                    .note_ability_use(AbilityKindV4::Activated, printed + 2);
+            };
+            let uses = |state: &GameState| {
+                let mode = ObservationTextModeV2::CubeFlatV1;
+                let other = controller.opponent();
+                let card = public_card_for_viewer_v2(state, host, mode, other).unwrap();
+                card.ability_uses_this_turn
+                    .iter()
+                    .map(|entry| (entry.ability_index, entry.uses))
+                    .collect::<Vec<_>>()
+            };
+            ping(&mut state);
+            let live = state.objects.get_mut(host);
+            live.v4.note_ability_use(AbilityKindV4::Activated, crew);
+            let before = uses(&state);
+
+            let mut minus_two = ExecCtx::no_targets(saheeli, controller);
+            minus_two.ability_source_contract =
+                Some(AbilitySourceContractV4::capture(&state, saheeli));
+            minus_two.targets = vec![Target::Object(host), Target::Object(model)];
+            minus_two.target_contracts = minus_two
+                .targets
+                .iter()
+                .map(|target| StackTargetContractV4::try_capture(&state, *target).unwrap())
+                .collect();
+            crate::effect::execute(&saheeli_minus_two(), &minus_two, &mut state);
+            let copied = state.objects.get(model).card_def;
+            assert_eq!(state.objects.get(host).card_def, copied, "{hidden}");
+            let during = uses(&state);
+            ping(&mut state);
+            let again = uses(&state);
+            begin_cleanup(&mut state);
+            assert_eq!(state.objects.get(host).card_def, own, "{hidden}");
+            [before, during, again, uses(&state)]
+        };
+        // Each time the Crew ability first, then the Cauldron's.
+        let expected = [
+            vec![(0, 1), (2, 1)],
+            vec![(0, 1), (1, 1)],
+            vec![(0, 1), (1, 2)],
+            vec![(0, 1), (1, 2)],
+        ];
+        // No activated ability, one and two.
+        for hidden in ["Lightning Bolt", "Mother of Runes", "Manifold Key"] {
+            assert_eq!(seen(hidden), expected, "{hidden}, {controller:?}");
+        }
+    }
+}
+
 #[test]
 fn cube_flat_observation_reports_public_shroud() {
     let mut state = ready_state();
