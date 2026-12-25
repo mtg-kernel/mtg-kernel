@@ -541,34 +541,37 @@ fn issue1506_a_face_down_vehicle_loses_nothing_until_it_is_crewed() {
 
 /// Anger came to the graveyard before Dress Down, so a face-down creature loses its
 /// haste, too, whatever its hidden card is (#1749). If Dress Down was there first, the
-/// creature has the haste, again whatever its card is.
+/// creature has the haste, again whatever its card is. In both orders the opponent sees
+/// the same, live and after a reload.
 #[test]
 fn issue1749_dress_down_takes_angers_haste_from_every_face_down_creature() {
     for player in [P0, P1] {
         let (games, hidden) = face_down_games(player, HIDDEN);
-        for (game, anger_first) in games.iter().flat_map(|game| [(game, true), (game, false)]) {
-            let mut state = game.clone();
-            let haste = |state: &GameState| {
-                let saved = serde_json::to_vec(state).unwrap();
-                let loaded: GameState = serde_json::from_slice(&saved).unwrap();
-                [state, &loaded].map(|state| {
-                    engine::effective_keywords(state, hidden, Keywords::HASTE).has(Keywords::HASTE)
-                })
-            };
-            put(&mut state, player, "Mountain", Zone::Battlefield);
-            let anger = put(&mut state, player, "Anger", Zone::Hand);
-            if !anger_first {
-                dress_down(&mut state);
-            }
-            assert_eq!(haste(&state), [false; 2]);
-            let discarded = ProposedEvent::zone_change(anger, Zone::Graveyard);
-            event::propose_and_commit(&mut state, discarded);
-            settled(&mut state);
-            assert_eq!(haste(&state), [true; 2]);
-            if anger_first {
-                dress_down(&mut state);
+        for anger_first in [true, false] {
+            let games = games.clone().map(|mut state| {
+                let haste = |state: &GameState| {
+                    [state, &restored(state)].map(|state| {
+                        engine::effective_keywords(state, hidden, Keywords::HASTE)
+                            .has(Keywords::HASTE)
+                    })
+                };
+                put(&mut state, player, "Mountain", Zone::Battlefield);
+                let anger = put(&mut state, player, "Anger", Zone::Hand);
+                if !anger_first {
+                    dress_down(&mut state);
+                }
                 assert_eq!(haste(&state), [false; 2]);
-            }
+                let discarded = ProposedEvent::zone_change(anger, Zone::Graveyard);
+                event::propose_and_commit(&mut state, discarded);
+                settled(&mut state);
+                assert_eq!(haste(&state), [true; 2]);
+                if anger_first {
+                    dress_down(&mut state);
+                    assert_eq!(haste(&state), [false; 2]);
+                }
+                state
+            });
+            check_same_view(&games, &format!("Anger first: {anger_first}"));
         }
     }
 }
