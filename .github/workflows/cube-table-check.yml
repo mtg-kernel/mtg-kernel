@@ -1,0 +1,175 @@
+name: Cube card table check
+
+# Makes the card table of the Vintage Cube again from one pinned commit and
+# compares it with the table in that commit. This is a temporary file on a
+# temporary branch. Pushing the branch starts it.
+#
+# First the check has to refuse a copy of the checkout in which one number of
+# one card is another. Only after that the real check counts. If that one
+# fails, the last step lists what differs. Nothing is repaired or kept.
+
+'on':
+  push:
+    branches: [claude/cube-table-check-20261225]
+
+run-name: Cube card table check
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE: 6a19a624c63a2139373ab54fad51bd54af3e338a
+  TREE: 6fc9889a960e4c2b2dc47529dd0a119e6107e191
+  LOCK_SHA256: 2b596d73eb66b87b44004d643ec89357a0788d3fe0adc39d3461aef0343a80cc
+  RUST: "1.94.1"
+  COMPILER: "rustc 1.94.1 (e408947bf 2026-03-25)"
+  TABLE: data/card_semantics_v1/cube_table_v1_full.json
+  # The features of the release. Only the table's bytes matter here and not the
+  # speed, so the other settings are the fast ones of focused-tests.yml.
+  FEATURES: eternal-fixtures
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  table:
+    name: Make the table again and compare
+    # The repository's numeric id: a fork has another one.
+    if: github.repository_id == '1303347549'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Refuse a second attempt
+        run: |
+          [ "$GITHUB_RUN_ATTEMPT" = 1 ] || { echo "::error::this is a second attempt"; exit 1; }
+
+      - name: Check out the pinned source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+
+      # Before any code from the checkout runs.
+      - name: Check the source
+        run: |
+          refuse() { echo "::error::$1"; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$SOURCE" ] || refuse "this is another commit"
+          [ "$(git rev-parse 'HEAD^{tree}')" = "$TREE" ] || refuse "this is another tree"
+          [ -z "$(git status --porcelain --ignored)" ] || refuse "the checkout is not clean"
+          echo "$LOCK_SHA256  Cargo.lock" | sha256sum --check --strict
+
+      - name: Add swap space
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Get the compiler
+        run: |
+          again() { for pause in 10 30 60; do "$@" && return; sleep "$pause"; done; "$@"; }
+          again rustup toolchain install "$RUST" --profile minimal --no-self-update
+          [ "$(rustup run "$RUST" rustc --version)" = "$COMPILER" ] ||
+            { echo "::error::this is another compiler"; exit 1; }
+          again cargo "+$RUST" fetch --locked
+
+      # The program looks for its files in the folder where it was built.
+      - name: Build the program
+        run: |
+          cargo "+$RUST" build --release --locked --offline -p mtg-kernel --features "$FEATURES" \
+            --bin card_semantics_table_v1 --target-dir "$RUNNER_TEMP/target"
+          cat > "$RUNNER_TEMP/on-a-copy" <<'END'
+          #!/bin/bash
+          # on-a-copy FOLDER ARGUMENT...: the program, with FOLDER in the place of the checkout. Only this one
+          # process sees that.
+          exec sudo unshare --mount bash -c 'cd / && mount --bind "$1" "$2" && shift 2 && exec "$@"' \
+            on-a-copy "$1" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/target/release/card_semantics_table_v1" "${@:2}"
+          END
+          chmod +x "$RUNNER_TEMP/on-a-copy"
+
+      - name: The check has to refuse one changed number
+        run: |
+          cp -r . "$RUNNER_TEMP/changed"
+          python3 - "$RUNNER_TEMP/changed/$TABLE" <<'END'
+          # The first card's last number that isn't 0 becomes one more. The digest at the end of the file is made
+          # new, so only the comparison with the program's own table can find it.
+          import hashlib
+          import re
+          import sys
+
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8", newline="").read()
+          body, mark, _ = text.partition('  "content_sha256": "')
+          row = re.search(r'\{"card_id":\d+,"name":"([^"]*)","vector":\[([-0-9,]*)\]\}', body)
+          numbers = row[2].split(",")
+          column = max(place for place, number in enumerate(numbers) if number != "0")
+          numbers[column] = str(int(numbers[column]) + 1)
+          body = body[:row.start(2)] + ",".join(numbers) + body[row.end(2):]
+          with open(path, "w", encoding="utf-8", newline="") as stream:
+              stream.write(f'{body}{mark}{hashlib.sha256(body.encode()).hexdigest()}"\n}}\n')
+          print(f"changed: {row[1]}, column {column}, now {numbers[column]}")
+          END
+          if "$RUNNER_TEMP/on-a-copy" "$RUNNER_TEMP/changed" --cube --check > "$RUNNER_TEMP/changed.txt" 2>&1; then
+            echo "::error::the check passes a changed table"
+            exit 1
+          fi
+          sed 's/\\n/\n/g' "$RUNNER_TEMP/changed.txt" | tail -n 5
+          grep -qF "$TABLE differs from the generator output" "$RUNNER_TEMP/changed.txt" ||
+            { echo "::error::the check failed for another reason"; exit 1; }
+          echo "Good: the check refuses the changed table."
+          git diff --exit-code
+
+      - name: Check the table
+        id: check
+        run: |
+          sha256sum "$TABLE" "${TABLE%.json}_e1_scales.json"
+          code=0
+          "$RUNNER_TEMP/target/release/card_semantics_table_v1" --cube --check \
+            > "$RUNNER_TEMP/check.txt" 2>&1 || code=$?
+          sed 's/\\n/\n/g' "$RUNNER_TEMP/check.txt"
+          [ "$code" = 0 ]
+          [ "$(tail -n 1 "$RUNNER_TEMP/check.txt")" = "card semantics table v1 (cube): all checks passed" ]
+
+      - name: List what differs
+        if: failure() && steps.check.outcome == 'failure'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/new" "$SOURCE"
+          "$RUNNER_TEMP/on-a-copy" "$RUNNER_TEMP/new" --cube --write > "$RUNNER_TEMP/write.txt" 2>&1 ||
+            sed 's/\\n/\n/g' "$RUNNER_TEMP/write.txt" | tail -n 20
+          python3 - "$TABLE" "$RUNNER_TEMP/new/$TABLE" <<'END'
+          import json
+          import sys
+
+          old, new = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
+
+
+          def rows(table):
+              columns = [column["token"] for column in table["vocabulary"]]
+              return {row["name"]: {columns[place]: number for place, number in enumerate(row["vector"]) if number}
+                      for row in table["cards"]}
+
+
+          for field in ("kernel_carddb_hash", "pool_sha256", "mapping_sha256", "pauper_vocabulary_sha256",
+                        "vector_width", "card_count"):
+              if old[field] != new[field]:
+                  print(f"{field}: {old[field]} -> {new[field]}")
+          before, after = rows(old), rows(new)
+          differ = [name for name in sorted({*before, *after}) if before.get(name) != after.get(name)]
+          print(f"{len(differ)} cards differ")
+          for name in differ:
+              one, two = before.get(name, {}), after.get(name, {})
+              print(f"{name}: " + "; ".join(f"{token} {one.get(token, 0)} -> {two.get(token, 0)}"
+                                            for token in sorted({*one, *two}) if one.get(token) != two.get(token)))
+          END
+
+      - name: Report the runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
