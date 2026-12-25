@@ -2101,6 +2101,143 @@ fn cube_copies_stage_is_the_land_again_after_a_woodland_copy_ends() {
     }
 }
 
+/// Runs `check` on the game and on the same game loaded from a save. Both must
+/// end in the same state.
+fn live_and_reloaded(mut state: GameState, check: impl Fn(&mut GameState)) {
+    let mut loaded = reload(&state);
+    check(&mut state);
+    check(&mut loaded);
+    assert_eq!(
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&loaded).unwrap()
+    );
+}
+
+/// `actor`'s Thespian's Stage has been a Shifting Woodland since last turn and
+/// is now the Gurmag Angler card in the graveyard, through Woodland's ability.
+/// Returns the game and the Stage.
+fn stage_as_angler(actor: PlayerId) -> (GameState, ObjectId) {
+    let (mut state, stage, _) = stage_as_woodland(actor);
+    let angler = put(&mut state, actor, "Gurmag Angler", Zone::Graveyard);
+    pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+    activate(&mut state, stage, 0, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(stage).card_def, id("Gurmag Angler"));
+    assert_eq!(power_toughness(&state, stage), (5, 5));
+    let offered = offered_with_two_mana(&state, stage);
+    assert!(offered.is_empty(), "{actor:?}: {offered:?}");
+    (state, stage)
+}
+
+/// In `actor`'s turn the opponent casts `spell`, which costs {W} or {1}{U}, at
+/// the Stage. It is `actor`'s Thespian's Stage card in `place`.
+fn opponent_removes_the_stage(
+    state: &mut GameState,
+    actor: PlayerId,
+    stage: ObjectId,
+    spell: &str,
+    place: Zone,
+) {
+    let opponent = actor.opponent();
+    let stay = state.objects.get(stage).zone_change_count;
+    let spell = put(state, opponent, spell, Zone::Hand);
+    pool(state, opponent, &[ManaColor::W, ManaColor::U], 1);
+    act(state, Action::Pass);
+    cast(state, spell, &[Target::Object(stage)]);
+    settled(state);
+    let live = state.objects.get(stage);
+    assert_eq!(live.zone, place);
+    assert_eq!(live.zone_change_count, stay + 1);
+    assert_eq!(live.owner, actor);
+    assert_eq!(live.card_def, id("Thespian's Stage"));
+    assert_eq!(live.name, def("Thespian's Stage").object_name);
+}
+
+/// The Stage leaves while it is the Angler, a 5/5 creature. Swords to
+/// Plowshares exiles a Thespian's Stage card, and `actor` gains 5 life. Echoing
+/// Truth returns one to hand, and `actor` plays it as that land.
+#[test]
+fn issue1217_stage_leaves_as_itself_while_it_is_the_graveyard_card() {
+    for actor in [P0, P1] {
+        for exiled in [true, false] {
+            let (state, stage) = stage_as_angler(actor);
+            live_and_reloaded(state, |state| {
+                let before = life(state, actor);
+                if exiled {
+                    let swords = "Swords to Plowshares";
+                    opponent_removes_the_stage(state, actor, stage, swords, Zone::Exile);
+                    assert_eq!(life(state, actor), before + 5);
+                } else {
+                    let truth = "Echoing Truth";
+                    opponent_removes_the_stage(state, actor, stage, truth, Zone::Hand);
+                    next(state);
+                    act(state, Action::PlayLand(stage));
+                    settled(state);
+                    assert_eq!(zone(state, stage), Zone::Battlefield);
+                    assert!(!engine::object_has_type(state, stage, CardType::Creature));
+                    assert_eq!(offered_with_two_mana(state, stage), [0]);
+                }
+                pass_until(state, |s| s.active_player == actor.opponent());
+                assert_eq!(state.objects.get(stage).card_def, id("Thespian's Stage"));
+            });
+        }
+    }
+}
+
+/// At cleanup the Stage is a Shifting Woodland again, with the ability it kept.
+/// `actor` uses it in the opponent's turn on their Dryad Arbor. That copy has no
+/// end, and it still leaves as a Thespian's Stage. The game is never loaded, or
+/// as the Angler, after the cleanup or while the ability waits.
+#[test]
+fn issue1217_stage_uses_its_kept_ability_in_the_opponents_turn_after_cleanup() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut ends = Vec::new();
+        for loaded_at in 0..4 {
+            let load = |state: &mut GameState, point: u8| {
+                if point == loaded_at {
+                    *state = reload(state);
+                }
+            };
+            let (mut state, stage) = stage_as_angler(actor);
+            let arbor = put(&mut state, opponent, "Dryad Arbor", Zone::Battlefield);
+            load(&mut state, 1);
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.priority_player == actor
+            });
+            assert_eq!(state.objects.get(stage).card_def, id("Shifting Woodland"));
+            assert!(!engine::object_has_type(&state, stage, CardType::Creature));
+            load(&mut state, 2);
+            let kept = kept_ability_index(&state, stage);
+            assert_eq!(offered_with_two_mana(&state, stage), [kept], "{actor:?}");
+            pool(&mut state, actor, &[], 2);
+            activate(&mut state, stage, kept, &[Target::Object(arbor)]);
+            finish_activation(&mut state, &[]);
+            assert_eq!(state.stack.len(), 1);
+            assert!(state.objects.get(stage).tapped);
+            load(&mut state, 3);
+            settled(&mut state);
+
+            let is_the_arbor = |state: &GameState| {
+                assert_eq!(state.objects.get(stage).card_def, id("Dryad Arbor"));
+                assert_eq!(state.objects.get(stage).controller, actor);
+                assert_eq!(power_toughness(state, stage), (1, 1));
+            };
+            is_the_arbor(&state);
+            next_own_main(&mut state, actor);
+            is_the_arbor(&state);
+            let kept = kept_ability_index(&state, stage);
+            assert_eq!(offered_with_two_mana(&state, stage), [kept], "{actor:?}");
+            let before = life(&state, actor);
+            let swords = "Swords to Plowshares";
+            opponent_removes_the_stage(&mut state, actor, stage, swords, Zone::Exile);
+            assert_eq!(life(&state, actor), before + 1);
+            ends.push(serde_json::to_vec(&state).unwrap());
+        }
+        assert!(ends.iter().all(|end| *end == ends[0]), "{actor:?}");
+    }
+}
+
 /// A save from before the order was kept has one record for Stage's copy and
 /// the Woodland copy that replaced it. It plays on as it did then: Stage's
 /// ability is gone, and at cleanup the card is a plain Thespian's Stage.
