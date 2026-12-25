@@ -31,6 +31,20 @@ fn table() -> TableV1 {
     TableV1::new(&policy, &policy).unwrap()
 }
 
+/// A network with the opposite taste, a hundred times as strong. The
+/// fixture's scores lie about 0.02 apart, so it plays nearly at random, and a
+/// network close to it would draw the same moves.
+fn contrary() -> Policy {
+    let mut policy = Policy::training_fixture_v4();
+    let mut parameters = policy.training_parameters_v3();
+    let last = parameters.iter_mut().find(|p| p.name == "scorer.2.weight");
+    for weight in &mut last.unwrap().values {
+        *weight *= -100.0;
+    }
+    policy.replace_training_parameters_v3(&parameters).unwrap();
+    policy
+}
+
 /// The record without its times.
 fn timeless(mut g: GameV1) -> GameV1 {
     (g.search_us, g.slowest_us) = (0, 0);
@@ -122,7 +136,7 @@ fn an_arm_without_a_rule_is_plain_play() {
 /// one that is: it answers alike whoever sits there.
 #[test]
 fn the_other_seat_plays_the_opponents_network() {
-    let (a, b) = (Policy::training_fixture_v4(), Policy::training_fixture_v3());
+    let (a, b) = (Policy::training_fixture_v4(), contrary());
     let plain = |ours: &Policy, theirs: &Policy, seat: u8| {
         let mut t = TableV1::new(ours, theirs).unwrap();
         t.play("two", 9, seat, &arm("none", None)).unwrap().1
@@ -142,7 +156,7 @@ fn the_other_seat_plays_the_opponents_network() {
     let (mut s, mut asked) = (open(&deal, MAX_STEPS).unwrap(), 0);
     for (at, &raw) in game.iter().enumerate() {
         let d = decision(&s).unwrap();
-        if acting(&d) == PlayerId(0) && d.legal_action_count >= 2 && at.is_multiple_of(5) {
+        if acting(&d) == PlayerId(0) && d.legal_action_count >= 2 && asked < 12 {
             let [one, two] = &mut tables;
             let answers = [one, two].map(|(t, record)| {
                 let mut g = GameV1 {
