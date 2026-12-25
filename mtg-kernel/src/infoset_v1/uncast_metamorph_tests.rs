@@ -750,3 +750,52 @@ fn issue1731_a_lost_original_is_refused_only_if_its_trigger_waits() {
         }
     }
 }
+
+/// Flash puts a Metamorph onto the battlefield as a copy of the opponent's
+/// Thraben Inspector, and `me` has to choose whether they pay for it. The
+/// trigger of the copy still waits (#1731). Every later export keeps both the
+/// record of the copy and the trigger, so `me` investigates in each of them.
+#[test]
+fn issue1731_a_metamorph_from_flash_keeps_the_trigger_of_its_copy() {
+    let inspector = "Thraben Inspector";
+    for me in BOTH {
+        let mine = [METAMORPH, "Flash"];
+        let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", inspector]);
+        let [card, flash] = mine.map(|name| in_hand(&state, me, name));
+        let donor = in_hand(&state, me.opponent(), inspector);
+        put(&mut state, donor, Zone::Battlefield);
+        settle(&mut state, &[]);
+        float(&mut state, me, &BLUE);
+        act(&mut state, Action::CastSpell(flash)).unwrap();
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if state.objects.get(card).zone == Zone::Battlefield {
+                assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
+                break;
+            }
+            act(&mut state, reply(&decision, &[card, donor])).unwrap();
+        }
+        assert_eq!(shown(&state, card), inspector);
+        float(&mut state, me, &[(ManaColor::W, 1)]);
+
+        let label = format!("Flash, {me:?}");
+        for (option, stays) in [(0, 1), (1, 0)] {
+            let mut played = Vec::new();
+            for (at, mut game, _) in with_loaded_games(&state, &lists, &label, [card]) {
+                act(&mut game, Action::ChooseEffectOption(option)).unwrap();
+                settle(&mut game, &[]);
+                let count = |name: &str| {
+                    let cards = game.players[me.index()].battlefield.iter();
+                    cards.filter(|&&id| shown(&game, id) == name).count()
+                };
+                let seen = [count("Clue Token"), count(inspector)];
+                assert_eq!(seen, [1, stays], "{at}, option {option}");
+                played.push((at, public_outcome(&game)));
+            }
+            for (at, outcome) in &played {
+                assert_eq!(*outcome, played[0].1, "{at}, option {option}");
+            }
+        }
+        check(&state, &lists, &label, Next::Through(None));
+    }
+}

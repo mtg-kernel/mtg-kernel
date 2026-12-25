@@ -550,3 +550,48 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
         }
     }
 }
+
+/// The opponent destroys Animate Dead with Assassin's Trophy, and `me` has to
+/// choose whether they search for a land. The trigger of the Aura still waits
+/// (#1731), and its earlier trigger has a record. In every export the creature
+/// is sacrificed afterwards.
+#[test]
+fn issue1731_a_destroyed_animate_dead_still_takes_its_creature() {
+    let trophy = "Assassin's Trophy";
+    for me in BOTH {
+        let opponent = me.opponent();
+        let (mut state, lists) = deal(me, &[ANIMATE, ENFORCER], &[trophy, "Lightning Bolt"]);
+        let [aura, card] = [ANIMATE, ENFORCER].map(|name| in_hand(&state, me, name));
+        put(&mut state, card, Zone::Graveyard);
+        animate(&mut state, me, aura, card);
+        pass_turns(&mut state, 1, &[]);
+
+        let spell = in_hand(&state, opponent, trophy);
+        float(
+            &mut state,
+            opponent,
+            &[(ManaColor::B, 1), (ManaColor::G, 1)],
+        );
+        act(&mut state, Action::CastSpell(spell)).unwrap();
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if state.objects.get(aura).zone == Zone::Graveyard {
+                assert!(
+                    matches!(decision, Decision::ChooseEffectOption { player, .. }
+                    if player == me)
+                );
+                break;
+            }
+            act(&mut state, choose(&decision, &[aura])).unwrap();
+        }
+        let mut unread = state.engine.event_log.iter();
+        assert!(unread.any(|event| matches!(event,
+            CommittedEvent::ZoneChange { object, .. } if *object == aura)));
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+
+        let played = play_on(state.clone(), &[]).unwrap();
+        assert_eq!(played.objects.get(card).zone, Zone::Graveyard);
+        let label = format!("Assassin's Trophy, {me:?}");
+        check_games(&[("it asks", state)], &lists, &label, &[]);
+    }
+}
