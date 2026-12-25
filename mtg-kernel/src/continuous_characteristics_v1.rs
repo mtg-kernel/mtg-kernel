@@ -402,7 +402,7 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
 ///   first one recorded for it, in this stay or an earlier one. That doesn't tell
 ///   which copy it was, or whether it came before the activation or after it.
 /// - It is a token. In a game from an older save it can be a copy of a permanent
-///   that shows the wrong card (#1211), and nothing is recorded for the token.
+///   that shows the wrong card (#1211), and the game may have no record of that.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
