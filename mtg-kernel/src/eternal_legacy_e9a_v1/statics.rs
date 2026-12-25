@@ -17,6 +17,7 @@ use super::{
 };
 use crate::card_def::{CardType, CombatStaticRulesDef, Keywords, Subtype, Supertype, CARD_DEFS};
 use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
+use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::state::{GameObject, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
@@ -106,7 +107,8 @@ pub(crate) fn painter_needs_color_v1(state: &GameState) -> bool {
     deeps_needing_choice(state).is_none() && painter_needing_color(state).is_some()
 }
 
-/// The Painter's Servant that entered without a chosen color.
+/// The Painter's Servant that has its ability and owes the color it chooses as it
+/// enters (614.12).
 pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = painter_id()?;
     battlefield(state).find(|&object| {
@@ -115,7 +117,104 @@ pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
             && live.v4.face_index == 0
             && live.v4.chosen_color.is_none()
             && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+            && !was_turned_face_up(state, object)
+            && !entered_under_dress_down(state, object)
     })
+}
+
+/// Whether `object` was turned face up in its current stay on the battlefield. It
+/// entered face down without its ability, so it had nothing to choose, and turning it
+/// face up is no entry (708.8).
+fn was_turned_face_up(state: &GameState, object: ObjectId) -> bool {
+    let now = state.objects.get(object).zone_change_count;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::TurnedFaceUp])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::TurnedFaceUp { object: turned, zone_change_count }
+                if *turned == object && *zone_change_count == now)
+        })
+}
+
+/// Whether the history shows that `painter` entered while a Dress Down was in play.
+/// It entered without its ability then and chooses no color once that is back
+/// (614.12a).
+///
+/// Only a Dress Down that was cast counts. It enters alone, so it was there before
+/// whatever comes after it in the history. Any other can have entered together with
+/// `painter`, which owes a color then. It also doesn't count if the history can't
+/// tell that it worked at that time: it has lost its own ability, was in play without
+/// it as it left, or is phased out or face down now. `painter` is asked late in all
+/// those cases, as it was before #1449. So is one that returned as an enchantment
+/// that is no creature.
+///
+/// The Dress Downs are counted by their card. An exported game has another object in
+/// the row of an entry than in the row of the departure.
+fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
+    static DRESS_DOWN_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    let Some(dress_down) =
+        *DRESS_DOWN_ID.get_or_init(|| crate::card_def::card_id_by_name("Dress Down"))
+    else {
+        return false;
+    };
+    if state.objects.get(painter).v4.enduring_enchantment_v1 {
+        return false;
+    }
+    let is_dress_down = |object: ObjectId| {
+        state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| live.card_def == dress_down)
+    };
+    // The Dress Downs in play that were cast. One that wasn't can take the place of
+    // one that was as it leaves, but never adds one.
+    let mut in_play = 0_u32;
+    let mut entered_under = false;
+    for (_, event) in state.engine.event_history.of_kinds_v2(&[
+        EventKindV1::ZoneChange,
+        EventKindV1::CreateToken,
+        EventKindV1::PrintedAbilitiesRemovedBeforeZoneChange,
+    ]) {
+        match *event {
+            CommittedEvent::ZoneChange {
+                object,
+                to: Zone::Battlefield,
+                ..
+            }
+            | CommittedEvent::CreateToken { object, .. }
+                if object == painter =>
+            {
+                entered_under = in_play > 0;
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } if is_dress_down(object) => in_play += 1,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                ..
+            } if is_dress_down(object) => in_play = in_play.saturating_sub(1),
+            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
+                if is_dress_down(object) =>
+            {
+                entered_under = false;
+            }
+            _ => {}
+        }
+    }
+    entered_under
+        && !state.objects.iter().any(|(object, live)| {
+            live.card_def == dress_down
+                && (crate::state::object_is_phased_out(state, object)
+                    || (live.zone == Zone::Battlefield
+                        && !crate::continuous_characteristics_v1::printed_abilities_active(
+                            state, object,
+                        )))
+        })
 }
 
 // ---- Blood Moon and Magus of the Moon --------------------------------------------------
