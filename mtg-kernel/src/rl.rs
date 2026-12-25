@@ -4083,6 +4083,10 @@ mod effect_order_tests;
 #[path = "rl/cube_flat_observation_tests.rs"]
 mod cube_flat_observation_tests;
 
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+#[path = "rl/ward_number_tests.rs"]
+mod ward_number_tests;
+
 fn public_restricted_mana_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
@@ -13072,6 +13076,31 @@ fn card_effective_identity_v1(state: &GameState, id: ObjectId) -> Option<Effecti
     })
 }
 
+/// The ward number of a public card row: the sum of every ward {N} that
+/// would trigger if an opponent targeted the permanent now, its own and the
+/// ones other permanents give it. Each of them is a trigger of its own, so
+/// the amounts add up. A ward with another cost is not in the number. A card
+/// that is not on the battlefield shows only its own ward.
+fn public_ward_generic_v1(state: &GameState, id: ObjectId) -> u16 {
+    let own = if crate::state::face_down_has_ward(state, id)
+        && crate::continuous_characteristics_v1::removal_timestamp(state, id).is_none()
+    {
+        2
+    } else if crate::continuous_characteristics_v1::printed_abilities_active(state, id) {
+        state.objects.get(id).v4.ward_generic
+    } else {
+        0
+    };
+    // The trigger scan asks the same two functions. No card of the other
+    // catalogs gives ward {N}.
+    #[cfg(feature = "standard-magezero-fixtures")]
+    let own = crate::standard_cards_v1::granted_wards(state, id)
+        .into_iter()
+        .chain(crate::standard_statics_v1::granted_ward_generics(state, id))
+        .fold(own, |sum, amount| sum.saturating_add(u16::from(amount)));
+    own
+}
+
 fn card_characteristics_v2(state: &GameState, id: ObjectId) -> CardCharacteristicsV2 {
     let object = state.objects.get(id);
     let base_power = engine::effective_base_power(state, id);
@@ -13153,15 +13182,7 @@ fn card_characteristics_v2(state: &GameState, id: ObjectId) -> CardCharacteristi
             hexproof: keywords.has(Keywords::HEXPROOF),
             indestructible: keywords.has(Keywords::INDESTRUCTIBLE),
             protection_from_monocolored: keywords.has(Keywords::PROTECTION_FROM_MONOCOLORED),
-            ward_generic: if crate::state::face_down_has_ward(state, id)
-                && crate::continuous_characteristics_v1::removal_timestamp(state, id).is_none()
-            {
-                2
-            } else if crate::continuous_characteristics_v1::printed_abilities_active(state, id) {
-                object.v4.ward_generic
-            } else {
-                0
-            },
+            ward_generic: public_ward_generic_v1(state, id),
             minimum_blockers: if engine::object_has_type(state, id, CardType::Creature) {
                 engine::minimum_blockers_required(state, id) as u8
             } else {
