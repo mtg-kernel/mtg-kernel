@@ -18,6 +18,10 @@ const CONTAINMENT: &str = "Hardlight Containment";
 const VANGUARD: &str = "Coppercoat Vanguard";
 /// Level 2: "Permanents you control with counters on them have ward {1}."
 const TALENT: &str = "Innkeeper's Talent";
+/// The one card with disguise. It has a trigger too, and the trigger scan
+/// skips a card without a trigger, a printed ward and an attached ward. So a
+/// card such as Llanowar Elves would get no ward trigger from disguise.
+const DISGUISED: &str = "Flourishing Bloom-Kin";
 
 fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
     ObjectLinkV4 {
@@ -254,7 +258,7 @@ fn a_creature_without_its_abilities_shows_no_ward_from_its_aura() {
 fn a_face_down_creature_shows_its_auras_ward_beside_its_own() {
     for actor in SEATS {
         let mut state = ready_state_for(actor);
-        let hidden = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let hidden = put(&mut state, actor, DISGUISED, Zone::Battlefield);
         // Disguise gives ward {2}.
         disguise(&mut state, hidden);
         check(&state, hidden, &[2]);
@@ -281,11 +285,11 @@ fn the_row_shows_what_triggers_under_dress_down_in_both_orders() {
     {
         // A creature with a ward of its own, a disguised creature card and a
         // manifested card that is no creature card.
-        for name in ["Tolarian Terror", "Llanowar Elves", "Lightning Bolt"] {
+        for name in ["Tolarian Terror", DISGUISED, "Lightning Bolt"] {
             let mut state = ready_state_for(actor);
             let host = put(&mut state, actor, name, Zone::Battlefield);
             match name {
-                "Llanowar Elves" => disguise(&mut state, host),
+                DISGUISED => disguise(&mut state, host),
                 "Lightning Bolt" => manifest(&mut state, host),
                 _ => {}
             }
