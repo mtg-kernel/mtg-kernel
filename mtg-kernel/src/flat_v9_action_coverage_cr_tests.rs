@@ -1536,6 +1536,65 @@ fn issue1716_flat_v9_reads_a_manifested_aura_card_like_any_other() {
     }
 }
 
+/// #1716: the same plays, saved and loaded at every decision of both players. The
+/// loaded game asks the same player the same, and FlatV9 reads it the same, also where
+/// an older encoder reads the decision too.
+#[test]
+fn issue1716_flat_v9_reads_a_manifested_aura_card_the_same_after_every_load() {
+    for actor in SEATS {
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let played = manifest_attacker_v1(actor, card);
+            let (mut state, manifested) = manifested_state_v1(actor, card);
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let label = manifest_label_v1("cr-r3-manifest-loaded", card, actor);
+            let mut run = RunV1::cube(label, actor, state);
+            // The questions while the card was face down, by player.
+            let mut face_down = Vec::new();
+            for visit in &played.visits {
+                assert_eq!(run.visit(), OutcomeV1::Encodes, "{}", run.text());
+                let now = run.visits.last().unwrap();
+                assert_eq!(now.menu_sha256, visit.menu_sha256, "{}", run.text());
+                let bytes = serde_json::to_vec(run.state()).unwrap();
+                let saved: GameState = serde_json::from_slice(&bytes).unwrap();
+                let loaded = rebuilt_at_v1(&run.session, saved, &[], &now.substeps).unwrap();
+                let asked = [&run.session, &loaded].map(|session| {
+                    let asked = decision_v1(session);
+                    (
+                        asked.acting_player,
+                        asked.substep_index,
+                        asked.substep_count,
+                    )
+                });
+                assert_eq!(asked[0], asked[1], "{}", run.text());
+                assert_eq!(
+                    loaded.diagnostic_current_action_semantics().unwrap(),
+                    run.menu()
+                );
+                let digest = imported_digest_v1(&loaded).unwrap();
+                assert_eq!(now.digest.as_ref(), Some(&digest), "{}", run.text());
+
+                let shown = run.state().objects.get(manifested);
+                if shown.zone == Zone::Battlefield && shown.v4.face_down_v1.is_some() {
+                    face_down.push((now.seat, now.menu.clone()));
+                }
+                if let Some(answer) = visit.answer {
+                    run.answer(usize::try_from(answer).unwrap());
+                }
+            }
+            let asked = |seat: &str, kind: &str| {
+                face_down
+                    .iter()
+                    .any(|(player, menu)| *player == seat && menu.contains(kind))
+            };
+            assert!(
+                asked("opponent", "choose_attacker_inclusion"),
+                "{face_down:?}"
+            );
+            assert!(asked("actor", "choose_blocker_inclusion"), "{face_down:?}");
+        }
+    }
+}
+
 /// Round-5 delta review, finding 1, where B21 runs: the defender holds two
 /// Myr Enforcers against the manifested attacker, so its blocker inclusion
 /// is a two-candidate scan only the non-looker's FlatV9 admits; it includes
