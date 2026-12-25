@@ -25666,12 +25666,14 @@ pub(crate) fn validate_pending_cast_metered(
     crate::popular_w04_v1::validate_march(state, pending)?;
     resolution_cast_v1::validate_pending_child(state, pending)?;
     // Taking this spell back would lose what an older game already paid for
-    // it, such as Amped Raptor's energy.
-    if resolution_cast_v1::active(state)
+    // it, such as Amped Raptor's energy, or the permission to cast it from
+    // where it was: there it would be a new object (400.7). In the hand no
+    // permission is needed.
+    if (resolution_cast_v1::active(state) || pending.origin_zone != Zone::Hand)
         && pending.sacrifice_chosen.is_empty()
         && lacks_lands_to_cast_v1(state, pending.controller, pending.spell)
     {
-        return Err("a spell cast during a resolution has no land left to sacrifice".into());
+        return Err("a spell that can't be taken back has no land left to sacrifice".into());
     }
     mandatory_cast_cost_v1::validate_pending(state, pending)?;
     greatwurm_cast_v1::validate_pending(state, pending)?;
