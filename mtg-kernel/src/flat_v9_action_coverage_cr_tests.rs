@@ -1514,6 +1514,28 @@ fn flat_v9_cr_r3_face_down_attacker_encodes_for_the_defender() {
     assert_face_down_substitution_v1(manifest_attacker_v1);
 }
 
+/// #1716: an Aura card that manifest dread put onto the battlefield stays
+/// there face down, attacks and can be blocked. Every decision encodes and
+/// survives its rebuilds, and the defender sees the same as with a Forest.
+#[test]
+fn issue1716_flat_v9_reads_a_manifested_aura_card_like_any_other() {
+    for actor in SEATS {
+        let forest = manifest_attacker_v1(actor, "Forest");
+        let face_down = face_down_views_v1(&forest);
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let run = manifest_attacker_v1(actor, card);
+            assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
+            if let Some((step, failure)) = run.invariance.first() {
+                panic!("{card}, step {step}: {failure}\n{}", run.text());
+            }
+            // The rest shows the card face up in its owner's graveyard.
+            let mut views = seat_digests_v1(&run, "actor");
+            views.truncate(face_down.len());
+            assert_eq!(views, face_down, "{}\n{}", run.text(), forest.text());
+        }
+    }
+}
+
 /// Round-5 delta review, finding 1, where B21 runs: the defender holds two
 /// Myr Enforcers against the manifested attacker, so its blocker inclusion
 /// is a two-candidate scan only the non-looker's FlatV9 admits; it includes
