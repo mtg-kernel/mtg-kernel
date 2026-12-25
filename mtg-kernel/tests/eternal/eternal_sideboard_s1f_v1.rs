@@ -988,7 +988,7 @@ fn issue1646_a_spell_copy_that_became_a_token_pays_a_bargain() {
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1646_a_token_copy_can_be_blighted() {
+fn issue1646_popular_a_token_copy_can_be_blighted() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
@@ -1770,7 +1770,7 @@ fn issue1655_a_bargained_spell_that_escaped_can_be_commandeered() {
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1655_a_spell_with_evidence_can_be_commandeered() {
+fn issue1655_popular_a_spell_with_evidence_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let evidence = put(&mut state, player, "Gurmag Angler", Zone::Graveyard);
@@ -1801,7 +1801,7 @@ fn issue1655_a_spell_with_evidence_can_be_commandeered() {
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1655_a_spell_with_blight_can_be_commandeered() {
+fn issue1655_popular_a_spell_with_blight_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
