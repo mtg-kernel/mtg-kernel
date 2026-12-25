@@ -18796,24 +18796,26 @@ fn drive_resumable_in_departure_scope_v1(
                 } else {
                     continuation.ctx.controller
                 };
-                let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
-                    continue;
-                };
-                // spellbench-public-reveal: public reveal to both players.
-                state.reveal_library_top(PlayerId::P0, player, 1);
-                state.reveal_library_top(PlayerId::P1, player, 1);
-                let top_def =
-                    &crate::card_def::CARD_DEFS[state.objects.get(top.object).card_def as usize];
-                if top_def.has_type(CardType::Land) {
-                    event::propose_and_commit(
-                        state,
-                        event::ProposedEvent::zone_change_preserving_known_identity(
-                            top.object,
-                            Zone::Hand,
-                        ),
-                    );
-                    continue;
+                let top = bind_library_top(state, player, 1).into_iter().next();
+                if let Some(top) = top {
+                    // spellbench-public-reveal: public reveal to both players.
+                    state.reveal_library_top(PlayerId::P0, player, 1);
+                    state.reveal_library_top(PlayerId::P1, player, 1);
+                    let top_def = &crate::card_def::CARD_DEFS
+                        [state.objects.get(top.object).card_def as usize];
+                    if top_def.has_type(CardType::Land) {
+                        event::propose_and_commit(
+                            state,
+                            event::ProposedEvent::zone_change_preserving_known_identity(
+                                top.object,
+                                Zone::Hand,
+                            ),
+                        );
+                        continue;
+                    }
                 }
+                // No land was revealed. That includes an empty library
+                // (609.3, 701.44a).
                 if explorer_on_battlefield {
                     if crate::doubling_season_v48::requires_successor(state) {
                         event::add_plus_one_counters(state, target, player, 1)?;
@@ -18822,6 +18824,10 @@ fn drive_resumable_in_departure_scope_v1(
                         *counters = counters.checked_add(1).ok_or("Explore +1/+1 counter overflow")?;
                     }
                 }
+                let Some(top) = top else {
+                    // Without a card there is nothing to choose.
+                    continue;
+                };
                 let canonical_path = path.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseOption {
                     player,
@@ -18870,7 +18876,7 @@ fn drive_resumable_in_departure_scope_v1(
                 }
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
                     // Empty library ends the look silently, same shortcut
-                    // Scry and Explore use.
+                    // Scry uses.
                     continue;
                 };
                 // Surveil is a private look: unlike Explore, nothing here is
