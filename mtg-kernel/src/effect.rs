@@ -23716,10 +23716,7 @@ fn execute_in_departure_scope_v1(
         EffectOp::GainLifeEqualToPaidCostManaValue { player } => {
             let player = ctx.resolve_player(*player, state);
             let amount = ctx.paid_cost_refs.iter().try_fold(0_i32, |total, paid| {
-                let mana_value = crate::card_def::CARD_DEFS
-                    .get(paid.card_def as usize)
-                    .map(|def| i32::from(def.mana_value))?;
-                total.checked_add(mana_value)
+                total.checked_add(i32::from(paid.mana_value()?))
             });
             let Some(amount) = amount else {
                 state.engine.halted = Some((

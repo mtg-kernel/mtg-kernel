@@ -317,6 +317,12 @@ struct RunnerV1 {
         crate::state::AbilitySourceContractV4,
         crate::event::ZoneChangeProposed,
     )>,
+    /// Payments made in this operation whose records say that a permanent was
+    /// face down. The world gets those marks once, when the operation is over
+    /// ([`hold_face_down_payments`]). Never saved, and empty in every borrowed
+    /// copy of the runner.
+    #[serde(skip)]
+    held_face_down_payments: Vec<crate::engine::HeldFaceDownPaymentsV1>,
 }
 
 /// New runners name printed faces unless an answer keeps the legacy list.
@@ -422,6 +428,32 @@ pub(crate) fn clear_runtime_for_graveyard_checkpoint(state: &mut GameState) {
     state.engine.linked_aura_operation_v1.runtime = None;
 }
 
+/// Keeps `held` until the operation that runs `state` is over.
+///
+/// Such an operation can stop at a question. Its save then has the world of
+/// that moment, and loading it runs the operation again and compares the two
+/// worlds. So a mark that an earlier version didn't write must not be in the
+/// world before the operation is over (#1622).
+pub(crate) fn hold_face_down_payments(
+    state: &mut GameState,
+    held: crate::engine::HeldFaceDownPaymentsV1,
+) {
+    if let Some(runner) = &mut state.engine.linked_aura_operation_v1.runtime {
+        runner.held_face_down_payments.push(held);
+    }
+}
+
+/// The running operation as a journal keeps it. What it still holds back is no
+/// part of that: it isn't saved, so the journal would differ from itself after
+/// saving and loading.
+fn borrowed_runner(state: &GameState) -> Option<Box<RunnerV1>> {
+    let mut runner = state.engine.linked_aura_operation_v1.runtime.clone();
+    if let Some(runner) = &mut runner {
+        runner.held_face_down_payments.clear();
+    }
+    runner
+}
+
 /// Borrow the existing enclosing operation of a published entry checkpoint.
 pub(crate) fn pending_original_operation(state: &GameState) -> Option<(&GameState, &OperationV1)> {
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
@@ -474,7 +506,7 @@ impl Hash for PandaReplayBorrowV1 {
 }
 pub(crate) fn capture_panda_replay_borrow_v1(state: &GameState) -> PandaReplayBorrowV1 {
     PandaReplayBorrowV1 {
-        runner: state.engine.linked_aura_operation_v1.runtime.clone(),
+        runner: borrowed_runner(state),
     }
 }
 
@@ -494,7 +526,7 @@ impl Hash for EndTurnReplayBorrowV1 {
 }
 pub(crate) fn capture_end_turn_replay_borrow_v1(state: &GameState) -> EndTurnReplayBorrowV1 {
     EndTurnReplayBorrowV1 {
-        runner: state.engine.linked_aura_operation_v1.runtime.clone(),
+        runner: borrowed_runner(state),
     }
 }
 pub(crate) fn with_end_turn_replay_borrow_v1<T>(
@@ -725,6 +757,7 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
         original_stack: enclosing.original_stack.clone(),
         original_history_len: enclosing.original_history_len,
@@ -1979,6 +2012,7 @@ fn replay_general_input_v1(
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
         mage_names_v2: mage_names_v2
             .or_else(|| {
@@ -2071,6 +2105,15 @@ fn replay_general_input_v1(
         let mut staged = crate::step_bound_v1::DriverWorldV1::marked_if(driver, &mut staged);
         invoke(&mut staged, operation)
     };
+    // Taken before anything can return: a game that the step limit ends keeps
+    // its runner, and must not keep this list with it.
+    let held_face_down_payments = staged
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_mut()
+        .map(|runner| std::mem::take(&mut runner.held_face_down_payments))
+        .unwrap_or_default();
     // Round 23 (audit finding 8): a crossing string from the invocation is
     // classified against the staged world before its settlement or any
     // checkpoint handling can stand in for it.
@@ -2270,10 +2313,17 @@ fn replay_general_input_v1(
         }
         return Ok((*checkpoint, None));
     }
-    let result = match result {
+    let mut result = match result {
         Ok(result) => result,
         Err(refusal) => refuse_after!(staged, refusal),
     };
+    // The operation is over: no crossing, no question and no refusal. A game
+    // that halted can still come here, because the operation reports a halt as
+    // its decision or only leaves it in the world. It keeps the world it halted
+    // in. Before the journals, so nothing is written after a crossing in them.
+    if staged.engine.halted.is_none() && !matches!(result, Some(Decision::Halted { .. })) {
+        crate::engine::mark_held_payments(&mut staged, &held_face_down_payments, result.as_mut());
+    }
     // Completion journals: each append propagates its crossing, so a
     // crossing at one stops before the next sort or append.
     if let Err(crossed) = complete_entry_journals(&mut staged, &runner) {
@@ -6273,6 +6323,7 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
     };
     state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
@@ -6280,6 +6331,9 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
 
 mod genesis_current_slots_v69;
 pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
+
+#[cfg(all(test, feature = "popular-202612-fixtures"))]
+mod popular_held_face_down_tests;
 
 #[cfg(test)]
 mod runner_serde_tests {
@@ -6391,7 +6445,7 @@ mod runner_serde_tests {
         }
     }
 
-    fn runner(mage_names_v2: bool) -> RunnerV1 {
+    pub(super) fn runner(mage_names_v2: bool) -> RunnerV1 {
         RunnerV1 {
             hallow_batch: None,
 
@@ -6420,6 +6474,7 @@ mod runner_serde_tests {
             #[cfg(feature = "popular-202612-fixtures")]
             creature_entries: Vec::new(),
             copy_resolution: None,
+            held_face_down_payments: Vec::new(),
             show_and_tell_entries: Vec::new(),
         }
     }

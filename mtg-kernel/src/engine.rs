@@ -6945,6 +6945,43 @@ pub(crate) fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &Pen
         )
 }
 
+/// The triggers of [`queued_triggers_v1`], to change. Both name the same places.
+fn queued_triggers_mut_v1(state: &mut GameState) -> impl Iterator<Item = &mut PendingTrigger> {
+    let deferred = state
+        .standard_v1
+        .as_mut()
+        .and_then(|standard| standard.resolution_play.as_mut())
+        .into_iter()
+        .flat_map(|parent| &mut parent.deferred_triggers);
+    let (dredge, garruk) = state
+        .eternal_v1
+        .as_mut()
+        .map(|eternal| {
+            (
+                &mut eternal.e7b.dredge_captures,
+                &mut eternal.c6c.garruk_pending,
+            )
+        })
+        .unzip();
+    state
+        .engine
+        .pending_triggers
+        .iter_mut()
+        .chain(deferred)
+        .chain(state.engine.waiting_placement_triggers.as_mut_slice())
+        .chain(state.legend_pending_v1.iter_mut().flatten())
+        .chain(
+            state
+                .pending_legend_rule_v1
+                .iter_mut()
+                .flat_map(|pending| pending.waiting_triggers_mut()),
+        )
+        .chain(state.wildwood_waiting_v1.iter_mut().flatten())
+        .chain(state.raid_waiting_v1.iter_mut().flatten())
+        .chain(dredge.into_iter().flatten())
+        .chain(garruk.into_iter().flatten())
+}
+
 /// The spells each player has cast this turn through the history record
 /// `through`: the `SpellCast` records after the last `UpkeepBegan` before
 /// it, by their controller (round 8, audit finding 9). Every turn starts at
@@ -44378,6 +44415,7 @@ fn finalize_owned_cast_in_scope(
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
+    let face_down = FaceDownPayersV1::before_payment(state, pending.controller);
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
     // The payment may be the crossing: the cast ends there, with no receipt,
     // stack contract or publication after it (`step_bound_v1`).
@@ -44566,6 +44604,14 @@ fn finalize_owned_cast_in_scope(
             .map(|object| PaidCostRefV4::capture(state, object)),
     );
     paid_cost_refs.extend(chosen_creature_cost);
+    // No spell's cost exiles a permanent.
+    face_down.mark_payments(
+        state,
+        || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0)),
+        &[],
+        &mut paid_cost_refs,
+    );
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -45548,6 +45594,7 @@ fn finalize_activation(state: &mut GameState) {
 /// the producing definition and contracts while the activation is still legal.
 struct FrozenActivationSource {
     ability: ActivatedAbilityDef,
+    face_down: FaceDownPayersV1,
     source: AbilitySourceContractV4,
     granted_by: Option<AbilitySourceContractV4>,
     fixed_departure: Option<u32>,
@@ -45603,6 +45650,7 @@ fn freeze_activation_source(
     };
     FrozenActivationSource {
         ability,
+        face_down: FaceDownPayersV1::before_payment(state, pending.controller),
         source,
         granted_by,
         fixed_departure: None,
@@ -45619,6 +45667,272 @@ fn freeze_activation_source(
         drake_payment: None,
         martyr_revealed: None,
     }
+}
+
+/// The payer's face-down permanents right before a cost is paid, each as one
+/// exact stay on the battlefield. Nobody can turn a permanent face up or down
+/// while a cost is being paid.
+struct FaceDownPayersV1 {
+    stays: Vec<ObjectLinkV4>,
+    /// Where the payment's own events begin in the history.
+    history_start: usize,
+}
+
+impl FaceDownPayersV1 {
+    fn before_payment(state: &GameState, payer: PlayerId) -> Self {
+        let stays = state.players[payer.index()]
+            .battlefield
+            .iter()
+            .filter_map(|&object| {
+                let live = state.objects.get(object);
+                live.v4.face_down_v1.is_some().then_some(ObjectLinkV4 {
+                    object,
+                    zone_change_count: live.zone_change_count,
+                })
+            })
+            .collect();
+        Self {
+            stays,
+            history_start: state.engine.event_history.len(),
+        }
+    }
+
+    /// Marks each payment that is one of these stays and was recorded right
+    /// after the move that ended the stay, in two cases. The cost sacrificed
+    /// it, and what the cost was paid for (`paid_for`) reads a paid mana value
+    /// ([`reads_paid_mana_value`]). Or it is among the stays the cost says to
+    /// exile (`exiled`), whatever that was paid for. A tapped, returned or
+    /// later moved permanent isn't marked. Being in exile alone proves nothing:
+    /// a replacement can exile what a cost returns.
+    fn mark_payments(
+        &self,
+        state: &GameState,
+        paid_for: impl FnOnce() -> Option<EffectOp>,
+        exiled: &[ObjectLinkV4],
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
+        if self.stays.is_empty() {
+            return;
+        }
+        // A new reader of a paid mana value has to be added to
+        // `reads_paid_mana_value`, or it reads the printed card again.
+        let marks_sacrifices = paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
+        for paid in paid_cost_refs {
+            let Some(stay) = self.stays.iter().find(|stay| {
+                stay.object == paid.object
+                    && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
+            }) else {
+                continue;
+            };
+            let sacrificed = || {
+                state
+                    .engine
+                    .event_history
+                    .range_v2(self.history_start..)
+                    .iter()
+                    .any(|event| {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. }
+                            if *object == paid.object)
+                    })
+            };
+            if (paid.zone == Zone::Exile && exiled.contains(stay))
+                || (marks_sacrifices && sacrifice_destination(paid.zone) && sacrificed())
+            {
+                paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
+    }
+}
+
+/// The marked payments of one spell or ability, held back while an operation
+/// runs that a save may replay (`linked_aura_operation_v1`). A question in that
+/// operation is then saved as in an earlier version. The marks are written when
+/// the operation is over. Nothing reads them before: that takes a resolution,
+/// and both players pass first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldFaceDownPaymentsV1 {
+    stack_item_id: StackItemId,
+    /// The marked records, each by its object as the cost left it.
+    paid: Vec<ObjectLinkV4>,
+}
+
+impl HeldFaceDownPaymentsV1 {
+    /// Takes the marks off `paid_cost_refs`, which go to `stack_item_id`, and
+    /// holds them. Changes nothing if no such operation runs.
+    pub(crate) fn hold(
+        state: &mut GameState,
+        stack_item_id: StackItemId,
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
+        if !crate::linked_aura_operation_v1::locally_owned(state) {
+            return;
+        }
+        let mut paid = Vec::new();
+        for reference in paid_cost_refs {
+            if !std::mem::take(&mut reference.face_down_v1).is_empty() {
+                paid.push(ObjectLinkV4 {
+                    object: reference.object,
+                    zone_change_count: reference.zone_change_count,
+                });
+            }
+        }
+        if !paid.is_empty() {
+            let held = Self {
+                stack_item_id,
+                paid,
+            };
+            crate::linked_aura_operation_v1::hold_face_down_payments(state, held);
+        }
+    }
+
+    fn mark(&self, item: &mut StackItem) {
+        if item.v4.stack_item_id != self.stack_item_id {
+            return;
+        }
+        for reference in &mut item.v4.paid_cost_refs {
+            let marked = ObjectLinkV4 {
+                object: reference.object,
+                zone_change_count: reference.zone_change_count,
+            };
+            if self.paid.contains(&marked) {
+                reference.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
+    }
+
+    /// A trigger that will copy the spell keeps it as it was cast.
+    /// `validate_copy_snapshot` compares that one with the spell on the stack.
+    fn mark_snapshots(&self, effect: &mut EffectOp) {
+        match effect {
+            EffectOp::CopySpellSnapshot { spell } => self.mark(spell),
+            EffectOp::Sequence(ops) => {
+                for op in ops {
+                    self.mark_snapshots(op);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The operation is over, and `held` is what it held back. Marks those payments
+/// on the spell or ability itself, and on each waiting trigger's snapshot of
+/// that same spell, also in the menu that the operation ends with. Any other
+/// spell or ability stays as it is. One that has left the stack is skipped.
+pub(crate) fn mark_held_payments(
+    state: &mut GameState,
+    held: &[HeldFaceDownPaymentsV1],
+    menu: Option<&mut Decision>,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let mut effects = Vec::new();
+    if let Some(Decision::OrderTriggers { pending, .. }) = menu {
+        effects.extend(pending.iter_mut().map(|trigger| &mut trigger.effect));
+    }
+    effects.extend(queued_triggers_mut_v1(state).map(|trigger| &mut trigger.effect));
+    for effect in effects {
+        for payments in held {
+            payments.mark_snapshots(effect);
+        }
+    }
+    for item in &mut state.stack {
+        for payments in held {
+            payments.mark(item);
+            if let Some(effect) = &mut item.inline_effect {
+                payments.mark_snapshots(effect);
+            }
+        }
+    }
+}
+
+/// Whether this effect, or any part of it, reads the mana value of a permanent
+/// that was sacrificed to pay for it.
+fn reads_paid_mana_value(op: &EffectOp) -> bool {
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_e9b_v1::E9bOpV1;
+    use crate::eternal_legacy_e9a_v1::E9aOpV1;
+    use crate::standard_cards_v1::StandardOpV1;
+    match op {
+        // The readers: Reckoner's Bargain, Repurposing Bay, Broadside
+        // Bombardiers and Oswald Fiddlebender.
+        EffectOp::GainLifeEqualToPaidCostManaValue { .. }
+        | EffectOp::StandardV1(
+            StandardOpV1::SearchArtifactWithManaValueOneMoreThanSacrificed
+            | StandardOpV1::EternalV1(
+                EternalOpV1::E9aV1(E9aOpV1::BombardiersBoastV1)
+                | EternalOpV1::E9bV1(E9bOpV1::OswaldSearchV1),
+            ),
+        ) => true,
+        // Every effect that carries another one.
+        EffectOp::Sequence(ops) | EffectOp::Choice { options: ops, .. } => {
+            ops.iter().any(reads_paid_mana_value)
+        }
+        EffectOp::Conditional { then, else_, .. } => {
+            reads_paid_mana_value(then) || reads_paid_mana_value(else_)
+        }
+        EffectOp::MayPayCostThen {
+            then, otherwise, ..
+        } => reads_paid_mana_value(then) || otherwise.as_deref().is_some_and(reads_paid_mana_value),
+        EffectOp::MayExileFromPlayersGraveyardMatchingThen { then, .. }
+        | EffectOp::MayPayManaThen { then, .. }
+        | EffectOp::LookAtTopMayRevealThen { then, .. }
+        | EffectOp::BindEntrantOutgrowsSourceThen { then }
+        | EffectOp::IfEntrantOutgrowsSourceThen { then, .. }
+        | EffectOp::MayDiscardCardOtherwiseV1 { unpaid: then, .. }
+        | EffectOp::MaySacrificeNonlandOtherwiseV1 { unpaid: then, .. } => {
+            reads_paid_mana_value(then)
+        }
+        _ => false,
+    }
+}
+
+/// The effect of a spell that is being cast, in the form and mode it was cast
+/// with: what its resolution will run.
+fn cast_effect(
+    def: &card_def::CardDef,
+    cast_method: CastMethodV4,
+    mode_chosen: u8,
+) -> Option<EffectOp> {
+    if cast_method == CastMethodV4::Omen {
+        supported_adventure(def)
+            .map(|adventure| (adventure.effect)())
+            .or_else(|| supported_omen(def).map(|omen| (omen.effect)()))
+    } else {
+        def.printed_mode_effect(mode_chosen)
+    }
+}
+
+/// The exact stays that the cost of an activated ability says to exile: its own
+/// source, and what the player chose as craft material. Each is as it was right
+/// before the payment. Material from a graveyard is no stay on the battlefield,
+/// so it never matches one.
+fn exiled_by_activation_cost(
+    pending: &PendingActivation,
+    frozen: &FrozenActivationSource,
+) -> Vec<ObjectLinkV4> {
+    frozen
+        .ability
+        .cost
+        .iter()
+        .filter_map(|component| match component {
+            CostComponent::ExileSelf => Some(ObjectLinkV4 {
+                object: frozen.source.source,
+                zone_change_count: frozen.source.zone_change_count,
+            }),
+            CostComponent::ExileCraftArtifactMaterial => {
+                pending
+                    .object_cost_chosen
+                    .first()
+                    .map(|material| ObjectLinkV4 {
+                        object: material.object,
+                        zone_change_count: material.expected_zone_change_count,
+                    })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Installs an ability whose full cost has just committed. `discarded`
@@ -45734,6 +46048,13 @@ fn push_paid_activation_in_scope(
         .into_iter()
         .map(|object| PaidCostRefV4::capture(state, object))
         .collect();
+    let exiled = exiled_by_activation_cost(&pending, &frozen);
+    frozen.face_down.mark_payments(
+        state,
+        || Some((frozen.ability.effect)()),
+        &exiled,
+        &mut paid_cost_refs,
+    );
     // Station counts the tapped creature's power as the ability resolves, or
     // as it last existed on the battlefield (702.184a and its rulings): the
     // record is refreshed as last-known information if the creature leaves.
@@ -45817,6 +46138,7 @@ fn push_paid_activation_in_scope(
         .map_or(u16::from(x_value), |revealed| {
             u16::try_from(revealed.len()).expect("validated Martyr reveal count")
         });
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     state.stack.push(StackItem {
         kind: StackItemKind::ActivatedAbility,
         source: pending.source,

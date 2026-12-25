@@ -1504,18 +1504,10 @@ fn try_drive(
             Ok(true)
         }
         E9bOpV1::OswaldSearchV1 => {
-            let paid = continuation
-                .ctx
-                .paid_cost_refs
-                .iter()
-                .find(|paid| {
-                    CARD_DEFS
-                        .get(paid.card_def as usize)
-                        .is_some_and(|def| def.has_type(CardType::Artifact))
-                })
-                .and_then(|paid| CARD_DEFS.get(paid.card_def as usize))
-                .map(|def| def.mana_value);
-            let Some(mana_value) = paid else {
+            // The one sacrifice was an artifact as the cost was paid, whatever
+            // its card says (Liquimetal Coating).
+            let paid = continuation.ctx.paid_cost_refs.first();
+            let Some(mana_value) = paid.and_then(|paid| paid.mana_value()) else {
                 return Ok(false);
             };
             push_frame(
