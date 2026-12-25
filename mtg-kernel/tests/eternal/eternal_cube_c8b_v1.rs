@@ -23,6 +23,9 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
 
+#[path = "eternal_cube_c8b_v1/saga_return.rs"]
+mod saga_return;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 

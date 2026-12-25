@@ -27347,6 +27347,23 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Exile),
             )?;
+            // Only the card that the Saga became in exile returns (400.7j). A
+            // copy is its own card again there, and it returns if its back face
+            // is a permanent (712.11a, 712.11b). A token can't come back (111.8).
+            // If an older save takes the card for another one after two copies,
+            // the return does what it did before #1652.
+            let card = state.objects.get(ctx.source);
+            let can_return =
+                crate::standard_cards_v1::copies_leave_its_card_open(state, ctx.source)
+                    || event::battlefield_back_face_v1(card.card_def).is_some();
+            if card.v4.is_token
+                || card.zone != Zone::Exile
+                || !state.exile.contains(&ctx.source)
+                || card.zone_change_count != source_contract.zone_change_count + 1
+                || !can_return
+            {
+                return Ok(());
+            }
             try_commit_resolving_event_v1(
                 state,
                 ctx.source,
