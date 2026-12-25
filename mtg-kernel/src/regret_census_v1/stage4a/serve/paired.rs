@@ -605,29 +605,15 @@ fn send(out: &mut impl Write, v: &Value) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
-/// One request's answer. A panic is an answer too: it names the game's
-/// transitions only if this request had set them, and the policies are built
-/// anew, because a panic may leave their caches half written.
-fn guarded(
-    searcher: &mut SearcherV1,
-    policy: &Policy,
-    request: impl FnOnce(&mut SearcherV1) -> Value,
-) -> Result<Value, String> {
-    searcher.metered = false;
-    if let Ok(answer) = catch_unwind(AssertUnwindSafe(|| request(searcher))) {
-        return Ok(answer);
-    }
-    let spent = searcher.metered.then_some(searcher.meter.spent);
-    *searcher = SearcherV1::new(policy, searcher.rule)?;
-    Ok(json!({"ok": false, "error": "search panicked", "spent": spent}))
-}
-
-/// One answer line per request line, until the input ends.
+/// One answer line per request line, until the input ends. A panic is an
+/// answer too: it names the game's transitions only if its own request had set
+/// them. `run` responds with [`answer_line`].
 fn serve(
     searcher: &mut SearcherV1,
     policy: &Policy,
     input: impl BufRead,
     out: &mut impl Write,
+    respond: impl Fn(&mut SearcherV1, &str) -> Value,
 ) -> Result<(), String> {
     for line in input.split(b'\n') {
         let line = line.map_err(|e| e.to_string())?;
@@ -635,7 +621,17 @@ fn serve(
         if line.trim().is_empty() {
             continue;
         }
-        send(out, &guarded(searcher, policy, |s| answer_line(s, &line))?)?;
+        searcher.metered = false;
+        let answer = match catch_unwind(AssertUnwindSafe(|| respond(searcher, &line))) {
+            Ok(answer) => answer,
+            Err(_) => {
+                let spent = searcher.metered.then_some(searcher.meter.spent);
+                // A panic may leave a role's caches half written.
+                *searcher = SearcherV1::new(policy, searcher.rule)?;
+                json!({"ok": false, "error": "search panicked", "spent": spent})
+            }
+        };
+        send(out, &answer)?;
     }
     Ok(())
 }
@@ -654,7 +650,8 @@ pub(crate) fn run(cfg: &super::super::super::CensusConfigV1) -> Result<(), Strin
     let ready = json!({"schema": READY_SCHEMA_V1, "rule": rule, "seed_model": SEED_MODEL_V1,
         "model": named});
     send(&mut out, &ready)?;
-    serve(&mut searcher, &policy, std::io::stdin().lock(), &mut out)
+    let input = std::io::stdin().lock();
+    serve(&mut searcher, &policy, input, &mut out, answer_line)
 }
 
 #[cfg(test)]

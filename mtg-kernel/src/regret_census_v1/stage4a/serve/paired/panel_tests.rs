@@ -1,3 +1,4 @@
+use super::super::tests::{altered, endless};
 use super::*;
 use crate::effect::library_choice_search_v2::plan_future_v3;
 use crate::regret_census_v1::stage4a::world::sample;
@@ -35,14 +36,7 @@ fn table() -> TableV1 {
 /// fixture's scores lie about 0.02 apart, so it plays nearly at random, and a
 /// network close to it would draw the same moves.
 fn contrary() -> Policy {
-    let mut policy = Policy::training_fixture_v4();
-    let mut parameters = policy.training_parameters_v3();
-    let last = parameters.iter_mut().find(|p| p.name == "scorer.2.weight");
-    for weight in &mut last.unwrap().values {
-        *weight *= -100.0;
-    }
-    policy.replace_training_parameters_v3(&parameters).unwrap();
-    policy
+    altered(&[("scorer.2.weight", |w| -100.0 * w)])
 }
 
 /// The record without its times.
@@ -230,25 +224,22 @@ fn a_cut_off_simulation_keeps_the_drawn_move() {
     assert!(cut[0] > 0 && cut[1] > 0, "{cut:?}");
 }
 
-/// A search that fails leaves the drawn move and the count, and is noted.
+/// A search that fails leaves the drawn move, so the game is the plain one.
+/// The transitions it had used still count, and it is noted.
 #[test]
 fn a_failed_search_leaves_the_drawn_move() {
     let mut t = table();
-    let rule = arm("a", Some(eager()));
-    let (mut game, _) = t.play("fault", 9, 0, &rule).unwrap();
-    assert!(game.faults.is_empty());
-    let (deal, past) = (deal("fault", 9), eager().cap + 1);
-    let (s, prior) = (
-        open(&deal, MAX_STEPS).unwrap(),
-        DeckPrior::new(&[deal.decks[1]]),
-    );
-    game.spent = past;
-    for raw in [0, 1] {
-        assert_eq!(t.think(&s, &prior, "x", raw, 5, &mut game), raw);
-    }
-    assert_eq!(game.spent, past);
-    assert_eq!(game.faults, ["5: the game is past its cap"; 2]);
-    assert_eq!(game.stages["Fault"], 2);
+    let (_, plain) = t.play("fault", 9, 0, &arm("none", None)).unwrap();
+    // Every simulation makes its first move and fails at the searcher's next.
+    t.searcher.us = endless();
+    let searching = arm("a", Some(eager()));
+    let (game, moves) = t.play("fault", 9, 0, &searching).unwrap();
+    assert_eq!(moves, plain);
+    assert!(game.changes.is_empty());
+    let failed = game.faults.len();
+    assert!(failed > 5, "{:?}", game.stages);
+    assert_eq!(game.stages["Fault"] as usize, failed);
+    assert!(game.spent >= failed as u64, "{} transitions", game.spent);
 }
 
 /// Games repeat exactly whatever was played before them, and an arm's game is
