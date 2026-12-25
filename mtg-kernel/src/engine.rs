@@ -15544,7 +15544,8 @@ fn optional_additional_cost_selection_is_complete(
 /// Escape receipts precede the optional sacrifice receipt regardless of payment order.
 ///
 /// The player who cast the spell paid for it, also after Commandeer gave the
-/// spell to the opponent (#1655).
+/// spell to the opponent (#1655). Once it has left the stack, only its cast
+/// receipt names that player (#1694).
 fn spell_optional_paid_refs<'a>(
     state: &GameState,
     item: &'a StackItem,
@@ -15552,7 +15553,9 @@ fn spell_optional_paid_refs<'a>(
     kind: OptionalAdditionalCostDef,
 ) -> Result<&'a [PaidCostRefV4], String> {
     let refs = &item.v4.paid_cost_refs;
-    let payer = crate::eternal_vintage_e7b_v1::spell_caster(state, item).unwrap_or(item.controller);
+    let payer = crate::eternal_vintage_e7b_v1::spell_caster(state, item)
+        .or_else(|| chandra_copy_v1::published_caster(state, item.v4.stack_item_id))
+        .unwrap_or(item.controller);
     #[cfg(feature = "popular-202612-fixtures")]
     if kind == OptionalAdditionalCostDef::BlightOneV1 {
         // A graveyard permission can also require exiling cards. The
@@ -29600,10 +29603,19 @@ fn casualty_trigger_source_contract(
                 .get(contract.card_def as usize)
                 .is_some_and(|def| crate::eternal_cards_v1::replicate_cost(def.name).is_some())
         });
-    if controller != spell.controller || !(casualty || replicate) {
+    // Commandeer can take the spell, but the player who cast it keeps the
+    // trigger (#1694).
+    let caster = chandra_copy_v1::published_caster(state, spell.v4.stack_item_id)
+        .unwrap_or(spell.controller);
+    if controller != caster
+        || !(casualty || replicate)
+        || controller != spell.controller
+            && !(cfg!(feature = "eternal-fixtures")
+                && chandra_copy_v1::was_cast_by(state, spell, controller)?)
+    {
         return Err("casualty trigger lost its paid source spell".into());
     }
-    Ok(spell.v4.source_contract)
+    Ok(chandra_copy_v1::own_trigger_contract(spell, controller))
 }
 
 /// A pending targeted trigger has a valid, incomplete target prefix and an

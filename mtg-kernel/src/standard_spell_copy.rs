@@ -174,7 +174,8 @@ pub(crate) fn copy_target_scope_v1(producer: &StackItem, spell: &StackItem) -> C
     let own_replicate = producer.kind == StackItemKind::TriggeredAbility
         && producer.source == spell.source
         && !spell.is_copy
-        && producer.v4.source_contract == spell.v4.source_contract
+        && producer.v4.source_contract
+            == chandra_copy_v1::own_trigger_contract(spell, producer.controller)
         && spell.v4.source_contract.is_some_and(|source| {
             card_def::CARD_DEFS
                 .get(usize::from(source.card_def))
