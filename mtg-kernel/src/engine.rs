@@ -22711,9 +22711,13 @@ pub(crate) fn legal_blockers_for(state: &GameState, attacker: ObjectId) -> Vec<O
     // controls." Every creature the defending player controls is such a
     // creature exactly when the defender is currently the monarch, so this
     // excludes the whole defending battlefield up front rather than
-    // filtering blocker-by-blocker.
+    // filtering blocker-by-blocker. The Admiral doesn't have that ability
+    // while it is face down (708.2) or has lost its abilities (613.1f).
     let attacker_def = &card_def::CARD_DEFS[attacker_obj.card_def as usize];
-    if attacker_def.cant_be_blocked_by_monarchs_creatures && state.monarch == Some(defender) {
+    if attacker_def.cant_be_blocked_by_monarchs_creatures
+        && state.monarch == Some(defender)
+        && crate::continuous_characteristics_v1::printed_abilities_active(state, attacker)
+    {
         return Vec::new();
     }
     let attacker_flying = has_effective_keyword(state, attacker, Keywords::FLYING);
