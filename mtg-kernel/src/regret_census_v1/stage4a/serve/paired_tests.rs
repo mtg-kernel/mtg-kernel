@@ -174,6 +174,7 @@ fn candidates_start_with_the_drawn_move_and_follow_the_policy() {
     assert_eq!(candidates(0, &p, 3).unwrap(), vec![0, 1, 3, 2]);
     assert_eq!(candidates(3, &p, 3).unwrap(), vec![3, 1, 2, 5]);
     assert_eq!(candidates(1, &p[..2], 3).unwrap(), vec![1, 0]);
+    assert_eq!(candidates(0, &[1., -0., 0.], 3).unwrap(), vec![0, 2, 1]);
     assert!(candidates(6, &p, 3).is_err());
     assert!(candidates(0, &[0., f32::NAN], 3).is_err());
 }

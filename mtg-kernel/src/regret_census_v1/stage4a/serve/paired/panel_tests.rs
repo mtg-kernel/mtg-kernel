@@ -87,20 +87,20 @@ fn a_panel_is_parsed_strictly() {
     assert!(parse(&extra).is_err());
 }
 
-/// Without a rule the game is the two policies' own draws, written out here
-/// on the engine alone.
+/// Without a rule the game is the two networks' own draws, each in its seat,
+/// written out here on the engine alone.
 #[test]
 fn an_arm_without_a_rule_is_plain_play() {
-    let policy = Policy::training_fixture_v4();
-    let mut t = table();
+    let (ours, theirs) = (Policy::training_fixture_v4(), contrary());
+    let mut t = TableV1::new(&ours, &theirs).unwrap();
     for (i, seat) in [(9, 0), (9, 1), (46, 0)] {
         let (game, actions) = t.play("plain", i, seat, &arm("none", None)).unwrap();
         let d = deal("plain", i);
         let mut s = open(&d, MAX_STEPS).unwrap();
-        let mut seats = [
-            policy.fork_for_collection_v3().unwrap(),
-            policy.fork_for_collection_v3().unwrap(),
-        ];
+        let mut seats = [0, 1].map(|p| {
+            let network = if p == seat { &ours } else { &theirs };
+            network.fork_for_collection_v3().unwrap()
+        });
         for p in &mut seats {
             p.reset_sampling_v1(d.streams);
         }
@@ -116,6 +116,8 @@ fn an_arm_without_a_rule_is_plain_play() {
             by_hand.push(a);
         }
         assert_eq!(actions, by_hand);
+        let (_, alone) = table().play("plain", i, seat, &arm("none", None)).unwrap();
+        assert_ne!(actions, alone, "one network in both seats");
         let won = matches!(
             play::terminal(&s, PlayerId(seat)),
             Some(End::Natural { win: true, .. })
@@ -126,53 +128,32 @@ fn an_arm_without_a_rule_is_plain_play() {
     }
 }
 
-/// The other seat plays the opponent's network. The search never learns which
-/// one that is: it answers alike whoever sits there.
+/// The search never learns which network sits opposite: it answers alike
+/// whoever does.
 #[test]
-fn the_other_seat_plays_the_opponents_network() {
-    let (a, b) = (Policy::training_fixture_v4(), contrary());
-    let plain = |ours: &Policy, theirs: &Policy, seat: u8| {
-        let mut t = TableV1::new(ours, theirs).unwrap();
-        t.play("two", 9, seat, &arm("none", None)).unwrap().1
-    };
-    let game = plain(&a, &b, 0);
-    assert_eq!(game, plain(&b, &a, 1));
-    assert!(game != plain(&a, &a, 0) && game != plain(&b, &b, 0));
-
+fn a_search_does_not_know_the_opponents_network() {
+    let ours = Policy::training_fixture_v4();
+    let mut tables = [&ours, &contrary()].map(|theirs| TableV1::new(&ours, theirs).unwrap());
     let searching = arm("a", Some(eager()));
+    let games = tables
+        .each_mut()
+        .map(|t| t.play("two", 9, 0, &searching).unwrap().1);
     let deal = deal("two", 9);
     let prior = DeckPrior::new(&[deal.decks[1]]);
-    let mut tables = [&a, &b].map(|theirs| {
-        let mut t = TableV1::new(&a, theirs).unwrap();
-        let (record, _) = t.play("two", 9, 0, &searching).unwrap();
-        (t, timeless(record))
-    });
     let (mut s, mut asked) = (open(&deal, MAX_STEPS).unwrap(), 0);
-    for (at, &raw) in game.iter().enumerate() {
+    for (at, &raw) in games[0].iter().enumerate() {
         let d = decision(&s).unwrap();
         if acting(&d) == PlayerId(0) && d.legal_action_count >= 2 && asked < 12 {
-            let [one, two] = &mut tables;
-            let answers = [one, two].map(|(t, record)| {
-                let mut g = GameV1 {
-                    spent: 0,
-                    changes: Vec::new(),
-                    stages: BTreeMap::new(),
-                    ..record.clone()
-                };
-                (g.worlds, g.rollouts, g.inference, g.largest) = (0, 0, 0, 0);
-                let pick = t.think(&s, &prior, &format!("two/{at}"), raw, at, &mut g);
-                (
-                    pick,
-                    g.changes,
-                    g.stages,
-                    g.spent,
-                    g.worlds,
-                    g.rollouts,
-                    g.inference,
-                )
+            let id = format!("two/{at}");
+            let [one, two] = tables.each_mut().map(|t| {
+                let named = [String::new(), String::new()];
+                let found = t
+                    .searcher
+                    .search_at(&s, PlayerId(0), &prior, named, &id, raw, 0);
+                found.unwrap()
             });
-            asked += u32::from(answers[0].4 > 0);
-            assert_eq!(answers[0], answers[1], "decision {at}");
+            assert_eq!(one, two);
+            asked += u32::from(one.worlds > 0);
         }
         s.step(d.episode_id, d.step, raw).unwrap();
     }
