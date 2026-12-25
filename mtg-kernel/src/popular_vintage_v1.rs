@@ -16,6 +16,7 @@ use crate::eternal_cards_v1::{delayed_trigger, EternalOpV1};
 use crate::eternal_e5a_v1::{active_permanents, bind, live_link};
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
+use crate::mana::ManaColor;
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
     AbilitySourceContractV4, FaceDownV1, GameState, ObjectLinkV4, StackItem, StackItemKind, Step,
@@ -641,6 +642,78 @@ fn search_for_artifact(
     Ok(true)
 }
 
+/// Mana sources that the automatic payment leaves alone, because their mana
+/// costs more than a tap. The dearest come last.
+const MANUAL_SOURCES: [&str; 4] = [
+    "City of Traitors",
+    ANCIENT_TOMB,
+    "Lotus Petal",
+    "Black Lotus",
+];
+const ANCIENT_TOMB: &str = "Ancient Tomb";
+const ANCIENT_TOMB_DAMAGE: i32 = 2;
+
+/// Makes the mana of `sources`. What is left of it stays in the pool, so a
+/// source of any color makes blue, the color of the decks with this card.
+fn make_mana(
+    state: &mut GameState,
+    player: PlayerId,
+    sources: &[ObjectId],
+) -> Result<bool, BoundCrossedV1> {
+    for &source in sources {
+        let colors = crate::engine::available_mana_ability_choices(player, source, state);
+        let blue = colors.iter().find(|&&color| color == ManaColor::U);
+        let Some(&color) = blue.or(colors.first()) else {
+            return Ok(false);
+        };
+        if !crate::engine::activate_mana_in_effect_payment_v1(state, player, source, color)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The `MANUAL_SOURCES` that `player` has to use to pay `difference`: none if
+/// the automatic payment is enough, and `None` if all of them are too few.
+/// Ancient Tomb doesn't count where its damage would end the game.
+fn sources_to_pay(state: &GameState, player: PlayerId, difference: u8) -> Option<Vec<ObjectId>> {
+    let pays = |sources: &[ObjectId]| {
+        let mut trial = state.clone();
+        matches!(make_mana(&mut trial, player, sources), Ok(true))
+            && crate::engine::can_pay_effect_mana(player, &[], difference, &trial)
+    };
+    if crate::engine::can_pay_effect_mana(player, &[], difference, state) {
+        return Some(Vec::new());
+    }
+    let life = state.players[player.index()].life;
+    let tombs = usize::try_from((life - 1) / ANCIENT_TOMB_DAMAGE).unwrap_or(0);
+    let mut sources = MANUAL_SOURCES
+        .into_iter()
+        .flat_map(|name| {
+            let most = if name == ANCIENT_TOMB {
+                tombs
+            } else {
+                usize::MAX
+            };
+            active_permanents(state, name, Some(player)).take(most)
+        })
+        .filter(|&source| {
+            !crate::engine::available_mana_ability_choices(player, source, state).is_empty()
+        })
+        .collect::<Vec<_>>();
+    if sources.is_empty() || !pays(&sources) {
+        return None;
+    }
+    for index in (0..sources.len()).rev() {
+        let mut fewer = sources.clone();
+        fewer.remove(index);
+        if pays(&fewer) {
+            sources = fewer;
+        }
+    }
+    Some(sources)
+}
+
 fn found_artifact(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
@@ -661,7 +734,7 @@ fn found_artifact(
         return Ok(false);
     };
     match u8::try_from(difference) {
-        Ok(difference) if crate::engine::can_pay_effect_mana(player, &[], difference, state) => {
+        Ok(difference) if sources_to_pay(state, player, difference).is_some() => {
             offer(
                 continuation,
                 ChoiceV1::TransmutePay { difference },
@@ -713,9 +786,12 @@ fn pay_for_artifact(
             .ok_or("Transmute Artifact lost the card it found")?;
         return put_found_artifact(state, player, card, Zone::Graveyard);
     };
-    if !crate::engine::pay_effect_mana(player, &[], difference, state)
-        .map_err(BoundCrossedV1::into_native_v1)?
-    {
+    let sources = sources_to_pay(state, player, difference)
+        .ok_or("the payment offered for Transmute Artifact is gone")?;
+    let paid = make_mana(state, player, &sources).map_err(BoundCrossedV1::into_native_v1)?
+        && crate::engine::pay_effect_mana(player, &[], difference, state)
+            .map_err(BoundCrossedV1::into_native_v1)?;
+    if !paid {
         return Err("the payment offered for Transmute Artifact failed".into());
     }
     put_found_artifact(state, player, card, Zone::Battlefield)

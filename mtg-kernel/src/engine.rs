@@ -13504,6 +13504,22 @@ fn pay_effect_mana_v1(
     Ok(true)
 }
 
+/// Activates a mana ability while a resolving effect is being paid for (rule
+/// 605.3a), as [`pay_effect_mana_v1`] does with a Treasure: triggers and
+/// state-based actions wait. `Ok(false)`: the source has no such ability now.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn activate_mana_in_effect_payment_v1(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: mana::ManaColor,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    let activated =
+        activate_mana_ability_for_with_checkpoint(state, player, source, color, &[], false);
+    crate::step_bound_v1::crossed_v1(state)?;
+    Ok(activated.is_ok())
+}
+
 /// Whether the generic component payer can solve this exact ordered shape.
 /// The current solver deliberately supports one component from each
 /// interactive/resource family and requires mana to precede anything that
