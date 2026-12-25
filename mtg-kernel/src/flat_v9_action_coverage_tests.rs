@@ -8581,3 +8581,6 @@ mod untap_choice;
 
 #[path = "flat_v9_rules_99_tests.rs"]
 mod rules_99;
+
+#[path = "flat_v9_kept_stage_ability_tests.rs"]
+mod kept_stage_ability;
