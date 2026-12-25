@@ -9,6 +9,8 @@ mod issue_v1;
 mod card_semantics_e1_cube_v1;
 #[path = "eternal/cube_b_census_v1.rs"]
 mod cube_b_census_v1;
+#[path = "eternal/cube_builder_decks_v1.rs"]
+mod cube_builder_decks_v1;
 #[path = "eternal/cube_deck_signal_v1.rs"]
 mod cube_deck_signal_v1;
 #[path = "eternal/cube_draft_build_v1.rs"]
