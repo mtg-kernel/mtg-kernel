@@ -6073,9 +6073,9 @@ mod copied_permanent {
     /// Deluge waits, and later for an opponent who had not seen it before its
     /// cast. That would tell which Needle was cast, so both games are refused
     /// in the same words. An opponent who had seen the Deluge, in exile with
-    /// Reckless Impulse, keeps the older answers once it has resolved: an
-    /// export if the same Needle was cast again, and a refusal if it was the
-    /// other one (#1750).
+    /// Reckless Impulse, gets an export once it has resolved, and always the
+    /// same one: it leaves out the name chosen for a Needle that is back in the
+    /// hand (#1750).
     #[test]
     fn issue1532_a_lost_equal_card_refuses_only_new_exports() {
         let [impulse, needle, chain] = ["Reckless Impulse", "Pithing Needle", "Chain of Vapor"];
@@ -6116,20 +6116,11 @@ mod copied_permanent {
                     check_lost(&games.each_ref(), &lists, me.opponent(), &label);
                     continue;
                 }
-                let [same, other] = &games;
-                check_exports(same, &lists, &label, Next::Priority, |_, viewer| {
-                    viewer != me
-                });
-                for (mode, export) in EXPORT_MODES {
-                    let (code, detail) = match mode {
-                        "reveal_v4" => (
-                            RefusalCodeV1::R1b,
-                            "a live reference may join a later Pithing Needle of its owner",
-                        ),
-                        _ => (RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL),
-                    };
-                    let result = export(&token_input(other, me.opponent(), &lists));
-                    assert_export_refused(result, code, detail, &format!("{label}, {mode}"));
+                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                for state in &games {
+                    check_exports(state, &lists, &label, Next::Priority, |_, viewer| {
+                        viewer != me
+                    });
                 }
             }
         }
