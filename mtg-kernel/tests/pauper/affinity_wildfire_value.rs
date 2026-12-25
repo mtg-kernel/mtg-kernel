@@ -514,5 +514,6 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
     engine::advance_until_decision(&mut empty);
     crate::issue_v1::step(&mut empty, Action::ChooseTarget(Target::Object(creature))).unwrap();
     pass_until_idle(&mut empty);
-    assert_eq!(empty.objects.get(creature).counters.plus1_plus1, 0);
+    // No land was revealed, so the creature still gets its counter (701.44a).
+    assert_eq!(empty.objects.get(creature).counters.plus1_plus1, 1);
 }
