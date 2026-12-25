@@ -297,7 +297,7 @@ fn oath_metamorph_v1(actor: PlayerId, copy: bool) -> RunV1 {
 /// hand beside its seven opening Forests; the Metamorph copies `donor` and
 /// answers its option 1. Painter's Servant's option is one of five colors;
 /// Mox Diamond's is one of the eleven land cards in hand, or none.
-fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
+pub(super) fn reanimate_option_v1(actor: PlayerId, donor: &str) -> RunV1 {
     let mut state = cube_ready_v1(actor);
     let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
     let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);

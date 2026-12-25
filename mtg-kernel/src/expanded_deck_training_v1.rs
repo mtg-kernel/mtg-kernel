@@ -17389,4 +17389,6 @@ pub(crate) mod tests {
     mod uniform_selector_tests;
     mod v8_inclusion_tests;
     mod widening_b512_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod wish_update_tests;
 }

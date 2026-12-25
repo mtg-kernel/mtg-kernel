@@ -44,6 +44,8 @@ mod legend_v1;
 pub(crate) mod recorder_v1;
 pub(crate) mod rule_h_v1;
 pub(crate) mod stack_targets_v1;
+#[cfg(feature = "eternal-fixtures")]
+mod wish_cards_v1;
 
 pub(crate) use additions_v1::{FlatV9EdgeV1, FlatV9WardLifePaymentsV1};
 pub(crate) use copy_entry_choice_v1::{
@@ -54,6 +56,10 @@ pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
 pub(crate) use legend_v1::{
     current_legend_group_v1, legend_groups_v1, legend_keep_position_v1, legend_public_order_v1,
 };
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) use wish_cards_v1::with_wish_cards_hidden_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) use wish_cards_v1::{show_wish_cards_v1, wish_card_v1, without_wish_cards_v1};
 
 /// Width of the FlatV9 columns appended to each object row.
 pub(crate) const FLAT_V9_OBJECT_EXTRA_DIM_V1: usize = 33;
