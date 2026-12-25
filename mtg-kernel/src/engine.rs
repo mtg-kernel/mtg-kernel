@@ -5306,7 +5306,16 @@ fn validate_physical_spell_cast_origin(
         .pending_cast
         .as_ref()
         .is_some_and(|pending| pending.spell == item.source)
-        || mandatory_cast_cost_v1::linked_placeholder(state, item)?;
+        || mandatory_cast_cost_v1::linked_placeholder(state, item)?
+        || match mandatory_cast_cost_v1::cast_in_payment(state, item)? {
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(_)) => true,
+            // Only the first check of a loaded game goes on. The driver replays
+            // the same operation next, counts it and stops at the same limit.
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::StepLimit) => {
+                state.restored_cast_receipts_v1.0
+            }
+            None => false,
+        };
     if is_pending_placeholder {
         if publication.is_some() {
             return Err("pending spell already has a cast identity receipt".into());
@@ -6943,6 +6952,43 @@ pub(crate) fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &Pen
                 .into_iter()
                 .flat_map(|eternal| &eternal.c6c.garruk_pending),
         )
+}
+
+/// The triggers of [`queued_triggers_v1`], to change. Both name the same places.
+fn queued_triggers_mut_v1(state: &mut GameState) -> impl Iterator<Item = &mut PendingTrigger> {
+    let deferred = state
+        .standard_v1
+        .as_mut()
+        .and_then(|standard| standard.resolution_play.as_mut())
+        .into_iter()
+        .flat_map(|parent| &mut parent.deferred_triggers);
+    let (dredge, garruk) = state
+        .eternal_v1
+        .as_mut()
+        .map(|eternal| {
+            (
+                &mut eternal.e7b.dredge_captures,
+                &mut eternal.c6c.garruk_pending,
+            )
+        })
+        .unzip();
+    state
+        .engine
+        .pending_triggers
+        .iter_mut()
+        .chain(deferred)
+        .chain(state.engine.waiting_placement_triggers.as_mut_slice())
+        .chain(state.legend_pending_v1.iter_mut().flatten())
+        .chain(
+            state
+                .pending_legend_rule_v1
+                .iter_mut()
+                .flat_map(|pending| pending.waiting_triggers_mut()),
+        )
+        .chain(state.wildwood_waiting_v1.iter_mut().flatten())
+        .chain(state.raid_waiting_v1.iter_mut().flatten())
+        .chain(dredge.into_iter().flatten())
+        .chain(garruk.into_iter().flatten())
 }
 
 /// The spells each player has cast this turn through the history record
@@ -20652,13 +20698,20 @@ pub(crate) fn two_object_mana_cost_choices(
     result
 }
 
-pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
+/// The colors of `source`'s granted tap abilities, if it can be tapped. If
+/// not, a printed ability of the same color may still work, such as the
+/// sacrifice of a tapped Urza's Saga that is a copy of a Scion (#1651).
+fn payable_granted_mana_colors(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
     let object = state.objects.get(source);
     let definition = &card_def::CARD_DEFS[usize::from(object.card_def)];
     if object.tapped || creature_summoning_sick(state, source, definition) {
         return Vec::new();
     }
-    let colors = crate::standard_legends_v1::katilda_mana_colors(state, source);
+    crate::standard_legends_v1::katilda_mana_colors(state, source)
+}
+
+pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
+    let colors = payable_granted_mana_colors(state, source);
     #[cfg(feature = "eternal-fixtures")]
     if !colors.is_empty()
         && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
@@ -20666,6 +20719,44 @@ pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> V
         return vec![ManaColor::B];
     }
     colors
+}
+
+/// The colors for which a mana action of `source` uses a granted tap although
+/// the card also has a mana ability with a cost or amount of its own (#1651).
+/// The menu has one row for both. The window search, the human label and the
+/// decision graph ask this, so none of them takes one ability for the other.
+pub(crate) fn granted_taps_beside_printed_v1(
+    state: &GameState,
+    source: ObjectId,
+) -> Vec<ManaColor> {
+    let definition = &card_def::CARD_DEFS[usize::from(state.objects.get(source).card_def)];
+    if definition.mana_ability_def.is_none() {
+        return Vec::new();
+    }
+    granted_tap_mana_choices(state, source)
+}
+
+/// The ability behind the mana action of `source` that names `made`: the color
+/// it is chosen by, and whether it is a granted tap. A replacement can change
+/// what an ability makes, so this asks the menu that activation asks (#1651).
+pub(crate) fn mana_action_ability_v1(
+    state: &GameState,
+    source: ObjectId,
+    made: ManaColor,
+) -> Option<(ManaColor, bool)> {
+    let player = state.objects.get(source).controller;
+    let mut raw = ManaColorSetV1::new();
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+    let ability = made;
+    #[cfg(feature = "eternal-fixtures")]
+    let ability = match replaced_mana_v1::menu(state, player, source, &raw) {
+        Some(menu) => menu.resolve(made, None, &[]).ok()?.0,
+        None => ability,
+    };
+    raw.contains(ability).then(|| {
+        let granted = payable_granted_mana_colors(state, source).contains(&ability);
+        (ability, granted)
+    })
 }
 
 fn has_sacrificeable_mana_cost_subtype(
@@ -20796,7 +20887,7 @@ fn unreplaced_mana_cost_targets(
     let primary = mana_ability_cost_targets(player, source, state);
     if !primary.is_empty() {
         // A plain grant does not inherit the cost of another ability.
-        return if crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice) {
+        return if payable_granted_mana_colors(state, source).contains(&choice) {
             Vec::new()
         } else {
             primary
@@ -21587,17 +21678,9 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         }
         return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
-    if cost_targets.len() != 2
-        && crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
-    {
+    if cost_targets.len() != 2 && payable_granted_mana_colors(state, source).contains(&choice) {
         if cost_target.is_some() {
             return Err("Katilda's granted mana has no other cost target".into());
-        }
-        if printed_pair_cost
-            && (state.objects.get(source).tapped
-                || creature_summoning_sick(state, source, definition))
-        {
-            return Err("granted tap mana source cannot tap".into());
         }
         return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
@@ -22064,11 +22147,14 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     let ability_index = if tablet_double { 1 } else { ability_index };
-    if !empty_tap {
+    // A source sacrificed as a copy of another card is itself again now. Its
+    // own rule for the mana it makes doesn't apply (#1651).
+    let same_card = state.objects.get(source).card_def == card_def;
+    if !empty_tap && same_card {
         crate::standard_cards_v1::record_floating_mana(state, player, source, output);
     }
     #[cfg(feature = "eternal-fixtures")]
-    if !replaced_output {
+    if !replaced_output && same_card {
         crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, output);
     }
     #[cfg(feature = "popular-202612-fixtures")]
@@ -22077,12 +22163,13 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     {
         crate::popular_w05_v1::restrict_produced_mana(state, player, source, output);
     }
-    // The Mightstone and Weakstone's restricted mana (wave C3c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, output);
-    // A Powerstone token's restricted mana (wave S1q).
-    #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, output);
+    if same_card {
+        // The Mightstone and Weakstone's restricted mana (wave C3c).
+        crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, output);
+        // A Powerstone token's restricted mana (wave S1q).
+        crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, output);
+    }
     // Pentad Prism's cost: the charge counter it removes (wave C2c).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c2c_v1::note_mana_ability_used(state, source);
@@ -24083,6 +24170,98 @@ fn remaining_cast_payment_is_payable(
             &reserved_graveyard,
         )
         .is_some()
+}
+
+/// What a cast announces and its stack row shows once the cast is paid for
+/// (601.2b). `begin_cast` gives the row a staged cast method, normally `Normal`,
+/// and leaves the other values empty. The final method is still open then.
+/// Targets have their own fields.
+struct AnnouncedRowV1 {
+    cast_method: CastMethodV4,
+    mode_chosen: u8,
+    kicked: bool,
+    battlemage_kickers: u8,
+    x_value: u16,
+    optional_additional_cost_paid: Option<card_def::OptionalAdditionalCostDef>,
+}
+
+impl AnnouncedRowV1 {
+    fn of(pending: &PendingCast, cast_method: CastMethodV4, def: &card_def::CardDef) -> Self {
+        let first_kicker = pending.kicked == Some(true);
+        let mut kicked = first_kicker;
+        let mut battlemage_kickers = 0;
+        if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
+            let white = pending.thornscape_white_kicker_v1 == Some(true);
+            kicked |= white;
+            battlemage_kickers = u8::from(first_kicker) | (u8::from(white) << 1);
+        }
+        Self {
+            cast_method,
+            // The Omen/Adventure selection is canonicalized into `cast_method`;
+            // the spell's own modal index remains zero because the front-face
+            // mode2 program is unrelated to the alternative characteristics.
+            mode_chosen: if matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow) {
+                0
+            } else {
+                pending.mode_chosen.unwrap_or(0)
+            },
+            kicked,
+            battlemage_kickers,
+            x_value: pending.selected_x_v59().unwrap_or(0),
+            optional_additional_cost_paid: def
+                .optional_additional_cost
+                .filter(|_| pending.optional_additional_cost_paid == Some(true)),
+        }
+    }
+
+    fn is_shown_by(&self, item: &StackItem) -> bool {
+        item.v4.cast_method == Some(self.cast_method)
+            && item.mode_chosen == self.mode_chosen
+            && item.kicked == self.kicked
+            && item.v4.battlemage_kickers_v1.0 == self.battlemage_kickers
+            && item.v4.x_value == self.x_value
+            && item.v4.optional_additional_cost_paid == self.optional_additional_cost_paid
+    }
+}
+
+fn casts_face_down_from_hand(def: &card_def::CardDef) -> bool {
+    def.alt_cost
+        .is_some_and(|alt| alt.condition == card_def::AltCostCondition::DisguiseFromHand)
+}
+
+/// Whether the row of a cast in payment already shows all that `cast` announced
+/// (#1837). `cast` is the pending cast of the question's original world. The
+/// engine picks an only possible mode, kicker or X itself and pays in the same
+/// advance, so a choice that is still open there may be made by now.
+fn unpaid_row_shows_announcement(state: &GameState, item: &StackItem, cast: &PendingCast) -> bool {
+    let object = state.objects.get(item.source);
+    let def = &card_def::CARD_DEFS[object.card_def as usize];
+    let Some(staged_method) = item.v4.cast_method else {
+        return false;
+    };
+    let (Some(mode), Some(kicked)) = (cast.mode_chosen, cast.kicked) else {
+        return false;
+    };
+    if cast.cast_mode.is_none()
+        || cast.selected_x_v59().is_none()
+        || cast.optional_additional_cost_paid.is_none()
+        || (crate::eternal_premodern_p2b_v1::is_thornscape(def)
+            && cast.thornscape_white_kicker_v1.is_none())
+    {
+        return false;
+    }
+    let cast_method = finalized_cast_method(cast, staged_method, def);
+    // A Disguise card is face down from the start. A normal cast turns it up.
+    let face_is_right = !casts_face_down_from_hand(def)
+        || object.v4.face_down_v1.is_some() == (cast_method == CastMethodV4::Alternative);
+    // These two have targets or characteristics of their own.
+    let own_form = matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow);
+    face_is_right
+        && !own_form
+        && cast.targets_chosen.is_empty()
+        && selected_spell_target_spec(def, mode, kicked)
+            .is_some_and(|spec| pending_cast_targeting_is_complete(cast, spec))
+        && AnnouncedRowV1::of(cast, cast_method, def).is_shown_by(item)
 }
 
 pub(crate) fn finalized_cast_method(
@@ -30765,6 +30944,14 @@ fn validated_stack_item_target_metadata_with_denial(
         item.kind == StackItemKind::Spell
             && item.v4.source_contract == Some(pending.source_contract)
     }) || mandatory_cast_cost_v1::linked_placeholder(state, item)?
+        // The row gets its targets, mode, X and kicker after the payment. A
+        // spell that announced more than the row shows is refused below, so
+        // that no view shows it with a wrong value.
+        || matches!(
+            mandatory_cast_cost_v1::cast_in_payment(state, item)?,
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(cast))
+                if unpaid_row_shows_announcement(state, item, cast)
+        )
     {
         if item.kind != StackItemKind::Spell
             || item.inline_effect.is_some()
@@ -31029,7 +31216,13 @@ fn validated_stack_item_target_metadata_with_denial(
                         "X-bounded creature target lacks announcement targeting event".to_string(),
                     );
                 };
-                if !same_battlefield_incarnation {
+                // A phased-out target is still the same permanent (702.26d),
+                // so no event records that it left.
+                let targeted = ObjectLinkV4 {
+                    object: target,
+                    zone_change_count: contract_zcc,
+                };
+                if !crate::state::battlefield_incarnation_holds(state, targeted) {
                     let departed_after = state
                         .engine
                         .event_history
@@ -44329,21 +44522,20 @@ fn finalize_owned_cast_in_scope(
         pending.controller,
         cast_method,
     )?;
-    let x_value = pending.selected_x_v59().unwrap_or(0);
+    let announced = AnnouncedRowV1::of(&pending, cast_method, def);
+    let x_value = announced.x_value;
     // The complete local plan was prepared before any real discard or mana
     // payment. Capture provenance inputs before consuming it exactly once.
     let object_cost_chosen = payment.ordered_objects.clone();
     let optional_cost_objects = payment.optional_objects.clone();
     let chosen_creature_cost = payment.chosen_creature;
     let was_kicked = pending.kicked == Some(true);
-    let paid_optional_additional_cost = if pending.optional_additional_cost_paid == Some(true) {
-        Some(
-            def.optional_additional_cost
-                .expect("prepared optional cost remains definition-owned"),
-        )
-    } else {
-        None
-    };
+    let paid_optional_additional_cost = announced.optional_additional_cost_paid;
+    assert_eq!(
+        paid_optional_additional_cost.is_some(),
+        pending.optional_additional_cost_paid == Some(true),
+        "prepared optional cost remains definition-owned"
+    );
     crate::standard_cards_v1::clear_payment_sources(state);
     let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending)?;
     let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending)?;
@@ -44378,6 +44570,7 @@ fn finalize_owned_cast_in_scope(
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
+    let face_down = FaceDownPayersV1::before_payment(state, pending.controller);
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
     // The payment may be the crossing: the cast ends there, with no receipt,
     // stack contract or publication after it (`step_bound_v1`).
@@ -44566,6 +44759,14 @@ fn finalize_owned_cast_in_scope(
             .map(|object| PaidCostRefV4::capture(state, object)),
     );
     paid_cost_refs.extend(chosen_creature_cost);
+    // No spell's cost exiles a permanent.
+    face_down.mark_payments(
+        state,
+        || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0)),
+        &[],
+        &mut paid_cost_refs,
+    );
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -44642,24 +44843,10 @@ fn finalize_owned_cast_in_scope(
     item.v4.target_contracts = pending.target_contracts;
     item.discarded = discarded;
     item.discarded.extend(compound_printed_discards);
-    // The Omen/Adventure selection is canonicalized into `cast_method`; the
-    // spell's own modal index remains zero because the front-face mode2
-    // program is unrelated to the alternative characteristics.
-    item.mode_chosen = if matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow) {
-        0
-    } else {
-        pending.mode_chosen.unwrap_or(0)
-    };
-    item.kicked = was_kicked;
-    if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
-        let white = pending.thornscape_white_kicker_v1 == Some(true);
-        item.kicked |= white;
-        item.v4.battlemage_kickers_v1.0 = u8::from(was_kicked) | (u8::from(white) << 1);
-    }
-    if def
-        .alt_cost
-        .is_some_and(|alt| alt.condition == card_def::AltCostCondition::DisguiseFromHand)
-    {
+    item.mode_chosen = announced.mode_chosen;
+    item.kicked = announced.kicked;
+    item.v4.battlemage_kickers_v1.0 = announced.battlemage_kickers;
+    if casts_face_down_from_hand(def) {
         state.objects.get_mut(pending.spell).v4.face_down_v1 =
             (cast_method == CastMethodV4::Alternative).then_some(crate::state::FaceDownV1 {
                 disguised: true,
@@ -45548,6 +45735,7 @@ fn finalize_activation(state: &mut GameState) {
 /// the producing definition and contracts while the activation is still legal.
 struct FrozenActivationSource {
     ability: ActivatedAbilityDef,
+    face_down: FaceDownPayersV1,
     source: AbilitySourceContractV4,
     granted_by: Option<AbilitySourceContractV4>,
     fixed_departure: Option<u32>,
@@ -45603,6 +45791,7 @@ fn freeze_activation_source(
     };
     FrozenActivationSource {
         ability,
+        face_down: FaceDownPayersV1::before_payment(state, pending.controller),
         source,
         granted_by,
         fixed_departure: None,
@@ -45619,6 +45808,272 @@ fn freeze_activation_source(
         drake_payment: None,
         martyr_revealed: None,
     }
+}
+
+/// The payer's face-down permanents right before a cost is paid, each as one
+/// exact stay on the battlefield. Nobody can turn a permanent face up or down
+/// while a cost is being paid.
+struct FaceDownPayersV1 {
+    stays: Vec<ObjectLinkV4>,
+    /// Where the payment's own events begin in the history.
+    history_start: usize,
+}
+
+impl FaceDownPayersV1 {
+    fn before_payment(state: &GameState, payer: PlayerId) -> Self {
+        let stays = state.players[payer.index()]
+            .battlefield
+            .iter()
+            .filter_map(|&object| {
+                let live = state.objects.get(object);
+                live.v4.face_down_v1.is_some().then_some(ObjectLinkV4 {
+                    object,
+                    zone_change_count: live.zone_change_count,
+                })
+            })
+            .collect();
+        Self {
+            stays,
+            history_start: state.engine.event_history.len(),
+        }
+    }
+
+    /// Marks each payment that is one of these stays and was recorded right
+    /// after the move that ended the stay, in two cases. The cost sacrificed
+    /// it, and what the cost was paid for (`paid_for`) reads a paid mana value
+    /// ([`reads_paid_mana_value`]). Or it is among the stays the cost says to
+    /// exile (`exiled`), whatever that was paid for. A tapped, returned or
+    /// later moved permanent isn't marked. Being in exile alone proves nothing:
+    /// a replacement can exile what a cost returns.
+    fn mark_payments(
+        &self,
+        state: &GameState,
+        paid_for: impl FnOnce() -> Option<EffectOp>,
+        exiled: &[ObjectLinkV4],
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
+        if self.stays.is_empty() {
+            return;
+        }
+        // A new reader of a paid mana value has to be added to
+        // `reads_paid_mana_value`, or it reads the printed card again.
+        let marks_sacrifices = paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
+        for paid in paid_cost_refs {
+            let Some(stay) = self.stays.iter().find(|stay| {
+                stay.object == paid.object
+                    && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
+            }) else {
+                continue;
+            };
+            let sacrificed = || {
+                state
+                    .engine
+                    .event_history
+                    .range_v2(self.history_start..)
+                    .iter()
+                    .any(|event| {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. }
+                            if *object == paid.object)
+                    })
+            };
+            if (paid.zone == Zone::Exile && exiled.contains(stay))
+                || (marks_sacrifices && sacrifice_destination(paid.zone) && sacrificed())
+            {
+                paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
+    }
+}
+
+/// The marked payments of one spell or ability, held back while an operation
+/// runs that a save may replay (`linked_aura_operation_v1`). A question in that
+/// operation is then saved as in an earlier version. The marks are written when
+/// the operation is over. Nothing reads them before: that takes a resolution,
+/// and both players pass first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldFaceDownPaymentsV1 {
+    stack_item_id: StackItemId,
+    /// The marked records, each by its object as the cost left it.
+    paid: Vec<ObjectLinkV4>,
+}
+
+impl HeldFaceDownPaymentsV1 {
+    /// Takes the marks off `paid_cost_refs`, which go to `stack_item_id`, and
+    /// holds them. Changes nothing if no such operation runs.
+    pub(crate) fn hold(
+        state: &mut GameState,
+        stack_item_id: StackItemId,
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
+        if !crate::linked_aura_operation_v1::locally_owned(state) {
+            return;
+        }
+        let mut paid = Vec::new();
+        for reference in paid_cost_refs {
+            if !std::mem::take(&mut reference.face_down_v1).is_empty() {
+                paid.push(ObjectLinkV4 {
+                    object: reference.object,
+                    zone_change_count: reference.zone_change_count,
+                });
+            }
+        }
+        if !paid.is_empty() {
+            let held = Self {
+                stack_item_id,
+                paid,
+            };
+            crate::linked_aura_operation_v1::hold_face_down_payments(state, held);
+        }
+    }
+
+    fn mark(&self, item: &mut StackItem) {
+        if item.v4.stack_item_id != self.stack_item_id {
+            return;
+        }
+        for reference in &mut item.v4.paid_cost_refs {
+            let marked = ObjectLinkV4 {
+                object: reference.object,
+                zone_change_count: reference.zone_change_count,
+            };
+            if self.paid.contains(&marked) {
+                reference.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
+    }
+
+    /// A trigger that will copy the spell keeps it as it was cast.
+    /// `validate_copy_snapshot` compares that one with the spell on the stack.
+    fn mark_snapshots(&self, effect: &mut EffectOp) {
+        match effect {
+            EffectOp::CopySpellSnapshot { spell } => self.mark(spell),
+            EffectOp::Sequence(ops) => {
+                for op in ops {
+                    self.mark_snapshots(op);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The operation is over, and `held` is what it held back. Marks those payments
+/// on the spell or ability itself, and on each waiting trigger's snapshot of
+/// that same spell, also in the menu that the operation ends with. Any other
+/// spell or ability stays as it is. One that has left the stack is skipped.
+pub(crate) fn mark_held_payments(
+    state: &mut GameState,
+    held: &[HeldFaceDownPaymentsV1],
+    menu: Option<&mut Decision>,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let mut effects = Vec::new();
+    if let Some(Decision::OrderTriggers { pending, .. }) = menu {
+        effects.extend(pending.iter_mut().map(|trigger| &mut trigger.effect));
+    }
+    effects.extend(queued_triggers_mut_v1(state).map(|trigger| &mut trigger.effect));
+    for effect in effects {
+        for payments in held {
+            payments.mark_snapshots(effect);
+        }
+    }
+    for item in &mut state.stack {
+        for payments in held {
+            payments.mark(item);
+            if let Some(effect) = &mut item.inline_effect {
+                payments.mark_snapshots(effect);
+            }
+        }
+    }
+}
+
+/// Whether this effect, or any part of it, reads the mana value of a permanent
+/// that was sacrificed to pay for it.
+fn reads_paid_mana_value(op: &EffectOp) -> bool {
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_e9b_v1::E9bOpV1;
+    use crate::eternal_legacy_e9a_v1::E9aOpV1;
+    use crate::standard_cards_v1::StandardOpV1;
+    match op {
+        // The readers: Reckoner's Bargain, Repurposing Bay, Broadside
+        // Bombardiers and Oswald Fiddlebender.
+        EffectOp::GainLifeEqualToPaidCostManaValue { .. }
+        | EffectOp::StandardV1(
+            StandardOpV1::SearchArtifactWithManaValueOneMoreThanSacrificed
+            | StandardOpV1::EternalV1(
+                EternalOpV1::E9aV1(E9aOpV1::BombardiersBoastV1)
+                | EternalOpV1::E9bV1(E9bOpV1::OswaldSearchV1),
+            ),
+        ) => true,
+        // Every effect that carries another one.
+        EffectOp::Sequence(ops) | EffectOp::Choice { options: ops, .. } => {
+            ops.iter().any(reads_paid_mana_value)
+        }
+        EffectOp::Conditional { then, else_, .. } => {
+            reads_paid_mana_value(then) || reads_paid_mana_value(else_)
+        }
+        EffectOp::MayPayCostThen {
+            then, otherwise, ..
+        } => reads_paid_mana_value(then) || otherwise.as_deref().is_some_and(reads_paid_mana_value),
+        EffectOp::MayExileFromPlayersGraveyardMatchingThen { then, .. }
+        | EffectOp::MayPayManaThen { then, .. }
+        | EffectOp::LookAtTopMayRevealThen { then, .. }
+        | EffectOp::BindEntrantOutgrowsSourceThen { then }
+        | EffectOp::IfEntrantOutgrowsSourceThen { then, .. }
+        | EffectOp::MayDiscardCardOtherwiseV1 { unpaid: then, .. }
+        | EffectOp::MaySacrificeNonlandOtherwiseV1 { unpaid: then, .. } => {
+            reads_paid_mana_value(then)
+        }
+        _ => false,
+    }
+}
+
+/// The effect of a spell that is being cast, in the form and mode it was cast
+/// with: what its resolution will run.
+fn cast_effect(
+    def: &card_def::CardDef,
+    cast_method: CastMethodV4,
+    mode_chosen: u8,
+) -> Option<EffectOp> {
+    if cast_method == CastMethodV4::Omen {
+        supported_adventure(def)
+            .map(|adventure| (adventure.effect)())
+            .or_else(|| supported_omen(def).map(|omen| (omen.effect)()))
+    } else {
+        def.printed_mode_effect(mode_chosen)
+    }
+}
+
+/// The exact stays that the cost of an activated ability says to exile: its own
+/// source, and what the player chose as craft material. Each is as it was right
+/// before the payment. Material from a graveyard is no stay on the battlefield,
+/// so it never matches one.
+fn exiled_by_activation_cost(
+    pending: &PendingActivation,
+    frozen: &FrozenActivationSource,
+) -> Vec<ObjectLinkV4> {
+    frozen
+        .ability
+        .cost
+        .iter()
+        .filter_map(|component| match component {
+            CostComponent::ExileSelf => Some(ObjectLinkV4 {
+                object: frozen.source.source,
+                zone_change_count: frozen.source.zone_change_count,
+            }),
+            CostComponent::ExileCraftArtifactMaterial => {
+                pending
+                    .object_cost_chosen
+                    .first()
+                    .map(|material| ObjectLinkV4 {
+                        object: material.object,
+                        zone_change_count: material.expected_zone_change_count,
+                    })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Installs an ability whose full cost has just committed. `discarded`
@@ -45734,6 +46189,13 @@ fn push_paid_activation_in_scope(
         .into_iter()
         .map(|object| PaidCostRefV4::capture(state, object))
         .collect();
+    let exiled = exiled_by_activation_cost(&pending, &frozen);
+    frozen.face_down.mark_payments(
+        state,
+        || Some((frozen.ability.effect)()),
+        &exiled,
+        &mut paid_cost_refs,
+    );
     // Station counts the tapped creature's power as the ability resolves, or
     // as it last existed on the battlefield (702.184a and its rulings): the
     // record is refreshed as last-known information if the creature leaves.
@@ -45817,6 +46279,7 @@ fn push_paid_activation_in_scope(
         .map_or(u16::from(x_value), |revealed| {
             u16::try_from(revealed.len()).expect("validated Martyr reveal count")
         });
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     state.stack.push(StackItem {
         kind: StackItemKind::ActivatedAbility,
         source: pending.source,

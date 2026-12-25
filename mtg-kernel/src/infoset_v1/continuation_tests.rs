@@ -6767,3 +6767,7 @@ mod copied_permanent {
         }
     }
 }
+
+#[cfg(feature = "standard-magezero-fixtures")]
+#[path = "face_down_payment_tests.rs"]
+mod face_down_payment_tests;

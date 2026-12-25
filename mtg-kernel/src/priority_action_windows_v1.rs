@@ -325,7 +325,7 @@ fn activations_v1(
             for &choice in pair_choices.as_slice() {
                 for (index, &first) in candidates.iter().enumerate() {
                     for &second in &candidates[index + 1..] {
-                        let key = (source, choice, [Some(first), Some(second)]);
+                        let key = (source, choice, [Some(first), Some(second)], false);
                         if !seen_keys.contains(&key) {
                             seen_keys.push(key);
                             out.push(ManaActivationV1 {
@@ -342,13 +342,16 @@ fn activations_v1(
             let granted = engine::granted_tap_mana_choices(state, id);
             choices.retain(|color| granted.contains(color));
         }
+        // A copy that still has a granted tap must not stand in for one that
+        // is sacrificed, or the other way round (#1651).
+        let granted = engine::granted_taps_beside_printed_v1(state, id);
         for &choice in &choices {
             let targets = engine::mana_ability_cost_targets_for_choice(player, id, choice, state);
             if !all_sources && targets.is_empty() && autopay.contains(&(id, choice)) {
                 continue;
             }
             if targets.is_empty() {
-                let key = (source, choice, [None, None]);
+                let key = (source, choice, [None, None], granted.contains(&choice));
                 if !seen_keys.contains(&key) {
                     seen_keys.push(key);
                     #[cfg(feature = "popular-202612-fixtures")]
@@ -374,7 +377,7 @@ fn activations_v1(
                 }
             } else {
                 for &target in &targets {
-                    let key = (source, choice, [Some(target), None]);
+                    let key = (source, choice, [Some(target), None], false);
                     if !seen_keys.contains(&key) {
                         seen_keys.push(key);
                         out.push(ManaActivationV1 {
@@ -427,7 +430,8 @@ fn activations_v1(
 /// applied with `engine::step` to a clone of the state and the next decision
 /// is computed with `engine::advance_until_decision`. Sources of the same card
 /// that are neither attacking nor blocking are grouped by color and cost-target object
-/// (for a two-object cost, by color and the pair of objects tapped).
+/// (for a two-object cost, by color and the pair of objects tapped), and by
+/// whether a granted tap makes the mana instead of the card's own ability.
 /// Attackers and blockers are tried individually. States already seen are
 /// skipped. Past [`MANA_TEST_ACTIVATION_CAP_V1`]
 /// activations the answer is "enables" (the window is offered).
