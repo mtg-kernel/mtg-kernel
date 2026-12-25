@@ -4301,3 +4301,184 @@ fn counterspell_counters_brain_freeze() {
     assert_eq!(zone(&state, freeze), Zone::Graveyard);
     assert_eq!(state.players[0].library.len(), 20, "nothing milled");
 }
+
+// ---- What a departing permanent was (#1823) -------------------------------------------
+
+/// The same game after it was saved and loaded.
+fn reload(state: &GameState) -> GameState {
+    let restored: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(state.state_hash(), restored.state_hash());
+    restored
+}
+
+/// `player`'s `name`, returned to the battlefield with its back face up.
+fn returned_transformed(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let object = put(state, player, name, Zone::Battlefield);
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+    event::propose_and_commit(
+        state,
+        ProposedEvent::transformed_battlefield_return(object, 1, player),
+    );
+    settled(state);
+    assert_eq!(state.objects.get(object).v4.face_index, 1);
+    object
+}
+
+/// The opponent of `player` casts Sheoldred's Edict with `mode`, and `player`
+/// sacrifices `victim`. Returns how often `ajani` asked, declining each time.
+/// With `saved`, the game is saved and loaded at every decision.
+fn edict_asks_ajani(
+    state: &mut GameState,
+    player: PlayerId,
+    mode: u8,
+    victim: ObjectId,
+    ajani: ObjectId,
+    saved: bool,
+) -> usize {
+    let caster = player.opponent();
+    run_until(state, |state| state.priority_player == caster, |_, _| None);
+    let edict = put(state, caster, "Sheoldred's Edict", Zone::Hand);
+    pool(state, caster, &[ManaColor::B], 1);
+    cast(state, edict, &[]);
+    let mut asked = 0;
+    for _ in 0..200 {
+        if saved {
+            *state = reload(state);
+        }
+        let action = match next(state) {
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                assert!(legal_modes.contains(&mode));
+                Action::ChooseSpellMode(mode)
+            }
+            Decision::ChooseEffectTargets {
+                player: chooser,
+                legal_targets,
+                ..
+            } => {
+                assert_eq!(chooser, player);
+                assert!(legal_targets.contains(&Target::Object(victim)));
+                Action::ChooseEffectTarget(Target::Object(victim))
+            }
+            Decision::ChooseEffectOption {
+                source,
+                option_count,
+                ..
+            } => {
+                assert_eq!((source, option_count), (ajani, 2));
+                asked += 1;
+                Action::ChooseEffectOption(1)
+            }
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                assert_eq!(zone(state, edict), Zone::Graveyard);
+                assert_ne!(zone(state, victim), Zone::Battlefield);
+                let live = state.objects.get(ajani);
+                assert_eq!((live.zone, live.v4.face_index), (Zone::Battlefield, 0));
+                return asked;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("the Edict never resolved");
+}
+
+/// A game in `player`'s first main phase.
+fn islands_for(player: PlayerId) -> GameState {
+    let mut state = islands();
+    state.active_player = player;
+    state.priority_player = player;
+    state
+}
+
+/// `player` has Ajani, Nacatl Avenger, a second Ajani, Nacatl Pariah and a Cat
+/// Warrior.
+fn two_ajanis_and_a_cat(player: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = islands_for(player);
+    let avenger = returned_transformed(&mut state, player, "Ajani, Nacatl Pariah");
+    let ajani = put(
+        &mut state,
+        player,
+        "Ajani, Nacatl Pariah",
+        Zone::Battlefield,
+    );
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::create_token(id("Cat Warrior Token"), player),
+    );
+    let cat = named(&state, player, "Cat Warrior Token")[0];
+    (state, avenger, ajani, cat)
+}
+
+/// Ajani, Nacatl Avenger is a planeswalker, not a Cat creature. The Cat Warrior
+/// beside it still makes the second Ajani ask, once.
+#[test]
+fn issue1823_ajani_does_not_ask_when_a_planeswalker_that_was_a_cat_dies() {
+    for player in [P0, P1] {
+        for saved in [false, true] {
+            let (mut state, avenger, ajani, cat) = two_ajanis_and_a_cat(player);
+            let asked = edict_asks_ajani(&mut state, player, 2, avenger, ajani, saved);
+            assert_eq!(asked, 0, "{player:?}, saved {saved}");
+            assert_eq!(zone(&state, avenger), Zone::Graveyard);
+            assert_eq!(zone(&state, cat), Zone::Battlefield);
+
+            let asked = edict_asks_ajani(&mut state, player, 1, cat, ajani, saved);
+            assert_eq!(asked, 1, "{player:?}, saved {saved}");
+        }
+    }
+}
+
+/// Both leave in one batch, in either order. Only the Cat counts, and Ajani asks
+/// once.
+#[test]
+fn issue1823_ajani_asks_once_when_the_planeswalker_and_a_cat_die_together() {
+    for player in [P0, P1] {
+        for cat_first in [false, true] {
+            let (mut state, avenger, ajani, cat) = two_ajanis_and_a_cat(player);
+            next(&mut state);
+            let mut dying = vec![
+                ProposedEvent::zone_change(avenger, Zone::Graveyard),
+                ProposedEvent::zone_change(cat, Zone::Graveyard),
+            ];
+            if cat_first {
+                dying.reverse();
+            }
+            event::propose_and_commit_batch(&mut state, dying);
+            let mut asked = 0;
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseEffectOption { source, .. } => {
+                    assert_eq!(source, ajani);
+                    asked += 1;
+                    Action::ChooseEffectOption(1)
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(asked, 1, "{player:?}, cat first {cat_first}");
+            assert_eq!(zone(&state, avenger), Zone::Graveyard);
+            assert_eq!(state.objects.get(ajani).v4.face_index, 0);
+        }
+    }
+}
+
+#[test]
+fn issue1823_ajani_asks_for_an_ordinary_cat_and_not_for_another_creature() {
+    for player in [P0, P1] {
+        for saved in [false, true] {
+            let mut state = islands_for(player);
+            let pride = put(&mut state, player, "Ocelot Pride", Zone::Battlefield);
+            let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            let ajani = put(
+                &mut state,
+                player,
+                "Ajani, Nacatl Pariah",
+                Zone::Battlefield,
+            );
+            let asked = edict_asks_ajani(&mut state, player, 0, elves, ajani, saved);
+            assert_eq!(asked, 0, "{player:?}, saved {saved}");
+            let asked = edict_asks_ajani(&mut state, player, 0, pride, ajani, saved);
+            assert_eq!(asked, 1, "{player:?}, saved {saved}");
+        }
+    }
+}
