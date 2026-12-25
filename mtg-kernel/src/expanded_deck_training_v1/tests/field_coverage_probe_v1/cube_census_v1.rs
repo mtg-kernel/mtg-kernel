@@ -207,14 +207,18 @@ fn string_list(value: &Value, what: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// A fence file: a JSON list of names, or an object whose `cards` is one.
+/// A fence file: a JSON list of cards, or an object whose `cards` is one. A
+/// card is its name, or an object with its `name` as in the signed files.
 fn fence_names(fence: &Value) -> Result<BTreeSet<String>, String> {
     let list = if fence.is_array() {
         fence
     } else {
         &fence["cards"]
     };
-    Ok(string_list(list, "the fence")?.into_iter().collect())
+    let cards = list.as_array().ok_or("the fence must be a list of cards")?;
+    let names = cards.iter().map(|card| card.get("name").unwrap_or(card));
+    let names = Value::Array(names.cloned().collect());
+    Ok(string_list(&names, "the fence")?.into_iter().collect())
 }
 
 /// The deal pool: the cube list minus the gap record minus the fence, every
@@ -1987,7 +1991,14 @@ fn cube_pool_applies_gaps_fence_and_refusals_v1() {
         fence_names(&json!({"cards": ["A", "B"]})).unwrap(),
         fence_names(&json!(["B", "A"])).unwrap()
     );
-    assert!(fence_names(&json!({"cards": [1]})).is_err());
+    let signed = ["A", "B"].map(|name| json!({"name": name, "reason": "made up"}));
+    assert_eq!(
+        fence_names(&json!({"schema": "made up", "cards": signed})).unwrap(),
+        fence_names(&json!(["A", "B"])).unwrap()
+    );
+    for cards in [json!([1]), json!([{"reason": "no name"}]), json!("A")] {
+        assert!(fence_names(&json!({"cards": cards})).is_err());
+    }
 }
 
 #[test]
