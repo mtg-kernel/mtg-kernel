@@ -5,9 +5,17 @@
   <link rel="self" href="https://mtg-kernel.github.io/mtg-kernel/blog/feed.xml"/>
   <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/"/>
   <id>https://mtg-kernel.github.io/mtg-kernel/blog/</id>
-  <updated>2026-12-18T13:00:00Z</updated>
+  <updated>2026-12-25T13:00:00Z</updated>
   <author><name>MTG Kernel</name></author>
   <!-- Newest first. The weekly task adds one <entry> per post and updates <updated> above. -->
+  <entry>
+    <title>#6: Basilisk 5 crosses 1,700 Elo, 176 million games, and a faster Cube</title>
+    <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/"/>
+    <id>https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/</id>
+    <published>2026-12-25T08:00:00-05:00</published>
+    <updated>2026-12-25T13:00:00Z</updated>
+    <summary>Basilisk 5 with lookahead search topped the public Spellbench Pauper leaderboard at 1,710.3 Elo (1,658.2 without search) across 4,224 rated games, live delayed Pauper training crossed 176.7 million games (1,472,592 updates), Basilisk 4 reached mobile browsers, and Vintage Cube engine speedups merged.</summary>
+  </entry>
   <entry>
     <title>#5: 100 million delayed games, playable Cube pods, and entity graphs</title>
     <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-18-100m-delay-games/"/>
