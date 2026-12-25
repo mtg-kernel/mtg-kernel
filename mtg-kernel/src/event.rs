@@ -6842,6 +6842,17 @@ fn direct_zone_pt_plan_v1(
     previewed.plan.map(Some)
 }
 
+/// Whether the permanent `object` is a copy now, so that it is its own card
+/// again once it leaves the battlefield.
+pub(crate) fn copy_ends_on_departure(state: &GameState, object: ObjectId) -> bool {
+    crate::standard_cards_v1::active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || (cfg!(feature = "eternal-fixtures")
+            && (crate::eternal_cube_c8b_v1::active_copy(state, object)
+                || crate::eternal_cube_c8c_v1::active_copy(state, object)))
+}
+
 fn finish_progenitus_error(
     state: &mut GameState,
     error: crate::progenitus_v1::FinishErrorV1,
@@ -7200,14 +7211,7 @@ fn materialize_event_v1(
                     crate::engine::record_different_controller_target_departure(state, z.object);
                 }
                 crate::standard_cards_v1::before_departure(state, z.object);
-                if from == Zone::Battlefield
-                    && (crate::standard_cards_v1::active_aegis_copy(state, z.object)
-                        || crate::eternal_vintage_v1::active_copy(state, z.object)
-                        || crate::eternal_legacy_e7a_v1::active_copy(state, z.object)
-                        || (cfg!(feature = "eternal-fixtures")
-                            && (crate::eternal_cube_c8b_v1::active_copy(state, z.object)
-                                || crate::eternal_cube_c8c_v1::active_copy(state, z.object))))
-                {
+                if from == Zone::Battlefield && copy_ends_on_departure(state, z.object) {
                     let marker = CommittedEvent::LeftBattlefieldCopyV1 {
                         source: crate::state::AbilitySourceContractV4::capture(state, z.object),
                         face_index: state.objects.get(z.object).v4.face_index,

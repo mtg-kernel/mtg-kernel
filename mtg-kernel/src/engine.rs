@@ -12719,6 +12719,9 @@ pub(crate) fn pay_effect_cast_mana(
 /// the payment there: the unit that activation would have added is not
 /// consumed, and no later Treasure or pool mana is spent. A crossing in the
 /// pool payment is returned too, never reported as paid.
+///
+/// The Treasures come first, unless another payer counts them, such as
+/// Tolarian Academy. Then everything else is paid before them (#1516).
 fn pay_effect_mana_v1(
     player: PlayerId,
     colored: &[mana::ManaColor],
@@ -12729,7 +12732,17 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    let treasures_last = mana::treasures_go_last(player, state, &plan.ordinary, &plan.treasures);
+    if treasures_last {
+        pay_plan(state, player, &plan.ordinary);
+        crate::step_bound_v1::crossed_v1(state)?;
+    }
     for (id, color) in plan.treasures {
+        // After the lands, the pool can already be full of this color. Then
+        // spend a unit of it now, and the Treasure's takes its place.
+        let slot = color.pool_index();
+        let spent = treasures_last && state.players[player.index()].mana_pool[slot] > 0;
+        state.players[player.index()].mana_pool[slot] -= u8::from(spent);
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
         let activated =
@@ -12741,10 +12754,12 @@ fn pay_effect_mana_v1(
         // Each exact recipe produces one unit used by this cost. Consume it
         // before the next activation, retaining the native pool capacity and
         // the original plan's floating/restricted-pool accounting.
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
+        state.players[player.index()].mana_pool[slot] -= u8::from(!spent);
     }
-    pay_plan(state, player, &plan.ordinary);
-    crate::step_bound_v1::crossed_v1(state)?;
+    if !treasures_last {
+        pay_plan(state, player, &plan.ordinary);
+        crate::step_bound_v1::crossed_v1(state)?;
+    }
     Ok(true)
 }
 
@@ -13019,6 +13034,12 @@ fn can_pay_activation_components(
     state: &GameState,
 ) -> bool {
     can_pay_activation_components_with_x(components, player, source, state, 0)
+        && (!has_craft_material_cost(components)
+            || craft_material_candidates(player, source, state, &[])
+                .iter()
+                .any(|binding| {
+                    craft_material_can_pay(components, player, source, state, binding.object)
+                }))
 }
 
 fn can_pay_activation_components_with_x(
@@ -13957,7 +13978,16 @@ fn try_pay_cost_components_spending_mana(
     let mana_cost =
         activation_mana_payment_with_x(printed_components, x_value, player, source, state);
     let mana_plan = mana_cost.map(|cost| {
-        mana::plan_activation_mana_v1(&cost, x_value, player, state, source, &reserved)
+        plan_mana_before_components(
+            &cost,
+            x_value,
+            player,
+            state,
+            source,
+            components,
+            object_cost_chosen,
+            &reserved,
+        )
     });
     if mana_plan.as_ref().is_some_and(Option::is_none) {
         return Ok(None);
@@ -13971,6 +14001,34 @@ fn try_pay_cost_components_spending_mana(
         object_cost_chosen,
         mana_plan.as_ref(),
     )
+}
+
+/// Plans an activation's mana without the permanents its other costs use. If
+/// that fails, a craft may tap its material too: all mana is made before the
+/// material is exiled (#1556).
+#[allow(clippy::too_many_arguments)]
+fn plan_mana_before_components(
+    cost: &mana::Cost,
+    x_value: u8,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    components: &[CostComponent],
+    object_cost_chosen: &[ObjectId],
+    reserved: &[ObjectId],
+) -> Option<mana::PaymentPlan> {
+    mana::plan_activation_mana_v1(cost, x_value, player, state, source, reserved).or_else(|| {
+        if !has_craft_material_cost(components) {
+            return None;
+        }
+        let material = *object_cost_chosen.first()?;
+        if !may_pay_for_its_exile(state, source, components, material) {
+            return None;
+        }
+        mana::plan_activation_with_material_v1(
+            cost, x_value, player, state, source, reserved, material,
+        )
+    })
 }
 
 /// Commit an already validated component group using its previously determined
@@ -15295,6 +15353,80 @@ fn craft_material_candidates(
         .collect()
 }
 
+/// Whether the automatic payment may tap `material` for the mana of the
+/// ability that exiles it (#1556). It may only for a card that has the ability
+/// itself and is neither a copy nor a token. In exile a copy is its own card
+/// again, which may not return transformed, and a token is gone. Curie isn't
+/// exiled, but only becomes a copy of a creature card. An animated land isn't
+/// one, and a land that is a copy of a creature is a plain land again in exile.
+fn may_pay_for_its_exile(
+    state: &GameState,
+    source: ObjectId,
+    components: &[CostComponent],
+    material: ObjectId,
+) -> bool {
+    let definition = |object| &card_def::CARD_DEFS[usize::from(state.objects.get(object).card_def)];
+    let own = definition(source);
+    !state.objects.get(source).v4.is_token
+        && !event::copy_ends_on_departure(state, source)
+        && own
+            .activated_abilities
+            .iter()
+            .any(|ability| ability.cost == components)
+        && (own.name != "Curie, Emergent Intelligence"
+            || (!event::copy_ends_on_departure(state, material)
+                && crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(definition(
+                    material,
+                ))))
+}
+
+/// Whether a craft whose mana the offer could pay still can if it exiles
+/// `material`. All mana is made before the exile, so with nearly every
+/// material the payment finds what the offer found. A search is needed only
+/// for one that may not pay itself: a land that is sacrificed for its last
+/// counter, or anything exiled for a copy, a token or a borrowed ability, or
+/// that Curie wouldn't copy (#1556).
+fn craft_material_can_pay(
+    components: &[CostComponent],
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    material: ObjectId,
+) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    let leaves_to_pay = mana::sacrificed_by_own_tap(state, material);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let leaves_to_pay = false;
+    if !leaves_to_pay && may_pay_for_its_exile(state, source, components, material) {
+        return true;
+    }
+    let chosen = [material];
+    let Some(reserved) =
+        validate_cost_component_choices_v1(state, player, source, components, &chosen)
+    else {
+        return false;
+    };
+    activation_mana_payment(components, player, source, state).is_none_or(|cost| {
+        plan_mana_before_components(
+            &cost, 0, player, state, source, components, &chosen, &reserved,
+        )
+        .is_some()
+    })
+}
+
+/// What a staged craft can exile and still be paid, in menu order.
+fn payable_craft_materials(
+    components: &[CostComponent],
+    pending: &PendingActivation,
+    state: &GameState,
+) -> Vec<EffectObjectBinding> {
+    let (player, source) = (pending.controller, pending.source);
+    craft_material_candidates(player, source, state, &[])
+        .into_iter()
+        .filter(|binding| craft_material_can_pay(components, player, source, state, binding.object))
+        .collect()
+}
+
 fn graveyard_exile_cards_needed(
     pending: &PendingCast,
     def: &card_def::CardDef,
@@ -16018,9 +16150,15 @@ fn return_choice_keeps_cast_payable(
     {
         return true;
     }
-    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
+    choice_keeps_cast_payable(pending, object, state)
+}
+
+/// Whether `pending` can still be paid if `object` is chosen next for its
+/// cost, with some choice of whatever the cost needs after that.
+fn choice_keeps_cast_payable(pending: &PendingCast, object: ObjectId, state: &GameState) -> bool {
     let mut projected = pending.clone();
     projected.sacrifice_chosen.push(object);
+    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let method = finalized_cast_method(&projected, pending.source_contract.cast_method, def);
     pending_cast_quote_v1(
         def,
@@ -16031,6 +16169,20 @@ fn return_choice_keeps_cast_payable(
         state,
     )
     .is_some()
+}
+
+/// The untapped permanents `pending` can tap next for its cost. One whose
+/// mana the rest of the cost needs is left out: it can't be tapped for both
+/// (#1555).
+fn payable_tap_candidates(
+    pending: &PendingCast,
+    filter: PermanentFilterDef,
+    state: &GameState,
+) -> Vec<ObjectId> {
+    tap_permanent_cost_candidates(pending.controller, state, filter, &pending.sacrifice_chosen)
+        .into_iter()
+        .filter(|&object| choice_keeps_cast_payable(pending, object, state))
+        .collect()
 }
 
 fn cast_single_object_cost_candidates(
@@ -16069,12 +16221,9 @@ fn cast_single_object_cost_candidates(
                 .filter(|&object| return_choice_keeps_cast_payable(pending, object, filter, state))
                 .collect()
         }
-        CastSingleObjectCostV1::TapPermanents(filter, _) => tap_permanent_cost_candidates(
-            pending.controller,
-            state,
-            filter,
-            &pending.sacrifice_chosen,
-        ),
+        CastSingleObjectCostV1::TapPermanents(filter, _) => {
+            payable_tap_candidates(pending, filter, state)
+        }
         CastSingleObjectCostV1::DiscardIslandAndAnother => island_discard_cost_candidates(
             pending.controller,
             pending.spell,
@@ -24921,7 +25070,13 @@ fn validate_single_cast_object_prefix(
     } else if let Some(cost) = single_object_cost {
         let mut unchosen = pending.clone();
         unchosen.sacrifice_chosen.clear();
-        let candidates = cast_single_object_cost_candidates(&unchosen, cost, state);
+        let candidates = if let CastSingleObjectCostV1::TapPermanents(filter, _) = cost {
+            // An older save may have chosen one whose mana the cast needs.
+            // It still loads, and the cast is then undone (#1555).
+            tap_permanent_cost_candidates(pending.controller, state, filter, &[])
+        } else {
+            cast_single_object_cost_candidates(&unchosen, cost, state)
+        };
         // Foil's picks depend on the earlier pick (an Island card first).
         let ordered_pick_illegal = |index: usize, object: &ObjectId| {
             cost == CastSingleObjectCostV1::DiscardIslandAndAnother
@@ -26766,7 +26921,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
 
     if let Some(filter) = cast_tap_permanent_filter_needed(&pending, def) {
         if pending.sacrifice_chosen.is_empty() {
-            let candidates = tap_permanent_cost_candidates(pending.controller, state, filter, &[]);
+            let candidates = payable_tap_candidates(&pending, filter, state);
             if candidates.is_empty() {
                 let cast_method = finalized_cast_method(&pending, staged_method, def);
                 let pending = state.engine.pending_cast.take().unwrap();
@@ -26810,7 +26965,22 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 abort_cast(state, pending, cast_method);
                 return None;
             }
-            if candidates.len() == usize::from(remaining) {
+            // Creatures are tapped in the order in which they are chosen. If
+            // some were left out because their mana is needed, the player
+            // still orders the others (#1555).
+            let orders_the_rest = match cost {
+                CastSingleObjectCostV1::TapPermanents(filter, _) if remaining > 1 => {
+                    let all = tap_permanent_cost_candidates(
+                        pending.controller,
+                        state,
+                        filter,
+                        &pending.sacrifice_chosen,
+                    );
+                    all.len() > candidates.len()
+                }
+                _ => false,
+            };
+            if candidates.len() == usize::from(remaining) && !orders_the_rest {
                 state
                     .engine
                     .pending_cast
@@ -27349,12 +27519,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
     }
 
     if has_craft_material_cost(ability.cost) && pending.object_cost_chosen.is_empty() {
-        let candidates = craft_material_candidates(
-            pending.controller,
-            pending.source,
-            state,
-            &pending.object_cost_chosen,
-        );
+        let candidates = payable_craft_materials(ability.cost, &pending, state);
         if candidates.is_empty() {
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
@@ -39988,9 +40153,7 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                             .to_string(),
                     );
                 }
-                let candidates =
-                    tap_permanent_cost_candidates(pending.controller, state, filter, &[]);
-                if !candidates.contains(&id) {
+                if !payable_tap_candidates(&pending, filter, state).contains(&id) {
                     return Err(format!("{id} is not a legal tap-cost candidate"));
                 }
                 state
@@ -40191,15 +40354,10 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
             if !pending.object_cost_chosen.is_empty() {
                 return Err("activation craft material has already been selected".to_string());
             }
-            let binding = craft_material_candidates(
-                pending.controller,
-                pending.source,
-                state,
-                &pending.object_cost_chosen,
-            )
-            .into_iter()
-            .find(|binding| binding.object == id)
-            .ok_or_else(|| format!("{id} is not a legal craft material"))?;
+            let binding = payable_craft_materials(ability.cost, &pending, state)
+                .into_iter()
+                .find(|binding| binding.object == id)
+                .ok_or_else(|| format!("{id} is not a legal craft material"))?;
             state
                 .engine
                 .pending_activation
@@ -42375,6 +42533,10 @@ mod raid_history_tests;
 ))]
 #[path = "engine/sower_of_chaos_v1_tests.rs"]
 mod sower_of_chaos_v1_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/tap_cost_tests.rs"]
+mod tap_cost_tests;
 
 #[cfg(test)]
 #[path = "engine/vampire_gourmand_v1_tests.rs"]
