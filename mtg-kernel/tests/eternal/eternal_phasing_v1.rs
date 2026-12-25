@@ -249,6 +249,9 @@ fn relations(observation: &Value) -> &Vec<Value> {
         .unwrap()
 }
 
+#[path = "eternal_phasing_v1/remembered_facts.rs"]
+mod remembered_facts;
+
 /// Census stop `ability source contract is structurally malformed`: Walking
 /// Ballista's "{4}: put a +1/+1 counter on this creature" waits while Talon
 /// Gates phases Ballista out. The ability resolves without its source
