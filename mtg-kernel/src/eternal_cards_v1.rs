@@ -958,6 +958,8 @@ pub enum EternalOpV1 {
     PopularW04V1(crate::popular_w04_v1::OpV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW07V1(crate::popular_w07_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularVintageV1(crate::popular_vintage_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -1096,6 +1098,8 @@ impl EternalOpV1 {
             EternalOpV1::PopularW09V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
             EternalOpV1::PopularW02V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularVintageV1(op) => op.contains_player_choice(),
             _ => e3::contains_player_choice(self),
         }
     }
@@ -2011,6 +2015,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::PopularW01V1(op) => crate::popular_w01_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW02V1(op) => crate::popular_w02_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularVintageV1(op) => crate::popular_vintage_v1::execute(op, ctx, state),
         EternalOpV1::GainEnergy { amount } => {
             let eternal = state.eternal_v1.get_or_insert_with(Default::default);
             let counters = &mut eternal.energy[ctx.controller.index()];

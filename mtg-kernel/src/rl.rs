@@ -14807,6 +14807,7 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                         purpose,
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
                             if crate::popular_w07_v1::cover_search(choice)
+                                || crate::popular_vintage_v1::hidden_search(choice)
                     ));
                     let visible_targets = |candidates: &[crate::effect::EffectTargetCandidate]| {
                         if chooser_private {

@@ -1,0 +1,23 @@
+{
+ "version": 2,
+ "cards": [
+  {
+   "name": "Gifts Ungiven",
+   "engine_capability": "full",
+   "mana_cost": "{3}{U}",
+   "mana_value": 4,
+   "colors": ["U"],
+   "types": ["Instant"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["vintage-202612"],
+   "sideboard_only": false,
+   "complexity": "complex",
+   "mechanics": ["library_search", "reveal", "opponent_choice", "target_opponent"]
+  }
+ ]
+}

@@ -462,6 +462,7 @@ fn searcher(state: &GameState, ctx: &ExecCtx, instruction: &EffectOp) -> Option<
             | EternalOpV1::E5aV1(
                 E5aOpV1::UginSearchV1 | E5aOpV1::BeseechV1 | E5aOpV1::VampiricV1,
             ) => Some(ctx.controller),
+            EternalOpV1::PopularVintageV1(op) => op.searches().then_some(ctx.controller),
             _ => None,
         },
         _ => None,

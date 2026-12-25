@@ -420,6 +420,8 @@ pub enum E3ChoiceKindV1 {
     PopularW04V1(crate::popular_w04_v1::ChoiceV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW07V1(crate::popular_w07_v1::ChoiceV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularVintageV1(crate::popular_vintage_v1::ChoiceV1),
 }
 
 /// One staged E3 resolution choice. `candidates` are the offered targets in
@@ -579,6 +581,10 @@ impl E3ChoiceV1 {
         if let E3ChoiceKindV1::PopularW07V1(kind) = &self.kind {
             return kind.chooser_private();
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let E3ChoiceKindV1::PopularVintageV1(kind) = &self.kind {
+            return kind.chooser_private();
+        }
         if let E3ChoiceKindV1::Pf2aV1(kind) = &self.kind {
             return kind.chooser_private();
         }
@@ -621,6 +627,8 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::PopularW07V1(kind) => kind.library_search(),
             #[cfg(feature = "popular-202612-fixtures")]
             E3ChoiceKindV1::PopularW04V1(kind) => kind.library_search(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularVintageV1(kind) => kind.library_search(),
             _ => false,
         }
     }
@@ -705,6 +713,8 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::PopularW04V1(kind) => kind.public_purpose(),
             #[cfg(feature = "popular-202612-fixtures")]
             E3ChoiceKindV1::PopularW07V1(kind) => kind.public_purpose(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularVintageV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2aV1(kind) => kind.public_purpose(),
             E3ChoiceKindV1::Pf2bV1(kind) => kind.public_purpose(),
         }
@@ -756,6 +766,8 @@ impl E3ChoiceV1 {
             E3ChoiceKindV1::C8cV1(kind) => out.extend(kind.referenced_bindings()),
             E3ChoiceKindV1::C9aV1(kind) => out.extend(kind.referenced_bindings()),
             E3ChoiceKindV1::C9cV1(kind) => out.extend(kind.referenced_bindings()),
+            #[cfg(feature = "popular-202612-fixtures")]
+            E3ChoiceKindV1::PopularVintageV1(kind) => out.extend(kind.referenced_bindings()),
             _ => {}
         }
         if let E3ChoiceKindV1::ImprintV1 { mox } = self.kind {
@@ -1287,6 +1299,10 @@ fn try_finish_selection(
         E3ChoiceKindV1::PopularW07V1(kind) => {
             crate::popular_w07_v1::finish_selection(state, continuation, choice, kind, bindings)
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        E3ChoiceKindV1::PopularVintageV1(kind) => {
+            crate::popular_vintage_v1::finish_selection(state, continuation, choice, kind, bindings)
+        }
         E3ChoiceKindV1::Pf2aV1(kind) => crate::eternal_pauper_pf2a_v1::finish_selection(
             state,
             continuation,
@@ -1762,6 +1778,10 @@ fn try_drive(
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW07V1(op) => {
             crate::popular_w07_v1::drive(state, continuation, op, path)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularVintageV1(op) => {
+            crate::popular_vintage_v1::drive(state, continuation, op, path)
         }
         EternalOpV1::Pf2aV1(op) => {
             crate::eternal_pauper_pf2a_v1::drive(state, continuation, op, path)

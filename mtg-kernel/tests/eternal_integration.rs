@@ -229,6 +229,8 @@ mod text_color_change_v1;
 mod popular_decks_v1;
 #[path = "eternal/popular_ultima_older_saves_v1.rs"]
 mod popular_ultima_older_saves_v1;
+#[path = "eternal/popular_vintage_v1.rs"]
+mod popular_vintage_v1;
 #[path = "eternal/popular_w01_v1.rs"]
 mod popular_w01_v1;
 #[path = "eternal/popular_w02_v1.rs"]

@@ -276,6 +276,8 @@ pub mod planeswalker_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_counters_v1;
 #[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_vintage_v1;
+#[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_w01_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 pub mod popular_w02_v1;
