@@ -895,19 +895,6 @@ pub(crate) fn validate_selection(
     Ok(())
 }
 
-/// `state` as it was when `pending` made its offer. The engine puts the
-/// resolving spell or ability back onto the stack only while its controller
-/// chooses, so the offer didn't count it as a target for a card like Stifle.
-pub(crate) fn while_resolving(state: &GameState, pending: &EffectContinuation) -> GameState {
-    let item = &pending.resolving_item;
-    let index = crate::engine::resolution_cast_v1::resolving_index(state, item.v4.stack_item_id);
-    let mut state = state.clone();
-    if let Some(index) = index.filter(|&index| state.stack.get(index) == Some(item)) {
-        state.stack.remove(index);
-    }
-    state
-}
-
 /// Checks that a cast which the last answer chose still has its land to
 /// sacrifice. The interpreter uses the answer up before it starts the cast, so
 /// an older save without the land has to stop here.

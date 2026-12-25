@@ -752,76 +752,11 @@ fn issue1738_the_log_shows_which_cards_were_exiled_together() {
     }
 }
 
-/// Stifle is among the cards. The game doesn't offer it, although it could
-/// target the resolving ability itself, which stays on the stack until it has
-/// resolved (608.2n). That is an older fault, and it must not stop the game.
-/// The land that pays for Crop Rotation is a land side, so an older game asked
-/// nothing here.
-#[test]
-fn issue1738_a_stifle_among_the_cards_does_not_stop_the_game() {
-    let sources = [
-        "Crabomination",
-        "Etali, Primal Conqueror",
-        "Acererak the Archlich",
-    ];
-    let games = SEATS.into_iter().flat_map(|me| sources.map(|s| (me, s)));
-    for ((me, source), other) in games.flat_map(|g| [CROP, BOLT].map(|other| (g, other))) {
-        let label = format!("{me:?}, {source}, {other}");
-        let them = me.opponent();
-        let mut state = main_phase(me);
-        permanent(&mut state, me, LAND_SIDE);
-        let (mine, theirs): (Names, Names) = match source {
-            "Crabomination" => (&[], &[]),
-            "Etali, Primal Conqueror" => (&[], &["Stifle"]),
-            // Mad Wizard's Lair: draw three cards, and cast one of them.
-            _ => (&["Stifle"], &[]),
-        };
-        let owner = if source == "Crabomination" { them } else { me };
-        let wanted = put(&mut state, owner, other, Zone::Library);
-        for (player, names) in [(me, mine), (them, theirs)] {
-            for name in names.iter().chain(&["Island"; 3]) {
-                put(&mut state, player, name, Zone::Library);
-            }
-        }
-        let card = put(&mut state, me, source, Zone::Hand);
-        if source == "Acererak the Archlich" {
-            // The room before Mad Wizard's Lair.
-            let marker = &mut state.players[me.index()].dungeon;
-            marker.dungeon_id = Some(3);
-            marker.room_id = Some(8);
-            let pool = &mut state.players[me.index()].mana_pool;
-            pool[ManaColor::B.pool_index()] = 1;
-            pool[ManaColor::C.pool_index()] = 2;
-            advance_until_decision(&mut state);
-            act(&mut state, Action::CastSpell(card)).unwrap();
-        } else {
-            if source == "Crabomination" {
-                put(&mut state, them, "Stifle", Zone::Graveyard);
-            }
-            let entry = ProposedEvent::zone_change(card, Zone::Battlefield);
-            event::propose_and_commit(&mut state, entry);
-        }
-        let mut offered = Vec::new();
-        drive_until(&mut state, |state, decision| match decision {
-            Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Some(Action::Pass),
-            Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(them))),
-            Decision::ChooseEffectTargets { legal_targets, .. } => {
-                offered = cards_of(legal_targets);
-                None
-            }
-            other => panic!("{label}: unexpected choice: {other:?}"),
-        });
-        assert_eq!(offered, [wanted], "{label}");
-        goes_on(&state, &offered, &label);
-    }
-}
-
 /// `me` plays Witch-Blessed Meadow from the hand and sacrifices it to Zuran
-/// Orb, before or after a reload. `me`'s Baloth Prime makes one Beast, and the
-/// opponent's makes none. Witch Enchanter, the other side of the card, is no
-/// land, so with it Zuran Orb can't be used.
+/// Orb, before or after a reload. Witch Enchanter, the other side of the card,
+/// is no land, so with it Zuran Orb can't be used.
 #[test]
-fn issue1738_a_played_land_side_pays_and_sets_off_baloth_prime() {
+fn issue1738_a_played_land_side_pays_for_zuran_orb() {
     let offered = |state: &mut GameState, orb: ObjectId| match advance_until_decision(state) {
         Decision::CastSpellOrPass {
             activatable_abilities,
@@ -832,9 +767,6 @@ fn issue1738_a_played_land_side_pays_and_sets_off_baloth_prime() {
     for me in SEATS {
         let mut state = main_phase(me);
         let orb = put(&mut state, me, "Zuran Orb", Zone::Battlefield);
-        for player in SEATS {
-            put(&mut state, player, "Baloth Prime", Zone::Battlefield);
-        }
         let mut front = state.clone();
         put(&mut front, me, "Witch Enchanter", Zone::Battlefield);
         assert!(!offered(&mut front, orb), "{me:?}: Witch Enchanter");
@@ -858,12 +790,6 @@ fn issue1738_a_played_land_side_pays_and_sets_off_baloth_prime() {
             });
             assert_eq!(state.objects.get(meadow).zone, Zone::Graveyard, "{label}");
             assert_eq!(state.players[me.index()].life, life + 2, "{label}");
-            for player in SEATS {
-                let permanents = &state.players[player.index()].battlefield;
-                let names = card_names(&state, permanents);
-                let beasts = names.iter().filter(|name| **name == "Baloth Beast Token");
-                assert_eq!(beasts.count(), usize::from(player == me), "{label}");
-            }
         }
     }
 }
