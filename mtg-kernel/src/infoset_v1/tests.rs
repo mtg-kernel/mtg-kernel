@@ -3302,6 +3302,152 @@ mod phased_out_tidebinder {
             }
         }
     }
+
+    fn in_play(state: &GameState, player: PlayerId, name: &str) -> ObjectId {
+        *state.players[player.index()]
+            .battlefield
+            .iter()
+            .find(|object| state.objects.get(**object).card_def == id(name))
+            .unwrap_or_else(|| panic!("{name} is in play"))
+    }
+
+    /// `player` casts `name` for one `color` mana at `target` and pays for each
+    /// ward. Returns how many asked.
+    fn cast_through_wards(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        color: ManaColor,
+        target: ObjectId,
+    ) -> usize {
+        wait_for(state, player, 0);
+        let spell = hand_card(state, player, id(name));
+        pool(state, player, &[color], 0);
+        act(state, Action::CastSpell(spell));
+        choose(state, Target::Object(target));
+        let mut asked = 0;
+        loop {
+            match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return asked,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+                Decision::ChooseEffectBoolean { player: payer, .. } => {
+                    assert_eq!(payer, player);
+                    asked += 1;
+                    act(state, Action::ChooseEffectBoolean(true));
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+    }
+
+    /// How many wards a Lightning Bolt from `player` meets at `target`.
+    fn wards_of_a_bolted(mut state: GameState, player: PlayerId, target: ObjectId) -> usize {
+        let name = "Lightning Bolt";
+        let asked = cast_through_wards(&mut state, player, name, ManaColor::R, target);
+        assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+        asked
+    }
+
+    /// Walking Ballista loses its abilities to Unable to Scream or to Azure
+    /// Beastbinder. Only a Hexing Squelcher that entered later gives it ward
+    /// (#1600). An export numbers all effect times anew, and must keep the
+    /// order of the removal and the Squelcher. It must also still show that
+    /// the Aura was cast and never a target.
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_a_removal_and_a_ward() {
+        for owner in [P0, P1] {
+            for by_aura in [true, false] {
+                for squelcher_is_newer in [true, false] {
+                    check_ward_after_an_export(owner, by_aura, squelcher_is_newer);
+                }
+            }
+        }
+    }
+
+    fn check_ward_after_an_export(owner: PlayerId, by_aura: bool, squelcher_is_newer: bool) {
+        const LANDS: [&str; 3] = ["Plains", "Swamp", "Forest"];
+        let rival = owner.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[owner.index()] = vec![id("Walking Ballista"), id("Hexing Squelcher")];
+        lists[owner.index()].extend(LANDS.map(id));
+        lists[rival.index()] = vec![id("Unable to Scream"), id("Lightning Bolt")];
+        let mut draws = Vec::new();
+        for player in [P0, P1] {
+            draws.extend(vec![player; lists[player.index()].len()]);
+        }
+        for list in &mut lists {
+            list.extend([id("Island"); 4]);
+        }
+        let mut state = copy_game_starting(&lists, &draws, rival);
+        // The times of these entries are gone when the export is made.
+        for name in LANDS {
+            let land = enters(&mut state, owner, name);
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(land, Zone::Graveyard),
+            );
+        }
+        let ballista = enters(&mut state, owner, "Walking Ballista");
+        state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
+        if !squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        let removed_at = if by_aura {
+            let name = "Unable to Scream";
+            let asked = cast_through_wards(&mut state, rival, name, ManaColor::U, ballista);
+            assert_eq!(asked, usize::from(!squelcher_is_newer));
+            let aura = in_play(&state, rival, name);
+            state.objects.get(aura).v4.layer_timestamp.unwrap()
+        } else {
+            // The record that Azure Beastbinder's attack trigger makes.
+            let host = ObjectLinkV4 {
+                object: ballista,
+                zone_change_count: state.objects.get(ballista).zone_change_count,
+            };
+            let timestamp = crate::engine::next_timestamp(&mut state);
+            crate::eternal_sideboard_s1e_v1::s1e_state(&mut state)
+                .bound
+                .push(crate::eternal_sideboard_s1e_v1::BoundV1 {
+                    host,
+                    holder: rival,
+                    timestamp,
+                    creature: true,
+                });
+            timestamp
+        };
+        if squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        wait_for(&mut state, rival, 0);
+
+        let wards = crate::eternal_lurrus_v1::granted_life_wards;
+        let expected = usize::from(squelcher_is_newer);
+        let at = format!("{owner:?}, Aura {by_aura}, newer {squelcher_is_newer}");
+        assert_eq!(wards(&state, ballista), expected, "{at}");
+        let asked = wards_of_a_bolted(state.clone(), rival, ballista);
+        assert_eq!(asked, expected, "{at}");
+        for viewer in [P0, P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{at}, {viewer:?}, {mode}");
+                let exported = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                    .state;
+                let ballista = in_play(&exported, owner, "Walking Ballista");
+                assert_eq!(wards(&exported, ballista), expected, "{at}");
+                if squelcher_is_newer {
+                    // With its old time the removal would look newer.
+                    let squelcher = in_play(&exported, owner, "Hexing Squelcher");
+                    let entered_at = exported.objects.get(squelcher).v4.layer_timestamp;
+                    assert!(entered_at.unwrap() < removed_at, "{at}");
+                }
+                // The other viewer doesn't know that hand.
+                if viewer == rival {
+                    let asked = wards_of_a_bolted(exported, rival, ballista);
+                    assert_eq!(asked, expected, "{at}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(
