@@ -1564,6 +1564,12 @@ pub struct Requirement {
     pub(crate) options: Vec<EntryAnswer>,
 }
 
+/// Why a returned Phyrexian Metamorph can't enter as a copy of this face yet.
+///
+/// Phyrexian Metamorph itself is not among them. By the rules, a copy of one can
+/// copy something in turn (CR 707.5). That would be a permanent which the first
+/// choice offers too, and with the same result. So a Metamorph that chooses a
+/// plain one copies nothing more, like one that was cast.
 fn unsupported_copy_face(
     def: &crate::card_def::CardDef,
     face_index: u8,
@@ -1577,7 +1583,6 @@ fn unsupported_copy_face(
             | "Banner of Kinship"
             | "Phantasmal Image"
             | "Superior Spider-Man"
-            | "Phyrexian Metamorph"
             | "Valgavoth's Lair"
             | "Alpine Moon"
             | "Echoing Deeps"
@@ -2096,6 +2101,27 @@ fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
 /// have no end, so only Shifting Woodland's or Assimilation Aegis's can.
 fn ended_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
     link_had_name(state, link, "Shifting Woodland") || any_object_is(state, "Assimilation Aegis")
+}
+
+/// Whether `link` can have copied nothing as it entered, for a permanent whose own
+/// ability lets it enter as a copy and that has no receipt of one. Another copy
+/// effect may have changed it since, so that its card is noted as copied. While
+/// `link` stays, the records of entry copies say it exactly. Phyrexian Metamorph has
+/// records of its own (`eternal_vintage_v1::active_copy`).
+fn can_have_copied_nothing(state: &GameState, link: ObjectLinkV4) -> bool {
+    if crate::state::battlefield_incarnation_holds(state, link) {
+        return !read_state(state)
+            .is_some_and(|c8b| c8b.permanent_copies.iter().any(|copy| copy.host == link));
+    }
+    let (object, stay) = (link.object, link.zone_change_count);
+    crate::standard_cards_v1::find_had_card_def(state, object, stay, Some).is_none()
+        || unrecorded_copy_possible(state, link)
+        || state.engine.event_history.iter().any(|ev| {
+            let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
+                return false;
+            };
+            matches!(journal.as_ref(), ProvenanceV1::SaheeliApplied { host, .. } if *host == link)
+        })
 }
 
 /// Whether an object in any zone is a `name`, perhaps beneath a copy.
@@ -3627,11 +3653,8 @@ fn authenticated_mods_for_link(
 
     // Phyrexian Metamorph that was cast, or that Metamorphosis Fanatic returned.
     if link_had_name(state, link, "Phyrexian Metamorph") {
-        let same_incarnation = live.zone == crate::state::Zone::Battlefield
-            && live.zone_change_count == link.zone_change_count;
-        let is_uncopied =
-            same_incarnation && !crate::eternal_vintage_v1::active_copy(state, link.object);
-        if is_uncopied {
+        let stays = crate::state::battlefield_incarnation_holds(state, link);
+        if stays && !crate::eternal_vintage_v1::active_copy(state, link.object) {
             return Some(vec![C8bCopyModsV1::default()]);
         }
         // It has no receipt of what it copied, so it can have every set. In an
@@ -3640,16 +3663,19 @@ fn authenticated_mods_for_link(
         for mods in &mut all {
             mods.added_artifact = true;
         }
+        if !stays && can_have_copied_nothing(state, link) {
+            all.push(C8bCopyModsV1::default());
+        }
         return Some(all);
     }
 
     #[cfg(feature = "popular-202612-fixtures")]
-    if entry_rule_for_link(state, link).is_some() {
+    if entry_rule_for_link(state, link).is_some() && !can_have_copied_nothing(state, link) {
         return None;
     }
     // Phantasmal Image / Superior Spider-Man that recorded a copy definition
-    // must have an `EntryCopyApplied` receipt; only an uncopied instance has
-    // empty mods.
+    // must have an `EntryCopyApplied` receipt, unless it copied nothing as it
+    // entered and another effect made it a copy. Then its own mods are empty.
     for name in [
         crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE,
         crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN,
@@ -3660,7 +3686,8 @@ fn authenticated_mods_for_link(
                 link.object,
                 link.zone_change_count,
                 id,
-            ) {
+            ) && !can_have_copied_nothing(state, link)
+            {
                 return None;
             }
         }
