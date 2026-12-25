@@ -9,6 +9,7 @@ use super::copied_permanent::{
 use super::life_payment::in_hand;
 use super::*;
 use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+use crate::infoset_v1::export::R1_UNREAD_DEPARTURE_DETAIL;
 use crate::state::Step;
 
 const METAMORPH: &str = "Phyrexian Metamorph";
@@ -692,5 +693,60 @@ fn issue1729_a_name_for_meddling_mage_is_still_refused() {
         assert_eq!(shown(&state, card), MAGE);
         put(&mut state, mage, Zone::Graveyard);
         assert_no_export(&state, &lists, &format!("a copied Mage, {me:?}"));
+    }
+}
+
+/// The card that a reanimated Metamorph copied goes to the opponent's hand
+/// while Flash asks. A stand-in takes its place in the record of the copy. No
+/// trigger can read that one, so `me` gets no export if a trigger of the card
+/// still waits (#1731). Its owner still knows it. As in the test of #1731 with
+/// a lost permanent, the test moves the card itself.
+#[test]
+fn issue1731_a_lost_original_is_refused_only_if_its_trigger_waits() {
+    let relic = "Cryogen Relic";
+    for me in BOTH {
+        for original in [relic, ELVES] {
+            let mine = [METAMORPH, "Reanimate", "Flash", "Thraben Inspector"];
+            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", original]);
+            let [card, reanimate, flash, inspector] = mine.map(|name| in_hand(&state, me, name));
+            let donor = in_hand(&state, me.opponent(), original);
+            put(&mut state, donor, Zone::Battlefield);
+            settle(&mut state, &[]);
+            put(&mut state, card, Zone::Graveyard);
+            let black = [(ManaColor::B, 1)];
+            cast(&mut state, me, reanimate, &black, &[card, donor]);
+            assert_eq!(shown(&state, card), original);
+
+            float(&mut state, me, &BLUE);
+            act(&mut state, Action::CastSpell(flash)).unwrap();
+            loop {
+                let decision = advance_until_decision(&mut state);
+                if state.objects.get(inspector).zone == Zone::Battlefield {
+                    assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
+                    break;
+                }
+                act(&mut state, reply(&decision, &[inspector])).unwrap();
+            }
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            put(&mut state, donor, Zone::Hand);
+
+            let label = format!("{original} in the hand, {me:?}");
+            let waits = original == relic;
+            check_exports(
+                &state,
+                &lists,
+                &label,
+                Next::Through(None),
+                |mode, viewer| mode != "v1" && (viewer != me || !waits),
+            );
+            for (mode, export) in EXPORT_MODES[1..].iter().filter(|_| waits) {
+                assert_export_refused(
+                    export(&token_input(&state, me, &lists)),
+                    RefusalCodeV1::R1,
+                    R1_UNREAD_DEPARTURE_DETAIL,
+                    &format!("{label}, {mode}"),
+                );
+            }
+        }
     }
 }
