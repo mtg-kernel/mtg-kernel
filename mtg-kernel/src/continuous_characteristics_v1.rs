@@ -1,6 +1,6 @@
 //! Exact attachments and timestamp ordering for creature-Aura overrides.
 
-use crate::card_def::{AttachmentDef, CreatureCharacteristicsOverrideDef, CARD_DEFS};
+use crate::card_def::{AttachmentDef, CardType, CreatureCharacteristicsOverrideDef, CARD_DEFS};
 use crate::ids::ObjectId;
 use crate::state::{GameState, ObjectLinkV4, Zone};
 
@@ -41,7 +41,73 @@ pub(crate) fn creature_override(
 }
 
 pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, true)
+    removal_timestamp_with(state, host, true, true)
+}
+
+/// When a Dress Down took the abilities of the face-down permanent `host`. That is a
+/// 2/2 creature whatever its card is (708.2a), unless Swift Reconfiguration made it a
+/// Vehicle. So the answer never depends on the hidden card (#1506).
+///
+/// A Dress Down that lost its own ability, for example as Oko's Elk, takes none
+/// (613.8). If some are creatures, one that isn't takes the ability of those. If all
+/// are, the earliest takes the ability of the others.
+fn dress_down_over_face_down(state: &GameState, host: ObjectId) -> Option<u64> {
+    let live = state.objects.try_get(host)?;
+    if live.zone != Zone::Battlefield
+        || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+            state,
+            host,
+            CardType::Creature,
+        ) == Some(false)
+    {
+        return None;
+    }
+    let mut lasting: Option<u64> = None;
+    let mut animated: Option<u64> = None;
+    for &(link, timestamp) in &state.eternal_v1.as_ref()?.e7a.dress_downs {
+        let works = state.objects.try_get(link.object).is_some_and(|dress| {
+            dress.zone == Zone::Battlefield
+                && dress.zone_change_count == link.zone_change_count
+                && dress.v4.face_down_v1.is_none()
+                && CARD_DEFS
+                    .get(usize::from(dress.card_def))
+                    .is_some_and(|def| def.name == "Dress Down")
+        }) && granted_ability_removal_timestamp(state, link.object).is_none();
+        if !works {
+            continue;
+        }
+        if crate::engine::object_has_type(state, link.object, CardType::Creature) {
+            animated = Some(animated.map_or(timestamp, |other| other.min(timestamp)));
+        } else {
+            lasting = lasting.max(Some(timestamp));
+        }
+    }
+    lasting.or(animated)
+}
+
+/// Whether a ward that is later than Dress Down still counts for the face-down
+/// permanent `host` (613.7): its card isn't a creature card, and nothing else took its
+/// abilities. A hidden creature card has no such ward yet. That still tells the two
+/// apart and is left for #1719, because a ward that is new there would meet the open
+/// faults of every ward (#1346, #1604).
+pub(crate) fn keeps_wards_after_dress_down(state: &GameState, host: ObjectId) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && state.objects.try_get(host).is_some_and(|live| {
+            live.v4.face_down_v1.is_some()
+                && CARD_DEFS
+                    .get(usize::from(live.card_def))
+                    .is_some_and(|def| {
+                        !def.types_for_face(live.v4.face_index)
+                            .contains(&CardType::Creature)
+                    })
+        })
+        && crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+            state,
+            host,
+            CardType::Creature,
+        )
+        .is_none()
+        && removal_timestamp_with(state, host, true, false).is_none()
 }
 
 /// Whether `host` currently has a creature ability-removal effect other than
@@ -65,7 +131,7 @@ pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: Object
 /// only the abilities from its rules text and keeps granted ones, whatever
 /// the timestamps.
 pub(crate) fn granted_ability_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, false)
+    removal_timestamp_with(state, host, false, true)
 }
 
 /// Whether an ability granted to `host` by an effect with `timestamp` still
@@ -96,6 +162,7 @@ fn removal_timestamp_with(
     state: &GameState,
     host: ObjectId,
     land_type_setters: bool,
+    dress_down: bool,
 ) -> Option<u64> {
     let removals = creature_override(state, host)
         .filter(|(characteristics, _)| characteristics.loses_abilities)
@@ -109,9 +176,17 @@ fn removal_timestamp_with(
         } else {
             None
         })
-        .chain(if cfg!(feature = "eternal-fixtures") {
+        .chain(if cfg!(feature = "eternal-fixtures") && dress_down {
             // Dress Down: "Creatures lose all abilities."
-            crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
+            if state
+                .objects
+                .try_get(host)
+                .is_some_and(|live| live.v4.face_down_v1.is_some())
+            {
+                dress_down_over_face_down(state, host)
+            } else {
+                crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
+            }
         } else {
             None
         })

@@ -6667,12 +6667,18 @@ fn triggers_from_events(
             }
             if definition == live_obj.card_def
                 && obj.zone == Zone::Battlefield
-                && (crate::continuous_characteristics_v1::printed_abilities_active(state, id)
-                    || obj.v4.face_down_v1.is_some_and(|face| face.disguised)
-                        && crate::continuous_characteristics_v1::removal_timestamp(state, id)
-                            .is_none())
+                && obj.v4.face_down_v1.is_none_or(|face| face.disguised)
             {
-                let ward_cost = if obj.v4.face_down_v1.is_some_and(|face| face.disguised) {
+                use crate::continuous_characteristics_v1::{
+                    keeps_wards_after_dress_down, removal_timestamp,
+                };
+                let removed_at = removal_timestamp(state, id);
+                if removed_at.is_some() && !keeps_wards_after_dress_down(state, id) {
+                    continue;
+                }
+                let ward_cost = if removed_at.is_some() {
+                    None
+                } else if obj.v4.face_down_v1.is_some_and(|face| face.disguised) {
                     // Only disguise gives a face-down creature ward. Manifest
                     // dread and morph don't.
                     let unwarded = cfg!(feature = "eternal-fixtures")
@@ -6687,7 +6693,7 @@ fn triggers_from_events(
                     })
                 };
                 for ward_cost in ward_cost.into_iter().chain(
-                    crate::standard_cards_v1::granted_wards(state, id)
+                    crate::standard_cards_v1::granted_wards_after(state, id, removed_at)
                         .into_iter()
                         .map(crate::card_def::WardCostDef::Generic),
                 ) {
