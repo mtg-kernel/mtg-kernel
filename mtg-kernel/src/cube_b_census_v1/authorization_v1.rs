@@ -16,8 +16,17 @@ pub const MAX_BYTES: usize = 64 * 1024;
 const SCHEMA: &str = "census-authorization/v1";
 /// The one scope whose games may count.
 const CENSUS: &str = "confirming-census";
-/// The comparison of two machines. It goes the same way and never counts.
-const BYTE_CHECK: &str = "byte-check";
+/// A trial of a signed run has this in front of its scope and of its
+/// namespace, and no other run has it in front of either.
+const REHEARSAL: &str = "rehearsal-";
+/// `byte-check` compares two machines. It and both rehearsals go the same way
+/// as the census and never count.
+const SCOPES: [&str; 4] = [
+    CENSUS,
+    "byte-check",
+    "rehearsal-confirming-census",
+    "rehearsal-byte-check",
+];
 
 /// A signed file that fits its run.
 pub(super) struct Signed {
@@ -61,12 +70,18 @@ impl Signed {
         if schema != SCHEMA {
             return Err(format!("schema {schema} isn't {SCHEMA:?}"));
         }
-        let scope = [CENSUS, BYTE_CHECK]
+        let scope = SCOPES
             .into_iter()
             .find(|&known| scope == known)
             .ok_or(format!("unknown scope {scope}"))?;
         let range = signed_range(&mut program, games, count)?;
         same_values(&program, here)?;
+        // The name is the run's own by now.
+        let name = &program["namespace"];
+        let rehearsed = |text: &str| text.starts_with(REHEARSAL);
+        if rehearsed(scope) != name.as_str().is_some_and(rehearsed) {
+            return Err(format!("namespace {name} doesn't go with scope {scope:?}"));
+        }
         Ok(Self {
             sha256: found,
             scope,
@@ -176,4 +191,76 @@ fn same_values(signed: &Map<String, Value>, here: &Map<String, Value>) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run with this name against a file with this scope. The rest of the
+    /// signed values is tested with whole runs, in the example.
+    fn read(name: &str, scope: &str) -> Result<Signed, String> {
+        let here = json!({"namespace": name});
+        let form = json!({
+            "schema": SCHEMA, "scope": scope, "starter": {},
+            "program": {"namespace": name, "blocks": [[0, 2]], "parts": []},
+        });
+        let page = format!("```json\n{form}\n```\n");
+        let sha256 = format!("{:x}", Sha256::digest(&page));
+        Signed::read(
+            page.as_bytes(),
+            &sha256,
+            here.as_object().unwrap(),
+            &(0..2),
+            2,
+        )
+    }
+
+    #[test]
+    fn issue1342_a_rehearsal_needs_its_own_name_and_never_counts() {
+        let [census, byte_check, rehearsals @ ..] = SCOPES;
+        for name in [
+            // The two signed runs and other real names.
+            "census-dealt-r4",
+            "byte-check-r4",
+            "census-dealt-r5",
+            "invented",
+            // Almost the mark.
+            "rehearsal",
+            "Rehearsal-1",
+            " rehearsal-1",
+            "census-rehearsal-1",
+        ] {
+            for scope in rehearsals {
+                let error = read(name, scope).err().unwrap();
+                assert!(error.contains(name) && error.contains(scope), "{error}");
+            }
+            assert!(read(name, census).unwrap().qualifies(), "{name}");
+            assert!(!read(name, byte_check).unwrap().qualifies(), "{name}");
+        }
+        for name in ["rehearsal-1", "rehearsal-census-dealt-r4", "rehearsal-"] {
+            for scope in [census, byte_check] {
+                let error = read(name, scope).err().unwrap();
+                assert!(error.contains(name) && error.contains(scope), "{error}");
+            }
+            for scope in rehearsals {
+                let signed = read(name, scope).unwrap();
+                assert_eq!(signed.scope, scope);
+                assert!(!signed.qualifies(), "{scope}");
+            }
+        }
+        // No other scope, whatever the name is.
+        for scope in [
+            "rehearsal",
+            "rehearsal-",
+            "rehearsal-census",
+            "rehearsal-rehearsal-byte-check",
+            "rehearsal-confirming-census ",
+        ] {
+            for name in ["rehearsal-1", "invented"] {
+                let error = read(name, scope).err().unwrap();
+                assert!(error.contains("unknown scope"), "{scope}: {error}");
+            }
+        }
+    }
 }

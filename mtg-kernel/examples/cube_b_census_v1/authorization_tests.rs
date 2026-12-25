@@ -1,7 +1,8 @@
 //! The signed file that admits a run. Schedule, file and build are invented.
-use super::dealt_hand_tests::{child, fixture, part, profile, refusal};
+use super::dealt_hand_tests::{child, fixture, part, profile, refusal, renamed};
 use super::*;
 use std::fs;
+use std::process::Stdio;
 
 const COMMIT: &str = "1111111111111111111111111111111111111111";
 const TREE: &str = "2222222222222222222222222222222222222222";
@@ -28,7 +29,15 @@ impl Drop for Desk {
 
 impl Desk {
     fn new(name: &str) -> Self {
-        let (dealer, schedule) = fixture(false);
+        Self::with(name, fixture(false))
+    }
+
+    /// The same games under the name of a rehearsal.
+    fn rehearsal(name: &str) -> Self {
+        Self::with(name, renamed(fixture(false), "rehearsal-\u{e9}"))
+    }
+
+    fn with(name: &str, (dealer, schedule): (String, String)) -> Self {
         let dir = tests::temp_dir(name);
         fs::write(dir.join("schedule.json"), &schedule).unwrap();
         Self {
@@ -133,8 +142,11 @@ fn issue1342_signed_census_compares_every_value() {
             Value::Bool(on) => json!(!on),
             Value::Number(n) => json!(n.as_u64().unwrap() + 1),
             Value::String(text) => {
-                let last = if text.ends_with('0') { '1' } else { '0' };
-                json!(format!("{}{last}", &text[..text.len() - 1]))
+                // The last letter of the invented name has two bytes.
+                let mut other = text.clone();
+                let last = if other.pop() == Some('0') { '1' } else { '0' };
+                other.push(last);
+                json!(other)
             }
             _ => json!([[0, 2], [2, 5]]),
         };
@@ -409,15 +421,21 @@ fn issue1342_signed_census_admits_only_a_signed_range() {
 
 #[test]
 fn issue1342_signed_census_marks_the_run_and_each_row() {
-    let desk = Desk::new("signed-rows");
-    let mut kept: Vec<String> = Vec::new();
-    for (scope, qualifies) in [("confirming-census", true), ("byte-check", false)] {
+    let real = Desk::new("signed-rows");
+    let rehearsal = Desk::rehearsal("signed-rehearsal");
+    let mut played: Vec<(Run, [Part; 2], Vec<String>)> = Vec::new();
+    for (desk, scope, qualifies) in [
+        (&real, "confirming-census", true),
+        (&real, "byte-check", false),
+        (&rehearsal, "rehearsal-confirming-census", false),
+        (&rehearsal, "rehearsal-byte-check", false),
+    ] {
         let mut form = desk.form();
         form["scope"] = json!(scope);
         let page = page(&form);
         let request = desk.run(&page, 0, 2);
         let run = load_run(&request).unwrap();
-        let (record, census) = (&run.record, profile(&run));
+        let record = &run.record;
         assert_eq!(record["qualification"], qualifies);
         assert_eq!(record["watchdog_seconds"], 600);
         assert_eq!(record["binary"]["executable_sha256"], PROGRAM);
@@ -439,20 +457,60 @@ fn issue1342_signed_census_marks_the_run_and_each_row() {
             worker(&child(&request, part)).unwrap();
         }
         let (out, path) = (folder.join("all.jsonl"), folder.join("run.json"));
-        let games = profiled::publish(census, &run, &parts, &out, &path).unwrap();
+        let games = profiled::publish(profile(&run), &run, &parts, &out, &path).unwrap();
         assert_eq!(games, 2);
         assert_eq!(fs::read_to_string(path).unwrap(), run.record_text());
         let rows = fs::read_to_string(out).unwrap();
-        for (index, row) in rows.lines().enumerate() {
+        let rows: Vec<String> = rows.lines().map(str::to_owned).collect();
+        for row in &rows {
             let game: Value = serde_json::from_str(row).unwrap();
             assert_eq!(&game["admission"], admission);
             assert_eq!(game["completed"], true);
-            // A row of the other scope is no row of this run.
-            if let Some(other) = kept.get(index) {
-                assert!(census.verify_played(index as u64, other).is_err());
-            }
         }
-        kept = rows.lines().map(str::to_owned).collect();
+        played.push((run, parts, rows));
+    }
+
+    // Each run takes its own rows, cursors and parts and those of no other
+    // run. So nothing from a rehearsal gets into a real run.
+    for (a, (run, _, _)) in played.iter().enumerate() {
+        let census = profile(run);
+        for (b, (other, parts, rows)) in played.iter().enumerate() {
+            for (part, row) in parts.iter().zip(rows) {
+                let index = part.start;
+                assert_eq!(census.verify_played(index, row).is_ok(), a == b);
+                let cursor = profile(other).progress(index);
+                let named = profiled::progress_index(census, &cursor, part);
+                assert_eq!(named, (a == b).then_some(index), "{a} {b}");
+            }
+            let path = |end: &str| real.dir.join(format!("{a}-{b}.{end}"));
+            let (out, record) = (path("jsonl"), path("json"));
+            let published = profiled::publish(census, run, parts, &out, &record);
+            assert_eq!(published.is_ok(), a == b, "{a} {b}");
+            assert_eq!([out.exists(), record.exists()], [a == b; 2]);
+        }
+    }
+
+    // Neither kind of file admits the other kind of games.
+    for (desk, other, scopes) in [
+        (&real, &rehearsal, ["confirming-census", "byte-check"]),
+        (
+            &rehearsal,
+            &real,
+            ["rehearsal-confirming-census", "rehearsal-byte-check"],
+        ),
+    ] {
+        for scope in scopes {
+            let mut form = desk.form();
+            form["scope"] = json!(scope);
+            load_run(&desk.run(&page(&form), 0, 2)).unwrap();
+            let error = other.refuses(&page(&form));
+            assert!(error.contains("dealer_sha256"), "{error}");
+            // Nor does it if everything else in it is right.
+            let mut form = other.form();
+            form["scope"] = json!(scope);
+            let error = other.refuses(&page(&form));
+            assert!(error.contains("doesn't go with scope"), "{error}");
+        }
     }
 }
 
@@ -514,15 +572,26 @@ fn issue1342_a_dead_worker_ends_the_by_name_census() {
         fs::write(&parts[0].progress, cursor).unwrap();
         fs::write(&parts[0].out, "").unwrap();
         let watchdog = Duration::from_secs(600);
-        let error = collect_parts(args, &run, &mut parts, watchdog).unwrap_err();
+        let mut said: Vec<u8> = Vec::new();
+        let error = collect_parts(args, &run, &mut parts, watchdog, &mut said).unwrap_err();
         assert!(parts[0].child.is_none());
         let rows = fs::read_to_string(&parts[0].out).unwrap().lines().count();
-        (error, parts[0].next, rows)
+        (error, parts[0].next, rows, events(&said))
     };
     for (name, args) in [("signed", &signed), ("unsigned", &unsigned)] {
-        let (error, next, rows) = dies_in_game_0(args, name);
+        let (error, next, rows, said) = dies_in_game_0(args, name);
         assert!(error.contains("stopping the run"), "{error}");
         assert_eq!((next, rows), (0, 0));
+        // Its end is said once, as something that it did by itself.
+        let [ended] = &said[..] else {
+            panic!("{said:?}")
+        };
+        assert_eq!(ended["event"], "worker_ended");
+        assert_eq!(ended["worker"], 0);
+        assert_eq!(ended["games"], json!([0, 2]));
+        assert_eq!(ended["ended_by_program"], false);
+        assert_ne!(ended["status"], "Exit(0)");
+        assert!(ended["process"].is_u64());
         // The whole run with two workers.
         let (out, record) = (desk.path("all.jsonl"), desk.path("run.json"));
         let mut args = set(args, "--workers", "2");
@@ -538,9 +607,181 @@ fn issue1342_a_dead_worker_ends_the_by_name_census() {
     let schedule = tests::write_dealt_schedule(&folder);
     let older = ["--mode", "dealt", "--schedule", schedule.to_str().unwrap()];
     let older = Args::parse(older.map(str::to_owned).to_vec()).unwrap();
-    let (error, next, rows) = dies_in_game_0(&older, "older");
+    let (error, next, rows, said) = dies_in_game_0(&older, "older");
     assert!(error.contains("outside a game"), "{error}");
     assert_eq!((next, rows), (1, 1));
+    assert!(said.is_empty(), "{said:?}");
+}
+
+/// What was said, with one event in each line.
+fn events(said: &[u8]) -> Vec<Value> {
+    let text = std::str::from_utf8(said).unwrap();
+    assert!(text.is_empty() || text.ends_with('\n'));
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// A message stream that nobody reads.
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+const WAITS: &str = "CUBE_CENSUS_TEST_WORKER_WAITS";
+/// How the system tells of a process that was ended from outside.
+const KILLED: &str = if cfg!(windows) {
+    "Exit(1)"
+} else {
+    "Signal(9)"
+};
+
+/// This test program with the next test alone, as a worker that does nothing.
+/// It ends by itself as soon as nobody holds the other end of its input.
+fn waiting() -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "authorization_tests::issue1342_a_worker_waits"])
+        .env(WAITS, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn issue1342_a_worker_waits() {
+    if std::env::var_os(WAITS).is_some() {
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
+#[test]
+fn issue1342_each_worker_gets_one_last_line() {
+    let dir = tests::temp_dir("last-lines");
+    let mut parts: Vec<Part> = (0..4).map(|k| part(&dir, 3 * k, 3 * k + 3)).collect();
+    // Worker 1 was never started. Worker 2 has ended by itself.
+    for k in [0, 2, 3] {
+        parts[k].child = Some(waiting());
+    }
+    let two = parts[2].child.as_mut().unwrap();
+    assert!(two.wait().unwrap().success());
+    let ids: Vec<_> = parts
+        .iter()
+        .map(|part| part.child.as_ref().map(Child::id))
+        .collect();
+    let line = |k: usize, status: &str, ended_by_program: bool| {
+        json!({
+            "event": "worker_ended", "worker": k, "process": ids[k],
+            "games": [3 * k, 3 * k + 3], "status": status,
+            "ended_by_program": ended_by_program,
+        })
+    };
+    let mut said: Vec<u8> = Vec::new();
+    for _ in 0..2 {
+        profiled::end_all(&mut parts, &mut said);
+        assert!(parts.iter().all(|part| part.child.is_none()));
+        // Nothing is said again.
+        let expected = [
+            line(2, "Exit(0)", false),
+            line(0, KILLED, true),
+            line(3, KILLED, true),
+        ];
+        assert_eq!(events(&said), expected);
+    }
+    // They are ended just the same if nobody can read the lines.
+    parts[0].child = Some(waiting());
+    profiled::end_all(&mut parts, &mut Closed);
+    assert!(parts[0].child.is_none());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue1342_a_standstill_is_said_with_its_game() {
+    let desk = Desk::new("standstill");
+    let mut form = desk.form();
+    form["program"]["blocks"] = json!([[0, 4]]);
+    let args = desk.run(&page(form), 0, 4);
+    let run = load_run(&args).unwrap();
+    let watchdog = Duration::from_secs(5);
+    let long_ago = Instant::now().checked_sub(4 * watchdog).unwrap();
+    // A worker in its first game that was last seen to move long ago.
+    let still = |start: u64, end: u64, cursor: &str, live: Option<&str>| {
+        let mut part = part(&desk.dir, start, end);
+        fs::write(&part.progress, cursor).unwrap();
+        if let Some(live) = live {
+            fs::write(part.progress.with_added_extension("live"), live).unwrap();
+        }
+        part.child = Some(waiting());
+        part.seen = part_progress(&part);
+        part.seen_at = long_ago;
+        part
+    };
+    let cursor = |index: u64| profile(&run).progress(index);
+    let mut parts = [
+        still(0, 1, &cursor(0), Some("0 9")),
+        still(1, 2, &cursor(1), Some("1 187")),
+        still(2, 3, &cursor(2), Some("2 9")),
+        still(3, 4, &cursor(3), None),
+    ];
+    // Worker 0 moved a moment ago. Worker 2 did so after the last look.
+    parts[0].seen_at = Instant::now();
+    parts[2].seen.live = "2 8".to_owned();
+    let mut said: Vec<u8> = Vec::new();
+    let error = watch_parts(&args, &run, &mut parts, watchdog, &mut said).unwrap_err();
+    assert_eq!(error, "hang: worker 1 made no progress for 5s at game 1 (last decision 187); the batch is void (A2.1), no output written");
+    // The lines tell of every game that stood still, and then of the ends.
+    let said = events(&said);
+    assert_eq!(said.len(), 6, "{said:?}");
+    let standstill = |event: &Value, worker: u64, game: Option<u64>, decisions: Option<u64>| {
+        let idle = event["idle_ms"].as_u64().unwrap();
+        assert!(idle >= 20_000, "{event}");
+        let expected = json!({
+            "event": "standstill", "worker": worker, "game": game, "decisions": decisions,
+            "idle_ms": idle,
+        });
+        assert_eq!(event, &expected);
+    };
+    let ended = |event: &Value, worker: usize| {
+        assert_eq!(event["event"], "worker_ended");
+        assert_eq!(event["worker"], worker);
+        assert_eq!(event["status"], KILLED);
+        assert_eq!(event["ended_by_program"], true);
+    };
+    standstill(&said[0], 1, Some(1), Some(187));
+    standstill(&said[1], 3, Some(3), None);
+    for (worker, event) in said[2..].iter().enumerate() {
+        ended(event, worker);
+    }
+
+    // Without a confirmed game the program doesn't guess one.
+    let mut parts = [still(0, 4, "0", Some("0 9"))];
+    let mut said: Vec<u8> = Vec::new();
+    let error = watch_parts(&args, &run, &mut parts, watchdog, &mut said).unwrap_err();
+    assert_eq!(error, "worker 0: unconfirmed game at timeout");
+    end_workers(&run, &mut parts, &mut said);
+    let said = events(&said);
+    assert_eq!(said.len(), 2, "{said:?}");
+    standstill(&said[0], 0, None, None);
+    ended(&said[1], 0);
+
+    // A heartbeat about another game says nothing about this one.
+    for (live, decisions) in [
+        ("3 187", Some(187)),
+        ("2 187", None),
+        ("3 ", None),
+        ("3", None),
+        ("", None),
+    ] {
+        assert_eq!(decisions_of(3, live), decisions, "{live:?}");
+    }
 }
 
 #[test]

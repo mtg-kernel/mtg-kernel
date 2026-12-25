@@ -1,6 +1,9 @@
 //! Supervisor and workers independently admit exactly the same bytes.
 //! No v2 part can be completed by a replacement worker.
-use super::{card_names, Args, Fallible, Part, Run, Source, WORKER_STACK_BYTES};
+use super::{
+    card_names, death_of, decisions_of, part_progress, Args, Fallible, Part, Run, Source,
+    WORKER_STACK_BYTES,
+};
 use mtg_kernel::cube_b_census_v1::authorization_v1::MAX_BYTES;
 use mtg_kernel::cube_b_census_v1::dealt_hand_v2::{Census, MODE, RUN};
 use mtg_kernel::cube_b_census_v1::ProcessDeath;
@@ -11,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::time::Duration;
 
 /// The signed file and the digest that the caller brings for it. One without
 /// the other is an error, not a run without a signed file.
@@ -171,6 +176,79 @@ pub(super) fn failure(census: &Census, worker: usize, part: &Part, death: Proces
         }
     }
     event.to_string()
+}
+
+/// One line on the message stream, in one write. The run goes on if nobody can
+/// read it.
+fn say(messages: &mut dyn Write, event: &Value) {
+    let _ = messages.write_all(format!("{event}\n").as_bytes());
+}
+
+/// Said of every worker that was started, before anything follows from its
+/// end. `games` is its whole share. The status is unknown if the system
+/// doesn't tell it.
+pub(super) fn worker_ended(
+    worker: usize,
+    part: &Part,
+    status: Option<ExitStatus>,
+    ended_by_program: bool,
+    messages: &mut dyn Write,
+) {
+    let event = json!({
+        "event": "worker_ended", "worker": worker,
+        "process": part.child.as_ref().map(Child::id), "games": [part.start, part.end],
+        "status": status.map(|status| format!("{:?}", death_of(status))),
+        "ended_by_program": ended_by_program,
+    });
+    say(messages, &event);
+}
+
+/// Ends every worker that is left. It first looks at all of them once, so that
+/// one that has ended by itself doesn't pass for one that was ended here.
+pub(super) fn end_all(parts: &mut [Part], messages: &mut dyn Write) {
+    for (k, part) in parts.iter_mut().enumerate() {
+        let ended = part.child.as_mut().map(Child::try_wait);
+        if let Some(Ok(Some(status))) = ended {
+            worker_ended(k, part, Some(status), false, messages);
+            part.child = None;
+        }
+    }
+    for child in parts.iter_mut().filter_map(|part| part.child.as_mut()) {
+        let _ = child.kill();
+    }
+    for (k, part) in parts.iter_mut().enumerate() {
+        if let Some(status) = part.child.as_mut().map(Child::wait) {
+            worker_ended(k, part, status.ok(), true, messages);
+            part.child = None;
+        }
+    }
+}
+
+/// One line for each game whose time is over, with the time that was measured.
+/// Worker `first` was found that way. All the others that are running get one
+/// more look, because their games may stand still at the same time.
+pub(super) fn standstills(
+    census: &Census,
+    parts: &mut [Part],
+    first: usize,
+    watchdog: Duration,
+    messages: &mut dyn Write,
+) {
+    for (k, part) in parts.iter_mut().enumerate() {
+        let running = matches!(part.child.as_mut().map(Child::try_wait), Some(Ok(None)));
+        let still = running && part_progress(part) == part.seen;
+        let idle = part.seen_at.elapsed();
+        if k != first && !(still && idle > watchdog) {
+            continue;
+        }
+        let game = progress_index(census, &part.seen.game, part);
+        let event = json!({
+            "event": "standstill", "worker": k, "game": game,
+            "decisions": game.and_then(|game| decisions_of(game, &part.seen.live)),
+            "idle_ms": idle.as_millis() as u64,
+        });
+        say(messages, &event);
+    }
 }
 
 fn fresh(path: &Path, bytes: &[u8]) -> Fallible<()> {

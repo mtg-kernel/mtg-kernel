@@ -13,14 +13,17 @@
 //!   `--schedule-sha256` and `--dealer-sha256` from independent admission.
 //!   Its games open like the trainer's: no opening card counts as drawn.
 //!   A worker failure stops this mode without a replacement game or output.
-//!   Without a signed file its records give no baseline credit.
+//!   Without a signed file its records give no baseline credit. On standard
+//!   error it writes one line for each worker that ended, and one for each
+//!   game that stood still for too long (`CENSUS_HAND_V2.md`).
 //!
 //! Only `dealt-v2` knows these options:
 //! - `--authorization FILE` with `--authorization-sha256 DIGEST`: a signed
 //!   file admits the run. The supervisor and each worker compare it with all
 //!   that they know about the run, and refuse at the first difference. A file
 //!   that doesn't fit never counts as "no file". Only the scope
-//!   `confirming-census` makes records that can count.
+//!   `confirming-census` makes records that can count. A rehearsal has scopes
+//!   and a name of its own.
 //! - `--check-only true`: makes the checks of a real start, prints the run
 //!   record and plays nothing.
 //!
@@ -657,14 +660,18 @@ fn part_progress(part: &Part) -> PartProgress {
     }
 }
 
+/// The decisions of `game` by the last heartbeat, if that is about this game.
+fn decisions_of(game: u64, live: &str) -> Option<u64> {
+    let (index, count) = live.split_once(' ')?;
+    if index.parse::<u64>() != Ok(game) {
+        return None;
+    }
+    count.parse().ok()
+}
+
 fn hang_message(k: usize, next: u64, current: &PartProgress, watchdog: Duration) -> String {
     let game = current.game.trim().parse().unwrap_or(next).max(next);
-    let decision = current
-        .live
-        .split_once(' ')
-        .filter(|(index, _)| index.parse::<u64>() == Ok(game))
-        .and_then(|(_, count)| count.parse::<u64>().ok())
-        .unwrap_or(0);
+    let decision = decisions_of(game, &current.live).unwrap_or(0);
     format!(
         "hang: worker {k} made no progress for {}s at game {game} (last decision {decision}); the batch is void (A2.1), no output written",
         watchdog.as_secs()
@@ -677,6 +684,14 @@ fn kill_all(parts: &mut [Part]) {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Ends the workers that are left. The by-name mode also says how each ended.
+fn end_workers(run: &Run, parts: &mut [Part], messages: &mut dyn Write) {
+    match &run.source {
+        Source::Profiled(_) => profiled::end_all(parts, messages),
+        _ => kill_all(parts),
     }
 }
 
@@ -736,9 +751,10 @@ fn supervise(args: &Args) -> Fallible<()> {
         print!("{}", run.record_text());
         return Ok(());
     }
-    let result = collect_parts(args, &run, &mut parts, watchdog);
+    let mut messages = std::io::stderr();
+    let result = collect_parts(args, &run, &mut parts, watchdog, &mut messages);
     if result.is_err() && matches!(run.source, Source::Profiled(_)) {
-        kill_all(&mut parts);
+        end_workers(&run, &mut parts, &mut messages);
     }
     let deaths = result?;
     let games = if let Source::Profiled(census) = &run.source {
@@ -764,11 +780,29 @@ fn supervise(args: &Args) -> Fallible<()> {
     Ok(())
 }
 
-fn collect_parts(args: &Args, run: &Run, parts: &mut [Part], watchdog: Duration) -> Fallible<u64> {
+fn collect_parts(
+    args: &Args,
+    run: &Run,
+    parts: &mut [Part],
+    watchdog: Duration,
+    messages: &mut dyn Write,
+) -> Fallible<u64> {
     for part in parts.iter_mut() {
         part.child = Some(spawn(args, part)?);
         part.seen_at = Instant::now();
     }
+    watch_parts(args, run, parts, watchdog, messages)
+}
+
+/// Waits until every worker has ended. `messages` gets the by-name mode's
+/// lines about workers and games that stood still.
+fn watch_parts(
+    args: &Args,
+    run: &Run,
+    parts: &mut [Part],
+    watchdog: Duration,
+    messages: &mut dyn Write,
+) -> Fallible<u64> {
     let mut deaths = 0u64;
     while parts.iter().any(|part| part.child.is_some()) {
         std::thread::sleep(POLL);
@@ -779,7 +813,7 @@ fn collect_parts(args: &Args, run: &Run, parts: &mut [Part], watchdog: Duration)
             let status = match child.try_wait() {
                 Ok(status) => status,
                 Err(error) => {
-                    kill_all(parts);
+                    end_workers(run, parts, messages);
                     return Err(format!("waiting for worker {k}: {error}"));
                 }
             };
@@ -790,19 +824,25 @@ fn collect_parts(args: &Args, run: &Run, parts: &mut [Part], watchdog: Duration)
                     check_watchdog(&part.seen, &seen, part.seen_at, Instant::now(), watchdog)
                 else {
                     let mut current = seen;
+                    let next = part.next;
                     if let Source::Profiled(census) = &run.source {
-                        current.game = profiled::progress_index(census, &current.game, part)
+                        let game = profiled::progress_index(census, &current.game, part);
+                        profiled::standstills(census, parts, k, watchdog, messages);
+                        current.game = game
                             .ok_or_else(|| format!("worker {k}: unconfirmed game at timeout"))?
                             .to_string();
                     }
-                    let message = hang_message(k, part.next, &current, watchdog);
-                    kill_all(parts);
+                    let message = hang_message(k, next, &current, watchdog);
+                    end_workers(run, parts, messages);
                     return Err(message);
                 };
                 part.seen = seen;
                 part.seen_at = at;
                 continue;
             };
+            if matches!(run.source, Source::Profiled(_)) {
+                profiled::worker_ended(k, part, Some(status), false, messages);
+            }
             part.child = None;
             if let Source::Profiled(census) = &run.source {
                 if !status.success() {

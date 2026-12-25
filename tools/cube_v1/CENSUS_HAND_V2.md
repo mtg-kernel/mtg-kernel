@@ -54,7 +54,7 @@ The file is a page for people with exactly one form for programs. The form stand
 }
 ```
 
-- **`scope`** is `confirming-census` or `byte-check`. Only the first gives `qualification: true`. A byte check compares two computers. It goes the same way, and its games never count.
+- **`scope`** is `confirming-census`, `byte-check`, `rehearsal-confirming-census` or `rehearsal-byte-check`. Only the first gives `qualification: true`. A byte check compares two computers, and a rehearsal tries out a signed run. They go the same way, and their games never count. A rehearsal needs a `namespace` that begins with `rehearsal-`, and the other two scopes refuse such a name. So a rehearsal can't use the name of a real run, and a real run takes no row, cursor or part from a rehearsal.
 - **`program`** has exactly these names, each once. The program finds every value itself. For its own part it needs a clean source, and it takes the SHA-256 of its running file. `blocks` and `parts` are the exception, because only the file divides the games.
 - **`blocks`** divides the whole schedule. The first block begins at game 0, each next one where the last one ended, and the last one ends with the schedule. The end of a range isn't part of it. A run is exactly one entry of this list.
 - **`parts`** is empty at first. After a confirmed hang a new signed file lists what is left of that block, in rising order. Then a run can also be exactly one entry of `parts`. Any other range is refused, also one inside a block.
@@ -63,6 +63,18 @@ The file is a page for people with exactly one form for programs. The form stand
 `admission` in the run record and in every game row names the file's digest as `authorization_sha256`, its scope as `authorization_scope`, and the result as `qualification`. The run record also has `signed_range`, `watchdog_seconds` and `binary.executable_sha256`. `signed_range` names the entry that is the run, its list, and the block that holds it.
 
 `--check-only true` makes every check of a real start, prints the run record and plays nothing. It works with and without a signed file.
+
+## Follow a run
+
+This mode writes two kinds of lines to standard error, each a JSON object of its own. Other messages can stand between them. The records don't depend on them, and a run goes on if nobody can read them.
+
+    {"ended_by_program":false,"event":"worker_ended","games":[120,180],"process":4711,"status":"Exit(0)","worker":0}
+    {"decisions":187,"event":"standstill","game":143,"idle_ms":600512,"worker":0}
+
+- **`worker_ended`** comes once for every worker that was started. `games` is its whole range, `process` its process number. `status` is `Exit(0)` after a good end, otherwise `Exit(N)` with another number or `Signal(N)`. `ended_by_program` is `true` if the supervisor ended it because the run stopped.
+- **`standstill`** comes for every game that made no progress for longer than the watchdog's time. It is written before the supervisor ends the workers. `idle_ms` is the measured time, and `decisions` is the count in the game's last heartbeat. The message that begins with `hang:` still follows and names one of these games.
+
+`status`, `game` and `decisions` are `null` if the program can't know them. `game` and `games` count like the index in the rows.
 
 ## Interpret the evidence
 
