@@ -37,6 +37,42 @@ fn enchant(state: &mut GameState, player: PlayerId, name: &str, host: ObjectId) 
     aura
 }
 
+/// Turns `id` face down with disguise: ward {2}, and only its controller may
+/// look at it.
+fn disguise(state: &mut GameState, id: ObjectId) {
+    let controller = state.objects.get(id).controller;
+    let live = &mut state.objects.get_mut(id).v4;
+    live.face_down_v1 = Some(FaceDownV1 {
+        disguised: true,
+        lookers: 1 << controller.index(),
+        hidden_by: None,
+        hidden_by_source: None,
+    });
+    live.ward_generic = 2;
+}
+
+/// Makes `id` a card that manifest dread put there face down: no ward.
+#[cfg(feature = "eternal-fixtures")]
+fn manifest(state: &mut GameState, id: ObjectId) {
+    disguise(state, id);
+    state.objects.get_mut(id).v4.ward_generic = 0;
+    let manifested = link(state, id);
+    let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+    eternal.e7a.manifested.push(manifested);
+}
+
+/// `player`'s Dress Down enters: "Creatures lose all abilities."
+#[cfg(feature = "eternal-fixtures")]
+fn dress_down(state: &mut GameState, player: PlayerId) {
+    let dress = put(state, player, "Dress Down", Zone::Hand);
+    propose_and_commit(state, ProposedEvent::zone_change(dress, Zone::Battlefield));
+    let decision = advance_until_decision(state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { .. }),
+        "{decision:?}"
+    );
+}
+
 /// The number on `id`'s row. Both players see the same one, in the schema 5
 /// view and in the one FlatV9 is built from.
 fn shown(state: &GameState, id: ObjectId) -> u16 {
@@ -219,15 +255,8 @@ fn a_face_down_creature_shows_its_auras_ward_beside_its_own() {
     for actor in SEATS {
         let mut state = ready_state_for(actor);
         let hidden = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
-        let live = &mut state.objects.get_mut(hidden).v4;
-        live.face_down_v1 = Some(FaceDownV1 {
-            disguised: true,
-            lookers: 1 << actor.index(),
-            hidden_by: None,
-            hidden_by_source: None,
-        });
-        live.ward_generic = 2;
         // Disguise gives ward {2}.
+        disguise(&mut state, hidden);
         check(&state, hidden, &[2]);
         enchant(&mut state, actor, GHOSTS, hidden);
         check(&state, hidden, &[2, 2]);
@@ -235,11 +264,58 @@ fn a_face_down_creature_shows_its_auras_ward_beside_its_own() {
         // Manifest dread doesn't.
         #[cfg(feature = "eternal-fixtures")]
         {
-            let manifested = link(&state, hidden);
-            state.objects.get_mut(hidden).v4.ward_generic = 0;
-            let eternal = state.eternal_v1.get_or_insert_with(Default::default);
-            eternal.e7a.manifested.push(manifested);
+            manifest(&mut state, hidden);
             check(&state, hidden, &[2]);
+        }
+    }
+}
+
+/// Which wards still count under Dress Down is for the trigger scan to say,
+/// and that answer may change. The row always has to show what triggers.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn the_row_shows_what_triggers_under_dress_down_in_both_orders() {
+    for (actor, aura_first) in SEATS
+        .into_iter()
+        .flat_map(|seat| [(seat, true), (seat, false)])
+    {
+        // A creature with a ward of its own, a disguised creature card and a
+        // manifested card that is no creature card.
+        for name in ["Tolarian Terror", "Llanowar Elves", "Lightning Bolt"] {
+            let mut state = ready_state_for(actor);
+            let host = put(&mut state, actor, name, Zone::Battlefield);
+            match name {
+                "Llanowar Elves" => disguise(&mut state, host),
+                "Lightning Bolt" => manifest(&mut state, host),
+                _ => {}
+            }
+            if aura_first {
+                enchant(&mut state, actor, GHOSTS, host);
+                let wards: &[u16] = if name == "Lightning Bolt" {
+                    &[2]
+                } else {
+                    &[2, 2]
+                };
+                check(&state, host, wards);
+            }
+            dress_down(&mut state, actor);
+            if !aura_first {
+                enchant(&mut state, actor, GHOSTS, host);
+            }
+            let (amounts, others) = triggered(&state, host);
+            assert_eq!(others, 0, "{name}, {actor:?}, Aura first: {aura_first}");
+            assert_eq!(
+                shown(&state, host),
+                amounts.iter().sum::<u16>(),
+                "{name}, {actor:?}, Aura first: {aura_first}"
+            );
+            // Two answers are settled: a creature card loses the wards it had,
+            // and the manifested card has a later one (613.7).
+            if aura_first && name != "Lightning Bolt" {
+                assert!(amounts.is_empty(), "{name}, {actor:?}: {amounts:?}");
+            } else if !aura_first && name == "Lightning Bolt" {
+                assert_eq!(amounts, [2], "{actor:?}");
+            }
         }
     }
 }
