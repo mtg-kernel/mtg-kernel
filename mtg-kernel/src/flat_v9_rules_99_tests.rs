@@ -266,6 +266,58 @@ fn issue1669_flat_v9_reads_a_hasty_metamorphs_attack_live_and_loaded() {
     }
 }
 
+/// Absorbing Man is a Volcanic Island in his controller's main phase, and
+/// Thespian's Stage copies him. The Stage has his name and is a creature too, so
+/// the legend rule asks which one stays, and the Stage can attack.
+#[test]
+fn issue1858_flat_v9_reads_a_stage_as_absorbing_man_live_and_loaded() {
+    for actor in SEATS {
+        let mut state = cube_ready_v1(actor);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let island = put(&mut state, actor, "Volcanic Island", Zone::Battlefield);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        // His ability triggers as the main phase begins.
+        state.step = Step::Upkeep;
+        let mut run = RunV1::cube(label_v1("absorbing-man", actor), actor, state);
+        run.pass_until("Absorbing Man's target", |menu| {
+            menu.iter().any(object_target_v1(island))
+        });
+        run.take("copy the island", object_target_v1(island));
+        run.finish_if_offered();
+        run.settle(|_, _| None);
+        shows(&run, man, "Absorbing Man");
+        let land = run.state().objects.get(island).card_def;
+        assert_eq!(run.state().objects.get(man).card_def, land);
+        assert_eq!(run.state().step, Step::Main1);
+
+        let mut state = run.state().clone();
+        add_mana_v1(&mut state, actor, &[(ManaColor::C, 2)]);
+        let mut run = RunV1::cube(label_v1("stage-as-man", actor), actor, state);
+        run.take("use the Stage", activate_v1(stage, Some(0)));
+        run.take("copy Absorbing Man", object_target_v1(man));
+        run.finish_if_offered();
+        run.pass_until("the legend rule", |menu| legend_menu_v1(menu, 2));
+        for card in [stage, man] {
+            shows(&run, card, "Absorbing Man");
+        }
+        let row = row_of(&run, "Stage to keep", keep_v1(stage));
+        let mut saved = read_live_and_loaded(&mut run, stage, row);
+        for run in [&mut run, &mut saved] {
+            run.answer(row);
+            run.settle(|_, _| None);
+            shows(run, stage, "Absorbing Man");
+            assert_eq!(run.state().objects.get(man).zone, Zone::Graveyard);
+        }
+
+        // As if something had untapped it.
+        let mut state = run.state().clone();
+        state.objects.get_mut(stage).tapped = false;
+        let label = label_v1("stage-as-man-attacks", actor);
+        let mut run = RunV1::cube(label, actor, state);
+        attacks_for(&mut run, stage, 4);
+    }
+}
+
 /// The Wondrous Wasp takes the abilities of a Walking Ballista, phases out and
 /// comes back. That ended its effect, so the Ballista's ability is offered.
 #[test]
