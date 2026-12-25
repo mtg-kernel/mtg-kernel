@@ -8687,7 +8687,11 @@ fn commit_batch_survivors(
         prepared_zone_plan,
     )?;
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p3d_v1::end_departure_batch(state, enclosing);
+    {
+        let auras = crate::eternal_premodern_p3d_v1::take_returning_auras(state);
+        crate::effect::return_exiled_auras(state, &auras)?;
+        crate::eternal_premodern_p3d_v1::end_departure_batch(state, enclosing);
+    }
     Ok(())
 }
 
