@@ -127,7 +127,7 @@ pub(crate) fn validate_copy_snapshot(state: &GameState, spell: &StackItem) -> Re
         if spell.is_copy || def.optional_additional_cost != Some(kind) {
             return Err("copy snapshot additional cost changed".into());
         }
-        spell_optional_paid_refs(spell, def, kind)?;
+        spell_optional_paid_refs(state, spell, def, kind)?;
     }
     for (index, (&target, &contract)) in spell
         .targets

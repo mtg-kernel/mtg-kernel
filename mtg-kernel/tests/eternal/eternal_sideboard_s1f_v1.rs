@@ -582,6 +582,281 @@ fn a_land_made_an_artifact_pays_a_bargain() {
     }
 }
 
+// ---- Changed permanents as optional costs (#1621) ---------------------------------
+
+/// A creature card, a card that is no permanent card and a land.
+const HIDDEN_CARDS: [&str; 3] = ["Mother of Runes", "Lightning Bolt", "Island"];
+
+/// `player`'s first main phase.
+fn main_phase_of(player: PlayerId) -> GameState {
+    let mut state = islands();
+    if player == P1 {
+        opponents_main_phase(&mut state);
+    }
+    state
+}
+
+/// `player`'s first main phase with a face-down permanent that Abhorrent
+/// Oculus manifested. It hides the card `name`.
+fn manifested(player: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let mut state = main_phase_of(player);
+    entered(&mut state, player, "Abhorrent Oculus");
+    let hidden = put(&mut state, player, name, Zone::Library);
+    for active in [player.opponent(), player] {
+        run_until(
+            &mut state,
+            |s| s.active_player == active && s.step == Step::Main1,
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(hidden)) =>
+                {
+                    Some(Action::ChooseEffectTarget(Target::Object(hidden)))
+                }
+                _ => None,
+            },
+        );
+    }
+    assert_eq!(zone(&state, hidden), Zone::Battlefield);
+    assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+    (state, hidden)
+}
+
+/// Casts `spell` and pays its optional cost with `paid`.
+fn cast_paying(state: &mut GameState, spell: ObjectId, target: Option<Target>, paid: ObjectId) {
+    assert!(castable(state, spell));
+    act(state, Action::CastSpell(spell));
+    for _ in 0..5 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { source, .. } if source == spell => {
+                Action::ChooseEffectOption(1)
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(target.unwrap()),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&paid));
+                Action::ChooseCostTarget(paid)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    assert_eq!(zone(state, spell), Zone::Stack);
+}
+
+/// In `player`'s main phase the opponent casts Lightning Bolt, and `player`
+/// answers with Make Disappear and sacrifices `paid` for casualty.
+fn pays_a_casualty(mut state: GameState, player: PlayerId, paid: ObjectId, label: &str) {
+    let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+    act(&mut state, Action::Pass);
+    pool(&mut state, player.opponent(), &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(player)]);
+    act(&mut state, Action::Pass);
+    let counter = put(&mut state, player, "Make Disappear", Zone::Hand);
+    pool(&mut state, player, &[ManaColor::U], 1);
+    let target = Target::Object(bolt);
+    cast_paying(&mut state, counter, Some(target), paid);
+    assert_eq!(zone(&state, paid), Zone::Graveyard, "{label}");
+    for mut game in [state.clone(), restored(&state)] {
+        assert!(matches!(
+            settle(&mut game),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        act(&mut game, Action::FinishEffectSelection);
+        next(&mut game);
+        let copy = game.stack.last().unwrap();
+        assert!(copy.is_copy);
+        assert_eq!(copy.targets, [target]);
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, bolt), Zone::Graveyard);
+    }
+}
+
+/// `player`'s Mishra's Foundry as a 2/2 artifact creature until end of turn.
+fn animated_foundry(state: &mut GameState, player: PlayerId) -> ObjectId {
+    let foundry = put(state, player, "Mishra's Foundry", Zone::Battlefield);
+    pool(state, player, &[], 2);
+    activate(state, foundry, 0, &[]);
+    settled(state);
+    assert!(has_type(state, foundry, CardType::Creature));
+    foundry
+}
+
+#[test]
+fn issue1621_a_face_down_permanent_pays_a_casualty() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (state, hidden) = manifested(player, name);
+            pays_a_casualty(state, player, hidden, name);
+        }
+    }
+}
+
+#[test]
+fn issue1621_a_crewed_vehicle_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let copter = put(&mut state, player, "Smuggler's Copter", Zone::Battlefield);
+        put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        activate(&mut state, copter, 0, &[]);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        assert!(has_type(&state, copter, CardType::Creature));
+        pays_a_casualty(state, player, copter, "Smuggler's Copter");
+    }
+}
+
+#[test]
+fn issue1621_a_land_that_copies_a_creature_land_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let arbor = put(
+            &mut state,
+            player.opponent(),
+            "Dryad Arbor",
+            Zone::Battlefield,
+        );
+        let stage = put(&mut state, player, "Thespian's Stage", Zone::Battlefield);
+        pool(&mut state, player, &[], 2);
+        activate(&mut state, stage, 0, &[Target::Object(arbor)]);
+        settled(&mut state);
+        assert!(has_type(&state, stage, CardType::Creature));
+        pays_a_casualty(state, player, stage, "Thespian's Stage");
+    }
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_a_bargain() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let foundry = animated_foundry(&mut state, player);
+        let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Hand);
+        let black = [ManaColor::B, ManaColor::B, ManaColor::B];
+        pool(&mut state, player, &black, 1);
+        cast_paying(&mut state, beseech, None, foundry);
+        assert_eq!(zone(&state, foundry), Zone::Graveyard);
+        for mut game in [state.clone(), restored(&state)] {
+            settle_with(&mut game, |_, decision| first_answer(decision));
+            assert_eq!(zone(&game, beseech), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn issue1621_a_face_down_permanent_pays_a_bargain_under_the_lattice() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (mut state, hidden) = manifested(player, name);
+            entered(&mut state, player, LATTICE);
+            let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Hand);
+            pool(&mut state, player, &[], 4);
+            cast_paying(&mut state, beseech, None, hidden);
+            assert_eq!(zone(&state, hidden), Zone::Graveyard, "{name}");
+            for mut game in [state.clone(), restored(&state)] {
+                settle_with(&mut game, |_, decision| first_answer(decision));
+                assert_eq!(zone(&game, beseech), Zone::Graveyard);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1621_a_face_down_creature_can_be_blighted() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (mut state, hidden) = manifested(player, name);
+            let target = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::B], 0);
+            cast_paying(&mut state, hex, Some(Target::Object(target)), hidden);
+            let life = state.players[player.index()].life;
+            for mut game in [state.clone(), restored(&state)] {
+                let counters = game.objects.get(hidden).counters.minus1_minus1;
+                assert_eq!(counters, 1, "{name}");
+                settled(&mut game);
+                assert_eq!(zone(&game, hidden), Zone::Battlefield);
+                assert_eq!(zone(&game, target), Zone::Graveyard);
+                assert_eq!(game.players[player.index()].life, life + 2);
+            }
+        }
+    }
+}
+
+/// Whether the game stops before the stack is empty.
+#[cfg(feature = "popular-202612-fixtures")]
+fn halts(mut state: GameState) -> bool {
+    for _ in 0..50 {
+        let action = match engine::advance_until_decision(&mut state) {
+            Decision::Halted { .. } => return true,
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return false,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => first_answer(other),
+        };
+        if engine::step(&mut state, action).is_err() {
+            return true;
+        }
+    }
+    panic!("the stack never emptied");
+}
+
+/// The counter kills a 1/1 at once, before Requiting Hex resolves, and an
+/// animated land survives it. Neither has to be a creature any more then.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1621_a_blighted_creature_may_be_a_land_or_already_dead() {
+    for player in [P0, P1] {
+        for land in [true, false] {
+            let mut state = main_phase_of(player);
+            let blighted = if land {
+                animated_foundry(&mut state, player)
+            } else {
+                put(&mut state, player, "Llanowar Elves", Zone::Battlefield)
+            };
+            let target = put(
+                &mut state,
+                player.opponent(),
+                "Llanowar Elves",
+                Zone::Battlefield,
+            );
+            let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::B], 0);
+            cast_paying(&mut state, hex, Some(Target::Object(target)), blighted);
+            let left = if land {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            };
+            assert_eq!(zone(&state, blighted), left);
+            let life = state.players[player.index()].life;
+            for mut game in [state.clone(), restored(&state)] {
+                settled(&mut game);
+                assert_eq!(zone(&game, target), Zone::Graveyard);
+                assert_eq!(game.players[player.index()].life, life + 2);
+            }
+
+            let halts_after = |change: &dyn Fn(&mut GameState)| {
+                let mut saved = restored(&state);
+                change(&mut saved);
+                halts(saved)
+            };
+            assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 1);
+            assert!(!halts_after(&|_| {}));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].controller = player.opponent()
+            }));
+            assert!(halts_after(&|s| {
+                let paid = s.stack[0].v4.paid_cost_refs[0];
+                s.stack[0].v4.paid_cost_refs.push(paid);
+            }));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].zone = Zone::Graveyard
+            }));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].visible_to_mask = 0b01
+            }));
+        }
+    }
+}
+
 // ---- Mycosynth Lattice: colors --------------------------------------------------
 
 #[test]
