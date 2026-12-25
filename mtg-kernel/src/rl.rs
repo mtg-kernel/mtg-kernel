@@ -8287,7 +8287,7 @@ fn is_in_hidden_zone_v1(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// Whether `effect` is a ward trigger, for any cost.
-fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
+pub(crate) fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
     use crate::effect::EffectOp;
 
     #[cfg(feature = "popular-202612-fixtures")]
