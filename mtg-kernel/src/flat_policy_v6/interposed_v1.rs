@@ -9,6 +9,9 @@
 //! issuer recomputed from the same state issues exactly this decision, the
 //! issuer is one the pool reaches, and the rows are exactly its generic
 //! numbered options. A Miracle menu is admitted only for its owner.
+//!
+//! In a build with the Eternal cards the same proof also opens the menus of a
+//! few cards outside the pool (`UNMARKED_QUESTIONS_V1`), without a marker.
 
 use crate::eternal_cards_v1::e3::{entry_choice_issuer_v1, EntryChoiceIssuerV1};
 #[cfg(any(test, feature = "limited-fdn-fixtures"))]
@@ -90,12 +93,36 @@ fn admitted_issuer_v1(issuer: EntryChoiceIssuerV1) -> Option<InterposedIssuerV1>
     })
 }
 
+/// Cards outside the pool whose as-enters question can open while another
+/// effect is suspended: Flash puts such a creature onto the battlefield, or
+/// one that enters as a copy of such a permanent, and still has to ask for
+/// its payment. FlatV9 reads these menus as the numbered options they are.
+/// They carry no B24 marker, so the exported contract doesn't name them.
+#[cfg(feature = "eternal-fixtures")]
+const UNMARKED_QUESTIONS_V1: [&str; 4] = [
+    "Serra's Emissary",
+    "Pithing Needle",
+    "Phyrexian Revoker",
+    "Phyrexian Processor",
+];
+
+/// Whether `source`, as it is on the battlefield now (a copy has the copied
+/// card's definition), asks one of the unmarked questions.
+#[cfg(feature = "eternal-fixtures")]
+fn asks_unmarked_question_v1(state: &GameState, source: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(source)
+        .and_then(|live| crate::card_def::CARD_DEFS.get(usize::from(live.card_def)))
+        .is_some_and(|def| UNMARKED_QUESTIONS_V1.contains(&def.name))
+}
+
 /// The proven issuer and source of an interposed menu (B23), or None: the
 /// origin is a `ChooseEffectOption` decision that the chain, recomputed from
-/// this state, issues itself; the issuer is admitted; a Miracle's actor owns
-/// the card; an effect is suspended with another source; and the rows are
-/// exactly the generic numbered options of the decision, each paired with
-/// its own option.
+/// this state, issues itself; a Miracle's actor owns the card; an effect is
+/// suspended with another source; and the rows are exactly the generic
+/// numbered options of the decision, each paired with its own option. The
+/// callers check whether FlatV9 admits the issuer.
 pub(crate) fn interposed_issuer_v1(
     state: &GameState,
     origin: &PolicyDecisionV5,
@@ -112,7 +139,6 @@ pub(crate) fn interposed_issuer_v1(
         return None;
     };
     let (issuer, issued) = entry_choice_issuer_v1(state)?;
-    admitted_issuer_v1(issuer)?;
     if issued != *decision {
         return None;
     }
@@ -156,13 +182,18 @@ pub(crate) fn interposed_issuer_v1(
 }
 
 /// The proven source of an interposed menu (B23), for the canonical effect
-/// rows.
+/// rows: an admitted issuer's, or the card that asks an unmarked question.
 pub(crate) fn interposed_source_v1(
     state: &GameState,
     origin: &PolicyDecisionV5,
     candidates: &[CorePolicyActionCandidateV1],
 ) -> Option<ObjectId> {
-    interposed_issuer_v1(state, origin, candidates).map(|(_, source)| source)
+    let (issuer, source) = interposed_issuer_v1(state, origin, candidates)?;
+    #[cfg(feature = "eternal-fixtures")]
+    if issuer == EntryChoiceIssuerV1::Other {
+        return asks_unmarked_question_v1(state, source).then_some(source);
+    }
+    admitted_issuer_v1(issuer).map(|_| source)
 }
 
 /// The B24 marker of the session's live decision, or None when the FlatV9
@@ -181,7 +212,9 @@ pub(crate) fn interposed_marker_v1(
     let Some((issuer, source)) = interposed_issuer_v1(state, origin, candidates) else {
         return Ok(None);
     };
-    let admitted = admitted_issuer_v1(issuer).ok_or(FlatDecisionErrorV2::ObservationContract)?;
+    let Some(admitted) = admitted_issuer_v1(issuer) else {
+        return Ok(None);
+    };
     let card = |id: ObjectId| {
         crate::rl::card_ref(state, id).map_err(|_| FlatDecisionErrorV2::InvalidReference)
     };
