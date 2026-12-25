@@ -3,10 +3,10 @@
 //!
 //! By name, the observer knows that the opponent holds a card of some name,
 //! never which copy. So each place that shows a card from the opponent's hand
-//! (a stack entry, the effect in progress, a paid cost) has a row of its own,
-//! and a known hand card has no edge but its own. The export names the rule,
-//! so that the Python reference does the same. Real engine play leads to each
-//! moment, for both seats, and all of them join the Python export.
+//! (a stack entry, the effect in progress, a paid cost) has a row of its own
+//! and names no known hand card. The export names the rule, so that the Python
+//! reference does the same. Real engine play leads to each moment, for both
+//! seats, and all of them join the Python export.
 
 use super::*;
 use crate::engine::CastMode;

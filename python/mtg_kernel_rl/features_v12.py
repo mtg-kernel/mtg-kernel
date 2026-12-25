@@ -278,6 +278,8 @@ def feature_contract_fingerprint() -> str:
                                 "plotted_turns_ago"],
                       "creatures_attacked_this_turn": "count",
                       "granted_abilities_v1": ["stack_index", "host", "donor", "printed_ability_ordinal"],
+                      "hand_rule": f"{HAND_RULE_BY_NAME} in a game that keeps hands by name, else absent; read by this "
+                                   "reference, no tensor input",
                       "history": ["turn_sequence", "turns_begun", "consecutive_turn", "attacked",
                                   "creature_died", "lost_life", "tutor"]},
         "history": {
@@ -295,6 +297,23 @@ def feature_contract_fingerprint() -> str:
             "action": "existing native activate_ability core with donor card reference and ordinal in number",
         },
         "ninja_emblems": "absent or null means zero; otherwise two u16 counts, actor first, scaled by 10 without clamping",
+        "recorded_with_the_run": "which hand rule its games have, whether the state digest and the action digest are "
+                                 "left out, and the card list. This format holds none of them",
+        "hand_rule": "a public place can show a card in the opponent's hand: an ability on the stack, the effect in "
+                     "progress, a paid cost. Card by card, the place names that known card's row, if there is one. By "
+                     "name, the actor knows the name and never which copy it is, so the place has a row of its own "
+                     "and names no known hand card",
+        "row_order": "rows stand in the order of the legal actions. In the target menus of three rules this order "
+                     "follows the engine's object numbers: a creature you control, another artifact or creature, and "
+                     "another creature or planeswalker. Cards get these numbers after the shuffle, tokens and copies "
+                     "when they are created, so a number names no card. The network scores each row by itself, so the "
+                     "order carries nothing",
+        "not_shown": {
+            "activation_cost": "the objects chosen so far for an activation's cost, such as the creatures for Crew. "
+                               "The menu no longer offers them, and no column, edge or digest names them",
+            "escape_route": "while the route of a card with a printed Escape cost of a fixed number of cards is "
+                            "chosen, the cost shown is the printed one, whatever other routes the menu offers",
+        },
         "action_coverage": ACTION_COVERAGE_CONTRACT,
     })
 
@@ -310,6 +329,12 @@ def encoding_contract_fingerprint() -> str:
         "state_columns": {"first": PREDECESSOR_STATE_FEATURE_DIM, "names": list(STATE_COLUMNS)},
         "scaling": "float64 value / scale, rounded once to float32",
         "action_coverage": ACTION_COVERAGE_ENCODING,
+        "hands_by_name": "in a game by name, for a card in the opponent's hand: one detached pending_context row per "
+                         "Stack or PendingEffect record and one detached paid_cost row per paid position, each its "
+                         "own even for the same card, with the features, ordinals and edges of the other detached "
+                         "rows; an action's Source equal to the PendingEffect record's source names that record's "
+                         "row; known hand cards in the order of the card number as decimal text, then controller, "
+                         "owner and zone; a detached stack target has ordinal 65536 * targeting index + slot",
         "other_tensors": "FlatV8 tensors of the relaxed observation bit for bit",
     })
 
