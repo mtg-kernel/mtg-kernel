@@ -24,6 +24,8 @@ use crate::state::{GameState, ObjectLinkV4, SplitMix64, Step, Zone};
 const GATES: &str = "Talon Gates of Madara";
 const ELF: &str = "Llanowar Elves";
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+/// The object columns for the zones battlefield and exile.
+const ZONES: [usize; 2] = [8, 11];
 
 /// `actor`'s first main phase in a real Vintage session, with Talon Gates in
 /// hand, four colorless mana, and what `set` adds.
@@ -193,13 +195,16 @@ fn vintage_start_a_phased_out_creature_is_a_row_until_it_returns() {
                 let out = row(&now, Group::Exile, ELF);
                 if viewer == actor {
                     // The same facts as on the battlefield: its group alone
-                    // tells it apart, in the features and in the group list.
-                    let columns = differing(&out, &there);
-                    eprintln!("phased against battlefield {columns:?}");
-                    assert!(columns.len() <= 2, "{columns:?}");
+                    // tells it apart.
+                    assert_eq!(differing(&out, &there), [0; 0]);
+                    // An exiled card in the same group has another zone.
                     let columns = differing(&out, &exiled);
-                    eprintln!("phased against exiled {columns:?}");
-                    assert!(columns.len() >= 2, "{columns:?}");
+                    assert!(
+                        ZONES.iter().all(|zone| columns.contains(zone)),
+                        "{columns:?}"
+                    );
+                    assert_eq!(ZONES.map(|zone| out[zone]), [1.0, 0.0]);
+                    assert_eq!(ZONES.map(|zone| exiled[zone]), [0.0, 1.0]);
                 }
                 if viewer == actor {
                     pass(&mut phased);
