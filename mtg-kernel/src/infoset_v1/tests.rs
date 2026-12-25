@@ -3311,6 +3311,10 @@ mod phased_out_tidebinder {
 #[path = "continuation_tests.rs"]
 mod continuation_tests;
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "timestamps.rs"]
+mod timestamps;
+
 /// Review of round 11: the resume check refuses play that halts. `step`
 /// returns a halt as a terminal classified `Halted`, not as an error, so a
 /// check of step errors alone passes it. Here a Sage of the Skies token's
