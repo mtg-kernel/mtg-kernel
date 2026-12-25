@@ -240,6 +240,56 @@ pub(crate) fn replay_stored_episode_v1(pin: &PinnedFileV1) -> ExpandedEpisodeV1 
     stored.episode
 }
 
+/// What a stored episode holds of its London procedure, by seat.
+#[derive(Debug, Default)]
+pub(crate) struct StoredPregameV1 {
+    /// Every pregame decision, Serum Powder offers among them.
+    pub(crate) decisions: [u64; 2],
+    pub(crate) offers: [u64; 2],
+    pub(crate) used: [u32; 2],
+}
+
+/// Counts a stored episode's pregame decisions along its game. Every stored
+/// Serum Powder offer is a decision with two rows and no pregame mark, and
+/// the episode's opening record has the same counts.
+pub(crate) fn stored_pregame_v1(pin: &PinnedFileV1) -> StoredPregameV1 {
+    use super::london_keep_offset_v1::PREGAME_STATE_COLUMN_V1;
+    let stored = super::read_trajectory_batch_v1(std::slice::from_ref(pin), 1)
+        .unwrap()
+        .remove(0);
+    let mut game = start(&stored.episode);
+    let mut found = StoredPregameV1::default();
+    for row in &stored.decisions {
+        if !game.pauper_london_pending_v1() {
+            break;
+        }
+        let seat = usize::from(row.actor);
+        let offer = game.powder_offer_pending_v1();
+        found.decisions[seat] += 1;
+        if offer {
+            assert_eq!(row.logits.len(), 2);
+            found.offers[seat] += 1;
+            found.used[seat] += row.selected;
+        }
+        // The learner's rows are the ones an update reads.
+        if row.actor == stored.episode.learner_seat {
+            let mark = f32::from(u8::from(!offer)).to_bits();
+            assert_eq!(row.tensor.state[PREGAME_STATE_COLUMN_V1], mark);
+        }
+        take(&mut game, row.selected as usize);
+    }
+    let record = stored.opening_record.unwrap();
+    assert_eq!(record.serum_powders_used, Some(found.used));
+    assert_eq!(
+        record
+            .seats
+            .each_ref()
+            .map(|seat| u64::from(seat.exposed_pregame_decisions)),
+        found.decisions
+    );
+    found
+}
+
 /// The rows of `name` in `group`.
 pub(crate) fn rows(tensor: &NativeFlatDecisionTensorV2, group: Group, name: &str) -> usize {
     let token = i64::from(id(name)) + 1;
