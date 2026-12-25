@@ -374,6 +374,12 @@ fn issue1728_goblin_welder_plays_on_in_every_export() {
         put(&mut state, source, Zone::Battlefield);
         put(&mut state, mox, Zone::Battlefield);
         put(&mut state, card, Zone::Graveyard);
+        // The opponent's lands enter, so that nobody has to discard later.
+        for land in state.players[me.opponent().index()].hand.clone() {
+            if shown(&state, land) == "Island" {
+                put(&mut state, land, Zone::Battlefield);
+            }
+        }
         pass_turns(&mut state, 2, &[]);
         let ability = Action::ActivateAbility(source, 0);
         announce(&mut state, me, ability, &[], &[mox, card]);
