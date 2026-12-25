@@ -407,7 +407,7 @@ fn popular_gifts_ungiven_the_offered_copy_does_not_depend_on_the_hidden_order() 
         assert_eq!(cards.len(), 3);
         let island = *cards
             .iter()
-            .find(|&&card| state.objects.get(card).name.as_ref() == "Island")
+            .find(|&&card| state.objects.get(card).name == "Island")
             .unwrap();
         (island, library)
     };
