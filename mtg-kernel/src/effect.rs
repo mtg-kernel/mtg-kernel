@@ -18787,7 +18787,13 @@ fn drive_resumable_in_departure_scope_v1(
                             && live.zone_change_count == contract.zone_change_count
                     }
                 };
-                let player = continuation.ctx.controller;
+                // The exploring permanent's controller reveals and chooses
+                // (701.44a), even if another player controls the ability.
+                let player = if explorer_on_battlefield {
+                    state.objects.get(target).controller
+                } else {
+                    continuation.ctx.controller
+                };
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
                     continue;
                 };
