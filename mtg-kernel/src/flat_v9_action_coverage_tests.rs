@@ -8604,6 +8604,9 @@ mod cr;
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
 
+#[path = "flat_v9_land_payment_tests.rs"]
+mod land_payments;
+
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
 

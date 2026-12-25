@@ -1099,6 +1099,10 @@ pub(super) fn check_exports(
 }
 
 #[cfg(feature = "eternal-fixtures")]
+#[path = "face_down_land_cost_tests.rs"]
+mod face_down_land_cost_tests;
+
+#[cfg(feature = "eternal-fixtures")]
 #[test]
 fn producer_copies_export_through_damage() {
     let id = |name| card_id_by_name(name).unwrap();

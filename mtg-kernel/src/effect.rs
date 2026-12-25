@@ -11762,6 +11762,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     alesha_optional_v1::validate_continuation(state, pending)?;
     crate::frenzied_goblin_v1::validate_continuation(state, pending)?;
     validate_answered_choice_guard(state, pending)?;
+    crate::eternal_cards_v1::e3::validate_answered_cast(state, pending)?;
     nonland_copy_v1::validate_boundary(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     if let Some((
@@ -13628,6 +13629,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             EffectOptionChoicePurpose::Generic => {
                 for option in options {
                     validate_resumable_program(option)?;
+                    crate::eternal_cards_v1::e3::validate_offered_cast(state, pending, option)?;
                 }
             }
             EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from } => {

@@ -12715,14 +12715,59 @@ fn discard_count_in(components: &[CostComponent]) -> Option<u8> {
     })
 }
 
+/// Whether the permanent `id` can pay for "Sacrifice a land": it has to be a
+/// land now. A face-down card isn't one (708.2a), and a double-faced card
+/// counts by the face that is up.
+fn pays_as_land_v1(state: &GameState, id: ObjectId) -> bool {
+    let Some(object) = state.objects.try_get(id) else {
+        return false;
+    };
+    let def = &card_def::CARD_DEFS[object.card_def as usize];
+    // Only an Aura makes a land of a permanent whose upper face isn't one.
+    // Volrath's Shapeshifter has the types of another card.
+    let never = object.attachments.is_empty()
+        && !def
+            .types_for_face(object.v4.face_index)
+            .contains(&CardType::Land)
+        && !crate::full_text_v1::owns_definition(def);
+    !never && object_has_type(state, id, CardType::Land)
+}
+
 /// `pub(crate)`: also read by `effect::execute`'s `MayPayCostThen` handler
 /// to check whether the sacrifice-a-land sub-cost is currently payable.
 pub(crate) fn count_controlled_lands(player: PlayerId, state: &GameState) -> u32 {
     state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land)
+        .filter(|&&id| pays_as_land_v1(state, id))
         .count() as u32
+}
+
+/// How many lands have to be sacrificed to cast `card` (Crop Rotation, Raze).
+pub(crate) fn lands_to_sacrifice_v1(state: &GameState, card: ObjectId) -> u32 {
+    let def = state
+        .objects
+        .try_get(card)
+        .and_then(|object| card_def::CARD_DEFS.get(usize::from(object.card_def)));
+    let cost = def.and_then(|def| def.additional_cost).unwrap_or_default();
+    cost.iter()
+        .map(|component| match component {
+            CostComponent::SacrificeLands(count)
+            | CostComponent::SacrificeControlled {
+                count,
+                filter: PermanentFilter::Land,
+            } => u32::from(*count),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether `player` controls too few lands to cast `card`. An older save may
+/// offer such a card, because a face-down card used to count as a land. This
+/// asks nothing else about the cast: whether another cost can be paid may
+/// depend on a hidden hand, which an export fills with other cards.
+pub(crate) fn lacks_lands_to_cast_v1(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
+    count_controlled_lands(player, state) < lands_to_sacrifice_v1(state, card)
 }
 
 /// Samples one reusable board-dependent value from current state. Effects
@@ -14362,7 +14407,7 @@ fn validate_cost_component_choices_v1(
                 || state.objects.try_get(*id).is_none_or(|object| {
                     object.controller != player
                         || object.zone != Zone::Battlefield
-                        || !card_def::CARD_DEFS[object.card_def as usize].is_land
+                        || !pays_as_land_v1(state, *id)
                 })
         });
         let aliases_source_departure = object_cost_chosen.contains(&source)
@@ -16118,10 +16163,7 @@ fn sacrificeable_lands(
         .battlefield
         .iter()
         .copied()
-        .filter(|&id| {
-            card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land
-                && !already_chosen.contains(&id)
-        })
+        .filter(|&id| pays_as_land_v1(state, id) && !already_chosen.contains(&id))
         .collect()
 }
 
@@ -16154,9 +16196,7 @@ pub(crate) fn permanent_matches_filter(
         }
         PermanentFilter::Artifact => object_has_type(state, id, CardType::Artifact),
         PermanentFilter::Creature => object_has_type(state, id, CardType::Creature),
-        PermanentFilter::Land => {
-            card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land
-        }
+        PermanentFilter::Land => pays_as_land_v1(state, id),
         PermanentFilter::AnotherArtifact => object_has_type(state, id, CardType::Artifact),
         PermanentFilter::AnotherWithSubtype(subtype) | PermanentFilter::WithSubtypeV1(subtype) => {
             has_effective_subtype(state, id, subtype)
@@ -25812,10 +25852,7 @@ fn validate_single_cast_object_prefix(
                     || !state.players[pending.controller.index()]
                         .battlefield
                         .contains(&land)
-                    || state
-                        .objects
-                        .try_get(land)
-                        .is_none_or(|object| !card_def::CARD_DEFS[object.card_def as usize].is_land)
+                    || !pays_as_land_v1(state, land)
             })
         {
             return Err("pending cast sacrifice prefix is not unique controlled lands".to_string());
@@ -25950,6 +25987,16 @@ pub(crate) fn validate_pending_cast_metered(
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w04_v1::validate_march(state, pending)?;
     resolution_cast_v1::validate_pending_child(state, pending)?;
+    // Taking this spell back would lose what an older game already paid for
+    // it, such as Amped Raptor's energy, or the permission to cast it from
+    // where it was: there it would be a new object (400.7). In the hand no
+    // permission is needed.
+    if (resolution_cast_v1::active(state) || pending.origin_zone != Zone::Hand)
+        && pending.sacrifice_chosen.is_empty()
+        && lacks_lands_to_cast_v1(state, pending.controller, pending.spell)
+    {
+        return Err("a spell that can't be taken back has no land left to sacrifice".into());
+    }
     mandatory_cast_cost_v1::validate_pending(state, pending)?;
     greatwurm_cast_v1::validate_pending(state, pending)?;
     sphinx_lore_cast_v1::validate(state, pending)?;
@@ -68479,6 +68526,10 @@ mod wide_cast_x_v59_tests;
 ))]
 #[path = "engine/ordinary_cleanup_discard_tests.rs"]
 mod ordinary_cleanup_discard_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/face_down_land_cost_tests.rs"]
+mod face_down_land_cost_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/effective_keywords_parity_tests.rs"]
