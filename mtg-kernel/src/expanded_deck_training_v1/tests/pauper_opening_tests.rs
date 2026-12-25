@@ -282,6 +282,33 @@ fn opening_record_must_match_the_episode_opening() {
     assert!(validate_opening_record_v1(&frozen, Some(&kept)).is_err());
 }
 
+/// A build without the Eternal cards knows neither the Vintage opening nor
+/// the field of its record.
+#[cfg(not(feature = "eternal-fixtures"))]
+#[test]
+fn vintage_start_value_is_unknown_without_the_eternal_cards() {
+    let london = serde_json::to_string(&episode(true)).unwrap();
+    serde_json::from_str::<ExpandedEpisodeV1>(&london).unwrap();
+    let vintage = london.replace(r#""london-v1""#, r#""vintage-london-v1""#);
+    assert_ne!(vintage, london);
+    let error = serde_json::from_str::<ExpandedEpisodeV1>(&vintage)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("vintage-london-v1"), "{error}");
+
+    let seat = r#"{"mode":"learned","mulligans_taken":0,"kept_hand_size":7,"exposed_pregame_decisions":1,"forced_zero_card_keep":false}"#;
+    let record = format!(r#"{{"opening":"london-v1","seats":[{seat},{seat}]}}"#);
+    let read: PauperOpeningRecordV1 = serde_json::from_str(&record).unwrap();
+    assert_eq!(serde_json::to_string(&read).unwrap(), record);
+    for unknown in [
+        record.replace(r#""london-v1""#, r#""vintage-london-v1""#),
+        record.replace("]}", r#"],"serum_powders_used":[0,0]}"#),
+    ] {
+        assert_ne!(unknown, record);
+        assert!(serde_json::from_str::<PauperOpeningRecordV1>(&unknown).is_err());
+    }
+}
+
 /// FlatV7 records resolve to the V4 generation under their own identity and
 /// bind only a FlatV7 policy; a V4 record binds only a policy that is not
 /// one. A mixed pair is refused.
