@@ -629,3 +629,136 @@ fn issue1738_an_offer_that_a_hidden_hand_pays_for_stays_open_in_exports() {
         }
     }
 }
+
+/// `me` at the question which card Crabomination casts, the decks, and Crop
+/// Rotation and Lightning Bolt. `me`'s only land is the land side of
+/// Shatterskull Smashing. Crabomination exiles the opponent's top card, an
+/// Island, and Lightning Bolt from their hand. It exiles Crop Rotation from
+/// their graveyard too, unless `me` has done that with Tormod's Crypt before.
+fn crabomination_asks(me: PlayerId, crypt: bool) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
+    let ids = |names: &[&str]| names.iter().map(|name| def(name)).collect::<Vec<_>>();
+    let them = me.opponent();
+    let [crab, land, tomb] = ["Crabomination", "Shatterskull Smashing", "Tormod's Crypt"];
+    let mine = [&["Island", crab, land, tomb][..], &["Island"; 5][..]].concat();
+    let theirs = [&["Crop Rotation", "Lightning Bolt"][..], &["Island"; 7][..]].concat();
+    let mut lists = [ids(&mine), ids(&theirs)];
+    if me == PlayerId::P1 {
+        lists.swap(0, 1);
+    }
+    let mut state = copy_game_starting(&lists, &[them, them], me);
+    let cards = ["Crop Rotation", "Lightning Bolt"].map(|name| hand_card(&state, them, def(name)));
+    let discard = ProposedEvent::zone_change(cards[0], Zone::Graveyard);
+    propose_and_commit(&mut state, discard);
+    let library = &state.players[me.index()].library;
+    let land = library
+        .iter()
+        .copied()
+        .find(|id| state.objects.get(*id).card_def == def(land))
+        .unwrap();
+    let entry = ProposedEvent::transformed_battlefield_return(land, 1, me);
+    propose_and_commit(&mut state, entry);
+    assert_eq!(state.objects.get(land).v4.face_index, 1);
+    let mut tomb = crypt.then(|| put(&mut state, me, tomb));
+    put(&mut state, me, crab);
+    drive(&mut state, |state, decision| match decision {
+        Decision::CastSpellOrPass { player, .. } => {
+            assert!(!state.stack.is_empty(), "{me:?}: no question");
+            match tomb {
+                Some(card) if *player == me && state.stack.len() == 1 => {
+                    tomb = None;
+                    Some(Action::ActivateAbility(card, 0))
+                }
+                _ => Some(Action::Pass),
+            }
+        }
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(them))),
+        Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        } => {
+            assert_eq!(*player, me);
+            let offered = if crypt { &cards[1..] } else { &cards[..] };
+            let offered = offered.iter().copied().map(Target::Object);
+            assert_eq!(*legal_targets, offered.collect::<Vec<_>>());
+            None
+        }
+        other => panic!("{me:?}: unexpected choice: {other:?}"),
+    });
+    assert!(tomb.is_none());
+    for card in cards {
+        assert_eq!(state.objects.get(card).zone, Zone::Exile);
+    }
+    (state, lists, cards)
+}
+
+/// The same question in an older game, whose list lacks `missing`.
+fn list_without(today: &GameState, missing: ObjectId) -> GameState {
+    use crate::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
+    let mut state = today.clone();
+    let pending = state.engine.pending_effect.as_mut().unwrap();
+    let Some(PendingEffectChoice::SelectTargets {
+        purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+        ..
+    }) = pending.choice.take()
+    else {
+        panic!("Crabomination asks");
+    };
+    let mut choice = *choice;
+    let kept = |target: &Target| *target != Target::Object(missing);
+    choice.candidates.retain(kept);
+    choice.bindings.retain(|card| card.object != missing);
+    crate::eternal_cards_v1::e3::offer(pending, choice);
+    reload(&state)
+}
+
+/// An older game didn't count Shatterskull's land side as a land, so
+/// Crabomination offered only Lightning Bolt. An export of that game stops for
+/// both players, although it names no card in the log of the open resolution:
+/// the history names Crop Rotation. Exports of today's list go on, and so do
+/// exports of a game in which Tormod's Crypt had exiled Crop Rotation.
+#[test]
+fn issue1738_an_exported_list_without_a_castable_card_stops() {
+    use crate::rl::TerminalClassificationV1::Halted;
+    let template = import_template();
+    for me in SEATS {
+        let (today, lists, cards) = crabomination_asks(me, false);
+        let older = list_without(&today, cards[0]);
+        let (crypt, _, _) = crabomination_asks(me, true);
+        for (state, name, offered) in [
+            (&today, "today's list", Some(2)),
+            (&older, "an older list", None),
+            (&crypt, "exiled before", Some(1)),
+        ] {
+            for ((mode, export), viewer) in EXPORT_MODES
+                .into_iter()
+                .flat_map(|mode| SEATS.map(|viewer| (mode, viewer)))
+            {
+                let at = format!("{me:?}, {name}, {mode}, {viewer:?}");
+                let out = match export(&token_input(state, viewer, &lists)) {
+                    Ok(out) => out,
+                    Err(ExportErrorV1::Refused { .. }) if mode != "v1" => continue,
+                    Err(error) => panic!("{at}: {error:?}"),
+                };
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                let Some(offered) = offered else {
+                    match imported.current_response() {
+                        FastActorResponseV1::Terminal(end) => {
+                            assert_eq!(end.terminal_classification, Halted, "{at}");
+                        }
+                        other => panic!("{at}: {other:?}"),
+                    }
+                    continue;
+                };
+                let menu = imported.diagnostic_current_action_semantics().unwrap();
+                let cast =
+                    |action: &Semantic| matches!(action, Semantic::ChooseEffectTarget { .. });
+                let count = menu.iter().filter(|action| cast(action)).count();
+                assert_eq!(count, offered, "{at}: {menu:?}");
+                answer(&mut imported, cast, &at);
+            }
+        }
+    }
+}

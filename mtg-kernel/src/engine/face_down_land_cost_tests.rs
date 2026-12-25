@@ -161,9 +161,18 @@ enum Caster {
     Crab,
     /// Beseech the Mirror finds the card and asks whether to cast it.
     Beseech,
+    /// Suspend exiled the card. As its last time counter is removed, the game
+    /// asks whether to cast it.
+    Suspend,
 }
 
-const CASTERS: [Caster; 4] = [Caster::Raptor, Caster::Party, Caster::Crab, Caster::Beseech];
+const CASTERS: [Caster; 5] = [
+    Caster::Raptor,
+    Caster::Party,
+    Caster::Crab,
+    Caster::Beseech,
+    Caster::Suspend,
+];
 
 /// A save on the way to casting Crop Rotation.
 struct Save {
@@ -206,7 +215,8 @@ fn drive_until(
 /// game `me` also has two Mountains.
 fn crop_rotation_saves(me: PlayerId, caster: Caster, older: bool) -> (Vec<Save>, Offer) {
     let them = me.opponent();
-    let mut state = main_phase(me);
+    // Suspend's counter goes at the start of `me`'s next turn.
+    let mut state = main_phase(if caster == Caster::Suspend { them } else { me });
     let hidden = [(); 2].map(|()| face_down(&mut state, me, "Forest"));
     let faces = hidden.map(|card| state.objects.get(card).v4.face_down_v1);
     let lands = if older {
@@ -229,11 +239,16 @@ fn crop_rotation_saves(me: PlayerId, caster: Caster, older: bool) -> (Vec<Save>,
         Caster::Party => ("Boarding Party", [(ManaColor::R, 1), (ManaColor::C, 5)]),
         Caster::Crab => ("Crabomination", [(ManaColor::B, 0), (ManaColor::C, 0)]),
         Caster::Beseech => ("Beseech the Mirror", [(ManaColor::B, 3), (ManaColor::C, 1)]),
+        Caster::Suspend => ("Suspend", [(ManaColor::U, 0), (ManaColor::C, 0)]),
     };
     let card = put(&mut state, me, name, Zone::Hand);
     if caster == Caster::Crab {
         let entry = ProposedEvent::zone_change(card, Zone::Battlefield);
         event::propose_and_commit(&mut state, entry);
+    } else if caster == Caster::Suspend {
+        let exile = ProposedEvent::zone_change(crop, Zone::Exile);
+        event::propose_and_commit(&mut state, exile);
+        crate::eternal_legacy_e7a_v1::add_suspended(&mut state, crop, 1);
     } else {
         for (color, amount) in mana {
             state.players[me.index()].mana_pool[color.pool_index()] = amount;
@@ -253,6 +268,7 @@ fn crop_rotation_saves(me: PlayerId, caster: Caster, older: bool) -> (Vec<Save>,
     };
     drive_until(&mut state, |state, decision| match decision {
         Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+        Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(Vec::new())),
         Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(them))),
         // The bargain.
         Decision::ChooseEffectOption { source, .. } if caster == Caster::Beseech => {
@@ -284,7 +300,7 @@ fn crop_rotation_saves(me: PlayerId, caster: Caster, older: bool) -> (Vec<Save>,
         other => panic!("{me:?}, {caster:?}: unexpected choice: {other:?}"),
     });
     save("offered", &state, true);
-    if matches!(caster, Caster::Raptor | Caster::Party) {
+    if matches!(caster, Caster::Raptor | Caster::Party | Caster::Suspend) {
         act(&mut state, Action::ChooseEffectOption(0)).unwrap();
         save("answered", &state, false);
         let decision = advance_until_decision(&mut state);
@@ -328,9 +344,10 @@ fn refuses(state: &mut GameState, picks: &[Action], label: &str) {
 }
 
 /// An older game let face-down Forests pay for Crop Rotation. Its save stops
-/// at every step on the way to the cast: no answer is taken, no energy is paid
-/// and nothing is sacrificed or taken back. With two Mountains each save goes
-/// on, and the chosen Mountain is sacrificed.
+/// at every step on the way to the cast: no answer is taken, no more energy is
+/// paid, nothing is sacrificed or taken back, and the answers already given
+/// stay in the game. With two Mountains each save goes on, and the chosen
+/// Mountain is sacrificed.
 #[test]
 fn issue1738_an_older_offer_to_cast_stops_before_anything_is_paid() {
     for (me, caster) in SEATS.into_iter().flat_map(|me| CASTERS.map(|c| (me, c))) {
@@ -361,9 +378,14 @@ fn issue1738_an_older_offer_to_cast_stops_before_anything_is_paid() {
                 let [first, second] = offer.hidden.map(Action::ChooseCostTarget);
                 refuses(&mut state, &[card, first, second], &label);
             }
+            let waiting = state.engine.pending_effect.clone();
+            let casting = state.engine.pending_cast.clone();
+            assert!(waiting.is_some() || casting.is_some(), "{label}");
             let decision = advance_until_decision(&mut state);
             let halted = matches!(decision, Decision::Halted { .. });
             assert!(halted, "{label}: {decision:?}");
+            assert_eq!(state.engine.pending_effect, waiting, "{label}");
+            assert_eq!(state.engine.pending_cast, casting, "{label}");
             assert_eq!(energy(&state, me), paid, "{label}");
             assert_eq!(state.objects.get(offer.crop).zone, zone, "{label}");
             for card in offer.hidden {
@@ -393,6 +415,107 @@ fn issue1738_an_older_offer_to_cast_stops_before_anything_is_paid() {
                 assert_eq!(zone, Zone::Battlefield, "{label}");
             }
         }
+    }
+}
+
+/// `me` announces Crop Rotation from `from` and is asked for the land. Reckless
+/// Impulse has put it into exile together with a Mountain. As above, an
+/// `older` game took the two face-down Forests for lands, and in today's game
+/// `me` has two Mountains. Returns the save, the lands on offer and Crop
+/// Rotation.
+fn announced_crop_rotation(
+    me: PlayerId,
+    from: Zone,
+    older: bool,
+) -> (GameState, [ObjectId; 2], ObjectId) {
+    let mut state = main_phase(me);
+    let hidden = [(); 2].map(|()| face_down(&mut state, me, "Forest"));
+    let faces = hidden.map(|card| state.objects.get(card).v4.face_down_v1);
+    let lands = if older {
+        for card in hidden {
+            state.objects.get_mut(card).v4.face_down_v1 = None;
+        }
+        hidden
+    } else {
+        [(); 2].map(|()| put(&mut state, me, "Mountain", Zone::Battlefield))
+    };
+    let crop = if from == Zone::Hand {
+        put(&mut state, me, CROP, Zone::Hand)
+    } else {
+        let crop = put(&mut state, me, CROP, Zone::Library);
+        put(&mut state, me, "Mountain", Zone::Library);
+        let impulse = put(&mut state, me, "Reckless Impulse", Zone::Hand);
+        let pool = &mut state.players[me.index()].mana_pool;
+        pool[ManaColor::R.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 1;
+        advance_until_decision(&mut state);
+        act(&mut state, Action::CastSpell(impulse)).unwrap();
+        drive_until(&mut state, |state, decision| match decision {
+            Decision::CastSpellOrPass { .. } => (!state.stack.is_empty()).then_some(Action::Pass),
+            other => panic!("{me:?}: unexpected choice: {other:?}"),
+        });
+        crop
+    };
+    assert_eq!(state.objects.get(crop).zone, from);
+    state.players[me.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+    advance_until_decision(&mut state);
+    act(&mut state, Action::CastSpell(crop)).unwrap();
+    match advance_until_decision(&mut state) {
+        Decision::ChooseCostTargets { candidates, .. } => assert_eq!(candidates, lands),
+        other => panic!("{me:?}, {from:?}: unexpected choice: {other:?}"),
+    }
+    for (card, face) in hidden.into_iter().zip(faces) {
+        state.objects.get_mut(card).v4.face_down_v1 = face;
+    }
+    (reload(&state), lands, crop)
+}
+
+/// An older save can also ask for the land of an ordinary Crop Rotation, for
+/// which nothing is paid yet. Without a land the announcement can't go on.
+/// From the hand it is taken back, and the card can be cast later. Taken back
+/// into exile, the card would be a new object without Reckless Impulse's
+/// permission, so that save stops and the permission is still there.
+#[test]
+fn issue1738_an_older_announcement_keeps_the_permission_to_cast() {
+    for (me, from) in SEATS
+        .into_iter()
+        .flat_map(|me| [Zone::Hand, Zone::Exile].map(|z| (me, z)))
+    {
+        let label = format!("{me:?}, {from:?}");
+        let (mut state, hidden, crop) = announced_crop_rotation(me, from, true);
+        let casting = state.engine.pending_cast.clone();
+        let permissions = state.engine.exile_play_permissions.clone();
+        assert_eq!(permissions.is_empty(), from == Zone::Hand, "{label}");
+        let decision = advance_until_decision(&mut state);
+        if from == Zone::Hand {
+            assert!(
+                matches!(&decision, Decision::CastSpellOrPass { player, castable_spells, .. }
+                    if *player == me && !castable_spells.contains(&crop)),
+                "{label}: {decision:?}"
+            );
+            assert_eq!(state.objects.get(crop).zone, Zone::Hand, "{label}");
+        } else {
+            let halted = matches!(decision, Decision::Halted { .. });
+            assert!(halted, "{label}: {decision:?}");
+            assert_eq!(state.engine.pending_cast, casting, "{label}");
+            assert_eq!(state.engine.exile_play_permissions, permissions, "{label}");
+            assert_eq!(state.objects.get(crop).zone, Zone::Stack, "{label}");
+        }
+        let green = state.players[me.index()].mana_pool[ManaColor::G.pool_index()];
+        assert_eq!(green, 1, "{label}");
+        for card in hidden {
+            assert_eq!(state.objects.get(card).zone, Zone::Battlefield, "{label}");
+        }
+
+        let (mut state, [kept, paid], crop) = announced_crop_rotation(me, from, false);
+        advance_until_decision(&mut state);
+        act(&mut state, Action::ChooseCostTarget(paid)).unwrap();
+        let decision = advance_until_decision(&mut state);
+        let halted = matches!(decision, Decision::Halted { .. });
+        assert!(!halted, "{label}: {decision:?}");
+        let zones = [crop, kept, paid].map(|card| state.objects.get(card).zone);
+        let expected = [Zone::Stack, Zone::Battlefield, Zone::Graveyard];
+        assert_eq!(zones, expected, "{label}");
     }
 }
 
@@ -690,6 +813,58 @@ fn issue1738_a_stifle_among_the_cards_does_not_stop_the_game() {
         });
         assert_eq!(offered, [wanted], "{label}");
         goes_on(&state, &offered, &label);
+    }
+}
+
+/// `me` plays Witch-Blessed Meadow from the hand and sacrifices it to Zuran
+/// Orb, before or after a reload. `me`'s Baloth Prime makes one Beast, and the
+/// opponent's makes none. Witch Enchanter, the other side of the card, is no
+/// land, so with it Zuran Orb can't be used.
+#[test]
+fn issue1738_a_played_land_side_pays_and_sets_off_baloth_prime() {
+    let offered = |state: &mut GameState, orb: ObjectId| match advance_until_decision(state) {
+        Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } => activatable_abilities.contains(&(orb, 0)),
+        other => panic!("unexpected choice: {other:?}"),
+    };
+    for me in SEATS {
+        let mut state = main_phase(me);
+        let orb = put(&mut state, me, "Zuran Orb", Zone::Battlefield);
+        for player in SEATS {
+            put(&mut state, player, "Baloth Prime", Zone::Battlefield);
+        }
+        let mut front = state.clone();
+        put(&mut front, me, "Witch Enchanter", Zone::Battlefield);
+        assert!(!offered(&mut front, orb), "{me:?}: Witch Enchanter");
+
+        let meadow = put(&mut state, me, "Witch Enchanter", Zone::Hand);
+        advance_until_decision(&mut state);
+        act(&mut state, Action::PlayLand(meadow)).unwrap();
+        advance_until_decision(&mut state);
+        // Pay 3 life, so that it enters untapped.
+        act(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        let life = state.players[me.index()].life;
+        for (mut state, at) in [(reload(&state), "saved"), (state, "live")] {
+            let label = format!("{me:?}, {at}");
+            assert!(offered(&mut state, orb), "{label}");
+            act(&mut state, Action::ActivateAbility(orb, 0)).unwrap();
+            drive_until(&mut state, |state, decision| match decision {
+                Decision::CastSpellOrPass { .. } => {
+                    (!state.stack.is_empty()).then_some(Action::Pass)
+                }
+                other => panic!("{label}: unexpected choice: {other:?}"),
+            });
+            assert_eq!(state.objects.get(meadow).zone, Zone::Graveyard, "{label}");
+            assert_eq!(state.players[me.index()].life, life + 2, "{label}");
+            for player in SEATS {
+                let permanents = &state.players[player.index()].battlefield;
+                let names = card_names(&state, permanents);
+                let beasts = names.iter().filter(|name| **name == "Baloth Beast Token");
+                assert_eq!(beasts.count(), usize::from(player == me), "{label}");
+            }
+        }
     }
 }
 
