@@ -592,21 +592,31 @@ mod eternal {
         let ring = state.players[me.index()].library[0];
         assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
         enter(&mut state, me, ring, face_down);
+        attack_and_boast(&mut state, me, &attackers, ring);
+        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
+        (state, lists, ring)
+    }
+
+    /// `attackers` attack, and the first one boasts by sacrificing `paid`.
+    fn attack_and_boast(
+        state: &mut GameState,
+        me: PlayerId,
+        attackers: &[ObjectId],
+        paid: ObjectId,
+    ) {
         let mut attacked = false;
-        drive(&mut state, |_, decision| match decision {
+        drive(state, |_, decision| match decision {
             Decision::DeclareAttackers { .. } => {
                 attacked = true;
-                Some(Action::DeclareAttackers(attackers.clone()))
+                Some(Action::DeclareAttackers(attackers.to_vec()))
             }
             Decision::CastSpellOrPass { player, .. } if attacked && *player == me => None,
             Decision::CastSpellOrPass { .. } => Some(Action::Pass),
             other => panic!("unexpected choice: {other:?}"),
         });
-        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-        act(&mut state, Action::ActivateAbility(attackers[0], 0)).unwrap();
-        pay_for_ability(&mut state, ring, me.opponent());
-        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
-        (state, lists, ring)
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(state, Action::ActivateAbility(attackers[0], 0)).unwrap();
+        pay_for_ability(state, paid, me.opponent());
     }
 
     /// Manifests `card`, or puts it onto the battlefield face up.
@@ -827,6 +837,203 @@ mod eternal {
                 let right = names.iter().all(|&name| name == "Wurmcoil Engine");
                 assert!(right, "{at}: {names:?}");
             }
+        }
+    }
+
+    /// A permanent that became a copy as it entered.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Copied {
+        /// It counts 5, and its own card 2.
+        ImageOfHollowOne,
+        /// It counts 1, and its own card 4.
+        MetamorphOfSolRing,
+    }
+
+    impl Copied {
+        const BOTH: [Self; 2] = [Self::ImageOfHollowOne, Self::MetamorphOfSolRing];
+
+        /// What it copies, and which card it is.
+        fn cards(self) -> [&'static str; 2] {
+            match self {
+                Self::ImageOfHollowOne => ["Hollow One", "Phantasmal Image"],
+                Self::MetamorphOfSolRing => ["Sol Ring", "Phyrexian Metamorph"],
+            }
+        }
+
+        fn mana_value(self) -> i32 {
+            match self {
+                Self::ImageOfHollowOne => 5,
+                Self::MetamorphOfSolRing => 1,
+            }
+        }
+    }
+
+    /// `me` sacrifices the copy for `reader`, which waits. No card of `me` is
+    /// hidden except their library.
+    fn copy_paid(me: PlayerId, copied: Copied, reader: &str) -> (GameState, [Vec<u16>; 2]) {
+        let [donor, own] = copied.cards();
+        let hand = [donor, own, reader];
+        let library = [
+            "Nihil Spellbomb",
+            "Ichor Wellspring",
+            "Trinisphere",
+            "Wurmcoil Engine",
+            // Not a second one of what is copied.
+            match copied {
+                Copied::ImageOfHollowOne => "Sol Ring",
+                Copied::MetamorphOfSolRing => "Hollow One",
+            },
+        ];
+        let (mut state, lists) = game(me, &[&hand[..], &library[..]].concat());
+        let [donor, copy, payer] = hand.map(|name| hand_card(&state, me, def(name)));
+        copied_permanent::put(&mut state, donor, Zone::Battlefield);
+        copied_permanent::play_copy(&mut state, me, copy, donor);
+        if reader == "Reckoner's Bargain" {
+            float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            act(&mut state, Action::CastSpell(payer)).unwrap();
+            pay(&mut state, copy, me);
+        } else {
+            copied_permanent::put(&mut state, payer, Zone::Battlefield);
+            if reader == BOMBARDIERS {
+                attack_and_boast(&mut state, me, &[payer], copy);
+            } else {
+                state.objects.get_mut(payer).summoning_sick = false;
+                float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::U, 1)]);
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                drive(&mut state, |_, _| None);
+                act(&mut state, Action::ActivateAbility(payer, 0)).unwrap();
+                pay_for_ability(&mut state, copy, me);
+            }
+        }
+        // It is its own card again.
+        assert_eq!(payment(&state).card_def, def(own));
+        assert!(payment(&state).face_down_v1.is_empty());
+        (state, lists)
+    }
+
+    /// Version 1 refuses every game with a copy.
+    fn copies(mode: &str) -> Expect {
+        if mode == "v1" {
+            Expect::Refused
+        } else {
+            Expect::Right
+        }
+    }
+
+    /// The boast deals 2 damage plus the mana value of the permanent as it last
+    /// was on the battlefield (608.2h). A copy has the mana value of what it
+    /// copies (707.2), whatever card lies in the graveyard now.
+    #[test]
+    fn issue1622_a_boast_counts_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for copied in Copied::BOTH {
+                let (state, lists) = copy_paid(me, copied, BOMBARDIERS);
+                let target = me.opponent();
+                let expected = life(&state, target) - 2 - copied.mana_value();
+                let label = format!("{me:?}, {copied:?}");
+                check_life(&state, &lists, (target, expected), &label, |mode, _| {
+                    copies(mode)
+                });
+            }
+        }
+    }
+
+    /// The same for a spell.
+    #[test]
+    fn issue1622_reckoners_bargain_counts_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for copied in Copied::BOTH {
+                let (state, lists) = copy_paid(me, copied, "Reckoner's Bargain");
+                let expected = life(&state, me) + copied.mana_value();
+                let label = format!("{me:?}, {copied:?}");
+                check_life(&state, &lists, (me, expected), &label, |mode, _| {
+                    if_exported(copies(mode))
+                });
+            }
+        }
+    }
+
+    /// Both cards look for exactly 1 more than the permanent had: Wurmcoil
+    /// Engine for a copy of Hollow One, not Trinisphere, and Ichor Wellspring
+    /// for a copy of Sol Ring, not Hollow One.
+    #[test]
+    fn issue1622_searches_count_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for reader in ["Oswald Fiddlebender", "Repurposing Bay"] {
+                for (copied, wanted) in [
+                    (Copied::ImageOfHollowOne, "Wurmcoil Engine"),
+                    (Copied::MetamorphOfSolRing, "Ichor Wellspring"),
+                ] {
+                    let (state, lists) = copy_paid(me, copied, reader);
+                    let label = format!("{me:?}, {reader}, {copied:?}");
+                    let (found, exports) = offers(&state, &lists, &label);
+                    assert_eq!(exports, 2 * (EXPORT_MODES.len() - 1), "{label}");
+                    for (at, names) in found {
+                        assert_eq!(names, [wanted], "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saheeli makes a Sol Ring a copy of Hollow One until end of turn. It
+    /// counts 5 while that lasts, and 1 again two turns later.
+    #[test]
+    fn issue1622_a_copy_that_ended_counts_with_its_own_mana_value() {
+        const SAHEELI: &str = "Saheeli, Sublime Artificer";
+        for me in SEATS {
+            for ended in [false, true] {
+                let mine = ["Hollow One", "Sol Ring", SAHEELI, BOMBARDIERS];
+                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let [hollow, ring, saheeli, attacker] =
+                    mine.map(|name| hand_card(&state, me, def(name)));
+                for card in [hollow, ring] {
+                    copied_permanent::put(&mut state, card, Zone::Battlefield);
+                }
+                let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+                copied_permanent::cast(&mut state, me, saheeli, &mana, &[]);
+                copied_permanent::activate(&mut state, me, saheeli, &[], &[ring, hollow]);
+                assert_eq!(state.objects.get(ring).card_def, def("Hollow One"));
+                if ended {
+                    copied_permanent::pass_turns(&mut state, 2, &[]);
+                    assert_eq!(state.active_player, me);
+                    assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
+                }
+                copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+                attack_and_boast(&mut state, me, &[attacker], ring);
+                let target = me.opponent();
+                let expected = life(&state, target) - if ended { 3 } else { 7 };
+                let label = format!("{me:?}, ended: {ended}");
+                check_life(&state, &lists, (target, expected), &label, |_, _| {
+                    Expect::RightIfAny
+                });
+            }
+        }
+    }
+
+    /// A manifested Phantasmal Image copies nothing. It counts 0 like every
+    /// face-down permanent (708.2a), not its own 2.
+    #[test]
+    fn issue1622_a_manifested_phantasmal_image_counts_zero() {
+        for me in SEATS {
+            let cards = ["Hollow One", BOMBARDIERS, "Island", "Phantasmal Image"];
+            let (mut state, lists) = game(me, &cards);
+            let [hollow, attacker] =
+                ["Hollow One", BOMBARDIERS].map(|name| hand_card(&state, me, def(name)));
+            copied_permanent::put(&mut state, hollow, Zone::Battlefield);
+            let image = state.players[me.index()].library[0];
+            assert_eq!(state.objects.get(image).card_def, def("Phantasmal Image"));
+            enter(&mut state, me, image, true);
+            copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+            attack_and_boast(&mut state, me, &[attacker], image);
+            assert!(!payment(&state).face_down_v1.is_empty());
+            let target = me.opponent();
+            let expected = life(&state, target) - 2;
+            let label = format!("{me:?}, manifested");
+            check_life(&state, &lists, (target, expected), &label, |_, _| {
+                Expect::RightIfAny
+            });
         }
     }
 
