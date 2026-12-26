@@ -638,6 +638,15 @@ pub(crate) fn base_power_toughness(state: &GameState, object: ObjectId) -> Optio
     earthbent_timestamp(state, object).map(|timestamp| (0, 0, timestamp))
 }
 
+/// The Badgermole Cubs `player` controls that have their ability.
+fn active_cubs(state: &GameState, player: PlayerId) -> impl Iterator<Item = ObjectId> + '_ {
+    state.players[player.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(move |&id| active_named(state, id, BADGERMOLE_CUB))
+}
+
 pub(crate) fn badgermole_mana(state: &GameState, source: ObjectId) -> usize {
     if !cfg!(feature = "eternal-fixtures") {
         return 0;
@@ -650,11 +659,19 @@ pub(crate) fn badgermole_mana(state: &GameState, source: ObjectId) -> usize {
     {
         return 0;
     }
-    state.players[live.controller.index()]
-        .battlefield
-        .iter()
-        .copied()
-        .filter(|&id| active_named(state, id, BADGERMOLE_CUB))
+    active_cubs(state, live.controller).count()
+}
+
+/// The {G} that `player`'s Cubs add for a creature that is sacrificed for
+/// its own mana (#1619). The caller reads its type before the cost is paid.
+/// The Cubs that count are those left after it, so never `source`.
+pub(crate) fn badgermole_sacrifice_mana(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> usize {
+    active_cubs(state, player)
+        .filter(|&id| id != source)
         .count()
 }
 
@@ -672,6 +689,22 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, source: ObjectId) {
         state,
         ProposedEvent::mana_add(controller, vec![ManaColor::G; cubs]),
     );
+}
+
+/// The same ability when `player` tapped the creature `source` for mana and
+/// sacrificed it as part of that cost (#1619).
+pub(crate) fn after_creature_sacrificed_for_mana(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+) {
+    let cubs = badgermole_sacrifice_mana(state, player, source);
+    if cubs != 0 {
+        event::propose_and_commit(
+            state,
+            ProposedEvent::mana_add(player, vec![ManaColor::G; cubs]),
+        );
+    }
 }
 
 // ---- Hooks: Batroc the Leaper (multikicker, entry counters, LKI) --------------------
