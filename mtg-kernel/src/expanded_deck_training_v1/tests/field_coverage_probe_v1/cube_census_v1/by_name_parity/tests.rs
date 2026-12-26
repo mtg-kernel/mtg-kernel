@@ -370,7 +370,9 @@ fn legends(decision: &RlSessionDecisionV1) -> Option<Vec<u32>> {
     .collect()
 }
 
-/// Plays a land every turn, a legend first. Which legend stays is random.
+/// Plays a land every turn, the legend with the highest number first. So the
+/// legends of an opening hand arrive against their numbers. Which one stays is
+/// random.
 fn legend_picks(seed: u64) -> impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<usize> {
     let mut random = panel_picks(seed);
     let plains = id("Plains");
@@ -378,14 +380,23 @@ fn legend_picks(seed: u64) -> impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<
         if legends(decision).is_some() {
             return random(pair, decision);
         }
+        let rows = decision.legal_actions.iter().enumerate();
+        let highest = rows.filter_map(|(index, row)| match &row.semantic {
+            Action::PlayLand { source, .. } if source.card_db_id != plains => {
+                Some((source.arena_id, index))
+            }
+            _ => None,
+        });
+        if let Some((_, index)) = highest.max() {
+            return Some(index);
+        }
         Some(scripted(decision, |row| match row {
             Action::ChooseLondonMulligan {
                 mulligan: false, ..
             } => Some(0),
-            Action::PlayLand { source, .. } if source.card_db_id != plains => Some(1),
-            Action::PlayLand { .. } => Some(2),
-            Action::Pass { .. } => Some(3),
-            _ => Some(4),
+            Action::PlayLand { .. } => Some(1),
+            Action::Pass { .. } => Some(2),
+            _ => Some(3),
         }))
     }
 }
@@ -395,9 +406,17 @@ fn legend_picks(seed: u64) -> impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<
 /// the two orders differ, and in nothing but the order.
 #[test]
 fn issue1342_by_name_legend_menus_match_and_older_modes_keep_their_order() {
+    let karakas = id("Karakas");
     let mut by_place = [0; 2];
     for index in 0..2 {
-        let game = game(index, SEED + index as u64, [LEGENDS; 2]);
+        let mut game = game(index, 0, [LEGENDS; 2]);
+        // Both players begin with two of the same legend.
+        game.seed = seed_with(&game, |dealt| {
+            dealt.iter().all(|deck| {
+                let hand = deck[..7].iter();
+                hand.filter(|&&card| card == karakas).count() >= 2
+            })
+        });
         let mut picks = legend_picks(game.seed);
         let mut first = None;
         let row = play(&game, Pair::open(&game), |pair, decision| {

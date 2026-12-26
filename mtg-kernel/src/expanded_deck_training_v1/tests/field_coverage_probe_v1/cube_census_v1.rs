@@ -1014,6 +1014,7 @@ mod engine_windows_pair_v1 {
     use crate::rl_session::pauper_london_v1::PauperMulliganModeV1::Learned;
     use crate::rl_session::{FastActorResponseV1, FastActorSessionV1, RlSessionDecisionV1};
     use crate::sideboard::DeckFormatV1::Limited40V1;
+    use serde::de::{Error as _, MapAccess, Visitor};
 
     pub(super) const LIMIT: u64 = 3000;
     pub(super) const PICK_STREAM: u64 = 0x7033_5041_5249_5459;
@@ -1069,8 +1070,66 @@ mod engine_windows_pair_v1 {
         })
     }
 
+    /// A reply's fields, each at most once. `LimitedReplyV1` buffers its body
+    /// until the type is known, and a copy menu's map, whose keys are object
+    /// numbers, can't be read from that buffer. So the decision is read here.
+    #[derive(Default)]
+    struct ReplyFields {
+        decision: Option<Box<RlSessionDecisionV1>>,
+        others: serde_json::Map<String, Value>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for ReplyFields {
+        fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+            struct Fields;
+
+            impl<'de> Visitor<'de> for Fields {
+                type Value = ReplyFields;
+
+                fn expecting(&self, text: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    text.write_str("a reply")
+                }
+
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<ReplyFields, M::Error> {
+                    let mut fields = ReplyFields::default();
+                    while let Some(name) = map.next_key::<String>()? {
+                        let twice = if name == "decision" {
+                            fields.decision.replace(map.next_value()?).is_some()
+                        } else {
+                            let value = map.next_value()?;
+                            fields.others.insert(name.clone(), value).is_some()
+                        };
+                        if twice {
+                            return Err(M::Error::custom(format!("duplicate field `{name}`")));
+                        }
+                    }
+                    Ok(fields)
+                }
+            }
+
+            reader.deserialize_map(Fields)
+        }
+    }
+
+    fn read_reply(response: &str) -> serde_json::Result<LimitedReplyV1> {
+        let fields: ReplyFields = serde_json::from_str(response)?;
+        let mut others = fields.others;
+        let Some(decision) = fields.decision else {
+            return serde_json::from_value(Value::Object(others));
+        };
+        if others.get("response_type") != Some(&json!("decision")) {
+            return Err(serde_json::Error::custom("a decision in another reply"));
+        }
+        // An empty error keeps the body's place while the rest is read.
+        others.insert("response_type".to_owned(), json!("error"));
+        others.insert("error".to_owned(), json!({"code": "", "message": ""}));
+        let mut reply: LimitedReplyV1 = serde_json::from_value(Value::Object(others))?;
+        reply.body = LimitedReplyBodyV1::Decision { decision };
+        Ok(reply)
+    }
+
     pub(super) fn parse_reply(response: &str) -> Result<LimitedReplyV1, String> {
-        serde_json::from_str(response).map_err(|error| {
+        read_reply(response).map_err(|error| {
             format!(
                 "JSON Limited reply does not deserialize: {error}; reply: {}",
                 short(response)
