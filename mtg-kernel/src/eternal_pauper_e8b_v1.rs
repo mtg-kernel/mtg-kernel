@@ -1383,6 +1383,20 @@ pub fn ring_bearer(state: &GameState, player: PlayerId) -> Option<ObjectId> {
         .then_some(link.object)
 }
 
+/// Called as another player gains control of `object`: it stops being a
+/// Ring-bearer for good, also if its first controller gets it back (701.54a).
+pub(crate) fn control_changed(state: &mut GameState, object: ObjectId) {
+    let bears = |slot: &Option<ObjectLinkV4>| slot.is_some_and(|link| link.object == object);
+    if read_state(state).is_none_or(|e8b| !e8b.ring_bearers.iter().any(bears)) {
+        return;
+    }
+    for slot in e8b_state(state).ring_bearers.iter_mut() {
+        if bears(slot) {
+            *slot = None;
+        }
+    }
+}
+
 /// The player whose Ring-bearer `object` is, with their Ring's level.
 fn bearer_owner(state: &GameState, object: ObjectId) -> Option<(PlayerId, u8)> {
     let controller = state.objects.try_get(object)?.controller;
@@ -1703,7 +1717,8 @@ fn ring_triggers(state: &mut GameState, events: &[CommittedEvent]) {
     }
 }
 
-/// Drops records whose objects or turns are gone.
+/// Drops records whose objects or turns are gone. A phased-out permanent is
+/// not gone (702.26d).
 fn prune(state: &mut GameState) {
     let Some(e8b) = read_state(state) else {
         return;
@@ -1712,7 +1727,7 @@ fn prune(state: &mut GameState) {
         .depletion
         .iter()
         .copied()
-        .filter(|(land, _)| link_live_in(state, *land, Zone::Battlefield))
+        .filter(|(land, _)| crate::state::battlefield_incarnation_holds(state, *land))
         .collect::<Vec<_>>();
     let first_days = e8b
         .first_days
@@ -1720,10 +1735,11 @@ fn prune(state: &mut GameState) {
         .copied()
         .filter(|record| record.turn.current(state))
         .collect::<Vec<_>>();
-    // A Ring-bearer stops being one when it leaves or changes controller.
+    // A Ring-bearer stops being one when it leaves or changes controller
+    // (701.54a), but not by phasing out.
     let bearers = [PlayerId::P0, PlayerId::P1].map(|player| {
         e8b.ring_bearers[player.index()].filter(|link| {
-            link_live_in(state, *link, Zone::Battlefield)
+            crate::state::battlefield_incarnation_holds(state, *link)
                 && state.objects.get(link.object).controller == player
         })
     });

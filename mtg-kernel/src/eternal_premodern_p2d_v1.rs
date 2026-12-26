@@ -31,7 +31,7 @@ pub(crate) mod targets;
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectOp, ExecCtx, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
-use crate::eternal_legacy_e9a_v1::{battlefield, definition_name, live_link, TurnV1};
+use crate::eternal_legacy_e9a_v1::{active_named, battlefield, definition_name, live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{
     destroy, destroy_batch, forbid_regeneration, halt, has_type, legal_object_target,
     live_ability_source, queue_trigger,
@@ -420,14 +420,8 @@ pub(crate) fn delayed_triggers(
         };
         let due = read_state(state).map_or_else(Vec::new, |p2d| p2d.echo_due.clone());
         for (link, owner) in due {
-            let live = state.objects.try_get(link.object);
-            let current = live.is_some_and(|live| {
-                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
-            });
-            if !current {
-                p2d_state(state)
-                    .echo_due
-                    .retain(|(entry, _)| *entry != link);
+            // A permanent that left owes nothing: `prune` drops its record.
+            if !crate::state::battlefield_incarnation_holds(state, link) {
                 continue;
             }
             // "Came under your control since the beginning of your last
@@ -435,9 +429,18 @@ pub(crate) fn delayed_triggers(
             if state.objects.get(link.object).controller != player || owner != player {
                 continue;
             }
+            // That upkeep uses the record up, also when the permanent doesn't
+            // trigger: it is phased out, or has lost its abilities (Dress
+            // Down).
             p2d_state(state)
                 .echo_due
                 .retain(|(entry, _)| *entry != link);
+            let has_echo = definition_name(state, link.object).is_some_and(|name| {
+                echo_cost(name).is_some() && active_named(state, link.object, name)
+            });
+            if !has_echo {
+                continue;
+            }
             let mut source = AbilitySourceContractV4::capture(state, link.object);
             source.controller = player;
             queue_trigger(state, source, player, echo_trigger(), None);
@@ -452,7 +455,8 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     prune(state);
 }
 
-/// Drops records of an earlier turn and of permanents that left.
+/// Drops records of an earlier turn and of permanents that left. The echo and
+/// the chosen type of a phased-out permanent stay (702.26d).
 fn prune(state: &mut GameState) {
     let Some(p2d) = read_state(state) else {
         return;
@@ -476,13 +480,13 @@ fn prune(state: &mut GameState) {
         .triumph_types
         .iter()
         .copied()
-        .filter(|(link, _)| live_on_battlefield(link))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .collect::<Vec<_>>();
     let echo_due = p2d
         .echo_due
         .iter()
         .copied()
-        .filter(|(link, _)| live_on_battlefield(link))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .collect::<Vec<_>>();
     if let Some(p2d) = state.eternal_v1.as_mut().map(|eternal| &mut eternal.p2d) {
         p2d.spell_protection = spell_protection;

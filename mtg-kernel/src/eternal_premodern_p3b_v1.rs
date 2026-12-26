@@ -36,7 +36,7 @@ use crate::effect::{
     PlayerRef,
 };
 use crate::eternal_cards_v1::EternalOpV1;
-use crate::eternal_legacy_e9a_v1::{link_live_in, live_link, TurnV1};
+use crate::eternal_legacy_e9a_v1::{live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{destroy, halt, legal_object_target, live_ability_source};
 use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
@@ -433,7 +433,8 @@ pub(crate) fn drive(
 
 // ---- Hooks ----------------------------------------------------------------------------
 
-/// Drops the records of permanents that left the battlefield.
+/// Drops the records of permanents that left the battlefield. Those of a
+/// phased-out permanent stay (702.26d).
 fn prune(state: &mut GameState) {
     let Some(p3b) = read_state(state) else {
         return;
@@ -441,18 +442,18 @@ fn prune(state: &mut GameState) {
     if p3b.is_empty() {
         return;
     }
-    let on_battlefield = |link: &ObjectLinkV4| link_live_in(state, *link, Zone::Battlefield);
+    let holds = |link: &ObjectLinkV4| crate::state::battlefield_incarnation_holds(state, *link);
     let age_counters = p3b
         .age_counters
         .iter()
         .copied()
-        .filter(|(link, _)| on_battlefield(link))
+        .filter(|(link, _)| holds(link))
         .collect::<Vec<_>>();
     let plague_types = p3b
         .plague_types
         .iter()
         .copied()
-        .filter(|(link, _)| on_battlefield(link))
+        .filter(|(link, _)| holds(link))
         .collect::<Vec<_>>();
     let p3b = p3b_state(state);
     p3b.age_counters = age_counters;
