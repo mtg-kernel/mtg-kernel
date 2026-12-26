@@ -86,6 +86,40 @@ pub struct FlatV9HistoryV1 {
     pub plots: Vec<TurnStampV1>,
     pub draws: [u32; 2],
     pub tutor: [TutorMarkerV1; 2],
+    /// Whether a phased-out permanent keeps its entry stamp. Only a Vintage
+    /// training game does (`docs/design/vintage_training_start_v1.md`).
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(default, skip_serializing_if = "PhasedOutStampsV1::is_dropped")]
+    pub(crate) phased_out: PhasedOutStampsV1,
+}
+
+/// What happens at a turn's beginning to the entry stamp of a permanent that
+/// is phased out. Dropped is the record of every other game: neither its
+/// bytes nor its hash name this field.
+#[cfg(feature = "eternal-fixtures")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PhasedOutStampsV1 {
+    #[default]
+    Dropped,
+    /// It didn't leave the battlefield (702.26d), so its age goes on.
+    Kept,
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl PhasedOutStampsV1 {
+    fn is_dropped(&self) -> bool {
+        *self == Self::Dropped
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl std::hash::Hash for PhasedOutStampsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if !self.is_dropped() {
+            b"phased-out-stamps-kept/v1".hash(state);
+        }
+    }
 }
 
 /// Actual turns begun so far, from the engine's own counters, when the
@@ -179,8 +213,18 @@ fn plotted_incarnations_v1(state: &GameState) -> Vec<(u32, u32)> {
 /// Drops stamps of incarnations that left and stamps every unstamped one
 /// with `turn_sequence`.
 fn stamp_v1(state: &GameState, history: &mut FlatV9HistoryV1, turn_sequence: u32) {
+    #[cfg_attr(not(feature = "eternal-fixtures"), allow(unused_mut))]
+    let mut battlefield = battlefield_incarnations_v1(state);
+    #[cfg(feature = "eternal-fixtures")]
+    if history.phased_out == PhasedOutStampsV1::Kept {
+        battlefield.extend(
+            crate::eternal_e5a_v1::phasing::records(state)
+                .iter()
+                .map(|phased| (phased.object.object.0, phased.object.zone_change_count)),
+        );
+    }
     for (stamps, live) in [
-        (&mut history.entries, battlefield_incarnations_v1(state)),
+        (&mut history.entries, battlefield),
         (&mut history.plots, plotted_incarnations_v1(state)),
     ] {
         stamps.retain(|stamp| live.contains(&(stamp.object, stamp.zone_change_count)));

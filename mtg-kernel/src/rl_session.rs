@@ -12679,7 +12679,7 @@ impl FastActorSessionV1 {
                 self.flat_action_cache_spare_v2 = None;
                 // The V3 cache refuses a London pregame decision without
                 // touching its engine-ordered menu (`pauper_london_v1`).
-                let cache_result = if self.pauper_london_pending_v1() {
+                let cache_result = if self.london_rows_pending_v1() {
                     Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic)
                 } else {
                     flat_action_v3::prepare_and_build_v3(self, &mut current)

@@ -243,6 +243,8 @@ fn s_learner_end_to_end_v1() {
         };
         relabelled.opening_record = Some(PauperOpeningRecordV1 {
             opening: PauperOpeningV1::LondonV1,
+            #[cfg(feature = "eternal-fixtures")]
+            serum_powders_used: None,
             seats: [seat.clone(), seat],
         });
         let bytes = serde_json::to_vec(&relabelled).unwrap();
