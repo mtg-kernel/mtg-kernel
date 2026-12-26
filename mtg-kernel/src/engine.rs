@@ -9319,9 +9319,9 @@ impl CeasedPrepareV1 {
 ///   action can then be a change, and an action that repeats the one before it
 ///   takes two.
 /// - The Prepare copy can be chosen only while it is on the stack. Later it can
-///   only stay a target where no other one is legal. So an action that names it
-///   after its departure follows one that names it too, and has another target
-///   that changed. A player can be that target, and no record names a player.
+///   only stay a target. So an action that names it after its departure follows
+///   one that names it too, and has another target that changed. A player can be
+///   that target, and no record names a player.
 ///
 /// The modes of the spell are not compared with the names of its actions.
 fn targeting_fits_play_v1(
@@ -29346,6 +29346,12 @@ fn log_final_targeting_events(
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return Ok(());
     }
+    // A permanent that left and came back is another object (CR 400.7). Only a
+    // target that is still the object it was can hear about it or be a crime.
+    #[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+    let present = with_present_targets_v1(state, item);
+    #[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+    let item: &StackItem = &present;
     // "Becomes the target" triggers of players and permanents (Cephalid
     // Illusionist, Loki, God of Mischief; eternal wave E9a; Bonecrusher
     // Giant, Vintage Cube wave C8a; Phantasmal Image, Vintage Cube wave C8b).
@@ -29368,6 +29374,27 @@ fn log_final_targeting_events(
         return Ok(());
     }
     Ok(())
+}
+
+/// `item` without the targets that are no longer the objects they were.
+#[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+fn with_present_targets_v1<'a>(
+    state: &GameState,
+    item: &'a StackItem,
+) -> std::borrow::Cow<'a, StackItem> {
+    let present = |contract: &StackTargetContractV4| target_is_still_there_v1(state, *contract);
+    if item.v4.target_contracts.iter().all(present) {
+        return std::borrow::Cow::Borrowed(item);
+    }
+    let mut item = item.clone();
+    item.v4.target_contracts.retain(present);
+    item.targets = item
+        .v4
+        .target_contracts
+        .iter()
+        .map(|contract| contract.target())
+        .collect();
+    std::borrow::Cow::Owned(item)
 }
 
 /// Returns the exact producing-spell contract for a trigger whose ability
@@ -41483,7 +41510,8 @@ pub(crate) fn spell_copy_retarget_candidates(
 /// The new targets a spell with a single target may be changed to
 /// (Misdirection, 115.7a): every legal target for its one target word other
 /// than its current target and the spell itself, chosen as if by its
-/// controller from its source. Empty when it has no other legal target.
+/// controller from its source. A current target that left and came back is
+/// another object (400.7). Empty when it has no other legal target.
 pub(crate) fn spell_retarget_candidates_v1(
     state: &GameState,
     stack_item: StackItemId,
@@ -41498,7 +41526,7 @@ pub(crate) fn spell_retarget_candidates_v1(
     let Some(spec) = item.v4.target_spec else {
         return Vec::new();
     };
-    let [current] = item.targets.as_slice() else {
+    let [current] = item.v4.target_contracts.as_slice() else {
         return Vec::new();
     };
     let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, 0);
@@ -41511,8 +41539,10 @@ pub(crate) fn spell_retarget_candidates_v1(
     )
     .into_iter()
     .filter(|target| {
-        target != current
-            && *target != Target::Object(item.source)
+        if *target == current.target() && target_is_still_there_v1(state, *current) {
+            return false;
+        }
+        *target != Target::Object(item.source)
             && (!x_bounded
                 || !matches!(
                     target,
@@ -41520,6 +41550,27 @@ pub(crate) fn spell_retarget_candidates_v1(
                 ))
     })
     .collect()
+}
+
+/// Whether the target `contract` names is still the object it was when it was
+/// chosen (400.7). A new controller or printed definition doesn't change that.
+fn target_is_still_there_v1(state: &GameState, contract: StackTargetContractV4) -> bool {
+    match contract {
+        StackTargetContractV4::Player(_) => true,
+        StackTargetContractV4::Object {
+            object,
+            zone,
+            zone_change_count,
+            ..
+        } => state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| (live.zone, live.zone_change_count) == (zone, zone_change_count)),
+        StackTargetContractV4::StackItem { stack_item_id, .. } => state
+            .stack
+            .iter()
+            .any(|item| item.v4.stack_item_id == stack_item_id),
+    }
 }
 
 // ---- Eternal wave E7b: control, targets and copies of spells ---------------------------
@@ -41562,16 +41613,31 @@ pub(crate) fn gain_control_of_spell_v1(
     Some(id)
 }
 
-/// Commandeer's "You may choose new targets for it": the choices for target
-/// `chosen.len()` of the spell `stack_item` after the new targets `chosen`
-/// of its earlier slots, for its current controller. A target that is still
-/// legal may be kept; with no legal target the current one stays (115.7).
-/// `None` when the spell left the stack or has no such target.
-pub(crate) fn spell_slot_retarget_candidates_v1(
+/// Commandeer's "You may choose new targets for it": what its controller may
+/// do with one target of the spell (115.7d).
+pub(crate) enum SpellSlotMenuV1 {
+    /// No target is legal, so the current one stays.
+    Keep(Target),
+    /// Choose one of `legal`. With `may_finish` the player can choose nothing
+    /// instead and keep `current`, which isn't in `legal` as the object it was.
+    Choose {
+        current: Target,
+        legal: Vec<Target>,
+        may_finish: bool,
+    },
+}
+
+/// The menu for target `chosen.len()` of the spell `stack_item` after the new
+/// targets `chosen` of its earlier slots, for its current controller. `None`
+/// when the spell left the stack or has no such target. `resolving`, the spell
+/// that changes the targets, is back on the stack while the menu is shown, but
+/// was never offered.
+pub(crate) fn spell_slot_menu_v1(
     state: &GameState,
     stack_item: StackItemId,
     chosen: &[Target],
-) -> Option<Vec<Target>> {
+    resolving: ObjectId,
+) -> Option<SpellSlotMenuV1> {
     let item = state
         .stack
         .iter()
@@ -41580,55 +41646,78 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
     let slot = chosen.len();
     let current = *item.targets.get(slot)?;
     let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, slot);
-    let legal = legal_targets_for_controller_from_source(
-        spec,
-        chosen,
-        item.controller,
-        targeting_source_for_object(state, item.source),
-        state,
-    )
-    .into_iter()
-    .filter(|target| {
-        *target != Target::Object(item.source)
-            && (!x_bounded
-                || !matches!(
-                    target,
-                    Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
-                ))
-    })
-    .collect::<Vec<_>>();
-    Some(if legal.is_empty() {
-        vec![current]
-    } else {
-        legal
+    let legal_after = |earlier: &[Target]| {
+        legal_targets_for_controller_from_source(
+            spec,
+            earlier,
+            item.controller,
+            targeting_source_for_object(state, item.source),
+            state,
+        )
+        .into_iter()
+        .filter(|target| {
+            ![item.source, resolving]
+                .map(Target::Object)
+                .contains(target)
+                && (!x_bounded
+                    || !matches!(
+                        target,
+                        Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
+                    ))
+        })
+        .collect::<Vec<_>>()
+    };
+    let legal = legal_after(chosen);
+    if legal.is_empty() {
+        return Some(SpellSlotMenuV1::Keep(current));
+    }
+    let still_there = item
+        .v4
+        .target_contracts
+        .get(slot)
+        .is_some_and(|contract| target_is_still_there_v1(state, *contract));
+    // A target may stay if it was already illegal, but not if the player's new
+    // earlier targets made it so (115.7d).
+    let may_finish = !still_there
+        || !legal.contains(&current) && !legal_after(&item.targets[..slot]).contains(&current);
+    Some(SpellSlotMenuV1::Choose {
+        current,
+        legal,
+        may_finish,
     })
 }
 
-/// Gives the spell `stack_item` the targets `targets` (one per slot),
-/// capturing their incarnations and logging the targeting when they
-/// changed.
+/// Gives the spell `stack_item` the targets in `choices`, one per slot,
+/// capturing their incarnations and logging the targeting when they changed.
+/// A chosen target that left and came back is a new object (400.7). `None` and
+/// a slot without a choice keep the target as it was chosen before.
 pub(crate) fn retarget_spell_targets_v1(
     state: &mut GameState,
     stack_item: StackItemId,
-    targets: &[Target],
+    choices: &[Option<Target>],
 ) -> Result<(), String> {
-    let contracts = targets
-        .iter()
-        .map(|&target| {
-            StackTargetContractV4::try_capture(state, target)
-                .ok_or("the chosen stack target records no source")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let item = state
         .stack
         .iter()
         .find(|item| item.v4.stack_item_id == stack_item)
         .ok_or("the retargeted spell left the stack")?;
-    if item.targets.as_slice() == targets {
-        return Ok(());
-    }
-    if item.targets.len() != targets.len() {
+    let mut targets = item.targets.clone();
+    let mut contracts = item.v4.target_contracts.clone();
+    if targets.len() != contracts.len() || choices.len() > targets.len() {
         return Err("a retargeted spell keeps its number of targets".to_string());
+    }
+    let mut changed = false;
+    for (slot, choice) in choices.iter().enumerate() {
+        let Some(target) = *choice else {
+            continue;
+        };
+        changed |= target != targets[slot] || !target_is_still_there_v1(state, contracts[slot]);
+        targets[slot] = target;
+        contracts[slot] = StackTargetContractV4::try_capture(state, target)
+            .ok_or("the chosen stack target records no source")?;
+    }
+    if !changed {
+        return Ok(());
     }
     let paid_portent =
         crate::eternal_cards_v1::owned_draws_v1::portent::retarget_binding(state, stack_item);
@@ -41638,7 +41727,7 @@ pub(crate) fn retarget_spell_targets_v1(
         .iter_mut()
         .find(|item| item.v4.stack_item_id == stack_item)
         .ok_or("the retargeted spell left the stack")?;
-    item.targets = targets.to_vec();
+    item.targets = targets;
     item.v4.target_contracts = contracts;
     #[cfg(feature = "eternal-fixtures")]
     if let Some(cast) =
@@ -41789,7 +41878,7 @@ pub(crate) fn retarget_spell_v1(
     if !spell_retarget_candidates_v1(state, stack_item).contains(&target) {
         return Err(format!("{target:?} is not a legal new target"));
     }
-    retarget_spell_targets_v1(state, stack_item, &[target])
+    retarget_spell_targets_v1(state, stack_item, &[Some(target)])
 }
 
 /// The spell copy's current targets.
