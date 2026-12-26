@@ -71,22 +71,22 @@ fn permanent_card(object: ObjectId, state: &GameState) -> bool {
 }
 
 /// Whether `card`'s current graveyard incarnation began when it was put
-/// there from the battlefield this turn. The turn begins at its
-/// `UpkeepBegan` marker; nothing leaves the battlefield during an untap
-/// step.
+/// there from the battlefield this turn.
 pub(crate) fn died_this_turn(state: &GameState, card: ObjectId) -> bool {
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::UpkeepBegan { .. } => return false,
+    let begins_at = crate::eternal_cards_v1::this_turn_begins_at(state);
+    state
+        .engine
+        .event_history
+        .range_v2(begins_at..)
+        .iter()
+        .rev()
+        .find_map(|event| match event {
             CommittedEvent::ZoneChange {
                 object, from, to, ..
-            } if *object == card => {
-                return *to == Zone::Graveyard && *from == Zone::Battlefield;
-            }
-            _ => {}
-        }
-    }
-    false
+            } if *object == card => Some(*to == Zone::Graveyard && *from == Zone::Battlefield),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// Whether `object` satisfies this module's filter `target` for

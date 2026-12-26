@@ -2421,22 +2421,54 @@ pub fn controller_has_delirium(player: PlayerId, state: &GameState) -> bool {
     card_type_count(state, &graveyard_cards(state, player)) >= 4
 }
 
-/// Revolt: whether a permanent left the battlefield under `player`'s
-/// control this turn. The turn begins at its `UpkeepBegan` marker; nothing
-/// leaves the battlefield during an untap step.
-pub fn permanent_left_battlefield_this_turn(state: &GameState, player: PlayerId) -> bool {
-    for event in state.engine.event_history.iter().rev() {
+/// Where this turn begins in `event_history`, for what left the battlefield or
+/// went to a graveyard this turn.
+///
+/// Everything since this turn's `UpkeepBegan` belongs to it. Before that come
+/// this turn's untap step and, with nothing between them, the end and cleanup
+/// steps of the turn before. What happened there is this turn's only if a
+/// witness that this turn has begun stands before it: `begin_due_returns`
+/// records one before the first Undiscovered Paradise that returns because the
+/// active player tapped it. The first-life-gain ledger records the same event
+/// later in the untap step, which proves nothing about what came earlier. In a
+/// game saved without the witness the turn begins at its upkeep.
+pub(crate) fn this_turn_begins_at(state: &GameState) -> usize {
+    let (this_turn, now_active) = state.turn_id_v1();
+    let mut begins_at = None;
+    for (at, event) in state.engine.event_history.iter().enumerate().rev() {
         match event {
-            CommittedEvent::UpkeepBegan { .. } => return false,
-            CommittedEvent::ZoneChange {
-                from: Zone::Battlefield,
-                controller_before,
-                ..
-            } if *controller_before == player => return true,
+            CommittedEvent::UpkeepBegan { .. } if begins_at.is_some() => break,
+            CommittedEvent::UpkeepBegan { .. } => begins_at = Some(at + 1),
+            CommittedEvent::LifeGainTurnBeganV1 {
+                turn,
+                active_player,
+            } if begins_at.is_some() && *turn == this_turn && *active_player == now_active => {
+                begins_at = Some(at);
+            }
             _ => {}
         }
     }
-    false
+    begins_at.unwrap_or(0)
+}
+
+/// Revolt: whether a permanent left the battlefield under `player`'s
+/// control this turn.
+pub fn permanent_left_battlefield_this_turn(state: &GameState, player: PlayerId) -> bool {
+    state
+        .engine
+        .event_history
+        .range_v2(this_turn_begins_at(state)..)
+        .iter()
+        .any(|event| {
+            matches!(
+                event,
+                CommittedEvent::ZoneChange {
+                    from: Zone::Battlefield,
+                    controller_before,
+                    ..
+                } if *controller_before == player
+            )
+        })
 }
 
 fn definition_name(state: &GameState, object: ObjectId) -> Option<&'static str> {
