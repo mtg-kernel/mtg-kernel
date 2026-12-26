@@ -93,12 +93,12 @@ fn deal(namespace: &str, i: u64) -> DealV1 {
     }
 }
 
-fn open(deal: &DealV1) -> Result<Session, String> {
+fn open(deal: &DealV1, max_steps: u64) -> Result<Session, String> {
     Session::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_v1(
         1,
         deal.seed,
         MAX_PHYSICAL,
-        MAX_STEPS,
+        max_steps,
         deal.decks.map(|k| RUNTIME_DECKS[k].id.to_string()),
         deal.decks.map(|k| RUNTIME_DECKS[k].card_ids.to_vec()),
         PlayerId(0),
@@ -162,7 +162,7 @@ impl TableV1 {
         arm: &ArmV1,
     ) -> Result<(GameV1, Vec<u32>), String> {
         let deal = deal(namespace, index);
-        let mut s = open(&deal)?;
+        let mut s = open(&deal, MAX_STEPS)?;
         let focal = PlayerId(seat);
         let prior = DeckPrior::new(&[deal.decks[1 - usize::from(seat)]]);
         for p in [&mut self.ours, &mut self.theirs] {
@@ -292,6 +292,8 @@ pub(crate) fn run(cfg: &crate::regret_census_v1::CensusConfigV1) -> Result<(), S
     if cfg.workers != 1 || cfg.games == 0 {
         return Err("a panel process plays at least one deal with one worker".into());
     }
+    let end = cfg.first_game.checked_add(cfg.games);
+    let deals = cfg.first_game..end.ok_or("the last deal has no number")?;
     let (policy, named) = load(&cfg.source)?;
     let (opponent, other) = load(&panel.opponent)?;
     let mut table = TableV1::new(&policy, &opponent)?;
@@ -301,7 +303,7 @@ pub(crate) fn run(cfg: &crate::regret_census_v1::CensusConfigV1) -> Result<(), S
         "arms": panel.arms, "model": named, "opponent": other,
         "first_deal": cfg.first_game, "deals": cfg.games});
     send(&mut out, &head)?;
-    for i in cfg.first_game..cfg.first_game + cfg.games {
+    for i in deals {
         for seat in 0..2 {
             for arm in &panel.arms {
                 let (game, _) = table

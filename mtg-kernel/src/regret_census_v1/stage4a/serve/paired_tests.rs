@@ -31,8 +31,44 @@ fn eager() -> RuleV1 {
     }
 }
 
+/// A rule whose ratio and extra lead matter.
+fn strict() -> RuleV1 {
+    RuleV1 {
+        net: 90,
+        ratio: 2,
+        extra: 45,
+        ..fourfold()
+    }
+}
+
 fn fixture() -> Policy {
     Policy::training_fixture_v4()
+}
+
+/// A parameter's name, and what each of its weights becomes.
+type WeightsV1 = (&'static str, fn(f32) -> f32);
+
+/// The fixture's network with some of its weights changed.
+pub(super) fn altered(changes: &[WeightsV1]) -> Policy {
+    let mut policy = fixture();
+    let mut parameters = policy.training_parameters_v3();
+    for (name, change) in changes {
+        let found = parameters.iter_mut().find(|p| p.name == *name);
+        for weight in &mut found.unwrap().values {
+            *weight = change(*weight);
+        }
+    }
+    policy.replace_training_parameters_v3(&parameters).unwrap();
+    policy
+}
+
+/// A network that fails at every position, because its scores are infinite.
+pub(super) fn endless() -> Policy {
+    altered(&[
+        ("scorer.0.weight", |_| 0.0),
+        ("scorer.0.bias", |_| 20.0),
+        ("scorer.2.weight", |_| f32::MAX),
+    ])
 }
 
 #[test]
@@ -42,7 +78,23 @@ fn the_rule_is_parsed_strictly_and_its_limits_are_checked() {
     let mut v = serde_json::to_value(fourfold()).unwrap();
     v["permute"] = json!(false);
     assert!(serde_json::from_value::<RuleV1>(v).is_err(), "unknown key");
-    let broken: [fn(&mut RuleV1); 11] = [
+    let largest = RuleV1 {
+        cap: 1_000_000_000,
+        width: 16,
+        worlds: 256,
+        probe: 512,
+        margin: 1_000,
+        pairs: 4_096,
+        verify: 512,
+        reject_at: 4_095,
+        net: 4_096_000,
+        ratio: 8,
+        extra: 4_096_000,
+    };
+    assert!(largest.valid());
+    assert!(largest.accepts(4_096_000, 0) && !largest.accepts(4_096_000, 4_096_000));
+    let policy = fixture();
+    let broken: [fn(&mut RuleV1); 21] = [
         |r| r.cap = 0,
         |r| r.cap = u64::MAX,
         |r| r.width = 0,
@@ -54,12 +106,22 @@ fn the_rule_is_parsed_strictly_and_its_limits_are_checked() {
         |r| r.reject_at = r.pairs,
         |r| r.net = 0,
         |r| r.ratio = 0,
+        |r| r.width = 17,
+        |r| r.worlds = 257,
+        |r| r.probe = 513,
+        |r| r.margin = 1_001,
+        |r| r.pairs = 4_097,
+        |r| r.verify = 513,
+        |r| r.net = 1_000 * r.pairs as i32 + 1,
+        |r| r.ratio = 9,
+        |r| r.extra = -1,
+        |r| r.extra = 1_000 * r.pairs as i32 + 1,
     ];
     for (i, change) in broken.iter().enumerate() {
         let mut rule = fourfold();
         change(&mut rule);
         assert!(!rule.valid(), "case {i}");
-        assert!(SearcherV1::new(&fixture(), rule).is_err());
+        assert!(SearcherV1::new(&policy, rule).is_err());
     }
 }
 
@@ -70,13 +132,7 @@ fn an_alternative_needs_both_the_net_lead_and_the_ratio() {
     assert!(!r.accepts(119, 0));
     assert!(r.accepts(120, 0));
     assert!(r.accepts(620, 500) && !r.accepts(619, 500));
-    let strict = RuleV1 {
-        ratio: 2,
-        extra: 45,
-        net: 90,
-        ..r
-    };
-    assert!(strict.accepts(145, 50) && !strict.accepts(144, 50));
+    assert!(strict().accepts(145, 50) && !strict().accepts(144, 50));
 }
 
 /// Stopping early is only a saving: whenever `reject` stops for want of
@@ -89,9 +145,11 @@ fn stopping_early_gives_up_only_what_could_not_be_accepted() {
     assert!(!r.reject(501, 500, 8) && !r.reject(500, 500, 7));
     // One pair left: it can add at most one win.
     assert!(!r.reject(0, 880, 23) && r.reject(0, 881, 23));
+    // The net lead is still within reach here, the ratio is not.
+    assert!(!strict().reject(1_045, 1_000, 23) && strict().reject(1_044, 1_000, 23));
     let mut rng = SplitMix64::seed(11);
     let mut stopped = 0;
-    for _ in 0..4_000 {
+    for r in [r, strict()].repeat(2_000) {
         let steps: Vec<i32> = (0..r.pairs)
             .map(|_| (rng.next_u64() % 2_001) as i32 - 1_000)
             .collect();
@@ -119,6 +177,7 @@ fn candidates_start_with_the_drawn_move_and_follow_the_policy() {
     assert_eq!(candidates(0, &p, 3).unwrap(), vec![0, 1, 3, 2]);
     assert_eq!(candidates(3, &p, 3).unwrap(), vec![3, 1, 2, 5]);
     assert_eq!(candidates(1, &p[..2], 3).unwrap(), vec![1, 0]);
+    assert_eq!(candidates(0, &[1., -0., 0.], 3).unwrap(), vec![0, 2, 1]);
     assert!(candidates(6, &p, 3).is_err());
     assert!(candidates(0, &[0., f32::NAN], 3).is_err());
 }
@@ -198,6 +257,27 @@ fn search(
     searcher
         .search(&root, payload, id, raw, spent)
         .expect("search")
+}
+
+/// A payload whose search simulates games, and its drawn move.
+fn searched(policy: &Policy) -> (PayloadV1, u32) {
+    let mut searcher = SearcherV1::new(policy, eager()).unwrap();
+    payloads(["CawGates", "Faeries"], 3, 7)
+        .into_iter()
+        .find(|(p, raw)| search(&mut searcher, p, "r", *raw, 0).spent > 0)
+        .expect("a searched payload")
+}
+
+/// What a new process answers to these lines.
+fn served(input: &[u8], respond: impl Fn(&mut SearcherV1, &str) -> Value) -> Vec<Value> {
+    let policy = fixture();
+    let mut searcher = SearcherV1::new(&policy, eager()).unwrap();
+    let mut out = Vec::new();
+    serve(&mut searcher, &policy, input, &mut out, respond).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 /// An answer depends on its request alone: not on earlier searches, not on
@@ -388,7 +468,7 @@ fn by_hand(
 fn searches_follow_the_studys_rule_written_out_again() {
     let policy = fixture();
     let (mut checked, mut paired, mut changed) = (0, 0, 0);
-    for rule in [fourfold(), eager()] {
+    for rule in [fourfold(), strict(), eager()] {
         let mut searcher = SearcherV1::new(&policy, rule).unwrap();
         for (decks, seed) in [(["CawGates", "Faeries"], 3), (["Wildfire", "Burn"], 5)] {
             for (i, (payload, raw)) in payloads(decks, seed, 13).into_iter().enumerate() {
@@ -416,38 +496,48 @@ fn searches_follow_the_studys_rule_written_out_again() {
 
 #[test]
 fn serving_goes_on_after_a_line_it_cannot_read() {
-    let policy = fixture();
-    let mut searcher = SearcherV1::new(&policy, eager()).unwrap();
-    let mut out = Vec::new();
-    let input: &[u8] = b"\xff\xfe\n\r\n{\"op\":\"search\"}\n";
-    serve(&mut searcher, &policy, input, &mut out).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let answers: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let answers = served(b"\xff\xfe\n\r\n{\"op\":\"search\"}\n", answer_line);
     assert_eq!(answers.len(), 2);
     assert!(answers.iter().all(|a| a["ok"] == json!(false)));
+}
+
+/// A panic is answered like any other failure. It names the count only if its
+/// own request had set it, and the next request is answered as by a new
+/// process, whatever state the panic left behind.
+#[test]
+fn a_panic_never_names_another_requests_count() {
+    let (payload, raw) = searched(&fixture());
+    let request = json!({"op": "paired", "root_id": "r", "raw": raw, "spent": 40,
+        "payload": payload});
+    let request = request.to_string();
+    let respond = |s: &mut SearcherV1, line: &str| match line {
+        "early" => panic!("a test's panic, before the count is known"),
+        "late" => {
+            answer_line(s, &request);
+            [s.rank, s.us, s.them] = std::array::from_fn(|_| endless());
+            panic!("a test's panic, inside a search")
+        }
+        _ => answer_line(s, line),
+    };
+    let lines = [request.as_str(), "early", &request, "late", &request].join("\n");
+    let answers = served(lines.as_bytes(), respond);
+    let [first, early, second, late, third] = &answers[..] else {
+        panic!("{} answers", answers.len());
+    };
+    let spent = &first["paired"]["spent"];
+    assert!(spent.as_u64() > Some(40), "{first}");
+    let panicked = |spent: &Value| json!({"ok": false, "error": "search panicked", "spent": spent});
+    assert_eq!(*early, panicked(&Value::Null));
+    assert_eq!(*late, panicked(spent));
+    assert_eq!(second["paired"], first["paired"]);
+    assert_eq!(third["paired"], first["paired"]);
 }
 
 #[test]
 fn request_lines_answer_searches_points_and_errors() {
     let policy = fixture();
     let mut searcher = SearcherV1::new(&policy, eager()).unwrap();
-    let (payload, raw) = payloads(["CawGates", "Faeries"], 3, 7)
-        .into_iter()
-        .find(|(p, raw)| {
-            search(
-                &mut SearcherV1::new(&policy, eager()).unwrap(),
-                p,
-                "r",
-                *raw,
-                0,
-            )
-            .spent
-                > 0
-        })
-        .expect("a searched payload");
+    let (payload, raw) = searched(&policy);
     let mut line = |v: Value| answer_line(&mut searcher, &v.to_string());
     let request = json!({"op": "paired", "root_id": "r", "raw": raw, "spent": 40,
         "payload": payload, "path": []});

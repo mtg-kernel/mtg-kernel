@@ -1,3 +1,4 @@
+use super::super::tests::{altered, endless};
 use super::*;
 use crate::effect::library_choice_search_v2::plan_future_v3;
 use crate::regret_census_v1::stage4a::world::sample;
@@ -29,6 +30,13 @@ fn eager() -> RuleV1 {
 fn table() -> TableV1 {
     let policy = Policy::training_fixture_v4();
     TableV1::new(&policy, &policy).unwrap()
+}
+
+/// A network with the opposite taste, a hundred times as strong. The
+/// fixture's scores lie about 0.02 apart, so it plays nearly at random, and a
+/// network close to it would draw the same moves.
+fn contrary() -> Policy {
+    altered(&[("scorer.2.weight", |w| -100.0 * w)])
 }
 
 /// The record without its times.
@@ -79,20 +87,20 @@ fn a_panel_is_parsed_strictly() {
     assert!(parse(&extra).is_err());
 }
 
-/// Without a rule the game is the two policies' own draws, written out here
-/// on the engine alone.
+/// Without a rule the game is the two networks' own draws, each in its seat,
+/// written out here on the engine alone.
 #[test]
 fn an_arm_without_a_rule_is_plain_play() {
-    let policy = Policy::training_fixture_v4();
-    let mut t = table();
+    let (ours, theirs) = (Policy::training_fixture_v4(), contrary());
+    let mut t = TableV1::new(&ours, &theirs).unwrap();
     for (i, seat) in [(9, 0), (9, 1), (46, 0)] {
         let (game, actions) = t.play("plain", i, seat, &arm("none", None)).unwrap();
         let d = deal("plain", i);
-        let mut s = open(&d).unwrap();
-        let mut seats = [
-            policy.fork_for_collection_v3().unwrap(),
-            policy.fork_for_collection_v3().unwrap(),
-        ];
+        let mut s = open(&d, MAX_STEPS).unwrap();
+        let mut seats = [0, 1].map(|p| {
+            let network = if p == seat { &ours } else { &theirs };
+            network.fork_for_collection_v3().unwrap()
+        });
         for p in &mut seats {
             p.reset_sampling_v1(d.streams);
         }
@@ -108,6 +116,8 @@ fn an_arm_without_a_rule_is_plain_play() {
             by_hand.push(a);
         }
         assert_eq!(actions, by_hand);
+        let (_, alone) = table().play("plain", i, seat, &arm("none", None)).unwrap();
+        assert_ne!(actions, alone, "one network in both seats");
         let won = matches!(
             play::terminal(&s, PlayerId(seat)),
             Some(End::Natural { win: true, .. })
@@ -116,6 +126,101 @@ fn an_arm_without_a_rule_is_plain_play() {
         assert_eq!((game.actions, game.spent), (by_hand.len(), 0));
         assert!(game.changes.is_empty() && game.stages.is_empty());
     }
+}
+
+/// The search never learns which network sits opposite: it answers alike
+/// whoever does.
+#[test]
+fn a_search_does_not_know_the_opponents_network() {
+    let ours = Policy::training_fixture_v4();
+    let mut tables = [&ours, &contrary()].map(|theirs| TableV1::new(&ours, theirs).unwrap());
+    let searching = arm("a", Some(eager()));
+    let games = tables
+        .each_mut()
+        .map(|t| t.play("two", 9, 0, &searching).unwrap().1);
+    let deal = deal("two", 9);
+    let prior = DeckPrior::new(&[deal.decks[1]]);
+    let (mut s, mut asked) = (open(&deal, MAX_STEPS).unwrap(), 0);
+    for (at, &raw) in games[0].iter().enumerate() {
+        let d = decision(&s).unwrap();
+        if acting(&d) == PlayerId(0) && d.legal_action_count >= 2 && asked < 12 {
+            let id = format!("two/{at}");
+            let [one, two] = tables.each_mut().map(|t| {
+                let named = [String::new(), String::new()];
+                let found = t
+                    .searcher
+                    .search_at(&s, PlayerId(0), &prior, named, &id, raw, 0);
+                found.unwrap()
+            });
+            assert_eq!(one, two);
+            asked += u32::from(one.worlds > 0);
+        }
+        s.step(d.episode_id, d.step, raw).unwrap();
+    }
+    assert!(asked > 5, "{asked}");
+}
+
+/// A simulated game that the engine cuts off decides nothing. The drawn move
+/// stays, in the second stage too, where an alternative already leads.
+#[test]
+fn a_cut_off_simulation_keeps_the_drawn_move() {
+    const STEPS: u64 = 90;
+    let policy = Policy::training_fixture_v4();
+    let rule = RuleV1 {
+        probe: 1,
+        verify: 64,
+        ..eager()
+    };
+    let mut searcher = SearcherV1::new(&policy, rule).unwrap();
+    let mut player = policy.fork_for_collection_v3().unwrap();
+    let mut cut = [0, 0];
+    for i in [1, 30, 46] {
+        let deal = deal("short", i);
+        let mut s = open(&deal, STEPS).unwrap();
+        player.reset_sampling_v1(deal.streams);
+        let mut at = 0;
+        while let Some(d) = decision(&s) {
+            let (who, many) = (acting(&d), d.legal_action_count >= 2);
+            let raw = if many {
+                player.select_fast_session_v1(&s).unwrap()
+            } else {
+                0
+            };
+            if many && at + 40 > STEPS {
+                let prior = DeckPrior::new(&[deal.decks[who.opponent().index()]]);
+                let (named, id) = ([String::new(), String::new()], format!("short/{i}/{at}"));
+                let found = searcher.search_at(&s, who, &prior, named, &id, raw, 0);
+                let a = found.unwrap();
+                if a.nonnatural > 0 {
+                    assert_eq!((a.stage, a.pick), (StageV1::NoWorld, raw), "{id}");
+                    cut[usize::from(!a.totals.is_empty())] += 1;
+                }
+            }
+            s.step(d.episode_id, d.step, raw).unwrap();
+            at += 1;
+        }
+        assert_eq!(play::terminal(&s, PlayerId(0)), Some(End::NonNatural));
+    }
+    eprintln!("cut off in the first and in the second stage: {cut:?}");
+    assert!(cut[0] > 0 && cut[1] > 0, "{cut:?}");
+}
+
+/// A search that fails leaves the drawn move, so the game is the plain one.
+/// The transitions it had used still count, and it is noted.
+#[test]
+fn a_failed_search_leaves_the_drawn_move() {
+    let mut t = table();
+    let (_, plain) = t.play("fault", 9, 0, &arm("none", None)).unwrap();
+    // Every simulation makes its first move and fails at the searcher's next.
+    t.searcher.us = endless();
+    let searching = arm("a", Some(eager()));
+    let (game, moves) = t.play("fault", 9, 0, &searching).unwrap();
+    assert_eq!(moves, plain);
+    assert!(game.changes.is_empty());
+    let failed = game.faults.len();
+    assert!(failed > 5, "{:?}", game.stages);
+    assert_eq!(game.stages["Fault"] as usize, failed);
+    assert!(game.spent >= failed as u64, "{} transitions", game.spent);
 }
 
 /// Games repeat exactly whatever was played before them, and an arm's game is
@@ -180,7 +285,7 @@ fn hidden_cards_cannot_inform_a_search() {
     let (mut known, mut looks) = (0, 0);
     for i in [28, 38] {
         let deal = deal("hidden", i);
-        let mut s = open(&deal).unwrap();
+        let mut s = open(&deal, MAX_STEPS).unwrap();
         for p in &mut players {
             p.reset_sampling_v1(deal.streams);
         }
