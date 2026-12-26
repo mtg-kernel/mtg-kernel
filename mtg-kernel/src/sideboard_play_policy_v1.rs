@@ -2754,6 +2754,39 @@ impl FrozenPlayPolicyV1 {
         )?;
         Ok((selected, scores))
     }
+
+    /// One decision of a chair that another player than this policy holds, the
+    /// uniform one (`cube_m3_panel_v1`). The decision gets the same encoder,
+    /// tensor and scorer checks as this policy's own. Then the chair's own
+    /// stream picks the action (`cube_draft_v1::uniform_index`), also from a
+    /// single one. The scores never reach the draw.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn select_uniform_chair_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), SelectionErrorV1> {
+        require(
+            self.sampling_initialized
+                && self.collection_sampler_identity_v1().is_none()
+                && self
+                    .fresh_successor
+                    .as_ref()
+                    .is_some_and(|fresh| fresh.flat_v9),
+            "a uniform chair needs a started FlatV9 policy with its ordinary sampler",
+        )?;
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            return Err("cannot collect a terminal decision".into());
+        };
+        let scores = self.score_fast_session_typed_v1(session)?;
+        let width = scores.logits.len();
+        require(
+            width > 0 && width == decision.legal_action_count as usize,
+            "scorer and legal action counts differ",
+        )?;
+        let chair = usize::from(seat_index_v1(decision.acting_player));
+        let drawn = crate::cube_draft_v1::uniform_index(&mut self.seat_rng[chair], width);
+        Ok((drawn as u32, scores))
+    }
     pub fn embedding_rows_v1(&self) -> &[f32] {
         &self.embeddings
     }

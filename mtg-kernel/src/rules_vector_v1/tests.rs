@@ -1488,6 +1488,11 @@ const OTHER_KEYED_NAMES: &[(&str, &str, &str)] = &[
         "token created by Incubate, reached via BindIncubateToTriggerSpell",
     ),
     ("effect.rs", "Electroduplicate", "native closed copy-source guard; copiable token exceptions remain Opaque in frozen V1"),
+    (
+        "continuous_characteristics_v1.rs",
+        "Dress Down",
+        "read via granted_ward_survives: compares the time of its ability removal with a granted ward; the removal itself is a native static in eternal_legacy_e7a_v1 that frozen V1 doesn't extract",
+    ),
 ];
 
 const RULES_MODULES: &[(&str, &str)] = &[

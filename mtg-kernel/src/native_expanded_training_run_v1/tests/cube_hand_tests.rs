@@ -197,7 +197,7 @@ fn issue1342_trained_starts_cannot_swap_or_drop_predecessors() {
 
 /// No external deck, weights or run inputs.
 #[cfg(feature = "eternal-fixtures")]
-fn cube_hand_fixture(
+pub(super) fn cube_hand_fixture(
     label: &str,
 ) -> (
     crate::test_temp_dir_v1::TempTestDir,

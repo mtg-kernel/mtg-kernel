@@ -20,7 +20,7 @@ mod reset_decks;
 
 // Two ID-only genesis fixtures. A constant signed value identifies the model that
 // actually forwarded each prompt even when both samplers would pick the same row.
-fn checkpoint(root: &Path, frozen: bool) -> (ExpandedModelSourceV1, FrozenPlayPolicyV1) {
+pub(super) fn checkpoint(root: &Path, frozen: bool) -> (ExpandedModelSourceV1, FrozenPlayPolicyV1) {
     use flat_v9_conversion_v1::{
         write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
         V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
@@ -280,6 +280,10 @@ impl Chairs<'_> {
         let i = usize::from(self.focal);
         let mut expected = self.initial;
         expected[i] = self.shadow[i];
+        if self.frozen.is_none() {
+            // The candidate's policy also keeps the uniform chair's stream.
+            expected[1 - i] = self.shadow[1 - i];
+        }
         assert_eq!(
             self.candidate.sampling_stream_snapshot_for_test_v1(),
             serde_json::to_vec(&expected).unwrap()
@@ -305,9 +309,21 @@ impl Chairs<'_> {
         let actor = seat(d.acting_player);
         let shadow = &mut self.shadow[usize::from(actor)];
         if actor != self.focal && self.frozen.is_none() {
-            check_uniform(game, d, menu)?;
-            let (index, _) = pilot(&mut self.uniform, shadow, menu.len());
-            return Ok(u32::try_from(index).unwrap());
+            let checked = check_uniform(game, d, menu);
+            let selected = self.candidate.select_uniform_chair_v1(game);
+            if let Err(expected) = checked {
+                let error = selected.unwrap_err();
+                assert_eq!(
+                    error.encoder_refusal_kind(),
+                    expected.encoder_refusal_kind()
+                );
+                return Err(error);
+            }
+            let (index, scores) = selected?;
+            assert_eq!(scores.logits.len(), menu.len());
+            let (expected, _) = pilot(&mut self.uniform, shadow, menu.len());
+            assert_eq!(index as usize, expected);
+            return Ok(index);
         }
 
         let policy = acting_policy_v1(

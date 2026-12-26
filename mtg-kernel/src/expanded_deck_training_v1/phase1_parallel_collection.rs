@@ -11,6 +11,15 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
+/// An answer to a question inside a payment plays the whole step again, so a
+/// game with the cards of `eternal-fixtures` can nest deeper than any other.
+/// An overflow would end the whole process.
+const COLLECTOR_STACK_BYTES: usize = if cfg!(feature = "eternal-fixtures") {
+    64 * 1024 * 1024
+} else {
+    8 * 1024 * 1024
+};
+
 pub(crate) fn validate_collection_workers_v1(workers: usize) -> Result<(), String> {
     ensure(
         (1..=1024).contains(&workers),
@@ -83,15 +92,22 @@ where
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(contexts.len());
         let mut failure = None;
-        for (worker, mut context) in contexts.into_iter().enumerate() {
+        for (worker, context) in contexts.into_iter().enumerate() {
             let next = &next;
             let cancelled = &cancelled;
             let work = &work;
             let on_idle = &on_idle;
+            #[cfg(feature = "eternal-fixtures")]
+            let watched = m3_supervision_v1::Worker::of_this_driver();
             let spawned = thread::Builder::new()
                 .name(format!("expanded-collector-{worker}"))
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(COLLECTOR_STACK_BYTES)
                 .spawn_scoped(scope, move || {
+                    // The first one here is dropped last, so it sees every panic,
+                    // also one while the context is dropped.
+                    #[cfg(feature = "eternal-fixtures")]
+                    let _watched = watched;
+                    let mut context = context;
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]
@@ -141,6 +157,8 @@ where
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
                     cancelled.store(true, Ordering::Release);
+                    #[cfg(feature = "eternal-fixtures")]
+                    m3_supervision_v1::worker_not_started(worker, &error);
                     failure = Some(format!("could not start collector {worker}: {error}"));
                     break;
                 }
@@ -558,7 +576,9 @@ struct VoidingRunV1<'a> {
 /// published episodes and the stop are the same at every worker count. The
 /// ledgers are published first, then exactly one of `collection-stop.json`
 /// (the lowest failing slot, else the first cap crossed) or
-/// `collection.json`.
+/// `collection.json`. Under supervision (`m3_supervision_v1`) the first fatal
+/// outcome or gap stops the batch, and the other slots don't all get to their
+/// end.
 fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
     use super::encoder_refusal_voids_v1::{
         collection_stop_v1, publish_stop_v1, void_summary_v1, CollectionStopReasonV1,
@@ -600,10 +620,21 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(batch) = batch {
+        batch.wait_to_play()?;
+    }
     let collection_result = ordered_parallel_jobs_scheduled_v1(
         workers_state,
         schedule,
         |worker: &mut VoidingCollectorV1, index| {
+            #[cfg(feature = "eternal-fixtures")]
+            let _job = match batch.map(|batch| batch.job(index)) {
+                Some(None) => return Ok(None),
+                job => job.flatten(),
+            };
             let episode = &episodes[index];
             eprintln!(
                 "collect parallel episode {}/{} {}",
@@ -663,6 +694,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     panicked: true,
                 },
             };
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                batch.played(index, &slot.result);
+            }
             if slot.panicked {
                 // The worker continues from its pristine fork and a new cache.
                 match worker.pristine.fork_for_collection_v3() {
@@ -679,6 +714,15 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     OpponentCacheV1::for_collection(verified_sources.to_vec())
                         .with_training_math_v1(training_math);
             }
+            // For the file of a failed slot, which must not wait for a ledger.
+            #[cfg(feature = "eternal-fixtures")]
+            let rows = batch
+                .map(|_| (slot.non_natural.clone(), slot.voids.clone()))
+                .unwrap_or_default();
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Ledgers(index));
+            }
             non_natural
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -687,8 +731,13 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(slot.voids);
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Publication(index));
+            }
             // Every outcome, publication included, is a value: a job never
             // cancels its siblings, so the stop does not depend on scheduling.
+            // Under supervision a fatal outcome does stop the batch.
             let published = slot.result.and_then(|trajectory| {
                 let name = format!("episode-{index:04}.json");
                 let publish = || -> Result<PinnedFileV1, String> {
@@ -700,6 +749,18 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 };
                 publish().map_err(fatal)
             });
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                match &published {
+                    Ok(pin) => batch.published(index, &pin.sha256),
+                    Err(failure) => {
+                        // Another slot's outcome can stand for this one.
+                        if !batch.fatal(index, failure, &rows.0, &rows.1) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
             match published {
                 Ok(pin) => Ok(Some(pin)),
                 Err(failure) => {
@@ -758,6 +819,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         ),
     };
     if let Some((reason, slot, text)) = stop {
+        #[cfg(feature = "eternal-fixtures")]
+        if let (Some(batch), None) = (batch, slot) {
+            batch.stopped(reason, &text);
+        }
         return Err(publish_stop_v1(
             output_directory,
             voids,
@@ -810,11 +875,36 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    /// Workers wait here for each other. The system can refuse a thread, and
+    /// then the others wait in vain. So each wait ends at a limit, and its panic
+    /// fails the job, which the test sees.
+    struct Meeting {
+        here: AtomicUsize,
+        workers: usize,
+    }
+
+    impl Meeting {
+        fn of(workers: usize) -> Self {
+            let here = AtomicUsize::new(0);
+            Self { here, workers }
+        }
+
+        fn wait(&self) {
+            let started = Instant::now();
+            self.here.fetch_add(1, Ordering::SeqCst);
+            while self.here.load(Ordering::SeqCst) < self.workers {
+                let waited = started.elapsed();
+                assert!(waited < Duration::from_secs(120), "a worker is missing");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 
     #[test]
     fn phase1_parallel_jobs_overlap_and_join_in_schedule_order() {
-        let barrier = Arc::new(Barrier::new(4));
+        let meeting = Meeting::of(4);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let idle = AtomicUsize::new(0);
@@ -826,7 +916,7 @@ mod tests {
                 let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(concurrent, Ordering::SeqCst);
                 if *seen == 1 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok(index * 17)
@@ -851,14 +941,14 @@ mod tests {
     #[test]
     fn phase1_parallel_jobs_return_error_and_join_active_workers() {
         let active = AtomicUsize::new(0);
-        let barrier = Barrier::new(2);
+        let meeting = Meeting::of(2);
         let result = ordered_parallel_jobs_v1(
             vec![(); 2],
             20,
             |_, index| {
                 active.fetch_add(1, Ordering::SeqCst);
                 if index < 2 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 if index == 0 {

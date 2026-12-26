@@ -111,9 +111,17 @@ pub use encoder_refusal_voids_v1::{
 pub mod cube_d9_collector_v1;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod cube_m3_dev_panel_v1;
+/// The player of a development read (issue #1342, M3).
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_m3_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
+#[cfg(feature = "eternal-fixtures")]
+mod m3_halt_charge_v1;
 mod m3_progress_v1;
+/// Supervision of one training start (`--supervision-v1`, issue #1342).
+#[cfg(feature = "eternal-fixtures")]
+pub mod m3_supervision_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -4212,8 +4220,21 @@ struct CollectionEpisodeOptionsV1<'a> {
     typed_refusals: bool,
     /// D9 and T13 count successful policy steps, including substeps.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// Synchronous, one-based count in this collection, including the step
+    /// that ends play. The optional observer owns its clock.
+    #[cfg(feature = "eternal-fixtures")]
+    accepted_policy_step: Option<&'a mut dyn FnMut(u64)>,
     /// M3 observes completed physical decisions on both seats.
     physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
+    /// Where the source and seat of the last action submitted are kept for the
+    /// ledger row of an ordinary halt. Needs `typed_refusals`.
+    #[cfg(feature = "eternal-fixtures")]
+    last_submission: Option<&'a std::cell::Cell<m3_halt_charge_v1::SubmittedV1>>,
+    /// A development read against the uniform player (`cube_m3_panel_v1`):
+    /// this chair, never the learner's, is drawn uniformly from its own
+    /// stream. None keeps every prior behavior.
+    #[cfg(feature = "eternal-fixtures")]
+    uniform_chair: Option<u8>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4236,6 +4257,10 @@ pub(crate) trait CollectionPlayHookV1 {
         d: &FastActorDecisionV1,
         selected: u32,
     );
+    /// Called once a watched game has accepted the submitted action, before it
+    /// goes on. An action that fails never gets here.
+    #[cfg(feature = "eternal-fixtures")]
+    fn accepted_v1(&mut self) {}
 }
 
 /// `typed_refusals` (T15 or T13) returns a V4
@@ -4253,9 +4278,21 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        #[cfg(feature = "eternal-fixtures")]
+        mut accepted_policy_step,
         mut physical_progress,
+        #[cfg(feature = "eternal-fixtures")]
+        last_submission,
+        #[cfg(feature = "eternal-fixtures")]
+        uniform_chair,
         mut play,
     } = options;
+    // Before the first step that can fail, because a game that can't be set up
+    // is over too.
+    #[cfg(feature = "eternal-fixtures")]
+    let guard = physical_progress
+        .as_deref()
+        .map(m3_progress_v1::ActiveAttempt::leaving);
     let configs = episode.configurations()?;
     ensure(
         episode.opponent.is_some() == opponent.is_some(),
@@ -4275,6 +4312,19 @@ fn collect_episode_hooked_with_options_v1(
         policy.uniform_selection_counts_v1().is_none()
             || (opponent.is_none() && hook.is_none() && episode.london_keep_offset.is_none()),
         "encoder-checked uniform collection plays both chairs itself and refuses an opponent, a collection hook and the London keep offset",
+    )?;
+    #[cfg(feature = "eternal-fixtures")]
+    ensure(
+        uniform_chair.is_none_or(|chair| {
+            chair < 2
+                && chair != episode.learner_seat
+                && typed_refusals
+                && opponent.is_none()
+                && hook.is_none()
+                && episode.london_keep_offset.is_none()
+                && policy.collection_sampler_identity_v1().is_none()
+        }),
+        "a uniform chair faces the learner's ordinary sampler, with typed refusals and without an opponent, a collection hook or a London keep offset",
     )?;
     if let Some(other) = &opponent {
         // Strict whole-generation equality (never a flag): a trajectory
@@ -4338,9 +4388,18 @@ fn collect_episode_hooked_with_options_v1(
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
+    // From here on below the rows, so that it is dropped before them.
+    #[cfg(feature = "eternal-fixtures")]
+    let leaving = guard;
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = &leaving {
+                    let natural =
+                        terminal.terminal_classification == TerminalClassificationV1::Natural;
+                    leaving.game_over(natural);
+                }
                 if terminal.terminal_classification != TerminalClassificationV1::Natural {
                     return Err(CollectEpisodeErrorV1::NonNatural(Box::new(terminal)));
                 }
@@ -4372,17 +4431,53 @@ fn collect_episode_hooked_with_options_v1(
                     search_played: (!search_played.is_empty()).then_some(search_played),
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                let rows = leaving.as_ref().and_then(m3_progress_v1::Leaving::rows);
+                // Below the finished game from here on, because that has the
+                // rows now, and its check can panic.
+                #[cfg(feature = "eternal-fixtures")]
+                let leaving = leaving;
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                if let Some(rows) = &rows {
+                    rows.check();
+                }
                 // D9 deals from the episode seed but samples from the attempt's
                 // two physical-seat streams. Replay the pair used at reset.
                 let play_seeds = play.is_some().then_some(seeds);
+                #[cfg(not(feature = "eternal-fixtures"))]
                 validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    let checked = match uniform_chair {
+                        Some(chair) => {
+                            cube_m3_panel_v1::check_uniform_game_v1(&result, chair, seeds)
+                        }
+                        None => validate_trajectory_with_play_seeds_v1(&result, play_seeds),
+                    };
+                    if let (Err(_), Some(leaving)) = (&checked, &leaving) {
+                        // Before the rows in `result` are dropped.
+                        leaving.game_over(false);
+                    }
+                    checked?;
+                }
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
                 }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = leaving {
+                    leaving.naturally();
+                }
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if physical_progress
+                    .as_deref_mut()
+                    .is_some_and(m3_progress_v1::ActiveAttempt::ends_here)
+                {
+                    return Err(m3_supervision_v1::CANCELLED.to_owned().into());
+                }
                 if let Some(play) = play.as_deref_mut() {
                     play.before_decision_v1()?;
                 }
@@ -4403,6 +4498,14 @@ fn collect_episode_hooked_with_options_v1(
                 // `NativeFlatDecisionTensorV2`), so only this selection point
                 // differs.
                 let acting_sampler = acting.collection_sampler_identity_v1();
+                #[cfg(feature = "eternal-fixtures")]
+                let uniform = uniform_chair == Some(seat(d.acting_player));
+                #[cfg(feature = "eternal-fixtures")]
+                let acting_sampler = if uniform {
+                    Some(cube_m3_panel_v1::UNIFORM_INDEX_V1)
+                } else {
+                    acting_sampler
+                };
                 let pending = match hook.as_deref_mut() {
                     Some(hook) if hook.hooks_v1(&d) => Some(hook.before_select_v1(&session, d)?),
                     _ => None,
@@ -4420,11 +4523,18 @@ fn collect_episode_hooked_with_options_v1(
                                 encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
                             let selection = match injected {
                                 Some(error) => Err(SelectionErrorV1::encoding_v1(error, "V4", d)),
+                                #[cfg(feature = "eternal-fixtures")]
+                                None if uniform => acting.select_uniform_chair_v1(&session),
                                 None => acting.select_training_offset_typed_v4(&session, offset),
                             };
                             match selection {
                                 Ok(selected) => selected,
                                 Err(refusal @ SelectionErrorV1::Encoding { .. }) => {
+                                    #[cfg(feature = "eternal-fixtures")]
+                                    if let Some(leaving) = &leaving {
+                                        // Before the record, which reads the whole menu.
+                                        leaving.game_over(false);
+                                    }
                                     return Err(CollectEpisodeErrorV1::EncoderRefusal(Box::new(
                                         encoder_refusal_record_v1(
                                             &session,
@@ -4483,13 +4593,38 @@ fn collect_episode_hooked_with_options_v1(
                     record.actor,
                     || session.current_action_source_card_v1(selected),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(last) = last_submission {
+                    last.set(last_action);
+                }
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
+                #[cfg(not(feature = "eternal-fixtures"))]
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
+                #[cfg(feature = "eternal-fixtures")]
+                observe_policy_step_v1(
+                    match physical_progress.as_deref() {
+                        // Its clock starts anew before the game goes on.
+                        Some(attempt) => {
+                            let play = play.as_deref_mut();
+                            session.step_counted_v1(d.episode_id, d.step, selected, |physical| {
+                                if let Some(play) = play {
+                                    play.accepted_v1();
+                                }
+                                attempt.after_step(initial_physical, physical)
+                            })
+                        }
+                        None => session.step(d.episode_id, d.step, selected),
+                    },
+                    decisions.len(),
+                    &mut accepted_policy_step,
+                )
+                .map_err(err)?;
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                #[cfg(not(feature = "eternal-fixtures"))]
                 if let Some(attempt) = physical_progress.as_deref() {
                     attempt.after_step(initial_physical, session.physical_decision_count());
                 }
@@ -4497,6 +4632,22 @@ fn collect_episode_hooked_with_options_v1(
             }
         }
     }
+}
+
+/// The session result is the acceptance boundary. A submission can fail,
+/// and a successful step need not produce another decision.
+#[cfg(feature = "eternal-fixtures")]
+#[inline]
+fn observe_policy_step_v1<T, E>(
+    result: Result<T, E>,
+    previous: usize,
+    observer: &mut Option<&mut dyn FnMut(u64)>,
+) -> Result<(), E> {
+    result?;
+    if let Some(accepted) = observer {
+        accepted(previous as u64 + 1);
+    }
+    Ok(())
 }
 
 /// Read the selected source once, while the pre-step menu is still current.
@@ -4527,6 +4678,9 @@ fn encoder_refusal_record_v1(
     submitted_actions: u64,
     last_action: Option<(Option<u16>, u8)>,
 ) -> encoder_refusal_voids_v1::EncoderRefusalV1 {
+    #[cfg(test)]
+    encoder_refusal_voids_v1::RECORDED_FOR_TEST_V1
+        .with(|recorded| recorded.set(recorded.get() + 1));
     let kind = refusal
         .encoder_refusal_kind()
         .unwrap_or_default()
@@ -4611,6 +4765,15 @@ struct NonNaturalLedgerEntryV1 {
     error_text: String,
     /// `RlSessionTerminalV1::policy_step_count` at the terminal.
     step: u64,
+    /// Whom the halt is charged to, in by-name runs with
+    /// `encoder_refusal_voids` only.
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(
+        default,
+        deserialize_with = "m3_halt_charge_v1::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    charge: Option<m3_halt_charge_v1::HaltChargeV1>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4723,6 +4886,8 @@ pub(crate) fn ledgered_retry_seed_overrides_v1(
             entry.seed == expected_seed,
             "non-natural ledger seed does not re-derive from the schedule",
         )?;
+        #[cfg(feature = "eternal-fixtures")]
+        m3_halt_charge_v1::check(entry.charge.as_ref(), false, entry.step)?;
         *failed += 1;
         ensure(
             *failed < NON_NATURAL_RETRY_LIMIT,
@@ -4912,6 +5077,8 @@ fn collect_episode_tolerant_with_options_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: None,
                 });
                 if attempt == NON_NATURAL_RETRY_LIMIT {
                     return Err((NON_NATURAL_ERROR_TEXT_V1.to_string(), ledger));
@@ -4971,9 +5138,21 @@ fn collect_slot_voiding_v1(
         Ok(())
     };
     let mut attempt_episode = episode.clone();
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    // The batch refused this start, or ended the game before a decision.
+    #[cfg(feature = "eternal-fixtures")]
+    let cancelled = || batch.is_some_and(|batch| batch.cancelled(slot));
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
         let mut active =
             m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        let last_submission = std::cell::Cell::new(None);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -4986,13 +5165,20 @@ fn collect_slot_voiding_v1(
                     omit_opponent_tensors,
                     typed_refusals: true,
                     physical_progress: active.as_mut(),
+                    #[cfg(feature = "eternal-fixtures")]
+                    last_submission: Some(&last_submission),
                     ..Default::default()
                 },
             )
         }));
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        if let Some(batch) = batch {
+            batch.reached(m3_supervision_v1::Moment::Back(slot));
+        }
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
+                #[cfg(not(feature = "eternal-fixtures"))]
                 m3_progress_v1::caught_panic(active);
                 out.panicked = true;
                 out.result = fail(
@@ -5002,6 +5188,13 @@ fn collect_slot_voiding_v1(
                         panic_message_v1(payload.as_ref())
                     ),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    if let Some(active) = &mut active {
+                        active.failure = out.result.as_ref().err().cloned();
+                    }
+                    m3_progress_v1::caught_panic(active);
+                }
                 return out;
             }
         };
@@ -5011,7 +5204,23 @@ fn collect_slot_voiding_v1(
             ),
             other => other,
         };
+        // A fatal end stops a supervised batch at once, not only after this
+        // worker has prepared its policies anew.
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(active) = &mut active {
+            active.failure = m3_supervision_v1::failure_of(
+                &outcome,
+                attempt == NON_NATURAL_RETRY_LIMIT,
+                max_non_natural_episode_fraction > 0.0,
+                voids,
+            );
+        }
         m3_progress_v1::finish(active, &outcome);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
@@ -5035,6 +5244,13 @@ fn collect_slot_voiding_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: episode.hand_knowledge_by_name_v2.then(|| {
+                        m3_halt_charge_v1::HaltChargeV1::new(
+                            last_submission.get(),
+                            terminal.physical_decision_count,
+                        )
+                    }),
                 });
                 if last {
                     out.result = fail(
@@ -5361,6 +5577,10 @@ pub(crate) enum SeatRowDrawV1 {
     Logits,
     /// V3 forced singleton, unscored: one draw over a single logit, action 0.
     Singleton,
+    /// `cube_draft_v1::uniform_index` over the row's width. It can take more
+    /// than one word of the seat's stream.
+    #[cfg(feature = "eternal-fixtures")]
+    UniformIndex,
 }
 
 /// A seat row check, called in order for each row of the hooked seat.
@@ -5578,6 +5798,16 @@ fn validate_episode_records_with_seeds_v1(
                     }
                 }
                 SeatRowDrawV1::Singleton => vec![0.0],
+                #[cfg(feature = "eternal-fixtures")]
+                SeatRowDrawV1::UniformIndex => {
+                    let stream = &mut rng[row.actor as usize];
+                    let drawn = crate::cube_draft_v1::uniform_index(stream, row.logits.len());
+                    ensure(
+                        drawn == row.selected as usize,
+                        "stored action differs from the uniform chair's draw",
+                    )?;
+                    continue;
+                }
             };
             let bits = rng[row.actor as usize].next_u64();
             let selected = if use_uniform {
@@ -13582,6 +13812,8 @@ pub(crate) mod tests {
             terminal_reason: "test".into(),
             error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
             step: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            charge: None,
         }
     }
 
@@ -13736,6 +13968,28 @@ pub(crate) mod tests {
         assert!(ledgered_retry_seed_overrides_v1(&tampered, &episodes)
             .unwrap_err()
             .contains("SHA differs"));
+    }
+
+    /// A row without a `charge` is an ordinary one. `null` is no charge and
+    /// not left out either.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn ledgered_retry_seed_overrides_refuse_a_null_charge() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("ledger-null-charge");
+        let episodes = ledger_fixture_episodes();
+        let mut ledger = json!(NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![ledger_entry(&episodes[0], 0, 1, episodes[0].seed)],
+        });
+        let left_out = publish_json(&root, "left-out.json", &ledger).unwrap();
+        assert!(ledgered_retry_seed_overrides_v1(&left_out, &episodes).is_ok());
+        ledger["entries"][0]["charge"] = Value::Null;
+        let null = publish_json(&root, "null.json", &ledger).unwrap();
+        let error = ledgered_retry_seed_overrides_v1(&null, &episodes).unwrap_err();
+        assert!(
+            error.contains("null, expected a `charge` object"),
+            "{error}"
+        );
     }
 
     #[test]
