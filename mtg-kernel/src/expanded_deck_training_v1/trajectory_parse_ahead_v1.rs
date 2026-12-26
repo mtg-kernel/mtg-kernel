@@ -290,7 +290,7 @@ enum KindV1 {
 
 enum ParsedV1 {
     CollectionFields(CollectionTrajectoryFieldsV1),
-    Trajectory(Box<ExpandedTrajectoryV1>),
+    Trajectory(Arc<ExpandedTrajectoryV1>),
 }
 
 /// A sealed file (`record_envelope_v1`) is parsed from its opened record
@@ -304,7 +304,7 @@ fn parse_v1(kind: KindV1, bytes: &[u8]) -> Option<ParsedV1> {
         }
         KindV1::Trajectory => super::trajectory_container_v1::decode_any_v1(bytes, MAX_FILE_BYTES)
             .ok()
-            .map(|trajectory| ParsedV1::Trajectory(Box::new(trajectory))),
+            .map(|trajectory| ParsedV1::Trajectory(Arc::new(trajectory))),
     }
 }
 
@@ -431,11 +431,14 @@ fn seed_check_enabled_v1() -> bool {
 /// bit pattern, or the episode's London keep offset (f64 numbers, which read
 /// back exactly), so parsing the bytes returns `trajectory` itself. Readers
 /// still compare their own bytes with these in full before taking a result.
+/// A caller may keep a share of `trajectory`; it must be gone when the update
+/// reads the file, or that reader parses the bytes instead.
 pub(super) fn offer_serialized_v1(
     sha256: &str,
     bytes: impl Into<Arc<Vec<u8>>>,
-    trajectory: ExpandedTrajectoryV1,
+    trajectory: impl Into<Arc<ExpandedTrajectoryV1>>,
 ) -> Result<(), String> {
+    let trajectory: Arc<ExpandedTrajectoryV1> = trajectory.into();
     let bytes: Arc<Vec<u8>> = bytes.into();
     if !seeding_enabled_v1() {
         offer_v1(sha256, bytes);
@@ -456,7 +459,7 @@ pub(super) fn offer_serialized_v1(
             _ => None,
         };
         ensure(
-            parsed_trajectory.as_deref() == Some(&trajectory),
+            parsed_trajectory.as_deref() == Some(&*trajectory),
             "parse-ahead seed check: trajectory differs from the parsed file",
         )?;
     }
@@ -465,7 +468,7 @@ pub(super) fn offer_serialized_v1(
         bytes,
         [
             SlotV1::Ready(ParsedV1::CollectionFields(fields)),
-            SlotV1::Ready(ParsedV1::Trajectory(Box::new(trajectory))),
+            SlotV1::Ready(ParsedV1::Trajectory(trajectory)),
         ],
     );
     Ok(())
@@ -652,7 +655,7 @@ pub(crate) fn take_collection_fields_v1(
 /// parsed ahead.
 pub(super) fn take_trajectory_v1(sha256: &str, bytes: &[u8]) -> Option<ExpandedTrajectoryV1> {
     match take_v1(sha256, bytes, KindV1::Trajectory)? {
-        ParsedV1::Trajectory(trajectory) => Some(*trajectory),
+        ParsedV1::Trajectory(trajectory) => Arc::into_inner(trajectory),
         ParsedV1::CollectionFields(_) => None,
     }
 }

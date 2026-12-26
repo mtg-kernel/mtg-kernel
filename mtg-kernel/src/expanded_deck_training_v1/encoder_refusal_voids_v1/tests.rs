@@ -677,7 +677,7 @@ fn m3_reversed_dispatch_keeps_saved_slots_on_a_reused_worker() {
             );
             Ok(out.voids)
         },
-        || {},
+        |_, _| {},
     )
     .unwrap();
     assert_eq!(results[0].len(), 1);
