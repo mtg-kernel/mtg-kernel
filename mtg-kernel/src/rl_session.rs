@@ -1986,6 +1986,14 @@ where
         &CardStableRefV1,
     ) -> Result<(), FlatActionDecisionSliceErrorV1>,
 {
+    // FlatV9 (issue 1606): the X already chosen for a loyalty ability's -X,
+    // the `number` of every row of its target menu.
+    let loyalty_x = if crate::flat_policy_v6::in_v9_scope_v1() {
+        crate::flat_policy_v6::loyalty_x_row_v1(&session.state, semantic)
+            .map_err(|()| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?
+    } else {
+        None
+    };
     // The plain land tap reuses the mana kind and consumes one Source.
     // Only CubeV1 assigns a meaning to a nonzero number on a mana row.
     if let (
@@ -2045,6 +2053,41 @@ where
                 ref_len: 2,
                 ..FlatActionCoreV1::default()
             });
+        }
+    }
+    // FlatV9's creature choices (issue 1606): the generic row with what the
+    // numbered option does, its answer as `number` or, after Source, the card
+    // Assimilation Aegis's option copies. Any other session's tensorizer
+    // admits neither, so it keeps refusing these menus.
+    if let (
+        true,
+        ActionSemanticV1::ChooseEffectOption {
+            source,
+            option_index,
+            ..
+        },
+    ) = (crate::flat_policy_v6::in_v9_scope_v1(), semantic)
+    {
+        use crate::flat_policy_v6::CreatureChoiceRowV1;
+        if let Some(choice) =
+            crate::flat_policy_v6::creature_choice_v1(&session.state, source, *option_index)
+                .map_err(|()| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?
+        {
+            let mut core = flat_action_core_and_refs_mode_v1(
+                semantic,
+                expected_actor,
+                ref_start,
+                session.is_cube_v1(),
+                &mut emit_ref,
+            )?;
+            match choice {
+                CreatureChoiceRowV1::Answer(answer) => core.number = i32::from(answer),
+                CreatureChoiceRowV1::CopyOf(card) => {
+                    emit_ref(FlatActionRefRoleV1::Card, 0, 0, &card)?;
+                    core.ref_len += 1;
+                }
+            }
+            return Ok(core);
         }
     }
     if let (true, ActionSemanticV1::ChooseLegendPermanent { actor, keep, .. }) = (
@@ -2179,13 +2222,19 @@ where
         }
         return Ok(core);
     }
-    flat_action_core_and_refs_mode_v1(
+    let mut core = flat_action_core_and_refs_mode_v1(
         semantic,
         expected_actor,
         ref_start,
         session.is_cube_v1(),
         emit_ref,
-    )
+    )?;
+    // Any other session's tensorizer admits no number on a target row, so it
+    // keeps refusing an X above zero.
+    if let Some(x) = loyalty_x {
+        core.number = i32::from(x);
+    }
+    Ok(core)
 }
 
 fn flat_stack_action_object_ordinal_v1(

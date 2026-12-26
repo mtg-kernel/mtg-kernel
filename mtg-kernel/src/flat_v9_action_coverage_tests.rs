@@ -732,6 +732,10 @@ fn run_record_v1(run: &RunV1) -> serde_json::Value {
                 "menu": visit.menu,
                 "menu_sha256": visit.menu_sha256,
                 "substeps": visit.substeps,
+                // Record the live results before any base-matrix update.
+                // Replay and assertions still use the state and independent baseline.
+                "live_outcomes": visit.live.map(|outcome| format!("{outcome:?}")),
+                "live_v9_digest": visit.digest,
                 "state": visit.corpus_state,
                 "answer": visit.answer,
             })
@@ -2510,6 +2514,38 @@ fn force_of_will_v1(actor: PlayerId) -> FastActorSessionV1 {
     panic!("Force of Will never reached its pitch cost\n{}", run.text());
 }
 
+/// #1309: Abundant Growth on `actor`'s Mana Confluence. The land has its paid
+/// tap and a free one for each of the five colors: ten rows of one source.
+fn land_type_mana_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+    let growth = put(&mut state, actor, "Abundant Growth", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1)]);
+    let mut run = RunV1::new(label_v1("land-type-mana", actor), actor, state);
+    run.take("cast Abundant Growth", cast_v1(growth));
+    run.take("enchant Mana Confluence", object_target_v1(land));
+    run.pass_until("a paid and a free tap for each color", |menu| {
+        let (mut paid, mut free) = (Vec::new(), Vec::new());
+        for row in menu {
+            match row {
+                ActionSemanticV1::ActivateManaAbility {
+                    source,
+                    mana_choice: Some(color),
+                    ..
+                } if source.arena_id == land.0 => paid.push(*color),
+                ActionSemanticV1::ActivateLandTypeManaV1 {
+                    source,
+                    mana_choice,
+                    ..
+                } if source.arena_id == land.0 => free.push(*mana_choice),
+                _ => {}
+            }
+        }
+        [paid, free] == [&ManaColor::ALL[..5]; 2]
+    });
+    run.session
+}
+
 /// Mox Diamond enters with no land card in hand: the single-option entry.
 fn lone_mox_diamond_v1(actor: PlayerId) -> FastActorSessionV1 {
     let mut state = ready_v1(actor);
@@ -2858,10 +2894,10 @@ fn flat_v9_b21_substitutes_staged_triggers_and_departed_targets() {
     }
 }
 
-/// Every family P case by label.
+/// Every family P case by label, the former refusals of issue 1606 last.
 fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     let [pile, mixed] = doomsday_v1(actor);
-    vec![
+    let mut sessions = vec![
         (label_v1("p-attack-target", actor), attack_target_v1(actor)),
         (label_v1("p-damage-range", actor), damage_range_v1(actor)),
         (
@@ -2871,6 +2907,10 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
         (
             label_v1("p-lone-mox-diamond", actor),
             lone_mox_diamond_v1(actor),
+        ),
+        (
+            label_v1("p-land-type-mana", actor),
+            land_type_mana_v1(actor),
         ),
         (label_v1("p-doomsday-pile", actor), pile),
         (label_v1("p-doomsday-mixed-picks", actor), mixed),
@@ -2886,7 +2926,13 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-staged-granted-manifest-source", actor),
             cr::staged_granted_manifest_source_v1(actor),
         ),
-    ]
+    ];
+    sessions.extend(
+        former_refusals::former_refusal_runs_v1(actor)
+            .into_iter()
+            .map(|(name, run)| (label_v1(name, actor), run.session)),
+    );
+    sessions
 }
 
 /// Whether a family P case is an S decision: a stack entry targets a
@@ -2972,6 +3018,16 @@ fn flat_v9_coverage_p_lone_mox_diamond_encodes() {
         assert_encodes_v1(
             &label_v1("p-lone-mox-diamond", actor),
             &lone_mox_diamond_v1(actor),
+        );
+    }
+}
+
+#[test]
+fn flat_v9_coverage_p_land_type_mana_encodes() {
+    for actor in SEATS {
+        assert_encodes_v1(
+            &label_v1("p-land-type-mana", actor),
+            &land_type_mana_v1(actor),
         );
     }
 }
@@ -3106,9 +3162,10 @@ fn coverage_cases_v1() {
             .into_iter()
             .chain(draw_step_miracle_runs_v1(actor))
             .collect();
-        // The C/R addendum's runs.
+        // The C/R addendum's runs, then those the base matrix does not hold.
         let cr_runs = cr::cr_runs_v1(actor);
-        for run in runs.iter().chain(&cr_runs) {
+        let later_runs = cr::cr_later_runs_v1(actor);
+        for run in runs.iter().chain(&cr_runs).chain(&later_runs) {
             for export in run.exports() {
                 if export.get("tensor").is_some() {
                     encoded.push(export);
@@ -3119,6 +3176,7 @@ fn coverage_cases_v1() {
         }
         checked.extend(runs);
         checked.extend(cr_runs);
+        refused.extend(former_refusals::refused_neighbor_exports_v1(actor));
     }
     // The export is written first, so a failure below still leaves the
     // Python reference its cases.
@@ -4882,8 +4940,8 @@ fn replace_hidden_card_v1(object: &mut crate::state::GameObject, card_def: u16) 
 }
 
 /// Change the definition in private captures of the same concealed
-/// incarnation. A granted ability or target retains its controller, slot,
-/// effect and public face-down identity. Earlier incarnations keep their
+/// incarnation. A granted ability retains its controller, donor, effect
+/// and public face-down identity. Earlier incarnations keep their
 /// original definition, as do all captures of face-up cards.
 fn replace_concealed_captures_v1(
     value: &mut serde_json::Value,
@@ -4921,6 +4979,51 @@ fn replace_concealed_captures_v1(
     }
 }
 
+/// Keep the same grant in a synthetic hidden world. Only relative slots
+/// move with the host's printed prefix. Neither printed uses nor dedicated
+/// actions (Crew, Lurker, turn face up) are relative grants.
+fn rebase_hidden_grants_v1(state: &mut GameState, id: ObjectId, before: u16) {
+    use crate::card_def::CARD_DEFS;
+    use crate::state::AbilityKindV4;
+    if !crate::state::incarnation_zone_holds(state, id, Zone::Battlefield) {
+        return;
+    }
+    let host = state.objects.get_mut(id);
+    let generation = host.zone_change_count;
+    let printed = |def: u16| CARD_DEFS[usize::from(def)].activated_abilities.len() as u16;
+    let (old, new) = (printed(before), printed(host.card_def));
+    if old == new {
+        return;
+    }
+    let relative = old..u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    for entry in &mut host.v4.ability_uses_this_turn {
+        if entry.ability_kind == AbilityKindV4::Activated && relative.contains(&entry.ability_index)
+        {
+            entry.ability_index = new + (entry.ability_index - old);
+        }
+    }
+    let resolving = state
+        .engine
+        .pending_effect
+        .iter_mut()
+        .map(|p| &mut p.resolving_item);
+    for item in state.stack.iter_mut().chain(resolving) {
+        let Some(slot) = &mut item.v4.activated_ability_index else {
+            continue;
+        };
+        if relative.contains(&u16::from(*slot))
+            && item.v4.granted_by.is_some()
+            && item.v4.ability_source_contract.is_some_and(|source| {
+                source.source == id
+                    && source.zone_change_count == generation
+                    && source.card_def == before
+            })
+        {
+            *slot = u8::try_from(new + (u16::from(*slot) - old)).unwrap();
+        }
+    }
+}
+
 /// A different physical card in the same slot. Copy-entry checkpoints
 /// reconstruct their world from the saved origin, so carry the same private
 /// substitution into that world and refresh its origin commitment.
@@ -4949,6 +5052,7 @@ fn hidden_card_state_v1(
         }
     }
     if before.v4.face_down_v1.is_some() {
+        rebase_hidden_grants_v1(&mut changed, id, before.card_def);
         let mut value = tagged_state_v1(&changed);
         let tag =
             serde_json::Value::String(format!("{}{}", crate::ids::OBJECT_ID_TAG_PREFIX_V1, id.0));
@@ -5042,12 +5146,16 @@ struct B21CountsV1 {
     /// binds (`substitute_hidden_card_v1`).
     bound_by_choice: usize,
     hidden_substitutions: usize,
+    /// Renumbered menus whose rows were put back in order (`row_order`).
+    reordered_menus: usize,
 }
 
 /// Checks every transformation of an admitted visit against the successful
 /// live encode. When requested, export the transformations using the same
 /// rebuilt sessions. A private card replacement whose Python input matches
-/// the original exactly needs no duplicate parity case.
+/// the original exactly needs no duplicate parity case. A renumbering may
+/// give the rows another order in the menus of three target rules, and only
+/// there (`row_order`).
 fn check_b21_v1(
     session: &FastActorSessionV1,
     live: Option<&str>,
@@ -5077,7 +5185,13 @@ fn check_b21_v1(
     };
     let original_decision = decision_v1(session);
     let original_input = std::cell::OnceCell::new();
-    let mut compare = |rebuilt: &FastActorSessionV1, what: &str, export_case: Option<bool>| {
+    // The last argument is the renumbering, if this rebuild has one. True: its
+    // rows had another order.
+    type RenumberingV1<'a> = (&'a [u32], &'a std::collections::BTreeMap<u64, u64>);
+    let mut compare = |rebuilt: &FastActorSessionV1,
+                       what: &str,
+                       export_case: Option<bool>,
+                       renumbering: Option<RenumberingV1<'_>>| {
         let digest = imported_digest_v1(rebuilt).map_err(|error| format!("{what}: {error}"))?;
         let decision = decision_v1(rebuilt);
         if decision.acting_player != original_decision.acting_player
@@ -5088,8 +5202,19 @@ fn check_b21_v1(
                 "{what}: the rebuild presented a different seat or substep"
             ));
         }
-        if digest != live {
-            return Err(format!("{what}: {live} vs {digest}"));
+        let reordered = digest != live;
+        if reordered {
+            let back = renumbering.map_or(Ok(None), |(objects, stack_items)| {
+                row_order::digest_with_rows_put_back_v1(session, rebuilt, objects, stack_items)
+            });
+            let reason = match back {
+                Ok(Some(back)) if back == live => None,
+                Ok(_) => Some(String::new()),
+                Err(reason) => Some(format!(", {reason}")),
+            };
+            if let Some(reason) = reason {
+                return Err(format!("{what}: {live} vs {digest}{reason}"));
+            }
         }
         if let (Some(private_card), Some((label, exports))) = (export_case, &mut export) {
             if !private_card
@@ -5102,12 +5227,12 @@ fn check_b21_v1(
                 exports.push(case);
             }
         }
-        Ok(())
+        Ok(reordered)
     };
     let unchanged = relabeled_tagged_state_v1(tagged.clone(), &identity, &no_stack_relabel);
     let rebuilt = rebuilt_at_v1(session, unchanged, &identity, substeps)
         .map_err(|error| format!("the unchanged rebuild: {error}"))?;
-    compare(&rebuilt, "the unchanged rebuild", None)?;
+    compare(&rebuilt, "the unchanged rebuild", None, None)?;
     for seed in RENUMBERING_SEEDS_V1 {
         let (objects, stack_items) = renumbering_from_ids_v1(state, &stack_ids, seed);
         if !stack_order_changes_v1(&stack_ids, &stack_items)
@@ -5118,15 +5243,26 @@ fn check_b21_v1(
         let changed = relabeled_tagged_state_v1(tagged.clone(), &objects, &stack_items);
         let rebuilt = rebuilt_at_v1(session, changed, &objects, substeps)
             .map_err(|error| format!("renumbered-{seed}: {error}"))?;
-        compare(&rebuilt, &format!("renumbered-{seed}"), Some(false))?;
+        let reordered = compare(
+            &rebuilt,
+            &format!("renumbered-{seed}"),
+            Some(false),
+            Some((&objects, &stack_items)),
+        )?;
+        counts.reordered_menus += usize::from(reordered);
         counts.stack_permutations += counts.stack_visits;
     }
     if stack_targets {
         for (index, (occurrence, changed)) in substitutions_v1(session).into_iter().enumerate() {
             let rebuilt = rebuilt_at_v1(session, changed, &identity, substeps)
                 .map_err(|error| format!("{occurrence}: {error}"))?;
-            compare(&rebuilt, &format!("substitution-{index}"), Some(false))
-                .map_err(|error| format!("{occurrence}: {error}"))?;
+            compare(
+                &rebuilt,
+                &format!("substitution-{index}"),
+                Some(false),
+                None,
+            )
+            .map_err(|error| format!("{occurrence}: {error}"))?;
         }
     }
     let hidden = hidden_cards_v1(session)?;
@@ -5146,7 +5282,7 @@ fn check_b21_v1(
                 "{what}: the rebuild lost the substituted definition"
             ));
         }
-        compare(&rebuilt, &what, Some(true))?;
+        compare(&rebuilt, &what, Some(true), None)?;
         counts.hidden_substitutions += 1;
     }
     Ok(counts)
@@ -5514,6 +5650,7 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     report.coverage.definition_bound += counts.definition_bound;
                     report.coverage.bound_by_choice += counts.bound_by_choice;
                     report.coverage.hidden_substitutions += counts.hidden_substitutions;
+                    report.coverage.reordered_menus += counts.reordered_menus;
                 }
                 Err(failure) => report.failures.push(format!("{at}: {failure}")),
             }
@@ -5585,6 +5722,10 @@ fn flat_v9_b21_on_recorded_states() {
         report.coverage.hidden_cards,
         report.coverage.definition_bound,
         report.coverage.bound_by_choice,
+    );
+    eprintln!(
+        "B21 put the rows of {} renumbered menus back in order",
+        report.coverage.reordered_menus
     );
     assert_eq!(report.failures, Vec::<String>::new());
     assert_eq!(expected_visits_failure_v1(&report, Some(expected)), None);
@@ -8566,6 +8707,14 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
 
 #[path = "flat_v9_action_coverage_cr_tests.rs"]
 mod cr;
+
+// Issue 1606: six kinds of values FlatV9 refused before its contract froze.
+#[path = "flat_v9_former_refusals_tests.rs"]
+mod former_refusals;
+
+// B21's menus whose rows a renumbering puts in another order.
+#[path = "flat_v9_row_order_tests.rs"]
+mod row_order;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;

@@ -1181,6 +1181,7 @@ pub struct PublicPhasedOutPermanentV1 {
 fn public_phased_out_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Option<Vec<PublicPhasedOutPermanentV1>>> {
     if matches!(
         text_mode,
@@ -1220,7 +1221,7 @@ fn public_phased_out_v1(
             None => None,
         };
         out.push(PublicPhasedOutPermanentV1 {
-            card: public_card_v2(state, record.object.object, text_mode)?,
+            card: public_card_for_viewer_v2(state, record.object.object, text_mode, viewer)?,
             phased_out_with,
             phases_in_attached_to,
         });
@@ -2936,7 +2937,7 @@ pub fn observe_premodern_ordered_registered_v1(
             turn_schedule: None,
             ward_payments: None,
             staged_escape: None,
-            phased_out: public_phased_out_v1(state, text_mode)?,
+            phased_out: public_phased_out_v1(state, text_mode, viewer)?,
         };
         Some(NumericRegisteredStableSceneV1 {
             projection,
@@ -3703,14 +3704,24 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
             player_status_v1(&state.players[1]),
         ],
         battlefield: [
-            public_cards_v2(state, &state.players[0].battlefield, text_mode)?,
-            public_cards_v2(state, &state.players[1].battlefield, text_mode)?,
+            public_cards_v2(
+                state,
+                &state.players[0].battlefield,
+                text_mode,
+                acting_player,
+            )?,
+            public_cards_v2(
+                state,
+                &state.players[1].battlefield,
+                text_mode,
+                acting_player,
+            )?,
         ],
         graveyards: [
-            public_cards_v2(state, &state.players[0].graveyard, text_mode)?,
-            public_cards_v2(state, &state.players[1].graveyard, text_mode)?,
+            public_cards_v2(state, &state.players[0].graveyard, text_mode, acting_player)?,
+            public_cards_v2(state, &state.players[1].graveyard, text_mode, acting_player)?,
         ],
-        exile: public_cards_v2(state, &state.exile, text_mode)?,
+        exile: public_cards_v2(state, &state.exile, text_mode, acting_player)?,
         stack: stack_public_conqueror_v49_fake_v50(
             state,
             acting_player,
@@ -3928,7 +3939,7 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
         None
     };
     let phased_out = if public_contract {
-        public_phased_out_v1(state, text_mode)?
+        public_phased_out_v1(state, text_mode, acting_player)?
     } else {
         None
     };
@@ -4071,6 +4082,10 @@ mod effect_order_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "rl/cube_flat_observation_tests.rs"]
 mod cube_flat_observation_tests;
+
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+#[path = "rl/ward_number_tests.rs"]
+mod ward_number_tests;
 
 fn public_restricted_mana_v1(
     state: &GameState,
@@ -6891,7 +6906,7 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             ward_payments: None,
             staged_escape: None,
             phased_out: if cube_contract {
-                public_phased_out_v1(state, text_mode)?
+                public_phased_out_v1(state, text_mode, acting_player)?
             } else {
                 None
             },
@@ -12775,13 +12790,97 @@ fn public_cards(state: &GameState, ids: &[ObjectId]) -> Result<Vec<CardPublicV1>
     ids.iter().map(|&id| public_card(state, id)).collect()
 }
 
+fn public_card_for_viewer_v2(
+    state: &GameState,
+    id: ObjectId,
+    text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
+) -> Result<CardPublicV2> {
+    let mut card = public_card_v2(state, id, text_mode)?;
+    if card.stable.zone == Zone::Battlefield && !card.ability_uses_this_turn.is_empty() {
+        let object = state.objects.get(id);
+        if object
+            .v4
+            .face_down_v1
+            .is_some_and(|face| face.lookers & (1 << viewer.index()) == 0)
+        {
+            project_face_down_uses_v1(state, id, &mut card.ability_uses_this_turn);
+        }
+    }
+    Ok(card)
+}
+
+/// CR 708.2. Only the viewer's copy changes. Paid uses outlive both the
+/// grant and the stack item, so enumerating only live grants
+/// would lose them. Follow available_activatable_abilities' grant order,
+/// independent of payment order and of the hidden printed prefix.
+fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<AbilityUsePublicV4>) {
+    use crate::state::AbilityKindV4;
+    let object = state.objects.get(id);
+    let def = object.card_def;
+    let printed = CARD_DEFS[usize::from(def)].activated_abilities.len() as u16;
+    // A copy effect (Saheeli, Sublime Artificer) changes the definition in
+    // place, and a granted slot follows the printed ones of its time. So the
+    // slots of a permanent that was ever a copy have mixed starts, and their
+    // numbers would count the hidden card's abilities. They become one entry.
+    let was_copy = crate::standard_cards_v1::had_card_def_matching(
+        state,
+        id,
+        object.zone_change_count,
+        |_| true,
+    );
+    let first = if was_copy { 0 } else { printed };
+    // The Mana log records printed choices. Immediate Cauldron mana has
+    // its own tracking. Turning face up (255) is a special action.
+    uses.retain(|entry| {
+        entry.ability_kind == AbilityKindV4::Activated
+            && (first..u16::from(u8::MAX)).contains(&entry.ability_index)
+    });
+    if uses.is_empty() {
+        return;
+    }
+    let used = |slot| uses.iter().any(|entry| entry.ability_index == slot);
+    let lurker = u16::from(crate::eternal_cube_c7c_v1::LURKER_GRANTED_INDEX);
+    let crew = u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    let ordinary = !was_copy && used(printed)
+        || engine::resolved_activated_ability(def, printed as u8, state, id).is_some();
+    let has_lurker =
+        used(lurker) || crate::eternal_cube_c7c_v1::granted_lurker_ability(state, id).is_some();
+    let has_crew =
+        used(crew) || crate::eternal_cube_c9b_v1::granted_crew_ability(state, id).is_some();
+    let crew_ordinal = u16::from(ordinary) + u16::from(has_lurker);
+    let cauldron_start = crew_ordinal + u16::from(has_crew);
+    for entry in uses.iter_mut() {
+        entry.ability_index = match entry.ability_index {
+            slot if slot == lurker => u16::from(ordinary),
+            slot if slot == crew => crew_ordinal,
+            _ if was_copy => cauldron_start,
+            slot if slot == printed => 0,
+            // Cauldron reserves an equipment slot even when empty. Keep
+            // donor gaps (including unused grants) after loss of the grant.
+            // Across catalogs a second equipment grant can share this
+            // first slot. Its merged count has no separate source identity.
+            slot => cauldron_start + (slot - printed - 1),
+        };
+    }
+    uses.sort_unstable_by_key(|entry| entry.ability_index);
+    uses.dedup_by(|entry, kept| {
+        let same = entry.ability_index == kept.ability_index;
+        if same {
+            kept.uses = kept.uses.saturating_add(entry.uses);
+        }
+        same
+    });
+}
+
 fn public_cards_v2(
     state: &GameState,
     ids: &[ObjectId],
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Vec<CardPublicV2>> {
     crate::continuous_source_frame_v1::with_frame(state, || {
-        public_cards_v2_unframed(state, ids, text_mode)
+        public_cards_v2_unframed(state, ids, text_mode, viewer)
     })
 }
 // The body of the function above, run inside its source-list frame.
@@ -12789,9 +12888,10 @@ fn public_cards_v2_unframed(
     state: &GameState,
     ids: &[ObjectId],
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Vec<CardPublicV2>> {
     ids.iter()
-        .map(|&id| public_card_v2(state, id, text_mode))
+        .map(|&id| public_card_for_viewer_v2(state, id, text_mode, viewer))
         .collect()
 }
 
@@ -12996,6 +13096,31 @@ fn card_effective_identity_v1(state: &GameState, id: ObjectId) -> Option<Effecti
     })
 }
 
+/// The ward number of a public card row: the sum of every ward {N} that
+/// would trigger if an opponent targeted the permanent now, its own and the
+/// ones other permanents give it. Each of them is a trigger of its own, so
+/// the amounts add up. A ward with another cost is not in the number. A card
+/// that is not on the battlefield shows only its own ward.
+fn public_ward_generic_v1(state: &GameState, id: ObjectId) -> u16 {
+    let own = if crate::state::face_down_has_ward(state, id)
+        && crate::continuous_characteristics_v1::removal_timestamp(state, id).is_none()
+    {
+        2
+    } else if crate::continuous_characteristics_v1::printed_abilities_active(state, id) {
+        state.objects.get(id).v4.ward_generic
+    } else {
+        0
+    };
+    // The trigger scan asks the same two functions. No card of the other
+    // catalogs gives ward {N}.
+    #[cfg(feature = "standard-magezero-fixtures")]
+    let own = crate::standard_cards_v1::granted_wards(state, id)
+        .into_iter()
+        .chain(crate::standard_statics_v1::granted_ward_generics(state, id))
+        .fold(own, |sum, amount| sum.saturating_add(u16::from(amount)));
+    own
+}
+
 fn card_characteristics_v2(state: &GameState, id: ObjectId) -> CardCharacteristicsV2 {
     let object = state.objects.get(id);
     let base_power = engine::effective_base_power(state, id);
@@ -13077,15 +13202,7 @@ fn card_characteristics_v2(state: &GameState, id: ObjectId) -> CardCharacteristi
             hexproof: keywords.has(Keywords::HEXPROOF),
             indestructible: keywords.has(Keywords::INDESTRUCTIBLE),
             protection_from_monocolored: keywords.has(Keywords::PROTECTION_FROM_MONOCOLORED),
-            ward_generic: if object.v4.face_down_v1.is_some_and(|face| face.disguised)
-                && crate::continuous_characteristics_v1::removal_timestamp(state, id).is_none()
-            {
-                2
-            } else if crate::continuous_characteristics_v1::printed_abilities_active(state, id) {
-                object.v4.ward_generic
-            } else {
-                0
-            },
+            ward_generic: public_ward_generic_v1(state, id),
             minimum_blockers: if engine::object_has_type(state, id, CardType::Creature) {
                 engine::minimum_blockers_required(state, id) as u8
             } else {

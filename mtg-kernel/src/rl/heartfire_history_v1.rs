@@ -446,14 +446,24 @@ fn build_history_parts(
             player_status_v1(&state.players[1]),
         ],
         battlefield: [
-            public_cards_v2(state, &state.players[0].battlefield, text_mode)?,
-            public_cards_v2(state, &state.players[1].battlefield, text_mode)?,
+            public_cards_v2(
+                state,
+                &state.players[0].battlefield,
+                text_mode,
+                acting_player,
+            )?,
+            public_cards_v2(
+                state,
+                &state.players[1].battlefield,
+                text_mode,
+                acting_player,
+            )?,
         ],
         graveyards: [
-            public_cards_v2(state, &state.players[0].graveyard, text_mode)?,
-            public_cards_v2(state, &state.players[1].graveyard, text_mode)?,
+            public_cards_v2(state, &state.players[0].graveyard, text_mode, acting_player)?,
+            public_cards_v2(state, &state.players[1].graveyard, text_mode, acting_player)?,
         ],
-        exile: public_cards_v2(state, &state.exile, text_mode)?,
+        exile: public_cards_v2(state, &state.exile, text_mode, acting_player)?,
         stack: stack_public_history(state, acting_player)?,
         combat: combat_public_v2(state, acting_player)?,
         continuous_effects: continuous_effects_common_v2(
@@ -556,7 +566,7 @@ fn build(
             .scan_context_for(acting_player)
             .map_err(RlContractError)?,
     )?;
-    let phased_out = public_phased_out_v1(state, text_mode)?;
+    let phased_out = public_phased_out_v1(state, text_mode, acting_player)?;
     let extensions = history_extensions(
         state,
         acting_player,

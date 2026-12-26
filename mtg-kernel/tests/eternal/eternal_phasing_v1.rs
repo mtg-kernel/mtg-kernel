@@ -603,6 +603,31 @@ fn a_phased_out_permanents_counters_are_public() {
     );
 }
 
+/// A manifested creature has no ward, and the public record of it while it is
+/// phased out says so too.
+#[test]
+fn a_phased_out_manifested_creature_is_shown_without_ward() {
+    let mut state = game(true);
+    put(&mut state, P0, "Abhorrent Oculus", Zone::Battlefield);
+    to_main_of(&mut state, P0);
+    let manifested = state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .expect("Oculus manifested a card");
+    phase_out_with_gates(&mut state, P0, manifested);
+    settle(&mut state);
+    assert!(phased_out(&state, manifested));
+    let view = public_view(&state);
+    let record = &phased_out_record(&view)[0]["card"];
+    assert_eq!(record["stable"]["arena_id"], manifested.0);
+    assert_eq!(
+        record["characteristics"]["effective_keywords"]["ward_generic"],
+        0
+    );
+}
+
 /// Review finding: Shifting Woodland phased out while it is a copy of a
 /// creature card still stops being a copy at the cleanup step (its "until end
 /// of turn" ends, 702.26e), so it phases in as Shifting Woodland.

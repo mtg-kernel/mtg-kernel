@@ -29,6 +29,176 @@ fn flat(state: &GameState) -> Result<ObservationV6> {
     )
 }
 
+/// No current producer turns a battlefield permanent face down in place.
+/// Model that transition directly to exercise the historical-use boundary.
+#[test]
+fn cube_flat_face_down_uses_hide_printed_history_only_from_non_lookers() {
+    use crate::state::{AbilityKindV4, FaceDownV1};
+    for controller in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state();
+        let host = put(&mut state, controller, "Manifold Key", Zone::Battlefield);
+        let mode = ObservationTextModeV2::CubeFlatV1;
+        let card =
+            |state: &GameState, seat| public_card_for_viewer_v2(state, host, mode, seat).unwrap();
+        let raw = |state: &GameState| public_card_v2(state, host, mode).unwrap();
+        let other = controller.opponent();
+        let v4 = &mut state.objects.get_mut(host).v4;
+        v4.note_ability_use(AbilityKindV4::Activated, 0);
+        v4.note_ability_use(AbilityKindV4::Activated, 1);
+        v4.note_ability_use(AbilityKindV4::Mana, 0);
+        assert_eq!(card(&state, controller), raw(&state));
+        assert_eq!(card(&state, other), raw(&state));
+        state.objects.get_mut(host).v4.face_down_v1 = Some(FaceDownV1 {
+            disguised: true,
+            lookers: 1 << controller.index(),
+            hidden_by: None,
+            hidden_by_source: None,
+        });
+        let hidden = card(&state, other);
+        assert!(hidden.ability_uses_this_turn.is_empty());
+        assert_eq!(card(&state, controller), raw(&state));
+        let mut no_history = state.clone();
+        no_history
+            .objects
+            .get_mut(host)
+            .v4
+            .ability_uses_this_turn
+            .clear();
+        assert_eq!(hidden, card(&no_history, other));
+        assert_ne!(card(&state, controller), card(&no_history, controller));
+
+        // The ordinary equipment grant follows two printed slots. Two
+        // activations on one slot stay one count even after detachment.
+        let v4 = &mut state.objects.get_mut(host).v4;
+        v4.note_ability_use(AbilityKindV4::Activated, 2);
+        v4.note_ability_use(AbilityKindV4::Activated, 2);
+        v4.note_ability_use(AbilityKindV4::Activated, 4);
+        let entry = |ability_index, uses| AbilityUsePublicV4 {
+            ability_kind: AbilityKindV4::Activated,
+            ability_index,
+            uses,
+        };
+        assert_eq!(
+            card(&state, other).ability_uses_this_turn,
+            [entry(0, 2), entry(2, 1)]
+        );
+        assert_eq!(card(&state, controller), raw(&state));
+        // A former controller can retain its look. Both seats now see the
+        // unmodified record, including the old printed activations.
+        state
+            .objects
+            .get_mut(host)
+            .v4
+            .face_down_v1
+            .as_mut()
+            .unwrap()
+            .lookers = 3;
+        assert_eq!(card(&state, other), raw(&state));
+        assert_eq!(card(&state, controller), raw(&state));
+    }
+}
+
+/// Swift Reconfiguration makes a face-down creature an artifact, so
+/// Saheeli's -2 can make it a copy until cleanup, also twice in a turn. The
+/// uses from before a copy and from its time have slots with different
+/// starts. What the other player sees never depends on the hidden card: not
+/// the uses, whose slots count its abilities, and nothing else on the row.
+#[test]
+fn cube_flat_face_down_uses_across_a_copy_dont_count_the_hidden_abilities() {
+    use crate::effect::ExecCtx;
+    use crate::eternal_cube_c8b_v1::{begin_cleanup, saheeli_minus_two};
+    use crate::state::{AbilityKindV4, AbilitySourceContractV4, FaceDownV1, StackTargetContractV4};
+    let crew = u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    for controller in [PlayerId::P0, PlayerId::P1] {
+        let seen = |hidden: &str| {
+            let mut state = ready_state();
+            let mut enters = |name: &str| put(&mut state, controller, name, Zone::Battlefield);
+            let host = enters(hidden);
+            let swift = enters("Swift Reconfiguration");
+            let saheeli = enters("Saheeli, Sublime Artificer");
+            // Two activated abilities, then none.
+            let models = [enters("Walking Ballista"), enters("Llanowar Elves")];
+            state.objects.get_mut(host).v4.face_down_v1 = Some(FaceDownV1 {
+                disguised: true,
+                lookers: 1 << controller.index(),
+                hidden_by: None,
+                hidden_by_source: None,
+            });
+            let [aura, permanent] = [swift, host].map(|id| state.objects.get(id).zone_change_count);
+            state
+                .attach_object_exact(swift, aura, host, permanent)
+                .unwrap();
+            let own = state.objects.get(host).card_def;
+            // The second ability of a card in Agatha's Soul Cauldron.
+            let ping = |state: &mut GameState| {
+                let live = state.objects.get_mut(host);
+                let printed = CARD_DEFS[usize::from(live.card_def)]
+                    .activated_abilities
+                    .len() as u16;
+                live.v4
+                    .note_ability_use(AbilityKindV4::Activated, printed + 2);
+            };
+            // The same row for the game saved and loaded.
+            let row = |state: &GameState| {
+                let card = |state: &GameState| {
+                    let mode = ObservationTextModeV2::CubeFlatV1;
+                    public_card_for_viewer_v2(state, host, mode, controller.opponent()).unwrap()
+                };
+                let saved = serde_json::to_vec(state).unwrap();
+                let loaded: GameState = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(card(&loaded), card(state), "{hidden}");
+                card(state)
+            };
+            ping(&mut state);
+            let live = state.objects.get_mut(host);
+            live.v4.note_ability_use(AbilityKindV4::Activated, crew);
+            let mut rows = vec![row(&state)];
+            for model in models {
+                let mut minus_two = ExecCtx::no_targets(saheeli, controller);
+                minus_two.ability_source_contract =
+                    Some(AbilitySourceContractV4::capture(&state, saheeli));
+                minus_two.targets = vec![Target::Object(host), Target::Object(model)];
+                minus_two.target_contracts = minus_two
+                    .targets
+                    .iter()
+                    .map(|target| StackTargetContractV4::try_capture(&state, *target).unwrap())
+                    .collect();
+                crate::effect::execute(&saheeli_minus_two(), &minus_two, &mut state);
+                let copied = state.objects.get(model).card_def;
+                assert_eq!(state.objects.get(host).card_def, copied, "{hidden}");
+                rows.push(row(&state));
+                ping(&mut state);
+                rows.push(row(&state));
+            }
+            begin_cleanup(&mut state);
+            assert_eq!(state.objects.get(host).card_def, own, "{hidden}");
+            rows.push(row(&state));
+            rows
+        };
+        // No activated ability, one, two and four.
+        let plain = seen("Lightning Bolt");
+        for hidden in ["Mother of Runes", "Manifold Key", "Umezawa's Jitte"] {
+            assert_eq!(seen(hidden), plain, "{hidden}, {controller:?}");
+        }
+        // Each time the Crew ability first, then the Cauldron's.
+        let uses = plain.iter().map(|card| {
+            card.ability_uses_this_turn
+                .iter()
+                .map(|entry| (entry.ability_index, entry.uses))
+                .collect::<Vec<_>>()
+        });
+        let expected = [
+            [(0, 1), (2, 1)],
+            [(0, 1), (1, 1)],
+            [(0, 1), (1, 2)],
+            [(0, 1), (1, 2)],
+            [(0, 1), (1, 3)],
+            [(0, 1), (1, 3)],
+        ];
+        assert_eq!(uses.collect::<Vec<_>>(), expected, "{controller:?}");
+    }
+}
+
 #[test]
 fn cube_flat_observation_reports_public_shroud() {
     let mut state = ready_state();

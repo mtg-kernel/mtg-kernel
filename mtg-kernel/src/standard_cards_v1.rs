@@ -4535,7 +4535,9 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 }
 
 /// Ward amounts `host` gains from this module's Auras attached to it
-/// ("Enchanted permanent has ward {N}").
+/// ("Enchanted permanent has ward {N}"), and from Innkeeper's Talent. None
+/// while the host's abilities are taken away. The trigger scan and the
+/// public card row both ask here.
 pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
     let Some(host_live) = state.objects.try_get(host) else {
         return Vec::new();
@@ -4560,6 +4562,11 @@ pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
     if host_live.zone == Zone::Battlefield && has_counters(state, host) {
         let classes = controlled_classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
         wards.extend((0..classes).map(|_| 1));
+    }
+    if !wards.is_empty()
+        && crate::continuous_characteristics_v1::removal_timestamp(state, host).is_some()
+    {
+        wards.clear();
     }
     wards
 }
