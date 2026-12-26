@@ -55,6 +55,11 @@ pub struct PhasedOutV1 {
     pub lifelink: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deathtouch: bool,
+    /// Last known information (608.2h): its base power just before it phased
+    /// out, for Curie's combat draw. Recorded only if such a draw of its own
+    /// waited on the stack, and dropped once none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_power: Option<u32>,
 }
 
 // A record without attachment facts hashes exactly as before they existed.
@@ -75,6 +80,10 @@ impl Hash for PhasedOutV1 {
         }
         if self.deathtouch {
             b"phased-out-deathtouch/v1".hash(state);
+        }
+        if let Some(base_power) = self.base_power {
+            b"phased-out-base-power/v1".hash(state);
+            base_power.hash(state);
         }
     }
 }
@@ -143,7 +152,7 @@ pub(crate) fn phase_out(state: &mut GameState, object: ObjectId) {
     if state.objects.get(object).zone != Zone::Battlefield || phased_out(state, object) {
         return;
     }
-    // Read damage characteristics in the complete pre-phase battlefield.
+    // Read last known information in the complete pre-phase battlefield.
     // Moving any member first can remove a continuous effect on another.
     let mut group = vec![(object, None)];
     let mut visited = std::collections::HashSet::from([object]);
@@ -166,6 +175,7 @@ pub(crate) fn phase_out(state: &mut GameState, object: ObjectId) {
                 with,
                 keyword(crate::card_def::Keywords::LIFELINK),
                 keyword(crate::card_def::Keywords::DEATHTOUCH),
+                crate::eternal_legacy_e7a_v1::curie::waiting_draw_power(state, id),
             )
         })
         .collect::<Vec<_>>();
@@ -181,9 +191,9 @@ pub(crate) fn phase_out(state: &mut GameState, object: ObjectId) {
         }
         state.objects.get_mut(object).v4.attached_to = None;
     }
-    for (id, with, lifelink, deathtouch) in group {
+    for (id, with, lifelink, deathtouch, base_power) in group {
         let attached = if id == object { attached_to } else { None };
-        phase_out_one(state, id, with, attached, lifelink, deathtouch);
+        phase_out_one(state, id, with, attached, lifelink, deathtouch, base_power);
     }
 }
 
@@ -194,6 +204,7 @@ fn phase_out_one(
     attached_to: Option<ObjectLinkV4>,
     lifelink: bool,
     deathtouch: bool,
+    base_power: Option<u32>,
 ) {
     let controller = state.objects.get(id).controller;
     let link = live_link(state, id);
@@ -211,6 +222,7 @@ fn phase_out_one(
         attached_to,
         lifelink,
         deathtouch,
+        base_power,
     });
     // What lasts "for as long as" this permanent remains on the battlefield
     // ends here and does not start again when it phases in (702.26f, 611.2b).
@@ -417,6 +429,37 @@ pub(crate) fn last_known_deathtouch(state: &GameState, object: ObjectId) -> Opti
         .iter()
         .find(|phased| phased.object.object == object && phased.holds(state))
         .map(|phased| phased.deathtouch)
+}
+
+/// The base power recorded for `object` as it phased out. `None` if that
+/// permanent is not phased out or had no combat draw waiting.
+pub(crate) fn last_known_base_power(state: &GameState, object: ObjectLinkV4) -> Option<u32> {
+    read_state(state)?
+        .phased_out
+        .iter()
+        .find(|phased| phased.object == object && phased.holds(state))?
+        .base_power
+}
+
+/// Drops the base power recorded for each permanent whose combat draw no
+/// longer waits on the stack: it resolved, or something removed it.
+pub(crate) fn forget_finished_draws(state: &mut GameState) {
+    let Some(e5a) = read_state(state) else {
+        return;
+    };
+    let finished: Vec<usize> = e5a
+        .phased_out
+        .iter()
+        .enumerate()
+        .filter(|(_, phased)| {
+            phased.base_power.is_some()
+                && !crate::eternal_legacy_e7a_v1::curie::draw_waits(state, phased.object)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    for at in finished {
+        e5a_state(state).phased_out[at].base_power = None;
+    }
 }
 
 /// An indirect record and the ordinary attachment relation are two views of

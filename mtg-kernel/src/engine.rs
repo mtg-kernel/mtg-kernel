@@ -23010,6 +23010,12 @@ fn advance_loop_in_driver_v1(state: &mut GameState) -> Decision {
         return Decision::Halted { mechanic, source };
     }
     let decision = advance_until_decision_unaudited(state);
+    if !matches!(
+        decision,
+        Decision::GameOver { .. } | Decision::Halted { .. }
+    ) {
+        crate::eternal_e5a_v1::phasing::forget_finished_draws(state);
+    }
     // A crossing ends the call with its terminal (the bound halt, or an
     // earlier halt or natural result that keeps precedence): no donor scan
     // of the battlefield follows it.
