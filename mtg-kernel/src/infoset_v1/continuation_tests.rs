@@ -2440,6 +2440,53 @@ mod departed {
             assert_eq!(followed(&state), [false; 2]);
         }
     }
+
+    /// An exported game can't link the last stats of a sacrificed creature to
+    /// its card any more. A land that was a creature as it paid for casualty
+    /// is still accepted there.
+    #[test]
+    fn issue1621_an_animated_land_paid_for_casualty_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Mishra's Foundry", "Make Disappear", "Island"],
+                &["Lightning Bolt", "Burst Lightning", "Island"],
+            );
+            let id = |name| card_id_by_name(name).unwrap();
+            let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+            put(&mut state, foundry, Zone::Battlefield);
+            float(&mut state, me, &[(ManaColor::C, 2)]);
+            advance_until_decision(&mut state);
+            act(&mut state, Action::ActivateAbility(foundry, 0)).unwrap();
+            pass_until_stack_empty(&mut state);
+            let red = [(ManaColor::R, 1)];
+            float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            float(&mut state, me.opponent(), &red);
+            pass(&mut state, 1);
+            let face = Target::Player(me);
+            let bolt = cast(&mut state, me.opponent(), "Lightning Bolt", &red, face);
+            // The opponent keeps a response, so that no pass is forced later.
+            float(&mut state, me.opponent(), &red);
+            pass(&mut state, 1);
+            let counter = hand_card(&state, me, id("Make Disappear"));
+            act(&mut state, Action::CastSpell(counter)).unwrap();
+            loop {
+                let action = match advance_until_decision(&mut state) {
+                    Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(bolt)),
+                    Decision::CastSpellOrPass { .. } => break,
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                act(&mut state, action).unwrap();
+            }
+            assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+            assert_eq!(state.stack.len(), 3);
+            pass(&mut state, 2);
+            keep_target(&mut state, counter);
+            pass(&mut state, 1);
+            check(&state, &lists, "the casualty copy waits", Next::Priority);
+        }
+    }
 }
 
 /// An entry in a map with objects as keys lends its generation to its key

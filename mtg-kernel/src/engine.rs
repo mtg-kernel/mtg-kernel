@@ -5917,7 +5917,7 @@ fn validate_spell_source_contract_fields_inner(
                 "spell optional additional-cost provenance is not definition-owned".to_string(),
             );
         }
-        spell_optional_paid_refs(item, def, kind)?;
+        spell_optional_paid_refs(state, item, def, kind)?;
     }
     let battlemage_kickers = item.v4.battlemage_kickers_v1.0;
     let bad_kicker_receipt = if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
@@ -15514,6 +15514,7 @@ fn optional_additional_cost_selection_is_complete(
 
 /// Escape receipts precede the optional sacrifice receipt regardless of payment order.
 fn spell_optional_paid_refs<'a>(
+    state: &GameState,
     item: &'a StackItem,
     def: &card_def::CardDef,
     kind: OptionalAdditionalCostDef,
@@ -15528,7 +15529,7 @@ fn spell_optional_paid_refs<'a>(
             return Err("duplicate blight payment".into());
         }
         let paid = std::slice::from_ref(blight);
-        validate_optional_additional_paid_refs(kind, item.controller, paid)?;
+        validate_optional_additional_paid_refs(state, kind, item.controller, paid)?;
         return Ok(paid);
     }
     if let Some(costs) = item.v4.cast_method.and_then(|method| {
@@ -15561,14 +15562,15 @@ fn spell_optional_paid_refs<'a>(
         {
             return Err("optional escape carries invalid exile or sacrifice provenance".into());
         }
-        validate_optional_additional_paid_refs(kind, item.controller, sacrifice)?;
+        validate_optional_additional_paid_refs(state, kind, item.controller, sacrifice)?;
         return Ok(sacrifice);
     }
-    validate_optional_additional_paid_refs(kind, item.controller, refs)?;
+    validate_optional_additional_paid_refs(state, kind, item.controller, refs)?;
     Ok(refs)
 }
 
 fn validate_optional_additional_paid_refs(
+    state: &GameState,
     kind: OptionalAdditionalCostDef,
     controller: PlayerId,
     refs: &[PaidCostRefV4],
@@ -15612,12 +15614,13 @@ fn validate_optional_additional_paid_refs(
             let [paid] = refs else {
                 return Err("blight requires one payment".into());
             };
+            // Its type was checked as it was paid. The creature may have died
+            // or become something else since, and a face-down one may hide
+            // any card (#1621).
             if paid.zone != Zone::Battlefield
                 || paid.controller != controller
                 || paid.visible_to_mask != 0b11
-                || !card_def::CARD_DEFS
-                    .get(usize::from(paid.card_def))
-                    .is_some_and(has_permanent_card_type)
+                || usize::from(paid.card_def) >= card_def::CARD_DEFS.len()
             {
                 return Err("invalid blight payment".into());
             }
@@ -15632,14 +15635,16 @@ fn validate_optional_additional_paid_refs(
                 .get(paid.card_def as usize)
                 .ok_or("Bargain paid permanent definition is missing")?;
             // The sacrifice was an artifact, enchantment or token as it left
-            // the battlefield. In the eternal catalog any permanent card may
-            // have been an artifact then: Liquimetal Coating makes one an
-            // artifact (wave S1b) and Mycosynth Lattice every one (wave
-            // S1f), and the provenance keeps no record of its types.
+            // the battlefield. In the eternal catalog any permanent may have
+            // been an artifact then: Liquimetal Coating makes one an artifact
+            // (wave S1b) and Mycosynth Lattice every one (wave S1f), also a
+            // face-down one that hides any card. The game keeps no record of
+            // that. Elsewhere only a creature can have become an artifact.
             let eligible = def.is_token
-                || def.has_type(CardType::Artifact)
-                || def.has_type(CardType::Enchantment)
-                || (cfg!(feature = "eternal-fixtures") && has_permanent_card_type(def));
+                || either_face_has_type(def, CardType::Artifact)
+                || either_face_has_type(def, CardType::Enchantment)
+                || cfg!(feature = "eternal-fixtures")
+                || left_as_creature(state, paid);
             if paid.controller != controller
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
@@ -15660,11 +15665,7 @@ fn validate_optional_additional_paid_refs(
             if paid.controller != controller
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
-                || !(def.has_type(CardType::Creature)
-                    || def
-                        .transform_face
-                        .as_ref()
-                        .is_some_and(|face| face.types.contains(&CardType::Creature)))
+                || !(either_face_has_type(def, CardType::Creature) || left_as_creature(state, paid))
             {
                 return Err("Casualty paid provenance is not one eligible sacrifice".to_string());
             }
@@ -15680,17 +15681,25 @@ fn sacrifice_destination(zone: Zone) -> bool {
     matches!(zone, Zone::Graveyard | Zone::Exile)
 }
 
-/// Whether either face of `def` has a permanent card type.
-fn has_permanent_card_type(def: &card_def::CardDef) -> bool {
-    [
-        CardType::Artifact,
-        CardType::Creature,
-        CardType::Enchantment,
-        CardType::Land,
-        CardType::Planeswalker,
-    ]
-    .iter()
-    .any(|card_type| def.types.contains(card_type) || def.types_for_face(1).contains(card_type))
+/// Whether the permanent sacrificed for `paid` left the battlefield as a
+/// creature, whatever its card prints: an animated land, a crewed Vehicle or a
+/// face-down card (#1621). Its last stats are recorded only if it did. An
+/// exported game can't link that record to the card any more. It names a
+/// placeholder instead, which never moved, and any of those will do.
+fn left_as_creature(state: &GameState, paid: &PaidCostRefV4) -> bool {
+    state.creature_stats_lki_v1.iter().flatten().any(|stats| {
+        let left = stats.source;
+        (left.object == paid.object
+            && left.zone_change_count.checked_add(1) == Some(paid.zone_change_count))
+            || state.objects.try_get(left.object).is_some_and(|live| {
+                live.zone == Zone::Command && live.zone_change_count == left.zone_change_count
+            })
+    })
+}
+
+/// Whether either face of `def` has `card_type`.
+fn either_face_has_type(def: &card_def::CardDef, card_type: CardType) -> bool {
+    def.has_type(card_type) || def.types_for_face(1).contains(&card_type)
 }
 
 /// Whether an `AltCostDef::condition` currently holds against `player`'s
@@ -30743,7 +30752,12 @@ fn triggered_stack_item_expected_target_spec(
         return Err("trigger optional additional-cost provenance changed".to_string());
     }
     if let Some(kind) = expected_optional_cost {
-        validate_optional_additional_paid_refs(kind, item.controller, &item.v4.paid_cost_refs)?;
+        validate_optional_additional_paid_refs(
+            state,
+            kind,
+            item.controller,
+            &item.v4.paid_cost_refs,
+        )?;
     }
     let definition_trigger = item.v4.granted_by.is_none()
         && definition_target_spec.is_some()
@@ -33933,7 +33947,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     if item.kind == StackItemKind::Spell {
         if let Some(kind) = item.v4.optional_additional_cost_paid {
             let def = &card_def::CARD_DEFS[state.objects.get(item.source).card_def as usize];
-            let Ok(receipts) = spell_optional_paid_refs(&item, def, kind) else {
+            let Ok(receipts) = spell_optional_paid_refs(state, &item, def, kind) else {
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
