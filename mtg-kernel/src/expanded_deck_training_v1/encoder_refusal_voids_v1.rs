@@ -14,7 +14,8 @@
 //! - any other refusal, a third failed attempt of either cause, and every
 //!   other collection error are fatal;
 //! - every slot runs to its end, so the ledgers and the stop do not depend on
-//!   the worker count, and the stop is the lowest failing slot's;
+//!   the worker count, and the stop is the lowest failing slot's. Only
+//!   supervision (`m3_supervision_v1`) ends a batch earlier;
 //! - the two ledgers are published first, then exactly one of
 //!   `collection-stop.json` or `collection.json`;
 //! - caps are separate (ruling on DECISIONS-1 T15 and M3.6): distinct voided
@@ -637,6 +638,12 @@ fn verify_retry_seed_overrides_v1(
                 && entry.starting_player == episode.starting_player,
             "non-natural ledger entry does not match the scheduled episode",
         )?;
+        #[cfg(feature = "eternal-fixtures")]
+        m3_halt_charge_v1::check(
+            entry.charge.as_ref(),
+            episode.hand_knowledge_by_name_v2,
+            entry.step,
+        )?;
         ensure(
             attempts
                 .insert((entry.slot, entry.attempt), entry.seed)
@@ -758,6 +765,13 @@ static INJECTED_PANICS_FOR_TEST_V1: std::sync::Mutex<BTreeSet<u64>> =
     std::sync::Mutex::new(BTreeSet::new());
 
 #[cfg(test)]
+thread_local! {
+    /// How many refusals this thread has recorded, or begun to.
+    pub(super) static RECORDED_FOR_TEST_V1: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 pub(crate) fn inject_refusal_for_test_v1(
     seed: u64,
     step: u64,
@@ -840,4 +854,4 @@ pub(crate) fn fail_after_ledgers_for_test_v1(_directory: &Path) -> Result<(), St
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

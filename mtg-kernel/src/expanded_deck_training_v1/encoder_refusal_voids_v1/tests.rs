@@ -24,20 +24,24 @@ fn command_v1(eligible: &[&str], per_update: u32, union: u32) -> EncoderRefusalV
     }
 }
 
-fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
+pub(in crate::expanded_deck_training_v1) fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
     command_v1(&RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1, 8, 8)
 }
 
-struct FixtureV1 {
-    root: crate::test_temp_dir_v1::TempTestDir,
-    source: ExpandedModelSourceV1,
-    episodes: Vec<ExpandedEpisodeV1>,
+pub(in crate::expanded_deck_training_v1) struct FixtureV1 {
+    pub(in crate::expanded_deck_training_v1) root: crate::test_temp_dir_v1::TempTestDir,
+    pub(in crate::expanded_deck_training_v1) source: ExpandedModelSourceV1,
+    pub(in crate::expanded_deck_training_v1) episodes: Vec<ExpandedEpisodeV1>,
 }
 
 /// A synthetic FlatV4 learner (self-play, learner seat 0) and `count`
 /// Pauper episodes whose seeds start at `base_seed`; each test uses its own
 /// seeds because the injections are process-wide.
-fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
+pub(in crate::expanded_deck_training_v1) fn fixture_v1(
+    label: &str,
+    base_seed: u64,
+    count: u64,
+) -> FixtureV1 {
     let identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V4;
     let root = crate::test_temp_dir_v1::TempTestDir::new_v1(label);
     let source_struct =
@@ -186,7 +190,7 @@ fn trajectory_seed_v1(directory: &Path, slot: usize) -> u64 {
     value["episode"]["seed"].as_u64().unwrap()
 }
 
-fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     EncoderRefusalVoidEntryV1 {
         slot,
         attempt: 1,
@@ -216,7 +220,7 @@ fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     }
 }
 
-fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
     NonNaturalLedgerEntryV1 {
         slot,
         attempt: 1,
@@ -228,6 +232,8 @@ fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
         terminal_reason: "halted".into(),
         error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
         step: 1,
+        #[cfg(feature = "eternal-fixtures")]
+        charge: None,
     }
 }
 
@@ -1225,6 +1231,115 @@ fn write_halt_ledger_v1(
         },
         count,
     )
+}
+
+/// The scheduled game in `slot` halted after one policy step.
+#[cfg(feature = "eternal-fixtures")]
+fn scheduled_halt_v1(fixture: &FixtureV1, slot: usize) -> NonNaturalLedgerEntryV1 {
+    let episode = &fixture.episodes[slot];
+    NonNaturalLedgerEntryV1 {
+        episode_id: episode.id.clone(),
+        seed: episode.seed,
+        starting_player: episode.starting_player,
+        decks: episode.selected.each_ref().map(|deck| deck.label.clone()),
+        ..halt_at_v1(slot)
+    }
+}
+
+/// A by-name run charges every halt to an action. A row without that is an
+/// error there, and a row with it is one everywhere else.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
+    use m3_halt_charge_v1::HaltChargeV1;
+    let fixture = fixture_v1("t15-charge", 2_026_122_390, 2);
+    let mut by_name = fixture.episodes.clone();
+    for episode in &mut by_name {
+        episode.hand_knowledge_by_name_v2 = true;
+    }
+    let plain = scheduled_halt_v1(&fixture, 1);
+    let with_charge = |last_action, physical_decisions| {
+        let mut entry = plain.clone();
+        entry.charge = Some(HaltChargeV1::new(last_action, physical_decisions));
+        entry
+    };
+    let charged = with_charge(Some((None, 1)), 1);
+    let invalid = with_charge(Some((None, 2)), 1);
+    let too_many = with_charge(Some((None, 1)), 2);
+    let no_action = with_charge(None, 0);
+    let kinds = both_kinds_v1().config.eligible_kinds;
+    let (voids, _) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let episode = &fixture.episodes[1];
+    let second = derived_retry_seed_v1(&episode.id, episode.seed, 1);
+    for (name, entry, in_by_name, elsewhere) in [
+        ("plain", plain, false, true),
+        ("charged", charged, true, false),
+        ("invalid", invalid, false, false),
+        ("too-many", too_many, false, false),
+        ("no-action", no_action, false, false),
+    ] {
+        let ledger = NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![entry],
+        };
+        let (halts, _) = write_halt_ledger_v1(&fixture, name, ledger);
+        let with_voids = |episodes: &[ExpandedEpisodeV1]| {
+            voided_retry_seed_overrides_v1(&voids, 0, Some(&halts), &kinds, episodes)
+        };
+        let expected = |accepted: bool| accepted.then(|| vec![None, Some(second)]);
+        assert_eq!(with_voids(&by_name).ok(), expected(in_by_name), "{name}");
+        assert_eq!(
+            with_voids(&fixture.episodes).ok(),
+            expected(elsewhere),
+            "{name}"
+        );
+        // Without void rules no run charges its halts.
+        for episodes in [&by_name, &fixture.episodes] {
+            assert_eq!(
+                ledgered_retry_seed_overrides_v1(&halts, episodes).ok(),
+                expected(elsewhere),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A resume reads the ledgers of a saved collection again. In a run that
+/// charges none of its halts it takes a row without a `charge`, but not one
+/// that says `null`.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_resume_refuses_a_null_charge() {
+    let fixture = fixture_v1("t15-null-charge", 2_026_122_395, 2);
+    let (command, episodes) = (both_kinds_v1(), &fixture.episodes);
+    let halts = vec![scheduled_halt_v1(&fixture, 1)];
+    let summary = void_summary_v1(&command, episodes, &[], &halts).unwrap();
+    let (voids, count) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let mut ledger = json!(NonNaturalLedgerV1 {
+        schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+        entries: halts,
+    });
+    let resume = |name: &str, ledger: &Value| {
+        let saved = json!({
+            "encoder_refusal_voids": command,
+            "encoder_refusal_void_ledger": voids,
+            "encoder_refusal_attempts": count,
+            "encoder_refusal_void_summary": summary,
+            "non_natural_ledger": publish_json(&fixture.root, name, ledger).unwrap(),
+        });
+        validate_completed_void_collection_v1(&saved, &command, episodes, 0.5)
+    };
+    let second = derived_retry_seed_v1(&episodes[1].id, episodes[1].seed, 1);
+    assert_eq!(
+        resume("left-out.json", &ledger).unwrap(),
+        [None, Some(second)]
+    );
+    ledger["entries"][0]["charge"] = Value::Null;
+    let error = resume("null.json", &ledger).unwrap_err();
+    assert!(
+        error.contains("null, expected a `charge` object"),
+        "{error}"
+    );
 }
 
 #[test]
