@@ -1282,6 +1282,18 @@ class RegistryIsolationTests(unittest.TestCase):
         canonical.start()
         self.addCleanup(canonical.stop)
 
+    def test_unsupported_process_namespace_refuses_before_access(self):
+        # Do not use Linux PID cleanup on Darwin or another unsupported system.
+        os.environ[slots.ROOT_ENV] = "/Volumes/host-lock"
+        with (patch.object(os, "name", "posix"),
+              patch.object(slots, "process_state", side_effect=AssertionError("inspected a PID")),
+              patch.object(slots.Mutex, "__enter__", side_effect=AssertionError("took the mutex")),
+              patch.object(Path, "resolve", side_effect=AssertionError("resolved a share"))):
+            for platform in ("darwin", "freebsd14"):
+                with (self.subTest(platform=platform), patch.object(sys, "platform", platform),
+                      self.assertRaisesRegex(slots.Refused, "process accounting")):
+                    slots.root_dir()
+
     @unittest.skipUnless(os.name == "nt", "native Windows registry")
     def test_windows_can_still_use_its_default(self):
         os.environ.pop(slots.ROOT_ENV)
