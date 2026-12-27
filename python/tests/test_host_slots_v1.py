@@ -1273,7 +1273,6 @@ class HostSlotsTests(unittest.TestCase):
         assert len(slots.parse_cores(status["free"])) == len(CPUS)
 
 
-@unittest.skipUnless(os.name == "nt", "Windows job helpers")
 class RegistryIsolationTests(unittest.TestCase):
     """All roots, including the simulated Windows store, are private fixtures."""
 
@@ -1397,6 +1396,7 @@ class RegistryIsolationTests(unittest.TestCase):
         self.assertFalse(stale.exists())
 
 
+@unittest.skipUnless(os.name == "nt", "Windows job helpers")
 class IdleHelperTests(unittest.TestCase):
     setUp = HostSlotsTests.setUp
 
