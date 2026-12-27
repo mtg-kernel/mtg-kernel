@@ -1,6 +1,12 @@
 # Core slots on reserved hosts
 
-`python/tools/host_slots_v1.py` lets untimed work use the cores that timed work leaves idle. It works alongside the whole-host reservation (`python/tools/host_reservation_v1.py`) and does not replace it. The tool is kept byte-identical with spellbench `python/tools/host_slots_v1.py`; change both together.
+`python/tools/host_slots_v1.py` lets untimed work use the cores that timed work leaves idle. It works alongside the whole-host reservation (`python/tools/host_reservation_v1.py`) and does not replace it. Coordinate changes to the store format and access rules with Spellbench's `python/tools/host_slots_v1.py`. The implementations can differ in details such as file retry backoff.
+
+## Choose the process namespace
+
+Inspect a Windows host from native Windows Python, even for `status`. The scheduler checks process identities and may remove records for processes it cannot find. Linux process IDs cannot establish whether a Windows worker is alive.
+
+On POSIX, set `HOST_SLOTS_ROOT` explicitly to the independent registry for that host or test. Use one shared directory for all participants on that host and keep its records in that process namespace. Never point it at a Windows registry, including through WSL, a mount or a link. An empty or missing setting, a Windows drive path, a detected alias or descendant of the standard Windows registry, or a redirected host directory or lock is refused. Linux also needs readable mount IDs in `/proc/self/fdinfo`. An independent registry tells you nothing about free capacity on a Windows host.
 
 The v1 lock at `C:/mtg-node/host-lock/<HOST>.lock` keeps its exact meaning. This tool never writes it, and existing launchers, rated runs and CI pause hooks need no change. Slot records live beside it, in `<HOST>.slots/`.
 

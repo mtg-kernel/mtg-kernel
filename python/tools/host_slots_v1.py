@@ -551,8 +551,69 @@ def host() -> str:
     return os.environ.get(HOST_ENV) or re.sub(r"[^A-Za-z0-9-]", "-", platform.node()).upper()
 
 
+def _linux_mount_id(path: Path) -> int | None:
+    """Identify even same-device bind mounts. A missing directory has no mount yet."""
+    try:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)  # metadata only
+    except FileNotFoundError:
+        return None
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    finally:
+        os.close(fd)
+    ids = [line.partition(b":")[2].strip() for line in info.splitlines() if line.startswith(b"mnt_id:")]
+    if len(ids) != 1 or not ids[0].isdigit() or int(ids[0]) <= 0:
+        raise Refused("cannot verify the Linux mount identity of HOST_SLOTS_ROOT")
+    return int(ids[0])
+
+
 def root_dir() -> Path:
-    return Path(os.environ.get(ROOT_ENV) or CANONICAL_ROOT)
+    """Only the Windows scheduler can establish liveness in the Windows registry.
+
+    Even status reaps absent PIDs. Linux /proc cannot establish that a Windows
+    PID is absent, and silently moving the operation to a separate registry
+    would make an occupied host look free.
+    """
+    configured = os.environ.get(ROOT_ENV)
+    if os.name == "nt":
+        return Path(configured or CANONICAL_ROOT)
+    refusal = ("Windows host slots require the Windows scheduler, including status. "
+               "For an independent Linux host or test, set HOST_SLOTS_ROOT to its own directory.")
+    if (not configured or not configured.strip() or not configured.isprintable()
+            or re.match(r"^[A-Za-z]:", configured) or "\\" in configured):
+        raise Refused(refusal)
+    root = Path(configured)
+    windows = Path(CANONICAL_ROOT)
+    name = host()
+    if (not name.isprintable() or name in (".", "..") or not name.strip()
+            or any(c in name for c in "/\\:")):
+        raise Refused("HOST_SLOTS_HOST must be a single host name")
+    try:
+        # DrvFS accepts case variants. Compare path components, so a different
+        # directory with the same text prefix remains usable.
+        resolved = root.resolve()
+        for path, protected in ((Path(os.path.abspath(root)), windows), (resolved, windows.resolve())):
+            prefix = tuple(part.casefold() for part in protected.parts)
+            if tuple(part.casefold() for part in path.parts[:len(prefix)]) == prefix:
+                raise Refused(refusal)
+        linux = sys.platform == "linux"
+        root_mount = _linux_mount_id(resolved) if linux else None
+        for suffix in ("", f"{name}.slots", f"{name}.util", f"{name}.lock"):
+            candidate, shared = resolved / suffix, windows / suffix
+            # An independent root may itself be a symlink. Its record directories
+            # must stay there, including when a link changes the host label.
+            if suffix and (candidate.is_symlink() or candidate.resolve() != candidate):
+                raise Refused(refusal)
+            if suffix and linux and _linux_mount_id(candidate) not in (None, root_mount):
+                raise Refused(refusal)
+            try:
+                if candidate.samefile(shared):
+                    raise Refused(refusal)
+            except FileNotFoundError:
+                pass  # New private directories may not exist yet.
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise Refused("cannot verify that HOST_SLOTS_ROOT is separate from Windows") from exc
+    return root
 
 
 def lock_path() -> Path:

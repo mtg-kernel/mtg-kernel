@@ -15,6 +15,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from queue import Queue
 from unittest.mock import MagicMock, patch
@@ -1273,6 +1274,129 @@ class HostSlotsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "nt", "Windows job helpers")
+class RegistryIsolationTests(unittest.TestCase):
+    """All roots, including the simulated Windows store, are private fixtures."""
+
+    def setUp(self):
+        HostSlotsTests.setUp(self)
+        canonical = patch.object(slots, "CANONICAL_ROOT", str(self.host))
+        canonical.start()
+        self.addCleanup(canonical.stop)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows registry")
+    def test_windows_can_still_use_its_default(self):
+        os.environ.pop(slots.ROOT_ENV)
+        self.assertEqual(slots.status()["root"], str(self.host))
+
+    @unittest.skipIf(os.name == "nt", "POSIX registry selection")
+    def test_no_foreign_record_is_reaped_even_by_status(self):
+        store = self.host / "TESTHOST.slots"
+        lock(self.host)
+        for name in ("claim-one.json", "queue-two.json", "delay-lending-one.json"):
+            (store / name).write_bytes(b'{"id":"one","pid":123,"creation_time":134123456789012345}')
+
+        def inventory():
+            return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in self.host.rglob("*")}
+
+        before = inventory()
+        args = ["--lane", "test", "--work-id", "unit", "--cores", "1"]
+        log = self.tmp_path / "new" / "submit.log"
+        cmds = [["status"], ["watch", "--once"], ["watch-report"], ["timed", "--cores", "0", "--", "x"],
+                ["run", *args, "--", "x"], ["submit", *args, "--log", str(log), "--", "x"]]
+        os.environ[slots.TOKEN_ENV] = TOKEN
+        with (patch.object(slots, "process_state", return_value="absent") as state,
+              patch.object(slots.Mutex, "__enter__", side_effect=AssertionError("took the mutex")),
+              patch.object(Path, "mkdir", side_effect=AssertionError("created a directory")),
+              patch.object(subprocess, "Popen", side_effect=AssertionError("started a process")),
+              patch.object(sys, "stderr", new_callable=StringIO) as err):
+            for root in (None, "", str(self.host)):
+                if root is None:
+                    os.environ.pop(slots.ROOT_ENV)
+                else:
+                    os.environ[slots.ROOT_ENV] = root
+                for cmd in cmds:
+                    with self.subTest(root=root, command=cmd[0]):
+                        err.seek(0)
+                        err.truncate()
+                        self.assertEqual(slots.main(cmd), slots.EXIT_REFUSED)
+                        self.assertIn("Windows scheduler", json.loads(err.getvalue())["refused"])
+                for read in (slots.live_claims, slots.live_tickets, slots._snapshot, slots.util_dir, slots.timed_state):
+                    with self.assertRaisesRegex(slots.Refused, "Windows scheduler"):
+                        read()
+            state.assert_not_called()
+        self.assertFalse(log.parent.exists())
+        self.assertEqual(inventory(), before)
+
+    @unittest.skipIf(os.name == "nt", "POSIX registry selection")
+    def test_refuse_aliases_descendants_and_redirected_components(self):
+        alias = self.tmp_path / "alias"
+        alias.symlink_to(self.host, target_is_directory=True)
+        (self.host / "out").symlink_to(self.tmp_path, target_is_directory=True)
+        for root in (str(self.host).upper(), self.host / ".." / "host-lock", alias, alias / "new",
+                     self.host / "out", str(self.host / "nested").upper(), "Z:/test", r"Z:\test"):
+            with self.subTest(root=root), self.assertRaises(slots.Refused):
+                os.environ[slots.ROOT_ENV] = str(root)
+                slots._snapshot()
+        private = self.tmp_path / "private"
+        private.mkdir()
+        os.environ[slots.ROOT_ENV] = str(private)
+        for host in ("..", "../other", "/abs", "hidden\\path", "x\n"):
+            with self.subTest(host=host), self.assertRaises(slots.Refused):
+                os.environ[slots.HOST_ENV] = host
+                slots.status()
+        os.environ[slots.HOST_ENV] = "OTHER"
+        for suffix in ("slots", "lock", "util"):
+            link = private / f"OTHER.{suffix}"
+            link.symlink_to(self.host / "TESTHOST.slots", target_is_directory=True)
+            with self.subTest(suffix=suffix), self.assertRaises(slots.Refused):
+                slots.status()
+            link.unlink()
+
+    @unittest.skipIf(os.name == "nt", "POSIX registry selection")
+    def test_uncertain_or_identical_store_is_refused(self):
+        os.environ[slots.ROOT_ENV] = str(self.tmp_path)
+        for result in (True, PermissionError(), RuntimeError()):
+            with patch.object(Path, "samefile", side_effect=[result]), self.assertRaises(slots.Refused):
+                slots._snapshot()
+        loop = self.tmp_path / "loop"
+        loop.symlink_to(loop)
+        os.environ[slots.ROOT_ENV] = str(loop)
+        with self.assertRaises(slots.Refused):
+            slots.status()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux mount identity")
+    def test_refuse_redirected_mounts_and_unknown_mount_ids(self):
+        os.environ[slots.ROOT_ENV] = str(self.tmp_path)
+        os.environ[slots.HOST_ENV] = "OTHER"
+        # A bind from a different host label may have the same device ID.
+        for suffix in ("slots", "util", "lock"):
+            target = self.tmp_path / f"OTHER.{suffix}"
+            with (self.subTest(suffix=suffix), self.assertRaises(slots.Refused),
+                  patch.object(slots, "_linux_mount_id", side_effect=lambda p: 12 if p == target else 11)):
+                slots._snapshot()
+        for result in (FileNotFoundError(), PermissionError(), b"", b"mnt_id: ?\n",
+                       b"mnt_id: 0\n", b"mnt_id: 1\nmnt_id: 2\n"):
+            with patch.object(Path, "read_bytes", side_effect=[result]), self.assertRaises(slots.Refused):
+                slots._snapshot()
+
+    @unittest.skipIf(os.name == "nt", "POSIX registry selection")
+    def test_independent_store_with_similar_prefix_still_reaps_stale_claim(self):
+        root = self.tmp_path / "host-lock-other"
+        store = root / "TESTHOST.slots"
+        store.mkdir(parents=True)
+        link = self.tmp_path / "alias"
+        link.symlink_to(root, target_is_directory=True)
+        os.environ[slots.ROOT_ENV] = str(link)
+        stale = store / "claim-absent.json"
+        stale.write_bytes(b'{"pid":123,"creation_time":123}')
+        with patch.object(slots, "process_state", return_value="absent"):
+            status = slots.status()
+        self.assertEqual(status["root"], str(link))
+        self.assertEqual(status["claims"], [])
+        self.assertFalse(stale.exists())
+
+
 class IdleHelperTests(unittest.TestCase):
     setUp = HostSlotsTests.setUp
 
