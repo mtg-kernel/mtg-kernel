@@ -1372,12 +1372,58 @@ class RegistryIsolationTests(unittest.TestCase):
         for suffix in ("slots", "util", "lock"):
             target = self.tmp_path / f"OTHER.{suffix}"
             with (self.subTest(suffix=suffix), self.assertRaises(slots.Refused),
+                  patch.object(Path, "read_bytes", return_value=b"11 1 8:1 / /private rw - ext4 disk rw\n"),
                   patch.object(slots, "_linux_mount_id", side_effect=lambda p: 12 if p == target else 11)):
                 slots._snapshot()
         for result in (FileNotFoundError(), PermissionError(), b"", b"mnt_id: ?\n",
                        b"mnt_id: 0\n", b"mnt_id: 1\nmnt_id: 2\n"):
             with patch.object(Path, "read_bytes", side_effect=[result]), self.assertRaises(slots.Refused):
                 slots._snapshot()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux mount information")
+    def test_whole_registry_view_refuses_existing_and_new_roots(self):
+        # A re-export can change the device and inode numbers while giving
+        # the root and every host component the same new mount ID.
+        view = self.tmp_path / "view"
+        store = view / "TESTHOST.slots"
+        store.mkdir(parents=True)
+        claim = store / "claim-one.json"
+        claim.write_bytes(b'{"id":"one","pid":123,"creation_time":134123456789012345}')
+        before = (claim.stat().st_ino, claim.read_bytes())
+
+        def identity(path):
+            return 11 if path.exists() else None
+
+        for root in (view, view / "new" / "registry"):
+            os.environ[slots.ROOT_ENV] = str(root)
+            for kind in (b"fuse.bindfs", b"fuse", b"fuseblk", b"drvfs", b"9p", b"virtiofs", b"cifs", b"smb3"):
+                table = (b"110 1 8:1 / /other rw - ext4 disk rw\n"
+                         b"11 1 0:98 / /view rw shared:2 - " + kind + b" source rw\n")
+                with (self.subTest(root=root, kind=kind),
+                      patch.object(slots, "_linux_mount_id", side_effect=identity),
+                      patch.object(Path, "read_bytes", return_value=table),
+                      patch.object(slots, "process_state") as state,
+                      patch.object(slots.Mutex, "__enter__", side_effect=AssertionError("took the mutex"))):
+                    for read in (slots.status, slots._snapshot):
+                        with self.assertRaisesRegex(slots.Refused, "Windows scheduler"):
+                            read()
+                    state.assert_not_called()
+        self.assertFalse((view / "new").exists())
+        self.assertEqual((claim.stat().st_ino, claim.read_bytes()), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux mount information")
+    def test_mount_table_must_identify_one_independent_root(self):
+        os.environ[slots.ROOT_ENV] = str(self.tmp_path)
+        with patch.object(slots, "_linux_mount_id", return_value=11):
+            for table in (PermissionError(), FileNotFoundError(), b"", b"11 malformed",
+                          b"11 1 8:1 / / rw - ext4", b"11 1 8:1 / / rw - ext4 disk rw\n" * 2):
+                with patch.object(Path, "read_bytes", side_effect=[table]), self.assertRaises(slots.Refused):
+                    slots._snapshot()
+            for kind in (b"ext4", b"tmpfs", b"overlay", b"xfs"):
+                table = (b"110 1 0:98 / /elsewhere rw - fuse.bindfs other rw\n"
+                         b"11 1 8:1 / /private rw - " + kind + b" disk rw\n")
+                with self.subTest(kind=kind), patch.object(Path, "read_bytes", return_value=table):
+                    self.assertEqual(slots.root_dir(), self.tmp_path)
 
     @unittest.skipIf(os.name == "nt", "POSIX registry selection")
     def test_independent_store_with_similar_prefix_still_reaps_stale_claim(self):
