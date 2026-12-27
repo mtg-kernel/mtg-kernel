@@ -6,7 +6,16 @@
 
 Inspect a Windows host from native Windows Python, even for `status`. The scheduler checks process identities and may remove records for processes it cannot find. Linux process IDs cannot establish whether a Windows worker is alive.
 
-On POSIX, set `HOST_SLOTS_ROOT` explicitly to the independent registry for that host or test. Use one shared directory for all participants on that host and keep its records in that process namespace. Never point it at a Windows registry, including through WSL, a mount or a link. An empty or missing setting, a Windows drive path, a detected alias or descendant of the standard Windows registry, or a redirected host directory or lock is refused. Linux checks the registry's mount ID in `/proc/self/fdinfo` against `/proc/self/mountinfo`. If the directory is new, it checks the nearest existing parent. Use a private native filesystem such as ext4 or tmpfs. FUSE, fuseblk, DrvFS, 9p, virtiofs, CIFS and SMB3 views are refused because they can present the same records through a different path and device. Keep the directory and mounts stable while the scheduler runs. An independent registry tells you nothing about free capacity on a Windows host.
+On POSIX, set `HOST_SLOTS_ROOT` explicitly. For a host that also uses `host_reservation_v1.py`, use its existing host-wide directory and the same host identity. On Linux the whole-host lock uses `MTG_HOST_LOCK_ROOT` or `/var/lib/mtg-node/host-lock` by default. On a new dedicated Linux host, set both variables together before launching any work.
+
+```sh
+export MTG_HOST_LOCK_ROOT="${MTG_HOST_LOCK_ROOT:-/var/lib/mtg-node/host-lock}"
+export HOST_SLOTS_ROOT="$MTG_HOST_LOCK_ROOT"
+```
+
+All participants must see the same process namespace. Use a separate temporary directory for isolated tests. An independent store gives no information about available cores on another host. Never point any POSIX client at a Windows store through a mount, link or other alias.
+
+The scheduler rejects missing or empty POSIX settings, Windows drive paths, detected aliases or descendants of the standard Windows registry, and redirected host components. Linux also checks the actual directory, or its nearest existing parent, against `/proc/self/fdinfo` and `/proc/self/mountinfo`. Use native local storage such as ext4, XFS, tmpfs or a local container overlay. Unknown and shared filesystem types are refused because they can present the Windows records under different names and device numbers. Keep paths and mounts stable during use.
 
 The v1 lock at `C:/mtg-node/host-lock/<HOST>.lock` keeps its exact meaning. This tool never writes it, and existing launchers, rated runs and CI pause hooks need no change. Slot records live beside it, in `<HOST>.slots/`.
 

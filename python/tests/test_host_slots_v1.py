@@ -1396,7 +1396,8 @@ class RegistryIsolationTests(unittest.TestCase):
 
         for root in (view, view / "new" / "registry"):
             os.environ[slots.ROOT_ENV] = str(root)
-            for kind in (b"fuse.bindfs", b"fuse", b"fuseblk", b"drvfs", b"9p", b"virtiofs", b"cifs", b"smb3"):
+            for kind in (b"fuse.bindfs", b"fuse", b"fuseblk", b"drvfs", b"9p", b"virtiofs", b"cifs",
+                         b"smb3", b"vboxsf", b"nfs", b"nfs4", b"unknown", b"ext4.other"):
                 table = (b"110 1 8:1 / /other rw - ext4 disk rw\n"
                          b"11 1 0:98 / /view rw shared:2 - " + kind + b" source rw\n")
                 with (self.subTest(root=root, kind=kind),
@@ -1410,6 +1411,31 @@ class RegistryIsolationTests(unittest.TestCase):
                     state.assert_not_called()
         self.assertFalse((view / "new").exists())
         self.assertEqual((claim.stat().st_ino, claim.read_bytes()), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux mount identity")
+    def test_validate_original_lookup_even_if_resolve_points_elsewhere(self):
+        # Model a magic link into another mount namespace with a target name
+        # that can also be resolved in this process. Use only private fixtures.
+        view = self.tmp_path / "view"
+        other = self.tmp_path / "elsewhere"
+        view.mkdir()
+        other.mkdir()
+        resolve = Path.resolve
+
+        def spelled(path, *args, **kwargs):
+            if path.is_relative_to(view):
+                return other / path.relative_to(view)
+            return resolve(path, *args, **kwargs)
+
+        with (patch.object(Path, "resolve", spelled),
+              patch.object(slots.Mutex, "__enter__", side_effect=AssertionError("took the mutex")),
+              patch.object(slots, "process_state", side_effect=AssertionError("inspected a PID"))):
+            for root in (view, view / "child" / "new"):
+                os.environ[slots.ROOT_ENV] = str(root)
+                with self.subTest(root=root), self.assertRaisesRegex(slots.Refused, "different registry"):
+                    slots.status()
+        self.assertEqual(list(view.iterdir()), [])
+        self.assertEqual(list(other.iterdir()), [])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux mount information")
     def test_mount_table_must_identify_one_independent_root(self):
