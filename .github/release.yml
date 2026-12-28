@@ -1,0 +1,13 @@
+# GitHub's Generate release notes button. Select the previous kernel tag explicitly.
+changelog:
+  categories:
+    - title: Breaking changes
+      labels: [breaking-change]
+    - title: Rules and engine fixes
+      labels: [bug]
+    - title: Features and performance
+      labels: [enhancement]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ["*"]
