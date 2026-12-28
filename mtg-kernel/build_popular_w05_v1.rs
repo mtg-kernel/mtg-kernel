@@ -13,7 +13,11 @@ pub(super) fn land_fields(name: &str, executable: bool) -> StandardLandFields {
         return fields;
     }
     match name {
-        "Shattered Sanctum" | "Shipwreck Marsh" | "Stormcarved Coast" | "Sundown Pass" => {
+        "Shattered Sanctum"
+        | "Shipwreck Marsh"
+        | "Stormcarved Coast"
+        | "Sundown Pass"
+        | "Ni'Var Science Academy" => {
             fields.enters_tapped_unless_controller =
                 "Some(EntersTappedUnlessControllerDef::ControlsAtLeastOtherLands(2))".into();
         }
@@ -129,6 +133,7 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         "Great Hall of the Biblioplex" => "tap_pay_1_life:instant_or_sorcery_mana;animated:controller_cast_instant_or_sorcery:source_plus_1_plus_0_eot",
         "Darkbore Pathway" => "modal_land:choose_face_on_play:front_tap_b:back_tap_g",
         "Restless Anchorage" => "source_attacks:create_1_map_token",
+        "Ni'Var Science Academy" => "etb_untapped:choose_target_creature_flying_eot_or_surveil_1",
         _ => "",
     }
 }

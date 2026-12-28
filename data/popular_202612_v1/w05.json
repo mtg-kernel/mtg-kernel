@@ -387,6 +387,37 @@
     "mana_ability",
     "conditional_mana"
    ]
+  },
+  {
+   "name": "Ni'Var Science Academy",
+   "engine_capability": "full",
+   "mana_cost": "",
+   "mana_value": 0,
+   "colors": [],
+   "types": [
+    "Land"
+   ],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": true,
+   "produces_mana": [
+    "U"
+   ],
+   "decks": [
+    "standard-metagame-v1-dimir-midrange"
+   ],
+   "sideboard_only": false,
+   "complexity": "simple",
+   "mechanics": [
+    "mana_ability",
+    "enters_tapped_unless",
+    "etb_trigger",
+    "modal",
+    "grants_flying",
+    "surveil"
+   ]
   }
  ]
 }

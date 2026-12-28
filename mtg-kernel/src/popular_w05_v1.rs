@@ -1,6 +1,6 @@
 //! Activated and triggered programs of the December challenge lands.
-use crate::card_def::{CardType, ManaSpendRestrictionDef, Subtype, TargetSpec};
-use crate::effect::{EffectOp, ExecCtx, ImpulseDuration, PlayerRef};
+use crate::card_def::{CardType, Keywords, ManaSpendRestrictionDef, Subtype, TargetSpec};
+use crate::effect::{EffectOp, ExecCtx, ImpulseDuration, ObjectRef, PlayerRef};
 use crate::eternal_cards_v1::{EternalOpV1, EternalTriggerV1};
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
@@ -129,6 +129,7 @@ fn instant_or_sorcery(types: &[CardType]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerV1 {
     AnimatedCastInstantOrSorcery,
+    EntersUntapped,
 }
 
 pub(crate) fn trigger_matches(
@@ -139,6 +140,10 @@ pub(crate) fn trigger_matches(
     state: &GameState,
 ) -> bool {
     match condition {
+        TriggerV1::EntersUntapped => {
+            crate::trigger::battlefield_entry_object(&events[index]) == Some(source)
+                && !state.objects.get(source).tapped
+        }
         TriggerV1::AnimatedCastInstantOrSorcery => {
             let CommittedEvent::SpellCast { spell, controller } = events[index] else {
                 return false;
@@ -180,6 +185,55 @@ const GREAT_HALL_TRIGGERS: [TriggeredAbilityDef; 1] = [trigger(
     wizard_boost,
 )];
 
+const ACADEMY: &str = "Ni'Var Science Academy";
+
+fn academy_modes() -> [(TargetSpec, EffectOp); 2] {
+    [
+        (
+            TargetSpec::Creature,
+            EffectOp::GrantKeywordTargetUntilEndOfTurn {
+                object: ObjectRef::Target(0),
+                keyword: Keywords::FLYING,
+            },
+        ),
+        (
+            TargetSpec::None,
+            EffectOp::Surveil {
+                player: PlayerRef::Controller,
+                count: 1,
+            },
+        ),
+    ]
+}
+
+// Choose the mode and any target on placement. Only the surveil look waits for resolution.
+fn academy_choice() -> EffectOp {
+    EffectOp::Choice {
+        controller: PlayerRef::Controller,
+        options: academy_modes().into_iter().map(|(_, op)| op).collect(),
+    }
+}
+
+const ACADEMY_TRIGGERS: [TriggeredAbilityDef; 1] = [trigger(
+    TriggerCondition::StandardV1(StandardTriggerV1::EternalV1(
+        EternalTriggerV1::PopularW05V1(TriggerV1::EntersUntapped),
+    )),
+    academy_choice,
+)];
+
+pub(crate) fn trigger_modes(name: &str, effect: &EffectOp) -> Option<Vec<(TargetSpec, EffectOp)>> {
+    (name == ACADEMY && *effect == academy_choice()).then(|| Vec::from(academy_modes()))
+}
+
+pub(crate) fn academy_mode_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    if name != ACADEMY {
+        return None;
+    }
+    academy_modes()
+        .into_iter()
+        .find_map(|(spec, branch)| (branch == *effect).then_some(spec))
+}
+
 fn create_map() -> EffectOp {
     EffectOp::CreateToken {
         token_def: crate::card_def::card_id_by_name("Map Token").expect("Map Token in catalog"),
@@ -193,12 +247,16 @@ const ANCHORAGE_TRIGGERS: [TriggeredAbilityDef; 1] =
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
     match name {
         GREAT_HALL => &GREAT_HALL_TRIGGERS,
+        ACADEMY => &ACADEMY_TRIGGERS,
         "Restless Anchorage" => &ANCHORAGE_TRIGGERS,
         _ => &[],
     }
 }
 
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    if let Some(spec) = academy_mode_spec(name, effect) {
+        return Some(spec);
+    }
     triggers_for(name)
         .iter()
         .any(|trigger| {
