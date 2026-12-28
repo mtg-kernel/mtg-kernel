@@ -1,0 +1,21 @@
+name: Release notes
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release-notes.yml
+      - .github/release.yml
+      - docs/releases.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notes:
+    # Pin the shared workflow and the script it checks out to the same revision.
+    uses: jackmaiorino/spellbench/.github/workflows/release-notes.yml@7ceeb6d919ee7f1f5702b60d68791ef7e3e8eb39
+    with:
+      spellbench_revision: 7ceeb6d919ee7f1f5702b60d68791ef7e3e8eb39
