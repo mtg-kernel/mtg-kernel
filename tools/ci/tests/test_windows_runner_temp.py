@@ -102,7 +102,10 @@ class WindowsRunnerTempTests(unittest.TestCase):
 
         for workflow in workflow_files:
             for job_name, job_block in iter_workflow_jobs(workflow):
-                header, steps = job_block.split("\n    steps:\n", 1)
+                # A reusable workflow call has job-level uses instead of local steps.
+                header, separator, steps = job_block.partition("\n    steps:\n")
+                if not separator:
+                    self.assertRegex(header, r"(?m)^    uses: +\S+", f"{workflow.name}:{job_name}")
                 non_comment_header = "\n".join(
                     line for line in header.splitlines() if not line.lstrip().startswith("#")
                 )
@@ -168,7 +171,7 @@ class WindowsRunnerTempTests(unittest.TestCase):
         found = set()
         for workflow in sorted(WORKFLOWS_DIR.glob("*.yml")):
             for job_name, job_block in iter_workflow_jobs(workflow):
-                steps = job_block.split("\n    steps:\n", 1)[1] if "\n    steps:\n" in job_block else ""
+                steps = job_block.partition("\n    steps:\n")[2]
                 by_name = named_steps(steps)
                 if HOSTED_TEMP_STEP not in by_name:
                     continue
