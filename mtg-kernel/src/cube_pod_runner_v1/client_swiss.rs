@@ -6,7 +6,7 @@ use super::{
     PodCaps, PodGameRecord, PodRecordVersion, PodRunnerError, PodUse, SeatRule, CLIENT_NAMESPACE,
 };
 use crate::cube_draft_v1::{derive_seed, game_seed, Deck, SeedStream, SEATS};
-use crate::cube_seat_v1::GamePilot;
+use crate::cube_seat_v1::{GamePilot, HandRule};
 use serde::Serialize;
 
 pub const CLIENT_SWISS_ROUNDS: u8 = 3;
@@ -162,6 +162,12 @@ impl ClientSwiss {
                 episode: u64::from(table.game),
             })
             .collect();
+        // Client pods sample no pilot path, so no game carries a contribution.
+        let hook = |game: &PodGameRecord,
+                    timings: &[AttemptTiming],
+                    _: Option<&super::GameSampleContribution>| {
+            on_game_complete(game, timings)
+        };
         let options = ExecOptions {
             namespace: CLIENT_NAMESPACE,
             run: &self.run,
@@ -171,9 +177,12 @@ impl ClientSwiss {
             workers: tasks.len(),
             host: "local",
             stop_on_watchdog: true,
-            record_version: PodRecordVersion::V3,
+            record_version: match pilot.hand_rule() {
+                HandRule::Legacy => PodRecordVersion::V3,
+                HandRule::ByNameV2 => PodRecordVersion::V4,
+            },
             pilot_sample_denom: 0,
-            on_game_complete: Some(on_game_complete),
+            on_game_complete: Some(&hook),
         };
         let results = execute_game_tasks_with_options(&tasks, decks, pilot, &options)?;
         if results.first_watchdog_stop.is_some() {
@@ -359,6 +368,10 @@ mod tests {
 
         struct RetryPilot(Vec<u64>);
         impl GamePilot for RetryPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
                 let end = if self.0.contains(&spec.env_seed) {
                     GameEnd::Terminal {
@@ -486,5 +499,52 @@ mod tests {
             .is_err());
         assert!(halted_swiss.next_round().is_err());
         assert!(halted_swiss.standings().iter().all(|row| row.points == 0));
+    }
+
+    /// An old pilot's bot games stay what they were. Those of a by-name pilot
+    /// have the same bytes, and only their rule in memory tells them apart.
+    #[test]
+    fn issue1342_closed_bot_tables_take_the_rule_of_their_pilot() {
+        use crate::cube_draft_v1::{GameCaps, GameEnd};
+        use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+
+        struct FirstSeatWins(HandRule);
+        impl GamePilot for FirstSeatWins {
+            fn hand_rule(&self) -> HandRule {
+                self.0
+            }
+
+            fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
+                AttemptOutcome {
+                    decisions: 1,
+                    physical_decisions: Some(1),
+                    policy_steps: Some(1),
+                    end: GameEnd::Natural {
+                        winner_seat: Some(spec.seats[0]),
+                        reason: "fixture".into(),
+                    },
+                    last_action_source: None,
+                    first_player_seat: Some(spec.seats[0]),
+                    last_acting_seat: Some(spec.seats[0]),
+                    pilot_sample: None,
+                }
+            }
+        }
+
+        let decks = std::array::from_fn(|_| Deck::default());
+        let [old, by_name] = [HandRule::Legacy, HandRule::ByNameV2].map(|rule| {
+            let mut swiss = ClientSwiss::new("fixture", 0, 0).unwrap();
+            let round = swiss.next_round().unwrap().unwrap();
+            let games = swiss
+                .play_bot_tables(&round, &decks, &FirstSeatWins(rule), &|_, _| Ok(()))
+                .unwrap();
+            assert_eq!(games.len(), 3);
+            for game in &games {
+                assert_eq!(game.hand_rule, rule);
+                assert!(game.attempts.iter().all(|attempt| attempt.v3));
+            }
+            serde_json::to_string(&games).unwrap()
+        });
+        assert_eq!(old, by_name);
     }
 }

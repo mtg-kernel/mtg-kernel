@@ -4,6 +4,8 @@ use crate::effect::EffectObjectBinding;
 use crate::event_history_v1::EventKindV1;
 use crate::linked_aura_operation_v1::{GeneralAnswerV36, GeneralChoiceV36, OperationV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -63,7 +65,8 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV48) -> u64 {
         .event_history
         .push(crate::event::CommittedEvent::TokenAttachmentJournalV48 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     at
 }
 pub(crate) fn pending(state: &GameState) -> Option<&CheckpointV48> {
@@ -310,7 +313,7 @@ pub(crate) mod tests {
                     branch = serde_json::from_slice(&serde_json::to_vec(&branch).unwrap()).unwrap();
                     crate::linked_aura_operation_v1::validate(&branch).unwrap();
                 }
-                engine::step(
+                engine::issue_and_step_for_test(
                     &mut branch,
                     Action::ChooseEffectTarget(crate::state::Target::Object(selected)),
                 )
@@ -341,7 +344,7 @@ pub(crate) mod tests {
                 let at=branch.engine.event_history.iter().position(|e|matches!(e,event::CommittedEvent::TokenAttachmentJournalV48 {journal} if matches!(journal.as_ref(),JournalV48::AttachmentCommitted {..}))).unwrap();
                 branch.engine.event_history[at] = event::CommittedEvent::Tap { object: equipment };
                 let before = branch.clone();
-                assert!(engine::step(&mut branch, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut branch, Action::Pass).is_err());
                 assert_eq!(branch, before);
                 assert!(crate::doubling_season_public_v48::capture(&branch).is_err());
                 assert_eq!(
@@ -356,7 +359,7 @@ pub(crate) mod tests {
                 .linked_aura_operation_v1
                 .pending_token_attachment_v48 = None;
             let before = erased.clone();
-            assert!(engine::step(&mut erased, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut erased, Action::Pass).is_err());
             assert_eq!(erased, before);
             let mut altered = original.clone();
             let checkpoint = altered
@@ -370,9 +373,11 @@ pub(crate) mod tests {
             };
             choice.candidates.swap(0, 1);
             let before = altered.clone();
-            assert!(
-                engine::step(&mut altered, Action::ChooseEffectTarget(legal_targets[0])).is_err()
-            );
+            assert!(engine::issue_and_step_for_test(
+                &mut altered,
+                Action::ChooseEffectTarget(legal_targets[0])
+            )
+            .is_err());
             assert_eq!(altered, before);
         }
     }

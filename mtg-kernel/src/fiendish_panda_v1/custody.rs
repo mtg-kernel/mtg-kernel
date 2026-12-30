@@ -2,6 +2,8 @@
 use super::*;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{GameObject, StackItem, StackItemKind, StackStateV4, StackTargetContractV4};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,7 +102,8 @@ fn append(state: &mut GameState, journal: JournalV1) -> Result<u64, String> {
         .event_history
         .push(CommittedEvent::FiendishPandaJournalV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn journal(state: &GameState, index: u64) -> Result<&JournalV1, String> {
@@ -301,6 +304,10 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             world,
         },
     )?;
+    // Both trigger placement callers settle a dropped trigger's crossing.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(
         state,
         JournalV1::Unavailable {
@@ -417,7 +424,8 @@ fn record_removal(
             world: owner.world.clone(),
         },
     )?;
-    append(
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    let removed = append(
         state,
         JournalV1::Removed {
             publication: owner.publication,
@@ -425,7 +433,9 @@ fn record_removal(
             kind,
             input,
         },
-    )
+    )?;
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    Ok(removed)
 }
 pub(crate) fn counter_removed(
     state: &mut GameState,
@@ -490,6 +500,8 @@ pub(crate) fn resolve_owned(
         },
         _ => return Err("Panda private loan contains a foreign program".into()),
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Panda before operation");
     let before = state.objects.try_get(object).cloned().map(Box::new);
     let eligible = match effect {
         EffectOp::FiendishPandaCounterFromCaptureV1 { .. } => {
@@ -516,12 +528,20 @@ pub(crate) fn resolve_owned(
             world,
         },
     )?;
+    // The input row may be the crossing: the operation does not run.
+    crate::step_bound_v1::crossed_native_v1(state)?;
     super::execute_core(state, context, effect)?;
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("Panda actual operation halted".into());
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Panda after operation");
     let after = state.objects.try_get(object).cloned().map(Box::new);
     let operation = append(state, JournalV1::Operation { input, after })?;
+    crate::step_bound_v1::crossed_native_v1(state)?;
     append(
         state,
         JournalV1::Closed {
@@ -529,7 +549,10 @@ pub(crate) fn resolve_owned(
             operation: Some(operation),
         },
     )?;
-    validate_operation(state, operation)?;
+    // A crossing on Closed ends this interval before the self-check.
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    crate::step_bound_v1::validate_metered_v1(state, |state| validate_operation(state, operation))
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
     Ok(())
 }
 fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
@@ -564,6 +587,8 @@ fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
     if world.history_count != *input {
         return Err("Panda operation input lost its exact world/history boundary".into());
     }
+    // A crossed frame restores nothing (`step_bound_v1`).
+    crate::step_bound_v1::frame_crossed_native_v1(state)?;
     let mut replay = world.restore(state, *input)?;
     let object = match item
         .inline_effect
@@ -587,16 +612,27 @@ fn validate_operation(state: &GameState, operation: u64) -> Result<(), String> {
     {
         return Err("Panda return input lost the original published target incarnation".into());
     }
-    replay
+    // The replay is work of the validated world's interval when a frame
+    // meters it (`step_bound_v1::validate_metered_v1`): it starts from that
+    // meter and reports back on every outcome. A crossing (the input row or
+    // the operation) ends it before any comparison.
+    let rebuild = crate::step_bound_v1::reconstruction_v1(state, &mut replay)?;
+    let replayed = replay
         .engine
         .event_history
-        .push(state.engine.event_history[*input as usize].clone());
-    crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
-        &mut replay,
-        item,
-        &world.linked_borrow,
-        |replay| super::execute_core(replay, context, item.inline_effect.as_ref().unwrap()),
-    )?;
+        .push(state.engine.event_history[*input as usize].clone())
+        .map_err(|_crossed| String::from(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1))
+        .and_then(|()| {
+            crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
+                &mut replay,
+                item,
+                &world.linked_borrow,
+                |replay| super::execute_core(replay, context, item.inline_effect.as_ref().unwrap()),
+            )
+        })
+        .and_then(|()| crate::step_bound_v1::crossed_native_v1(&replay));
+    rebuild.finish_for(state, &replay, item.source)?;
+    replayed?;
     if replay.engine.halted.is_some()
         || replay.objects.try_get(object) != after.as_deref()
         || replay.engine.event_history.range_v2(*input as usize + 1..) != events

@@ -688,25 +688,7 @@ impl EternalActorSessionV1 {
             crate::eternal_actor_printed_v1::printing_v1(*card).map_err(projection)?;
         }
         let own_deck_types = Arc::new(mainboards.each_ref().map(|cards| {
-            let mut types: Vec<crate::card_def::Subtype> = Vec::new();
-            for id in cards {
-                let def = &crate::card_def::CARD_DEFS[usize::from(*id)];
-                if !def.has_type(crate::card_def::CardType::Creature) {
-                    continue;
-                }
-                for subtype in def.subtypes {
-                    if subtype.is_creature_type()
-                        && !types.iter().any(|known| known.same_subtype_as(*subtype))
-                    {
-                        types.push(*subtype);
-                    }
-                }
-            }
-            types.sort_by_key(|subtype| subtype.stable_id());
-            if types.is_empty() {
-                types.push(crate::card_def::Subtype::CREATURE_TYPES[0]);
-            }
-            types
+            crate::eternal_cards_v1::e3::cavern_types_for_cards(cards.iter().copied())
         }));
         let inner = FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v2_environment_v2_with_starting_player_v1(
             episode_id, env_seed, limits.0, limits.1, deck_ids, mainboards, starting_player,

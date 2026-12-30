@@ -25,6 +25,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Step, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -375,15 +376,19 @@ fn has_silver(state: &GameState, player: PlayerId, card: ObjectLinkV4) -> bool {
             .is_some_and(|eternal| eternal.c6c_silver_cards.contains(&card))
 }
 
-fn karn_partition(state: &mut GameState, hand: ObjectLinkV4, exile: Option<ObjectLinkV4>) {
+fn karn_partition(
+    state: &mut GameState,
+    hand: ObjectLinkV4,
+    exile: Option<ObjectLinkV4>,
+) -> ChargeV1 {
     if live_in(state, hand, Zone::Library) {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_preserving_known_identity(hand.object, Zone::Hand),
-        );
+        )?;
     }
     if let Some(card) = exile.filter(|&card| live_in(state, card, Zone::Library)) {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Exile));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Exile))?;
         if state.objects.get(card.object).zone == Zone::Exile {
             let exiled = ObjectLinkV4 {
                 object: card.object,
@@ -398,6 +403,7 @@ fn karn_partition(state: &mut GameState, hand: ObjectLinkV4, exile: Option<Objec
                 .push(exiled);
         }
     }
+    Ok(())
 }
 
 // ---- Triggered abilities ------------------------------------------------------------
@@ -483,6 +489,22 @@ pub(crate) fn drive(
     op: &C6cOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+pub(crate) fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &C6cOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     match *op {
         C6cOpV1::EmperorCounterFirstStrikeV1
         | C6cOpV1::GarrukUntapV1
@@ -566,7 +588,7 @@ pub(crate) fn drive(
                 state.reveal_library_top(observer, player, cards.len());
             }
             match cards.as_slice() {
-                [card] => karn_partition(state, *card, None),
+                [card] => karn_partition(state, *card, None)?,
                 [first, second] => continuation.frames.push(EffectFrame::Program {
                     op: EffectOp::Choice {
                         controller: PlayerRef::Opponent,
@@ -586,7 +608,7 @@ pub(crate) fn drive(
                 _ => {}
             }
         }
-        C6cOpV1::KarnPartitionV1 { hand, exile } => karn_partition(state, hand, exile),
+        C6cOpV1::KarnPartitionV1 { hand, exile } => karn_partition(state, hand, exile)?,
         C6cOpV1::KarnRecoverV1 => {
             let player = continuation.ctx.controller;
             let cards: Vec<ObjectLinkV4> = state
@@ -674,20 +696,20 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let library = state.players[player.index()].library.clone();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 library
                     .into_iter()
                     .map(|card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
-            );
+            )?;
             let hand = state.players[player.index()].hand.clone();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 hand.into_iter()
                     .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                     .collect(),
-            );
+            )?;
             // Campfire's shuffle primitive, through the ordinary frame so
             // seeded randomness and library-knowledge invalidation are shared.
             continuation

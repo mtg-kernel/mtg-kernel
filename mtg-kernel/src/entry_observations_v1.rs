@@ -29,6 +29,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::{EventHistoryV1, EventKindV1};
 use crate::ids::ObjectId;
 use crate::state::AbilitySourceContractV4;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::battlefield_entry_object;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -201,7 +203,10 @@ pub(crate) mod tests_v1 {
         let pushed = |events: &[&CommittedEvent]| {
             let mut bad = state.clone();
             for event in events {
-                bad.engine.event_history.push((*event).clone());
+                bad.engine
+                    .event_history
+                    .push((*event).clone())
+                    .defer_crossing_v1();
             }
             let uses = proof_tests_v1::uses();
             let result = validate(&bad);

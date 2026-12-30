@@ -3,6 +3,9 @@
 //! this boundary. Handles are local to one prompt and never track hidden cards
 //! from a previous prompt.
 
+#[cfg(feature = "eternal-fixtures")]
+pub(super) mod cube;
+
 use super::HumanDecisionErrorV1 as Error;
 use crate::engine::{CastMode, ChosenCreatureCostZoneV1, CostKind};
 use crate::mana::ManaColor;
@@ -60,6 +63,7 @@ pub struct HumanCardRefV1 {
 
 // Only values already established by the current V6 observation may be used
 // in labels. Canonical action references cannot silently invent visible rows.
+#[derive(Clone)]
 pub(super) struct Handles {
     rows: Vec<(CardStableRefV1, HumanCardRefV1)>,
     current_battlefield: Vec<CardStableRefV1>,
@@ -85,6 +89,7 @@ impl Handles {
         known_library_cards: &[Vec<KnownLibraryCardV4>; 2],
         search: Option<&v6::DecisionLocalLibraryV6>,
     ) -> Result<Self, Error> {
+        let phased = projection.phased_out.iter().flatten().map(|row| &row.card);
         let mut effect_timestamps: Vec<_> = projection
             .surface
             .continuous_effects
@@ -99,6 +104,7 @@ impl Handles {
             .flatten()
             .chain(projection.surface.graveyards.iter().flatten())
             .chain(projection.surface.exile.iter())
+            .chain(phased.clone())
         {
             if let Some(upgrade) = &card.creature_upgrade {
                 effect_timestamps.extend(
@@ -140,6 +146,7 @@ impl Handles {
                 .battlefield
                 .iter()
                 .flatten()
+                .chain(phased.clone())
                 .map(|card| card.stable.clone())
                 .collect(),
             effect_timestamps,
@@ -151,6 +158,9 @@ impl Handles {
             for card in cards {
                 handles.insert(&card.stable)?;
             }
+        }
+        for card in phased {
+            handles.insert(&card.stable)?;
         }
         for cards in &projection.surface.graveyards {
             for card in cards {
@@ -268,6 +278,165 @@ impl Handles {
         self.canonicalize_parts(state, BTreeMap::new())
     }
 
+    fn canonicalize_pauper(
+        &mut self,
+        state: &HumanVisibleStateV1,
+        observation: &v6::ObservationV6,
+        grants: &[Option<CardStableRefV1>],
+    ) -> Result<(), Error> {
+        let mut roles = BTreeMap::<String, Vec<String>>::new();
+        for (position, rod) in grants.iter().enumerate() {
+            if let Some(rod) = rod {
+                roles
+                    .entry(self.get(rod)?.handle.clone())
+                    .or_default()
+                    .push(format!("grant for pending trigger {position}"));
+            }
+        }
+        // Separate spells can grant precisely the same bonus to two copies
+        // of a creature. Their relative effect order is public and survives
+        // arena renaming, unlike the synthetic timestamps of Equipment.
+        for effect in &state.public.continuous_effects {
+            let Some(order) = effect.timestamp_order else {
+                continue;
+            };
+            if let Some(source) = &effect.source {
+                roles
+                    .entry(source.handle.clone())
+                    .or_default()
+                    .push(format!("source of effect {order}"));
+            }
+            for target in &effect.affected_objects {
+                roles
+                    .entry(target.handle.clone())
+                    .or_default()
+                    .push(format!("target of effect {order}"));
+            }
+        }
+        if state.public.object_relations.is_empty() {
+            return self.canonicalize_parts(state, roles);
+        }
+        let mut public_roles = roles.clone();
+        collect_roles(
+            &serde_json::to_value(state).map_err(|_| Error::InvalidVisibleReference)?,
+            &mut Vec::new(),
+            &mut public_roles,
+            &mut BTreeSet::new(),
+        );
+        let cards = state
+            .public
+            .battlefield
+            .iter()
+            .flatten()
+            .chain(&state.public.exile)
+            .map(|card| (card.stable.handle.as_str(), card))
+            .collect::<BTreeMap<_, _>>();
+        // A historical exile source can remain publicly named in its link
+        // after leaving the battlefield. Never consult its live incarnation.
+        let key = |reference: &HumanCardRefV1| {
+            Ok::<_, Error>((
+                without_handles(reference)?,
+                cards
+                    .get(reference.handle.as_str())
+                    .map(without_handles)
+                    .transpose()?,
+                public_roles.get(&reference.handle),
+            ))
+        };
+
+        // The public links in these decks form groups around one source.
+        // A card with no link gets no role, so otherwise identical attached
+        // and unattached cards (or occupied and empty sources) stay distinct.
+        let mut groups = BTreeMap::new();
+        let mut members = BTreeSet::new();
+        for relation in &state.public.object_relations {
+            let (kind, object, source) = match relation {
+                HumanObjectRelationV1::AttachedTo {
+                    object,
+                    attached_to,
+                } => {
+                    if !cards
+                        .get(attached_to.handle.as_str())
+                        .is_some_and(|host| host.attachments.contains(object))
+                    {
+                        return Err(Error::InvalidVisibleReference);
+                    }
+                    ("attached", object, attached_to)
+                }
+                HumanObjectRelationV1::ExiledBy { object, exiled_by } => {
+                    if object.zone != Zone::Exile {
+                        return Err(Error::InvalidVisibleReference);
+                    }
+                    ("exiled", object, exiled_by)
+                }
+            };
+            if !cards.contains_key(object.handle.as_str())
+                || !members.insert(object.handle.as_str())
+            {
+                return Err(Error::InvalidVisibleReference);
+            }
+            let group = groups
+                .entry(source.handle.as_str())
+                .or_insert_with(|| (source, Vec::new()));
+            group.1.push(((kind, key(object)?), object.handle.as_str()));
+        }
+        if groups.keys().any(|host| members.contains(host)) {
+            // Keep the standard ambiguity checks for overlapping groups.
+            return self.canonicalize_parts(state, roles);
+        }
+        // Ties are safe only if swapping the complete visible references
+        // leaves the sorted public state unchanged, including pending rows.
+        let check_swap = |exchanges: &[(&str, &str)]| {
+            let mut swapped = self.clone();
+            for (_, row) in &mut swapped.rows {
+                for &(left, right) in exchanges {
+                    if row.handle == left {
+                        right.clone_into(&mut row.handle);
+                    } else if row.handle == right {
+                        left.clone_into(&mut row.handle);
+                    }
+                }
+            }
+            if project_state(observation, &mut swapped)? != *state {
+                return Err(Error::UnsupportedPrompt);
+            }
+            Ok(())
+        };
+        let mut ordered = Vec::new();
+        for (host, mut members) in groups.into_values() {
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in members.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    check_swap(&[(pair[0].1, pair[1].1)])?;
+                }
+            }
+            let (keys, mut handles): (Vec<_>, Vec<_>) = members.into_iter().unzip();
+            handles.push(host.handle.as_str());
+            ordered.push(((key(host)?, keys), handles));
+        }
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        for pair in ordered.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                let swaps = pair[0]
+                    .1
+                    .iter()
+                    .copied()
+                    .zip(pair[1].1.iter().copied())
+                    .collect::<Vec<_>>();
+                check_swap(&swaps)?;
+            }
+        }
+        for (rank, (_, handles)) in ordered.into_iter().enumerate() {
+            for (member, handle) in handles.into_iter().enumerate() {
+                roles
+                    .entry(handle.to_owned())
+                    .or_default()
+                    .push(format!("relation group {rank} member {member}"));
+            }
+        }
+        self.canonicalize_parts(state, roles)
+    }
+
     pub(super) fn canonicalize_parts<E: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
@@ -279,8 +448,18 @@ impl Handles {
     pub(super) fn canonicalize_parts_with_prepared<E: Serialize, P: Serialize>(
         &mut self,
         state: &HumanVisibleStateV1<E>,
+        unary_traits: BTreeMap<String, Vec<String>>,
+        prepared: &P,
+    ) -> Result<(), Error> {
+        self.order_handles(state, unary_traits, prepared, false)
+    }
+
+    fn order_handles<E: Serialize, P: Serialize>(
+        &mut self,
+        state: &HumanVisibleStateV1<E>,
         mut unary_traits: BTreeMap<String, Vec<String>>,
         prepared: &P,
+        cube: bool,
     ) -> Result<(), Error> {
         // This JSON is produced solely from the explicit safe DTO above.
         // It is used internally to order safe fields, never to sanitize an
@@ -313,7 +492,12 @@ impl Handles {
                 }
             }
         }
-        for card in &state.public.exile {
+        for card in state
+            .public
+            .exile
+            .iter()
+            .chain(state.public.phased_out.iter().flatten().map(|p| &p.card))
+        {
             attributes.insert(card.stable.handle.clone(), without_handles(card)?);
             if !card.attachments.is_empty() {
                 graph_refs.insert(card.stable.handle.clone());
@@ -358,7 +542,9 @@ impl Handles {
         }
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
         for pair in keyed.windows(2) {
-            if pair[0].0 == pair[1].0
+            // Cube keeps the stable sort's public registration order on ties.
+            if !cube
+                && pair[0].0 == pair[1].0
                 && (pair[0].1 || pair[1].1)
                 && !interchangeable_effect_targets(state, &pair[0].3.handle, &pair[1].3.handle)
             {
@@ -554,6 +740,16 @@ pub(super) fn sort_visible<T: Serialize>(values: &mut [T]) {
     values.sort_by_cached_key(|value| serde_json::to_string(value).expect("human DTO serializes"));
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn cube_state_for_test(view: &v6::ObservationV6) -> HumanVisibleStateV1 {
+    let mut handles = Handles::new(view).unwrap();
+    let initial = project_state(view, &mut handles).unwrap();
+    handles
+        .order_handles(&initial, BTreeMap::new(), &(), true)
+        .unwrap();
+    project_state(view, &mut handles).unwrap()
+}
+
 fn project_state(
     observation: &v6::ObservationV6,
     handles: &mut Handles,
@@ -579,7 +775,7 @@ pub(super) fn project_state_parts(
     handles: &mut Handles,
 ) -> Result<HumanVisibleStateV1, Error> {
     let mut state = HumanVisibleStateV1 {
-        public: projection.surface.project(handles)?,
+        public: projection.project(handles)?,
         own_hand: own_hand.project(handles)?,
         known_library_cards: known_library_cards.project(handles)?,
         known_hand_cards: known_hand_cards.project(handles)?,
@@ -604,6 +800,9 @@ pub(super) fn project_state_parts(
         for card in cards {
             sort_visible(&mut card.attachments);
         }
+    }
+    for row in state.public.phased_out.iter_mut().flatten() {
+        sort_visible(&mut row.card.attachments);
     }
     for card in &mut state.public.exile {
         sort_visible(&mut card.attachments);
@@ -1203,17 +1402,116 @@ record!(HumanPolicyContextV1, PolicySurfaceContextV5, {
     current_stage: crate::policy_surface_v5::PolicySurfaceStageV5,
     private_combat_selection: Option<HumanCombatSelectionV1>,
 });
-record!(HumanPublicProjectionV1, PublicObservationProjectionV2, {
-    turn: u32, phase: ZoneIndependentStepV1, active_player: PlayerSeatV1,
-    priority_player: PlayerSeatV1, initiative: Option<PlayerSeatV1>,
-    life_totals: [i32; 2], mana_pools: [[u8; 6]; 2], hand_counts: [usize; 2], library_counts: [usize; 2],
-    player_status: [PlayerStatusV1; 2], battlefield: [Vec<HumanPublicCardV1>; 2],
-    graveyards: [Vec<HumanPublicCardV1>; 2], exile: Vec<HumanPublicCardV1>,
-    stack: Vec<HumanStackItemV1>, combat: HumanCombatV1,
-    continuous_effects: Vec<HumanContinuousEffectV1>, object_relations: Vec<HumanObjectRelationV1>,
-    exile_play_permissions: Vec<HumanExilePermissionV1>, engine_context: HumanEngineContextV1,
-    surface_context: HumanSurfaceContextV1,
+record!(HumanPhasedOutPermanentV1, PublicPhasedOutPermanentV1, {
+    card: HumanPublicCardV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phased_out_with: Option<HumanCardRefV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phases_in_attached_to: Option<HumanCardRefV1>,
 });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HumanPublicProjectionV1 {
+    pub turn: u32,
+    pub phase: ZoneIndependentStepV1,
+    pub active_player: PlayerSeatV1,
+    pub priority_player: PlayerSeatV1,
+    pub initiative: Option<PlayerSeatV1>,
+    pub life_totals: [i32; 2],
+    pub mana_pools: [[u8; 6]; 2],
+    pub hand_counts: [usize; 2],
+    pub library_counts: [usize; 2],
+    pub player_status: [PlayerStatusV1; 2],
+    pub battlefield: [Vec<HumanPublicCardV1>; 2],
+    pub graveyards: [Vec<HumanPublicCardV1>; 2],
+    pub exile: Vec<HumanPublicCardV1>,
+    pub stack: Vec<HumanStackItemV1>,
+    pub combat: HumanCombatV1,
+    pub continuous_effects: Vec<HumanContinuousEffectV1>,
+    pub object_relations: Vec<HumanObjectRelationV1>,
+    pub exile_play_permissions: Vec<HumanExilePermissionV1>,
+    pub engine_context: HumanEngineContextV1,
+    pub surface_context: HumanSurfaceContextV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phased_out: Option<Vec<HumanPhasedOutPermanentV1>>,
+}
+
+impl Project for PublicObservationProjectionV5 {
+    type Output = HumanPublicProjectionV1;
+    fn project(&self, handles: &mut Handles) -> Result<Self::Output, Error> {
+        let surface = &self.surface;
+        Ok(HumanPublicProjectionV1 {
+            turn: surface.turn.project(handles)?,
+            phase: surface.phase.project(handles)?,
+            active_player: surface.active_player.project(handles)?,
+            priority_player: surface.priority_player.project(handles)?,
+            initiative: surface.initiative.project(handles)?,
+            life_totals: surface.life_totals.project(handles)?,
+            mana_pools: surface.mana_pools.project(handles)?,
+            hand_counts: surface.hand_counts.project(handles)?,
+            library_counts: surface.library_counts.project(handles)?,
+            player_status: surface.player_status.project(handles)?,
+            battlefield: surface.battlefield.project(handles)?,
+            graveyards: surface.graveyards.project(handles)?,
+            exile: surface.exile.project(handles)?,
+            stack: surface.stack.project(handles)?,
+            combat: surface.combat.project(handles)?,
+            continuous_effects: surface.continuous_effects.project(handles)?,
+            object_relations: surface.object_relations.project(handles)?,
+            exile_play_permissions: surface.exile_play_permissions.project(handles)?,
+            engine_context: surface.engine_context.project(handles)?,
+            surface_context: surface.surface_context.project(handles)?,
+            phased_out: self.phased_out.project(handles)?,
+        })
+    }
+}
+
+pub type HumanStagedEscapeV1 = v6::PendingStagedEscapeV1<HumanCardRefV1>;
+
+impl Project for v6::PendingStagedEscapeV1 {
+    type Output = HumanStagedEscapeV1;
+    fn project(&self, handles: &mut Handles) -> Result<Self::Output, Error> {
+        use v6::EscapeStageV1::{ChoosingRoute, Paying};
+        let stage = match &self.stage {
+            ChoosingRoute { routes } => ChoosingRoute {
+                routes: routes.clone(),
+            },
+            Paying {
+                breach,
+                costs_chosen,
+                order_chosen,
+                groups,
+                x_options,
+            } => Paying {
+                breach: *breach,
+                costs_chosen: *costs_chosen,
+                order_chosen: *order_chosen,
+                x_options: x_options.clone(),
+                groups: groups
+                    .iter()
+                    .map(|g| {
+                        Ok(v6::EscapeGroupV1 {
+                            kind: g.kind,
+                            escape: g.escape,
+                            count: g.count,
+                            min_card_types: g.min_card_types,
+                            selected: g.selected.project(handles)?,
+                            covered_card_types: g.covered_card_types,
+                            can_finish: g.can_finish,
+                            finished: g.finished,
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?,
+            },
+        };
+        Ok(HumanStagedEscapeV1 {
+            source: self.source.project(handles)?,
+            controller: self.controller,
+            stage,
+        })
+    }
+}
+
 record!(HumanCastObjectCostV1, v6::PendingCastObjectCostV6, {
     source: HumanCardRefV1, controller: PlayerSeatV1, cast_method: CastMethodV4,
     cost_kind: CostKind, required_count: u32, selected: Vec<HumanCardRefV1>, remaining_count: u32,
@@ -1231,7 +1529,10 @@ record!(HumanHistoricalSourceV1, v6::HistoricalPublicSourceV6, {
     context: v6::HistoricalSourceContextV6, source: HumanCardRefV1, stack_item_kind: StackItemKindV2,
 });
 record!(HumanExtensionsV1, v6::PolicyObservationExtensionsV6, {
-    pending_cast_object_cost: Option<HumanCastObjectCostV1>, decision_local_library: Option<HumanLibraryChoiceV1>,
+    pending_cast_object_cost: Option<HumanCastObjectCostV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_staged_escape_v1: Option<HumanStagedEscapeV1>,
+    decision_local_library: Option<HumanLibraryChoiceV1>,
     historical_public_sources: Vec<HumanHistoricalSourceV1>, pending_chosen_creature_cost: Option<HumanChosenCreatureCostV1>,
     finalized_chosen_creature_costs: Vec<HumanFinalizedCreatureCostV1>,
     pending_ward_payment: Option<v6::WardPaymentV6>, queued_ward_payments: Vec<v6::QueuedWardPaymentV6>,
@@ -1242,6 +1543,24 @@ pub(super) fn project_decision(
     actions: &[ActionSemanticV1],
     human: PlayerSeatV1,
     prompt_seq: u64,
+) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
+    project_with_labels(
+        observation,
+        actions,
+        human,
+        prompt_seq,
+        None,
+        |action, handles| super::labels::label(action, observation, handles, human),
+    )
+}
+
+pub(super) fn project_with_labels(
+    observation: &v6::ObservationV6,
+    actions: &[ActionSemanticV1],
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+    pauper_grants: Option<&[Option<CardStableRefV1>]>,
+    label_for: impl Fn(&ActionSemanticV1, &Handles) -> Result<String, Error>,
 ) -> Result<(HumanDecisionV1, Vec<u32>), Error> {
     if observation.acting_player != human {
         return Err(Error::NotHumanTurn);
@@ -1255,7 +1574,11 @@ pub(super) fn project_decision(
     let initial = project_state(observation, &mut handles).map_err(|error| {
         projection_diagnostic_error("initial_state", error, observation, actions, human, None)
     })?;
-    handles.canonicalize(&initial).map_err(|error| {
+    match pauper_grants {
+        Some(grants) => handles.canonicalize_pauper(&initial, observation, grants),
+        None => handles.canonicalize(&initial),
+    }
+    .map_err(|error| {
         projection_diagnostic_error(
             "canonical_handles",
             error,
@@ -1270,17 +1593,16 @@ pub(super) fn project_decision(
     })?;
     let mut choices = Vec::with_capacity(actions.len());
     for (index, action) in actions.iter().enumerate() {
-        let label =
-            super::labels::label(action, observation, &handles, human).map_err(|error| {
-                projection_diagnostic_error(
-                    "action_label",
-                    error,
-                    observation,
-                    actions,
-                    human,
-                    Some(&choices),
-                )
-            })?;
+        let label = label_for(action, &handles).map_err(|error| {
+            projection_diagnostic_error(
+                "action_label",
+                error,
+                observation,
+                actions,
+                human,
+                Some(&choices),
+            )
+        })?;
         choices.push((
             label,
             u32::try_from(index).map_err(|_| Error::InvalidAction)?,
@@ -1297,6 +1619,15 @@ pub(super) fn project_decision(
             Some(&choices),
         ));
     }
+    Ok(publish(state, choices, human, prompt_seq))
+}
+
+fn publish(
+    state: HumanVisibleStateV1,
+    choices: Vec<(String, u32)>,
+    human: PlayerSeatV1,
+    prompt_seq: u64,
+) -> (HumanDecisionV1, Vec<u32>) {
     let engine_indexes = choices
         .iter()
         .map(|(_, engine_index)| *engine_index)
@@ -1309,9 +1640,7 @@ pub(super) fn project_decision(
             label,
         })
         .collect();
-    // A complete menu is published atomically; one unsupported label rejects
-    // the whole prompt and never silently removes an engine-legal choice.
-    Ok((
+    (
         HumanDecisionV1 {
             schema: "mtg-kernel-human-decision/v1".into(),
             human_seat: human,
@@ -1320,7 +1649,7 @@ pub(super) fn project_decision(
             actions,
         },
         engine_indexes,
-    ))
+    )
 }
 
 /// Diagnostics preserve the engine vector, including duplicate labels.

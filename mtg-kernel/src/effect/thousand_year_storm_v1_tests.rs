@@ -1,5 +1,7 @@
 //! Actual land-funded printing/casts. Native setup/control/zone primitives are labelled.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     policy_observation_v6::tests::put,
@@ -42,7 +44,7 @@ pub(crate) fn next(s: &mut GameState) -> Decision {
     d
 }
 pub(crate) fn action(s: &mut GameState, a: Action) {
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
     assert!(s.engine.halted.is_none());
 }
 fn answer(s: &mut GameState, d: Decision) {
@@ -497,7 +499,7 @@ fn genuine_waiting_answered_copy_forgeries_and_erased_stages_are_readonly_both_s
                             })
                             .unwrap()
                             .clone();
-                        bad.engine.event_history.push(event)
+                        bad.engine.event_history.push(event).defer_crossing_v1()
                     }
                     _ => unreachable!(),
                 }
@@ -761,7 +763,9 @@ fn paid_run_away_swap_cannot_keep_duplicate_and_historical_departure_uses_real_l
                     matches!(d,Decision::ChooseEffectTargets{can_finish:false,ref legal_targets,..}if legal_targets.contains(&Target::Object(a))&&!legal_targets.contains(&Target::Object(b)))
                 );
                 let before = s.clone();
-                assert!(engine::step(&mut s, Action::FinishEffectSelection).is_err());
+                assert!(
+                    engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).is_err()
+                );
                 assert_eq!(s, before);
                 let mut r = restore(&s);
                 for branch in [&mut s, &mut r] {
@@ -1116,7 +1120,8 @@ fn storm_proof_rejects_live_state_tamper_after_cached_cursor() {
             .event_history
             .push(event::CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
     }
     let uses_before = proof_tests_v1::uses();
     thousand_year_storm_v1::validate_state(&state).unwrap();

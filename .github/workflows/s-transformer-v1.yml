@@ -60,6 +60,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust
         run: |
           channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)

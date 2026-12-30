@@ -419,6 +419,10 @@ fn mana_ability_condition_facts(
             Some(ObjF::Typed(CardTypeF::Land)),
             AggF::Any,
         ),
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::ManaAbilityConditionDef::SourceEnteredThisTurnOrControlsBasicLandV1 => {
+            out.atoms.push(Atom::Opaque)
+        }
         crate::card_def::ManaAbilityConditionDef::SourceEnteredThisTurn => out.read(
             RelF::You,
             Some(ZoneF::Battlefield),
@@ -976,6 +980,10 @@ pub fn card_rules(card_id: u16) -> CardRulesV1 {
                     panic!("subtype-only spell mana requires its precise successor");
                 }
                 crate::card_def::ManaSpendRestrictionDef::Unrestricted => {}
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1 => {
+                    out.control(ControlF::Conditional)
+                }
                 crate::card_def::ManaSpendRestrictionDef::CreatureSpell
                 | crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility
                 | crate::card_def::ManaSpendRestrictionDef::LegendarySpell
@@ -1041,6 +1049,10 @@ pub fn card_rules(card_id: u16) -> CardRulesV1 {
                 }
                 crate::card_def::EntersTappedUnlessControllerDef::WithinOwnFirstTurns(_) => {
                     // Vocabulary gap: no turn-number read.
+                    out.atoms.push(Atom::Opaque)
+                }
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::card_def::EntersTappedUnlessControllerDef::ControlsEitherSubtypeV1(..) => {
                     out.atoms.push(Atom::Opaque)
                 }
                 crate::card_def::EntersTappedUnlessControllerDef::ControlsBasicLandV1 => {
@@ -1663,6 +1675,12 @@ fn optional_cost_facts(cost: crate::card_def::OptionalAdditionalCostDef, out: &m
                 obj: ObjF::AnyCard,
                 amount: AmtF::fixed(i64::from(minimum_mana_value)),
             }),
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::OptionalAdditionalCostDef::BlightOneV1 => out.effect(
+            EffectAtom::new(EvF::PlaceCounter)
+                .obj(ObjF::Typed(CardTypeF::Creature))
+                .amount(AmtF::fixed(1)),
+        ),
         crate::card_def::OptionalAdditionalCostDef::Bargain => out.cost(CostAtom::MoveObject {
             from: ZoneF::Battlefield,
             to: ZoneF::Graveyard,

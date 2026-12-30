@@ -1188,6 +1188,7 @@ mod policy_anchor_parse_tests {
 #[cfg(all(test, windows))]
 mod windows_science_loop_tests {
     use super::*;
+    use crate::canonical_json_v1::{to_canonical_json_bytes_v1, CanonicalJsonNullPolicyV1};
     use crate::common_model_snapshot_v1::common_model_snapshot_paths_v1;
     use crate::native_policy_train_step_v1::NativeTrainingNumericalBackendV1;
     use crate::native_training_store_bootstrap_v2::{
@@ -1239,8 +1240,20 @@ mod windows_science_loop_tests {
         }
     }
 
+    /// The run in `fixture`, with ten minutes for each batch of games instead of
+    /// 30 seconds. Recovery and exact results are the assertions here. Training
+    /// must not race a short wall-clock deadline on a contended test machine.
+    fn patient_run_v1(fixture: &[u8]) -> ValidatedTrainRunV2 {
+        let mut record: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        record["topology"]["scheduler_timeout_ms"] = serde_json::json!(600_000);
+        decode_train_run_v2(
+            &to_canonical_json_bytes_v1(&record, CanonicalJsonNullPolicyV1::Forbid).unwrap(),
+        )
+        .unwrap()
+    }
+
     fn one_segment_run_v1() -> ValidatedTrainRunV2 {
-        decode_train_run_v2(&test_fixture_bytes_with_schedule_v2(
+        patient_run_v1(&test_fixture_bytes_with_schedule_v2(
             NativeTrainingNumericalBackendV1::Sequential,
             2,
             4,
@@ -1251,7 +1264,6 @@ mod windows_science_loop_tests {
             32_768,
             65_536,
         ))
-        .unwrap()
     }
 
     fn establish_exact_run_only_v1(parent: &TestParentV1, run: &ValidatedTrainRunV2) -> PathBuf {
@@ -4239,7 +4251,7 @@ mod windows_science_loop_tests {
     #[test]
     fn science_loop_recovers_interrupted_genesis() {
         let parent = TestParentV1::new("genesis-recovery");
-        let run = decode_train_run_v2(&test_fixture_bytes_v2()).unwrap();
+        let run = patient_run_v1(&test_fixture_bytes_v2());
         let (snapshot_manifest, snapshot_payload) = common_model_snapshot_paths_v1();
         let target = run.requested_successful_updates();
 
@@ -4418,7 +4430,7 @@ mod windows_science_loop_tests {
     #[test]
     fn one_command_science_loop_trains_runs_evaluates_and_reruns_deterministically() {
         let parent = TestParentV1::new("smoke");
-        let run = decode_train_run_v2(&test_fixture_bytes_v2()).unwrap();
+        let run = patient_run_v1(&test_fixture_bytes_v2());
         let (snapshot_manifest, snapshot_payload) = common_model_snapshot_paths_v1();
         let target = run.requested_successful_updates();
 

@@ -27,10 +27,14 @@ pub(super) fn settle(state: &mut GameState) {
     for _ in 0..60 {
         match next(state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-            Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
             }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                state,
+                Action::OrderTriggers((0..pending.len()).collect()),
+            )
+            .unwrap(),
             other => panic!("unexpected genuine draw stage {other:?}"),
         }
     }
@@ -50,7 +54,7 @@ pub(super) fn cast(
         matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     settle(state);
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     source
@@ -62,7 +66,7 @@ fn readonly(state: &GameState) {
     for _ in 0..2 {
         let mut bad = restore(state);
         let before = serde_json::to_vec(&bad).unwrap();
-        assert!(engine::step(&mut bad, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
     }
 }
@@ -128,13 +132,13 @@ fn own_etb_rechecks_ferocious_but_entrant_capture_survives_departure_and_control
         let source = put(&mut state, actor, "Garruk's Uprising", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 3;
         next(&mut state);
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..20 {
             next(&mut state);
             if state.objects.get(source).zone == Zone::Battlefield {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
         let before = state.players[actor.index()].hand.len();
@@ -210,7 +214,7 @@ fn genuine_pending_and_published_draw_ownership_cannot_be_erased_or_replayed() {
         let source = put(&mut state, actor, "Garruk's Uprising", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 3;
         next(&mut state);
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..20 {
             next(&mut state);
             if state.stack.iter().any(|row| {
@@ -221,7 +225,7 @@ fn genuine_pending_and_published_draw_ownership_cannot_be_erased_or_replayed() {
             }) {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let saved = state
             .stack
@@ -273,7 +277,7 @@ fn genuine_copied_enchantment_entry_and_exact_id_counter_keep_original_owners() 
         );
         loop {
             match next(&mut state) {
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     &mut state,
                     Action::OrderTriggers((0..pending.len()).collect()),
                 )
@@ -317,12 +321,12 @@ fn actual_witness_suppression_and_later_reentered_grant_follow_layer_timestamps(
         let witness = put(&mut state, actor, "Witness Protection", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         next(&mut state);
-        engine::step(&mut state, Action::CastSpell(witness)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(witness)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&crate::state::Target::Object(elf)))
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(crate::state::Target::Object(elf)),
         )
@@ -371,18 +375,22 @@ fn accepted_nyxborn_x_and_bestow_entry_characteristics_precede_actual_draw_captu
             state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
             next(&mut state);
-            engine::step(&mut state, Action::CastSpell(hydra)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(hydra)).unwrap();
             assert!(matches!(
                 next(&mut state),
                 Decision::ChooseSpellMode { mode_count: 2, .. }
             ));
-            engine::step(&mut state, Action::ChooseSpellMode(u8::from(form != 0))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseSpellMode(u8::from(form != 0)),
+            )
+            .unwrap();
             if form != 0 {
                 assert!(
                     matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
                     if legal_targets.contains(&crate::state::Target::Object(host)))
                 );
-                engine::step(
+                engine::issue_and_step_for_test(
                     &mut state,
                     Action::ChooseTarget(crate::state::Target::Object(host)),
                 )
@@ -391,7 +399,7 @@ fn accepted_nyxborn_x_and_bestow_entry_characteristics_precede_actual_draw_captu
             assert!(
                 matches!(next(&mut state), Decision::ChooseEffectOption { option_count, .. } if option_count > 4)
             );
-            engine::step(&mut state, Action::ChooseEffectOption(4)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(4)).unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.stack.last().unwrap().v4.x_value, 4);
             if form == 2 {
@@ -513,15 +521,18 @@ fn actual_simultaneous_dwynen_entries_retain_mandatory_draws_through_legend_choi
         let bytes = serde_json::to_vec(&bad).unwrap();
         for _ in 0..2 {
             let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
-            assert!(
-                engine::step(&mut restored, Action::ChooseLegendPermanent(entries[0])).is_err()
-            );
+            assert!(engine::issue_and_step_for_test(
+                &mut restored,
+                Action::ChooseLegendPermanent(entries[0])
+            )
+            .is_err());
             assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
         }
         let before = state.players[actor.index()].hand.len();
         let mut replay = restore(&state);
         for current in [&mut state, &mut replay] {
-            engine::step(current, Action::ChooseLegendPermanent(entries[0])).unwrap();
+            engine::issue_and_step_for_test(current, Action::ChooseLegendPermanent(entries[0]))
+                .unwrap();
             settle(current);
             assert_eq!(current.players[actor.index()].hand.len(), before + 2);
             assert_eq!(current.objects.get(entries[0]).zone, Zone::Battlefield);

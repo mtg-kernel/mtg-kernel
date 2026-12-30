@@ -41,7 +41,7 @@ fn settle(state: &mut GameState) {
         if state.stack.is_empty() && state.engine.pending_effect.is_none() {
             return;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("real priority did not drain");
 }
@@ -53,7 +53,7 @@ fn cast(state: &mut GameState, actor: PlayerId, source: ObjectId, generic: u8, b
         matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     assert!(state.engine.pending_cast.is_none());
     assert_eq!(state.stack.last().unwrap().source, source);
@@ -72,7 +72,7 @@ fn return_choice(state: &mut GameState, actor: PlayerId) {
             return;
         }
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("short-library return stage not reached");
 }
@@ -134,13 +134,17 @@ fn zero_and_one_card_libraries_keep_real_mandatory_return_finish_and_owning_rest
                     .all(|id| state.objects.get(*id).zone == Zone::Graveyard));
                 assert_eq!(state.objects.get(spell).zone, Zone::Stack);
                 let before = state.clone();
-                assert!(engine::step(
+                assert!(engine::issue_and_step_for_test(
                     &mut state,
                     Action::ChooseEffectTarget(Target::Object(opposing))
                 )
                 .is_err());
                 if chosen.is_some() {
-                    assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
+                    assert!(engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::FinishEffectSelection
+                    )
+                    .is_err());
                 }
                 assert_eq!(state, before);
 
@@ -267,18 +271,22 @@ fn registered_an_offer_response_counters_before_owned_mill_and_restores_real_tre
                 if flashback { 2 } else { 1 },
             );
             let original_item = state.stack.last().unwrap().clone();
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             state.players[actor.opponent().index()].mana_pool[ManaColor::U.pool_index()] = 1;
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
                 if player == actor.opponent() && castable_spells.contains(&offer))
             );
-            engine::step(&mut state, Action::CastSpell(offer)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(offer)).unwrap();
             let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
                 panic!("real Offer target");
             };
             assert_eq!(legal_targets, vec![Target::Object(spell)]);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(spell))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(spell)),
+            )
+            .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.stack.last().unwrap().source, offer);
             assert_eq!(
@@ -365,7 +373,7 @@ fn real_mocking_sprite_cast_reduces_payment_without_changing_printed_meaning_bot
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = reduced_generic - 1;
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = blue;
             let before = state.clone();
-            assert!(engine::step(&mut state, Action::CastSpell(spell)).is_err());
+            assert!(engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).is_err());
             assert_eq!(state, before);
             cast(&mut state, actor, spell, reduced_generic, blue);
             assert_eq!(state.stack.last().unwrap().is_flashback, flashback);

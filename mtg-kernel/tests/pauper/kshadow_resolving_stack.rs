@@ -61,7 +61,7 @@ fn put_object(state: &mut GameState, name: &str, zone: Zone) -> ObjectId {
 fn next_nonpriority(state: &mut GameState) -> Decision {
     for _ in 0..16 {
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected halt {mechanic:?} from {source}")
             }
@@ -116,7 +116,7 @@ fn faithless_looting_stays_on_the_stack_while_its_discard_is_chosen() {
     put_object(&mut state, "Mountain", Zone::Hand);
     let looting = put_object(&mut state, "Faithless Looting", Zone::Hand);
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(looting)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(looting)).unwrap();
 
     let Decision::Discard { count, choices, .. } = next_nonpriority(&mut state) else {
         panic!("Faithless Looting's discard")
@@ -124,7 +124,7 @@ fn faithless_looting_stays_on_the_stack_while_its_discard_is_chosen() {
     assert_eq!(count, 2);
     assert_resolving_on_stack(&state, looting);
 
-    engine::step(&mut state, Action::Discard(choices[..2].to_vec())).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(choices[..2].to_vec())).unwrap();
     assert_resolution_finished(&mut state, looting);
 }
 
@@ -142,21 +142,21 @@ fn highway_robbery_stays_on_the_stack_while_its_optional_cost_is_chosen() {
         put_object(&mut state, "Island", Zone::Hand);
         let robbery = put_object(&mut state, "Highway Robbery", Zone::Hand);
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(robbery)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(robbery)).unwrap();
 
         assert!(matches!(
             next_nonpriority(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
         assert_resolving_on_stack(&state, robbery);
-        engine::step(&mut state, Action::ChooseOptionalCost(choice)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseOptionalCost(choice)).unwrap();
         if choice == OptionalCostChoice::Discard {
             let Decision::Discard { choices, .. } = engine::advance_until_decision(&mut state)
             else {
                 panic!("Highway Robbery's discard sub-cost")
             };
             assert_resolving_on_stack(&state, robbery);
-            engine::step(&mut state, Action::Discard(choices[..1].to_vec())).unwrap();
+            crate::issue_v1::step(&mut state, Action::Discard(choices[..1].to_vec())).unwrap();
         }
         assert_resolution_finished(&mut state, robbery);
     }
@@ -181,7 +181,7 @@ fn a_looting_ability_stays_on_the_stack_while_its_discard_is_chosen() {
         panic!("priority decision")
     };
     assert!(activatable_abilities.contains(&(strix, 0)));
-    engine::step(&mut state, Action::ActivateAbility(strix, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(strix, 0)).unwrap();
 
     let Decision::Discard { count, choices, .. } = next_nonpriority(&mut state) else {
         panic!("Harrier Strix's discard")
@@ -206,7 +206,7 @@ fn a_looting_ability_stays_on_the_stack_while_its_discard_is_chosen() {
         );
     }
 
-    engine::step(&mut state, Action::Discard(choices[..1].to_vec())).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(choices[..1].to_vec())).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }

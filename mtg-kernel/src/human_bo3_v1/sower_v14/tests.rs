@@ -333,7 +333,8 @@ fn actual_attack_blocker_menu_agrees_with_effective_public_restriction() {
             engine::advance_until_decision(&mut state),
             Decision::DeclareAttackers { .. }
         ));
-        engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+            .unwrap();
         let mut found = false;
         for _ in 0..8 {
             let decision = engine::advance_until_decision(&mut state);
@@ -345,7 +346,7 @@ fn actual_attack_blocker_menu_agrees_with_effective_public_restriction() {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(found);
         let mut session = owned(state);
@@ -362,7 +363,7 @@ fn actual_attack_blocker_menu_agrees_with_effective_public_restriction() {
         // The engine independently rejects direct use of the forbidden blocker.
         let mut physical = session.inner.sower_fixture_state_mut().clone();
         let physical_before = serde_json::to_vec(&physical).unwrap();
-        assert!(engine::step(
+        assert!(engine::issue_and_step_for_test(
             &mut physical,
             Action::DeclareBlockers(vec![(recipient, source)])
         )

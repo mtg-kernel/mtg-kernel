@@ -1020,13 +1020,17 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if remaining.is_empty() {
                 return;
             }
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 remaining
                     .iter()
                     .map(|card| ProposedEvent::zone_change(card.object, Zone::Graveyard))
                     .collect(),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             let moved = remaining
                 .iter()
                 .filter(|card| {
@@ -1037,14 +1041,23 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .count();
             for _ in 0..moved {
-                crate::effect::execute(
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Glimpse Spawn iteration",
+                );
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def: token_id(ELDRAZI_SPAWN_TOKEN),
                         controller: PlayerRef::Controller,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         E8bOpV1::TeamworkTreasureV1 => {
@@ -1070,16 +1083,24 @@ pub(crate) fn execute(op: &E8bOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E8bOpV1::RancidEarthV1 => {
             let threshold = state.players[ctx.controller.index()].graveyard.len() >= 7;
-            if bound_target_in(ctx, state, 0, Zone::Battlefield).is_some() {
-                crate::effect::execute(
+            if bound_target_in(ctx, state, 0, Zone::Battlefield).is_some()
+                && crate::effect::try_execute_v1(
                     &EffectOp::DestroyObject {
                         object: ObjectRef::Target(0),
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+            {
+                return;
             }
             if threshold {
+                #[cfg(test)]
+                crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                    state,
+                    "Rancid Earth damage scan",
+                );
                 damage_each_creature_and_player(state, ctx.source, 1);
             }
         }
@@ -1247,10 +1268,11 @@ pub(crate) fn drive(
             let (rituals, breaches) = decode_splice(continuation.ctx.x_value);
             let red = usize::from(rituals).saturating_mul(3);
             if red > 0 {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::mana_add(continuation.ctx.controller, vec![ManaColor::R; red]),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             for _ in 0..breaches {
                 continuation
@@ -1757,6 +1779,15 @@ pub(crate) fn mana_ability_blocked(state: &GameState, source: ObjectId) -> bool 
         && depletion_counters(state, source) == 0
 }
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn depleted_by_tap(state: &GameState, land: ObjectId) -> bool {
+    matches!(
+        definition_name(state, land),
+        Some(HICKORY_WOODLOT | SANDSTONE_NEEDLE)
+    ) && crate::continuous_characteristics_v1::printed_abilities_active(state, land)
+        && depletion_counters(state, land) == 1
+}
+
 /// After a depletion land was tapped for mana: remove a depletion counter,
 /// then "If there are no depletion counters on this land, sacrifice it."
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
@@ -1779,7 +1810,9 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
         remaining = entry.1;
     }
     if remaining == 0 {
-        event::log_sacrifice(state, land);
+        if event::log_sacrifice_owned(state, land, None).is_err() {
+            return;
+        }
         event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
     }
 }
@@ -1796,22 +1829,9 @@ pub(crate) fn activation_allowed(state: &GameState, name: &str, ability_index: u
 
 /// Goblin Anarchomancer ("Each spell you cast that's red or green costs {1}
 /// less to cast."), Sunscape Familiar ("Green spells and blue spells") and
-/// Thornscape Familiar ("Red spells and white spells"): the generic mana
-/// `player`'s spell of `definition` costs less.
-pub(crate) fn spell_cost_reduction(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-    player: PlayerId,
-) -> u32 {
-    let colors = if method == CastMethodV4::Alternative {
-        crate::eternal_pauper_pf2c_v1::prototype_profile(definition).map_or_else(
-            || crate::card_def::mana_colors_mask(definition.colors),
-            |profile| profile.color_mask,
-        )
-    } else {
-        crate::card_def::mana_colors_mask(definition.colors)
-    };
+/// Thornscape Familiar ("Red spells and white spells"). Each permanent
+/// reduces the generic cost once, even if both colors match the spell.
+pub(crate) fn spell_cost_reduction(state: &GameState, player: PlayerId, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }

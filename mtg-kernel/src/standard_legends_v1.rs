@@ -2,6 +2,7 @@
 //! exact battlefield incarnations; continuously changing bonuses read the board.
 use crate::card_def::{CardType, Keywords, Supertype, CARD_DEFS};
 use crate::effect::{EffectObjectBinding, EffectOp, ExecCtx};
+use crate::event::{try_propose_and_commit, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Target, Zone};
@@ -87,21 +88,30 @@ pub(crate) fn counter_target_controller(ctx: &ExecCtx, state: &GameState) -> Opt
 
 /// Ertai's first mode before its draw: counter the target. The drawer is the
 /// target's controller, saved before the counter; `None` draws nothing.
-pub(crate) fn counter_stack_target(ctx: &ExecCtx, state: &mut GameState) -> Option<PlayerId> {
-    let controller = counter_target_controller(ctx, state)?;
+pub(crate) fn counter_stack_target(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+) -> Result<Option<PlayerId>, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let Some(controller) = counter_target_controller(ctx, state) else {
+        return Ok(None);
+    };
     let Some(crate::state::StackTargetContractV4::StackItem { stack_item_id, .. }) =
         ctx.target_contracts.first().copied()
     else {
-        return None;
+        return Ok(None);
     };
-    if crate::engine::counter_stack_item_by_id(state, stack_item_id).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            ctx.source,
-        ));
-        return None;
+    match crate::engine::counter_stack_item_by_id(state, stack_item_id) {
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => Err(crossed),
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+            Ok(None)
+        }
+        Ok(_) => Ok(Some(controller)),
     }
-    Some(controller)
 }
 
 /// The current controller of Ertai's legal permanent target.
@@ -115,8 +125,14 @@ pub(crate) fn destroy_target_controller(ctx: &ExecCtx, state: &GameState) -> Opt
 
 /// Ertai's second mode before its draw: destroy the target. The drawer is
 /// its controller, saved before the destruction; `None` draws nothing.
-pub(crate) fn destroy_target(ctx: &ExecCtx, state: &mut GameState) -> Option<PlayerId> {
-    let controller = destroy_target_controller(ctx, state)?;
+pub(crate) fn destroy_target(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+) -> Result<Option<PlayerId>, crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
+    let Some(controller) = destroy_target_controller(ctx, state) else {
+        return Ok(None);
+    };
     crate::effect::execute(
         &EffectOp::DestroyObject {
             object: crate::effect::ObjectRef::Target(0),
@@ -124,7 +140,8 @@ pub(crate) fn destroy_target(ctx: &ExecCtx, state: &mut GameState) -> Option<Pla
         ctx,
         state,
     );
-    Some(controller)
+    crate::step_bound_v1::crossed_v1(state)?;
+    Ok(Some(controller))
 }
 
 pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) {
@@ -220,7 +237,7 @@ pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) 
         }
         LegendEffectV1::BindJodahCast | LegendEffectV1::JodahCastSnapshot(_) => {}
         LegendEffectV1::CounterStackTargetAndDraw => {
-            if let Some(controller) = counter_stack_target(ctx, state) {
+            if let Ok(Some(controller)) = counter_stack_target(ctx, state) {
                 crate::event::propose_and_commit(
                     state,
                     crate::event::ProposedEvent::draw(controller),
@@ -228,7 +245,7 @@ pub(crate) fn execute(op: LegendEffectV1, ctx: &ExecCtx, state: &mut GameState) 
             }
         }
         LegendEffectV1::DestroyTargetAndDraw => {
-            if let Some(controller) = destroy_target(ctx, state) {
+            if let Ok(Some(controller)) = destroy_target(ctx, state) {
                 crate::event::propose_and_commit(
                     state,
                     crate::event::ProposedEvent::draw(controller),
@@ -325,14 +342,97 @@ pub(crate) fn katilda_mana_colors(
     state: &GameState,
     object: ObjectId,
 ) -> Vec<crate::mana::ManaColor> {
+    mana_grants_v1(state, object).0
+}
+
+/// Split plain tap grants into the existing color menu and distinct actions.
+/// A color in the definition always identifies its original ability, even
+/// when its condition is false or its cost cannot currently be paid.
+pub(crate) fn mana_grants_v1(
+    state: &GameState,
+    object: ObjectId,
+) -> (Vec<crate::mana::ManaColor>, crate::mana::ManaColorSetV1) {
     let colors = granted_mana_colors(state, object);
-    // A granted mana ability obeys the eternal prohibitions on activated
-    // abilities as a printed one does (Null Rod, Cursed Totem).
+    let separate = crate::mana::ManaColorSetV1::new();
     #[cfg(feature = "eternal-fixtures")]
-    if !colors.is_empty() && crate::eternal_vintage_v1::activations_prohibited(state, object) {
-        return Vec::new();
+    if !colors.is_empty() {
+        if crate::eternal_vintage_v1::activations_prohibited(state, object) {
+            return (Vec::new(), separate);
+        }
+        if crate::engine::object_has_type(state, object, CardType::Land)
+            && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+        {
+            return partition_land_grants(state, object, colors);
+        }
     }
-    colors
+    (colors, separate)
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn partition_land_grants(
+    state: &GameState,
+    object: ObjectId,
+    mut colors: Vec<crate::mana::ManaColor>,
+) -> (Vec<crate::mana::ManaColor>, crate::mana::ManaColorSetV1) {
+    use crate::card_def::{ManaAbilityAmountDef, ManaAbilityCostDef, ManaAbilityDef};
+    use crate::mana::{Cost, ManaColor, ManaColorSetV1};
+
+    let live = state.objects.get(object);
+    let def = &CARD_DEFS[live.card_def as usize];
+    let plain = ManaAbilityDef {
+        cost: ManaAbilityCostDef::TapSelf,
+        amount: ManaAbilityAmountDef::Fixed(1),
+        controller_damage: 0,
+        max_activations_per_turn: None,
+    };
+    let mut primary = ManaColorSetV1::new();
+    def.primary_mana_ability_choices_into(live.mana_choice_color(), &mut primary);
+    let mut separate = ManaColorSetV1::new();
+    colors.retain(|&color| {
+        let distinct = if primary.contains(color) {
+            // Urza's Saga has no tap of its own until chapter I resolves.
+            // Before then, Hamlet supplies the sole ordinary colorless tap.
+            if color == ManaColor::C
+                && !crate::standard_cards_v1::mana_abilities_active(state, object, def)
+            {
+                return true;
+            }
+            // Mine and Paradise implement the rest of the ability in the
+            // tap observer, outside the generated tap-for-one recipe.
+            def.mana_ability_def.is_some_and(|ability| ability != plain)
+                || def.conditional_tap_yield.is_some()
+                || matches!(
+                    def.name,
+                    crate::eternal_premodern_p1a_v1::GEMSTONE_MINE
+                        | crate::eternal_premodern_p2c_v1::UNDISCOVERED_PARADISE
+                )
+        } else if let Some((index, ability)) = def
+            .additional_mana_abilities
+            .iter()
+            .enumerate()
+            .find(|(_, ability)| ability.colors.contains(&color))
+        {
+            ability.ability != plain
+                || ability.mana_cost != Cost::zero()
+                || def
+                    .additional_mana_ability_conditions
+                    .get(index)
+                    .is_some_and(Option::is_some)
+        } else if def
+            .restricted_mana_abilities
+            .iter()
+            .any(|ability| ability.colors.contains(&color))
+        {
+            true
+        } else {
+            return true;
+        };
+        if distinct {
+            separate.push(color);
+        }
+        false
+    });
+    (colors, separate)
 }
 
 /// The colors of the tap-for-one mana abilities granted to `object`.
@@ -347,10 +447,13 @@ fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<crate::mana::
             return colors;
         }
         // Petrified Hamlet: 'Lands with the chosen name have "{T}: Add
-        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest.
+        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest. Its
+        // reader looks at the printed land only.
         let mut colors = crate::eternal_legacy_e5b_v1::granted_mana_colors(state, object);
         for color in crate::eternal_legacy_e7a_v1::granted_mana_colors(state, object) {
-            if !colors.contains(&color) {
+            if !colors.contains(&color)
+                && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
+            {
                 colors.push(color);
             }
         }
@@ -372,21 +475,11 @@ fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<crate::mana::
                 colors.push(color);
             }
         }
-        // Urza's Saga's chapter I ability while its printed abilities are
-        // removed (305.7).
+        // Chapter I also survives a copy change or land-type setter.
         for color in crate::eternal_vintage_v1::saga_granted_mana_colors(state, object) {
             if !colors.contains(&color) {
                 colors.push(color);
             }
-        }
-        // While the land's printed abilities are on, the grants above stand
-        // beside them as they always did. Once an effect removed them, every
-        // surviving grant is all the land has, so Abundant Growth's joins
-        // the others (305.7 keeps it beside a land-type setter's).
-        let printed_off = !colors.is_empty()
-            && !crate::continuous_characteristics_v1::printed_abilities_active(state, object);
-        if !colors.is_empty() && !printed_off {
-            return colors;
         }
         // Abundant Growth: 'Enchanted land has "{T}: Add one mana of any
         // color."'
@@ -680,13 +773,17 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
             state.objects.get(id).owner,
         ));
     }
-    crate::event::propose_and_commit_batch(
+    if crate::event::try_propose_and_commit_batch(
         state,
         selected
             .iter()
             .map(|(id, _, _)| crate::event::ProposedEvent::zone_change(*id, Zone::Exile))
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     for (id, card_def, owner) in selected {
         let live = state.objects.get(id);
         if live.zone != Zone::Exile {
@@ -712,6 +809,9 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
 /// The duration ends immediately, even if Lagrella's own abilities were lost.
 /// Both exiled cards return simultaneously, then counter triggers are queued.
 pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId, generation: u32) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let mut records = Vec::new();
     state.engine.linked_exile_records.retain(|record| {
         if record.source.source == source_id
@@ -732,7 +832,7 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
     if records.is_empty() {
         return;
     }
-    crate::event::propose_and_commit_batch(
+    if crate::event::try_propose_and_commit_batch(
         state,
         records
             .iter()
@@ -740,7 +840,11 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
                 crate::event::ProposedEvent::zone_change(record.exiled, Zone::Battlefield)
             })
             .collect(),
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     for record in records {
         let live = state.objects.get(record.exiled);
         if live.zone == Zone::Battlefield
@@ -811,7 +915,7 @@ pub(crate) fn activate_gwenna_mana(
     player: crate::ids::PlayerId,
     source: ObjectId,
     index: u8,
-) -> Result<bool, String> {
+) -> Result<bool, crate::step_bound_v1::StopV1> {
     let live = state.objects.get(source);
     let Some(ability) =
         crate::engine::resolved_activated_ability(live.card_def, index, state, source)
@@ -827,24 +931,28 @@ pub(crate) fn activate_gwenna_mana(
         object: source,
         zone_change_count: live.zone_change_count,
     };
-    let card_def = live.card_def;
-    crate::event::propose_and_commit(state, crate::event::ProposedEvent::tap(source));
-    crate::event::propose_and_commit(
+    // The two creature-only units never occupy ordinary pool slots.
+    // Publish them together with the same ManaAdded receipt, even if the
+    // ordinary pool of either color is already full.
+    let units = [first, second]
+        .into_iter()
+        .map(|color| crate::mana::RestrictedManaUnitV1 {
+            color,
+            restriction: crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility,
+            source: link,
+            source_card_def: live.card_def,
+        })
+        .collect();
+    crate::engine::pay_creature_tap(state, player, source, ability.cost, None)?;
+    try_propose_and_commit(state, ProposedEvent::tap(source))?;
+    try_propose_and_commit(
         state,
-        crate::event::ProposedEvent::mana_add(player, vec![first, second]),
-    );
-    for color in [first, second] {
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
-        state.players[player.index()].restricted_mana_pool.0.push(
-            crate::mana::RestrictedManaUnitV1 {
-                color,
-                restriction:
-                    crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility,
-                source: link,
-                source_card_def: card_def,
-            },
-        );
-    }
+        ProposedEvent::RestrictedManaAdd {
+            player,
+            units,
+            touched_by: Vec::new(),
+        },
+    )?;
     if let Some(grant) = grant.0 {
         crate::standard_cards_v1::note_cauldron_activation(state, grant);
     }

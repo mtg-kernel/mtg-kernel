@@ -434,6 +434,8 @@ pub(super) fn effect_op(op: &EffectOp, env: &Env, out: &mut Collector) {
                 // The resolving spell's mana spent, frozen at cast time.
                 // Vocabulary gap: no cast-payment read; the amount is
                 // state-dependent.
+                #[cfg(feature = "popular-202612-fixtures")]
+                crate::effect::LibraryLookCount::ControllerLandsV1 => AmtF::Dynamic,
                 crate::effect::LibraryLookCount::ManaSpentToCast
                 | crate::effect::LibraryLookCount::ControllerArtifacts
                 | crate::effect::LibraryLookCount::ControllerLandsTwiceV1 => AmtF::Dynamic,

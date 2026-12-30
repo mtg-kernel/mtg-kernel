@@ -1836,7 +1836,7 @@ fn private_v2_support(game: &SpellbenchBridgeGameV1) -> Value {
         if let ActionSemanticV1::ActivateManaAbility {
             actor: owner,
             source,
-            mana_choice: Some(choice),
+            mana_choice,
             ..
         } = &action.semantic
         {
@@ -1844,9 +1844,20 @@ fn private_v2_support(game: &SpellbenchBridgeGameV1) -> Value {
                 support["projection_error"] = json!("foreign mana ability row");
                 continue;
             }
-            let object = state.objects.get(crate::ids::ObjectId(source.arena_id));
-            let definition = &crate::card_def::CARD_DEFS[object.card_def as usize];
-            match definition.mana_ability_index(*choice, object.v4.chosen_color) {
+            let id = crate::ids::ObjectId(source.arena_id);
+            let object = state.objects.get(id);
+            let index = match mana_choice {
+                // Tablet's bare tap adds one red. The explicit red choice
+                // selects its second ability, even though the color is the same.
+                #[cfg(feature = "popular-202612-fixtures")]
+                None | Some(ManaColor::R) if crate::popular_w07_v1::tablet(state, id) => {
+                    Some(u16::from(mana_choice.is_some()))
+                }
+                Some(choice) => CARD_DEFS[object.card_def as usize]
+                    .mana_ability_index(*choice, object.v4.chosen_color),
+                None => continue,
+            };
+            match index {
                 Some(index) => {
                     mana_indices.insert(action.selected_index.to_string(), json!(index));
                 }
@@ -2423,6 +2434,8 @@ fn neutral_semantic_v1(
         // them, so reaching one is an engine fault, never a guessed kind.
         ActionSemanticV1::ChooseAttackTarget { .. }
         | ActionSemanticV1::ActivateManaAbilityWithTwoCostTargetsV1 { .. }
+        | ActionSemanticV1::ActivateReplacedManaAbilityV1 { .. }
+        | ActionSemanticV1::ActivateLandTypeManaV1 { .. }
         | ActionSemanticV1::ChooseCombatDamageRange { .. }
         | ActionSemanticV1::ChooseDivineKickerV44 { .. }
         | ActionSemanticV1::ChooseDivineTargetV44 { .. }
@@ -2692,6 +2705,9 @@ pub fn read_bridge_input_line_v1(
     Ok(BridgeInputLineV1::Line(std::mem::take(buffer)))
 }
 
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
+mod gorge_prefix_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2755,6 +2771,80 @@ mod tests {
         assert_eq!(fnv1a64_utf8_v1(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64_utf8_v1("g-0001"), 0xdfeb_5eb2_d13b_a7ae);
         assert_eq!(spellbench_episode_id_v1("g-0001"), 0xdfeb_5eb2_d13b_a7ae);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_bridge_indices_match_the_ability_used_for_each_red_tap() {
+        use crate::card_def::card_id_by_name;
+        use crate::ids::PlayerId;
+        use crate::state::{AbilityKindV4, GameState, Step};
+        use crate::surface_v2::PriorityModeV1;
+
+        const TABLET: &str = "Tablet of Discovery";
+        let mountain = card_id_by_name("Mountain").unwrap();
+        let mut board = GameState::new_from_libraries(
+            &[card_id_by_name(TABLET).unwrap(), mountain, mountain],
+            &[mountain; 3],
+            |id| CARD_DEFS[id as usize].object_name.into(),
+            1186,
+        );
+        board.step = Step::Main1;
+        let tablet = board.draw_card(PlayerId::P0).unwrap();
+        assert!(board.move_hand_to_battlefield(PlayerId::P0, tablet));
+        let land = board.draw_card(PlayerId::P0).unwrap();
+        assert!(board.move_hand_to_battlefield(PlayerId::P0, land));
+
+        for (choice, expected) in [(Value::Null, 0_u16), (json!("R"), 1)] {
+            let mut server = test_server();
+            server.options.private_v2_support = true;
+            let reset = parse_line(&server.handle_line(&reset_line("reset", "tablet", 7)));
+            assert_eq!(reset["response_type"], "decision");
+            let game = server.game.as_mut().unwrap();
+            game.session
+                .install_fixture_state_preserving_limits_for_test(
+                    board.clone(),
+                    PriorityModeV1::EngineWindowsV1,
+                );
+            game.history_cursor = (0, 0, 0);
+            let response = game.session.current_response();
+            let support = private_v2_support_with_history(game);
+            let WireResponseV1::Decision(menu) = server.session_response_to_wire(
+                "menu",
+                "tablet",
+                response,
+                (0, 0),
+                None,
+                Some(support),
+            ) else {
+                panic!("expected a mana menu");
+            };
+            let support = &menu["extensions"]["x_kernel_v2_support"];
+            assert!(support.get("projection_error").is_none());
+            let indices = support["mana_ability_indices"].as_object().unwrap();
+            assert_eq!(indices.len(), 3);
+            let rows = menu["candidates"].as_array().unwrap();
+            let row = |name: &str, color: &Value| {
+                rows.iter()
+                    .position(|candidate| {
+                        let action = &candidate["semantic"];
+                        action["kind"] == "activate_mana_ability"
+                            && action["source"]["card_name"] == name
+                            && action.get("mana_choice") == Some(color)
+                    })
+                    .unwrap()
+            };
+            assert_eq!(indices[&row("Mountain", &json!("R")).to_string()], 0);
+            let selected = row(TABLET, &choice);
+            assert_eq!(indices[&selected.to_string()], expected);
+            let next = parse_line(&server.handle_line(&step_line_for("tap", &menu, selected)));
+            assert_eq!(next["response_type"], "decision");
+            let state = server.game.as_ref().unwrap().session.game_state();
+            let uses = &state.objects.get(tablet).v4.ability_uses_this_turn;
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].ability_kind, AbilityKindV4::Mana);
+            assert_eq!(uses[0].ability_index, expected);
+        }
     }
 
     #[test]
@@ -3713,6 +3803,65 @@ mod tests {
         )
     }
 
+    #[cfg(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    ))]
+    #[test]
+    fn limited_infoset_refusals_are_counted_and_play_continues_in_both_modes() {
+        for (schema, mut server) in [
+            (SPELLBENCH_EXTENSION_KERNEL_INFOSET_V1, infoset_server()),
+            (
+                INFOSET_SCHEMA_REVEAL_V4,
+                SpellbenchBridgeServerV1::with_reveal_search_v4(
+                    SpellbenchEngineIdentityV1::with_source_revision(None),
+                ),
+            ),
+        ] {
+            let mut line = server.handle_line(&flat_v4_reset("limited-refusal", "CawGates", 5));
+            let mut refused = [0_u64; 2];
+            for _ in 0..40 {
+                let response = parse_line(&line);
+                assert_eq!(response["response_type"], "decision");
+                let extension = &response["extensions"][schema];
+                if !extension.is_null() {
+                    assert_eq!(
+                        extension,
+                        &json!({"schema": schema, "refusal": "R2", "refusal_detail": "limited_catalog"})
+                    );
+                    refused[usize::from(response["acting_seat"] == "p1")] += 1;
+                }
+                let infoset = server.game.as_ref().unwrap().infoset.as_ref().unwrap();
+                assert_eq!(infoset.eligible, refused);
+                for (tally, count) in infoset.tally.iter().zip(refused) {
+                    assert_eq!(tally.exported, 0);
+                    assert_eq!(tally.by_code.get("R2").copied().unwrap_or(0), count);
+                    assert_eq!(
+                        tally
+                            .by_subclass
+                            .get("R2:limited_catalog")
+                            .copied()
+                            .unwrap_or(0),
+                        count
+                    );
+                }
+                line = server.handle_line(&flat_v4_step(&response, rows_of(&response)[0]));
+                if refused.iter().sum::<u64>() > 0 {
+                    let next = parse_line(&line);
+                    assert_eq!(next["response_type"], "decision");
+                    assert_eq!(next["step"], response["step"].as_u64().unwrap() + 1);
+                    break;
+                }
+            }
+            assert!(refused.iter().sum::<u64>() > 0, "{schema}");
+        }
+    }
+
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn reveal_v4_bridge_exports_the_same_acting_viewer_stream_as_the_adapter() {
         use crate::infoset_v1::PayloadV1;
@@ -3814,10 +3963,18 @@ mod tests {
     /// the imported root stepped by the same choices, and the two menus pair
     /// one to one. Walks every preview prefix of the first candidate's
     /// trajectory up to four native points deep.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_v1_preview_keys_match_the_local_walk() {
         let mut checked = 0u64;
         let mut groups = 0u64;
+        let mut buffered = 0u64;
+        let mut exported = 0u64;
+        let mut mapped = 0u64;
         for (deck, seed) in [
             ("CawGates", 5_u64),
             ("Faeries", 7),
@@ -3860,6 +4017,11 @@ mod tests {
                                 | "discard_order"
                         )
                     );
+                if buffered_root {
+                    buffered += 1;
+                    exported += u64::from(extension["payload_json"].is_string());
+                    mapped += u64::from(extension["live_rows"].is_array());
+                }
                 if let (true, Some(text), Some(live_rows)) = (
                     buffered_root,
                     extension["payload_json"].as_str(),
@@ -3927,7 +4089,10 @@ mod tests {
                 line = server.handle_line(&flat_v4_step(&response, pick));
             }
         }
-        eprintln!("preview keys: {checked} preview points in {groups} buffered groups");
+        eprintln!(
+            "preview keys: {buffered} buffered roots, {exported} payloads, {mapped} row maps, \
+             {checked} preview points in {groups} groups"
+        );
         assert!(
             checked > 0,
             "no buffered group with a payload was previewed"
@@ -4007,6 +4172,11 @@ mod tests {
     /// payload or a refusal code and no other decision carries either; each
     /// payload imports into a session whose decision matches the bridge's
     /// lockstep copy; refusal tallies stay engine-side.
+    // This case needs a successful infoset export.
+    #[cfg(any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ))]
     #[test]
     fn infoset_v1_rides_every_eligible_decision_and_imports() {
         let hello =
@@ -4133,7 +4303,13 @@ mod tests {
                         crate::rl_session::FastActorResponseV1::Decision(b),
                     ) = (lockstep.current_response(), imported.current_response())
                     else {
-                        panic!("{deck}: the imported payload is not at a decision");
+                        panic!(
+                            "{deck} seed {seed} step {} lost the live decision on import. \
+                             Live {:?}, imported {:?}",
+                            response["step"],
+                            lockstep.current_response(),
+                            imported.current_response()
+                        );
                     };
                     assert_eq!(
                         (a.acting_player, a.legal_action_count),

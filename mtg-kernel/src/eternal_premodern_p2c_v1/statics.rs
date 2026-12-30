@@ -129,17 +129,14 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
 }
 
 /// Untap step: "as you untap your permanents, return Undiscovered Paradise
-/// to its owner's hand". Whether `object` was returned instead of untapped.
+/// to its owner's hand". Whether `object` was returned instead of untapped. A
+/// permanent that merely does not untap still returns. Not called for an untap
+/// step that is skipped (Stasis): the return waits for the next that happens.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     let Some(p2c) = read_state(state) else {
         return false;
     };
     if p2c.paradise_returns.is_empty() {
-        return false;
-    }
-    // A skipped untap step (Stasis) returns nothing; the next one that
-    // happens does. A permanent that merely does not untap still returns.
-    if crate::eternal_premodern_p2a_v1::statics::untap_step_skipped(state) {
         return false;
     }
     let link = live_link(state, object);
@@ -161,7 +158,7 @@ pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
 /// change, a moon or another effect) would add, ignoring whether it is
 /// tapped and ignoring the costs and activation restrictions of those
 /// abilities (the Reflecting Pool and Exotic Orchard rulings).
-fn land_could_produce(
+pub(crate) fn land_could_produce(
     state: &GameState,
     player: PlayerId,
     land: ObjectId,
@@ -178,11 +175,14 @@ fn land_could_produce(
         return false;
     };
     let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, land);
+    // A Pool's independent tap can seed other Pools without referring
+    // back to their conditional abilities.
+    let (ordinary, separate) = crate::standard_legends_v1::mana_grants_v1(state, land);
+    if ordinary.contains(&color) || separate.contains(color) {
+        return true;
+    }
     if printed && def.name == REFLECTING_POOL {
         return false;
-    }
-    if crate::standard_legends_v1::katilda_mana_colors(state, land).contains(&color) {
-        return true;
     }
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, land) {
         return color == ManaColor::C;
@@ -193,7 +193,7 @@ fn land_could_produce(
     {
         return false;
     }
-    def.primary_mana_ability_choices(live.v4.chosen_color)
+    def.primary_mana_ability_choices(live.mana_choice_color())
         .contains(&color)
         || def
             .restricted_mana_abilities

@@ -69,9 +69,10 @@ fn next(state: &mut GameState) -> Decision {
 }
 fn pass(state: &mut GameState, d: Decision) {
     match d {
-        Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+        Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
         Decision::OrderTriggers { pending, .. } => {
-            engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+            crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                .unwrap()
         }
         other => panic!("unexpected decision {other:?}"),
     }
@@ -103,7 +104,7 @@ fn settle(state: &mut GameState) {
             Decision::ChooseTargets {
                 can_finish: true, ..
             } => {
-                engine::step(state, Action::FinishEffectSelection).unwrap();
+                crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
             }
             other => pass(state, other),
         }
@@ -151,7 +152,7 @@ fn printed_characteristics_costs_subtypes_and_flash_are_exact() {
         state.players[0].mana_pool[ManaColor::G.pool_index()] = green as u8;
         refuse_unchanged(&mut state, Action::CastSpell(source));
         state.players[0].mana_pool[5] += 1;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(source)).unwrap();
         settle(&mut state);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     }
@@ -169,7 +170,7 @@ fn printed_characteristics_costs_subtypes_and_flash_are_exact() {
     };
     assert!(castable_spells.contains(&wolf));
     assert!(!castable_spells.contains(&regrower));
-    engine::step(&mut state, Action::CastSpell(wolf)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(wolf)).unwrap();
     settle(&mut state);
     assert_eq!(state.objects.get(wolf).zone, Zone::Battlefield);
 }
@@ -209,7 +210,7 @@ fn regrower_targets_only_own_permanent_cards_including_lands() {
         for illegal in [instant, theirs, token] {
             refuse_unchanged(&mut state, Action::ChooseTarget(Target::Object(illegal)));
         }
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
         settle(&mut state);
         assert_eq!(state.objects.get(wanted).zone, Zone::Hand);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
@@ -252,10 +253,11 @@ fn wolf_can_decline_or_exile_any_card_from_either_graveyard_and_never_two() {
             assert!(legal_targets.contains(&Target::Object(wanted)));
             assert!(legal_targets.contains(&Target::Object(second)));
             if accept {
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(wanted)))
+                    .unwrap();
                 refuse_unchanged(&mut state, Action::ChooseTarget(Target::Object(second)));
             } else {
-                engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
                 refuse_unchanged(&mut state, Action::FinishEffectSelection);
             }
             settle(&mut state);
@@ -277,7 +279,7 @@ fn wolf_can_decline_or_exile_any_card_from_either_graveyard_and_never_two() {
         unreachable!()
     };
     assert!(legal_targets.is_empty() && can_finish);
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     settle(&mut state);
 }
 
@@ -298,8 +300,8 @@ fn pending_optional_choice_and_finished_prefix_restore_without_changing_legacy_b
         } else {
             Action::FinishEffectSelection
         };
-        engine::step(&mut state, action.clone()).unwrap();
-        engine::step(&mut replay, action).unwrap();
+        crate::issue_v1::step(&mut state, action.clone()).unwrap();
+        crate::issue_v1::step(&mut replay, action).unwrap();
         let mut after_answer = restored(&state);
         settle(&mut state);
         settle(&mut replay);
@@ -320,7 +322,7 @@ fn finish_answers_active_effect_without_consuming_a_queued_trigger() {
     let mut state = ready();
     let lembas = put(&mut state, PlayerId::P0, "Lembas", Zone::Hand);
     state.players[0].mana_pool[5] = 2;
-    engine::step(&mut state, Action::CastSpell(lembas)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(lembas)).unwrap();
     let mut saw_effect = false;
     for _ in 0..32 {
         let d = next(&mut state);
@@ -335,7 +337,7 @@ fn finish_answers_active_effect_without_consuming_a_queued_trigger() {
     enter(&mut state, "Ambush Wolf");
     state.engine.pending_triggers[0].placement_ordered = true;
     let queued = state.engine.pending_triggers.clone();
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     assert_eq!(state.engine.pending_triggers, queued);
     assert!(state
         .engine
@@ -355,7 +357,8 @@ fn source_departure_does_not_cancel_and_leave_return_targets_fizzle() {
             let source = enter(&mut state, name);
             targets(&mut state);
             event::propose_and_commit(&mut state, ProposedEvent::zone_change(source, Zone::Hand));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(wanted)))
+                .unwrap();
             let d = next(&mut state);
             assert!(matches!(d, Decision::CastSpellOrPass { .. }));
             assert!(!state.stack.is_empty());
@@ -401,7 +404,7 @@ fn target_and_returned_card_stay_public_without_exposing_other_hand_cards() {
     let payload = serde_json::to_string(&observation).unwrap();
     assert!(payload.contains("Forest"));
     assert!(!payload.contains("Counterspell"));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(wanted))).unwrap();
     settle(&mut state);
     let opponent = observe_policy_v6(&state, &surface, PlayerId::P1, 0, 0, 0, 1).unwrap();
     assert!(opponent.known_hand_cards[0]

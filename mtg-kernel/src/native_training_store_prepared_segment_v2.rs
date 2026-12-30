@@ -1547,6 +1547,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn one_payload_path_matches_full_export_after_every_update_oracle() {
         let fixture = genesis_fixture_v2();
         let mut genesis_compact = fresh_executor_v2(&fixture.run);
@@ -1636,6 +1640,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn every_compact_fact_mutation_rejects_before_artifact_return_or_live_mutation() {
         use NativeTrainingCompactFactMutationForTestV2 as Compact;
         use NativeTrainingIntrinsicFactMutationForTestV2 as Intrinsic;
@@ -1712,6 +1720,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn optimizer_only_predecessor_drift_rejects_before_next_update() {
         let fixture = genesis_fixture_v2();
         let mut executor = fresh_executor_v2(&fixture.run);
@@ -1756,6 +1768,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn all_live_parent_mismatches_reject_before_clone_rollout_or_payload() {
         let fixture = genesis_fixture_v2();
         let mutations = [
@@ -1827,6 +1843,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn every_update_and_artifact_abort_point_leaves_live_executor_exact() {
         use NativeTrainingPreparedAbortPointForTestV2 as Point;
 
@@ -1890,6 +1910,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn genuine_genesis_and_resumed_segments_use_one_clone_and_one_final_payload() {
         let fixture = genesis_fixture_v2();
         let mut executor = fresh_executor_v2(&fixture.run);
@@ -1985,6 +2009,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn every_wrong_receipt_role_consumes_guard_without_changing_live_executor() {
         let fixture = genesis_fixture_v2();
         for corrupted_role in 0..3 {
@@ -2022,6 +2050,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn injected_reservation_failure_precedes_clone_and_update() {
         let fixture = genesis_fixture_v2();
         let mut executor = fresh_executor_v2(&fixture.run);
@@ -2057,6 +2089,10 @@ mod tests {
     /// representability planning are pure and payload-free, so the witnessed
     /// counters are the observable ordering surface.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn run_executor_mode_matrix_admits_only_the_diagonal() {
         use crate::native_training_store_run_v2::test_fixture_bytes_environment_randomization_v2;
         use crate::native_training_store_update_group_v1::store_evidence_count_scope_v2;
@@ -2158,6 +2194,10 @@ mod tests {
     /// segment-wide preflight precedes evidence contexts, reservation, and
     /// candidate clone.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn segment_pair_corruption_tables_hit_every_pair_and_precede_reservation() {
         use crate::native_full_episode_trajectory_v2::{
             arm_window_pair_corruption_for_test_v2, NativeWindowPairCorruptionForTestV2,
@@ -2237,6 +2277,10 @@ mod tests {
     /// the receipt-gated commit succeeds against the exact expected receipt,
     /// and only the trainer state moves.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn genuine_v2_segment_prepares_and_commits_with_v2_receipts() {
         use crate::native_training_store_run_v2::test_fixture_bytes_environment_randomization_v2;
 

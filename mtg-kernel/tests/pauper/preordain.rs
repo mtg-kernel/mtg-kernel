@@ -82,7 +82,7 @@ fn pass_priority_round(state: &mut GameState) {
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass {
@@ -90,7 +90,7 @@ fn pass_priority_round(state: &mut GameState) {
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
 }
 
 /// Stages a scry (optionally followed by a draw) so the caller's own
@@ -175,7 +175,7 @@ fn ready_scry(
         // decision (or, with an empty library, straight past it): one
         // priority round.
         let preordain = put_object(&mut state, PlayerId::P0, "Preordain", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(preordain)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(preordain)).unwrap();
         pass_priority_round(&mut state);
         (state, preordain, library)
     } else {
@@ -184,7 +184,7 @@ fn ready_scry(
         // trigger), a second resolves that trigger into the scry decision
         // (or, with an empty library, straight past it).
         let seer = put_object(&mut state, PlayerId::P0, "Faerie Seer", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(seer)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(seer)).unwrap();
         pass_priority_round(&mut state);
         pass_priority_round(&mut state);
         (state, seer, library)
@@ -211,7 +211,7 @@ fn ready_registered_preordain(
 }
 
 fn cast_registered_preordain(state: &mut GameState, preordain: ObjectId) {
-    engine::step(state, Action::CastSpell(preordain)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(preordain)).unwrap();
     assert_eq!(state.objects.get(preordain).zone, Zone::Stack);
     assert!(state.stack.iter().any(|item| item.source == preordain));
 }
@@ -223,7 +223,7 @@ fn next_registered_preordain_choice(state: &mut GameState, preordain: ObjectId) 
             choice @ Decision::ChooseEffectTargets { source, .. } if source == preordain => {
                 return choice;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before registered Preordain choice: {other:?}"),
         }
     }
@@ -294,11 +294,11 @@ fn actions(state: &GameState, decision: &Decision) -> Vec<(Option<ObjectId>, Str
 }
 
 fn choose(state: &mut GameState, object: ObjectId) {
-    engine::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
 }
 
 fn finish(state: &mut GameState) {
-    engine::step(state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
 }
 
 fn run_truth_case(
@@ -791,7 +791,7 @@ fn scry_private_choices_redact_identities_and_update_knowledge_once() {
     let lembas = put_object(&mut lembas_state, PlayerId::P0, "Lembas", Zone::Hand);
     lembas_state.reveal_library_top(PlayerId::P1, PlayerId::P0, 3);
 
-    engine::step(&mut lembas_state, Action::CastSpell(lembas)).unwrap();
+    crate::issue_v1::step(&mut lembas_state, Action::CastSpell(lembas)).unwrap();
     // One priority round resolves the Lembas artifact spell onto the
     // battlefield (queuing its ETB trigger); a second resolves that trigger
     // into the scry decision, exactly like `ready_scry`'s Faerie Seer path.
@@ -1110,7 +1110,7 @@ fn a_countered_registered_preordain_does_not_scry_draw_or_change_library_knowled
                 ..
             } if !counter_announced => {
                 assert!(castable_spells.contains(&counterspell));
-                engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+                crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
                 counter_announced = true;
             }
             Decision::ChooseTargets {
@@ -1120,9 +1120,12 @@ fn a_countered_registered_preordain_does_not_scry_draw_or_change_library_knowled
                 ..
             } if spell == counterspell => {
                 assert!(legal_targets.contains(&Target::Object(preordain)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(preordain))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(preordain)))
+                    .unwrap();
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected registered Preordain counter decision: {other:?}"),
         }
     }

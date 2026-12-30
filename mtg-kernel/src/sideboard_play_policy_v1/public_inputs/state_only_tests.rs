@@ -5,7 +5,7 @@ fn public_state_only_active_prevention_hidden_invariance_and_replay_both_seats()
     use crate::event::install_color_damage_prevention;
     use crate::ids::PlayerId;
     use crate::mana::ManaColor;
-    use crate::policy_observation_v6::tests::{put, ready_state};
+    use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
     use crate::state::Zone;
 
     for actor in [PlayerId::P0, PlayerId::P1] {
@@ -14,9 +14,7 @@ fn public_state_only_active_prevention_hidden_invariance_and_replay_both_seats()
         } else {
             PlayerId::P0
         };
-        let mut state = ready_state();
-        state.active_player = actor;
-        state.priority_player = actor;
+        let mut state = ready_state_with_turn_authority(actor);
         let source = put(&mut state, actor, "Prismatic Strands", Zone::Graveyard);
         put(&mut state, actor, "Sacred Cat", Zone::Battlefield);
         put(&mut state, opponent, "Voldaren Epicure", Zone::Battlefield);
@@ -55,6 +53,41 @@ fn public_state_only_active_prevention_hidden_invariance_and_replay_both_seats()
             )
             .unwrap();
             policy.reset_for_game_v1([321, 654]).unwrap();
+            if cfg!(feature = "limited-fdn-fixtures") {
+                // Even a state-only model must validate the Pauper cost catalog.
+                // Neither the live policy nor its disabled control may capture
+                // rows for replay from a different registry.
+                use crate::native_policy_value_net_v1::NativePolicyValueErrorV1;
+                assert_eq!(
+                    crate::public_cost_features_v1::catalog_v1().unwrap_err(),
+                    "structured-feature contract registry differs"
+                );
+                let refused = |scorer: &mut PublicInputPlayPolicyV1| {
+                    let error = scorer.select_with_scores(&input).unwrap_err();
+                    assert_eq!(
+                        scorer.captured().err().as_deref(),
+                        Some("no captured public decision")
+                    );
+                    assert_eq!(session.current_response(), response);
+                    error
+                };
+                let error = refused(&mut policy);
+                assert_eq!(
+                    error,
+                    policy_error(
+                        NativePolicyValueErrorV1::ParameterInvariant("public_observation_contract")
+                            .to_string()
+                    )
+                );
+                let mut control = policy
+                    .fork_for_collection()
+                    .unwrap()
+                    .with_inputs_enabled(false);
+                control.reset_for_game_v1([321, 654]).unwrap();
+                assert_eq!(refused(&mut control), error);
+                outputs.push(Err(error));
+                continue;
+            }
             let (action, scores) = policy.select_with_scores(&input).unwrap();
             assert!(action < decision.legal_action_count);
             let (tensor, auxiliary) = policy.captured().unwrap();
@@ -93,13 +126,13 @@ fn public_state_only_active_prevention_hidden_invariance_and_replay_both_seats()
             let zero_scores = zero.replay(tensor, auxiliary).unwrap();
             assert_eq!(control_scores.logits, zero_scores.logits);
             assert_eq!(control_scores.value.to_bits(), zero_scores.value.to_bits());
-            outputs.push((
+            outputs.push(Ok((
                 action,
                 scores.logits.clone(),
                 scores.value.to_bits(),
                 tensor.clone(),
                 auxiliary.clone(),
-            ));
+            )));
             policy.reset_for_game_v1([321, 654]).unwrap();
             assert_eq!(policy.select_with_scores(&input).unwrap().0, action);
             assert_eq!(session.current_response(), response);

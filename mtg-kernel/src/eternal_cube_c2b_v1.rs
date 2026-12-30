@@ -153,11 +153,17 @@ pub(crate) fn execute(op: &C2bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect();
             for object in creatures {
-                if event::add_plus_one_counters(state, object, ctx.controller, 1).is_err() {
-                    state.engine.halted = Some((
-                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                        ctx.source,
-                    ));
+                if let Err(stop) =
+                    event::try_add_plus_one_counters(state, object, ctx.controller, 1)
+                {
+                    if let Err(crossed) = stop.into_crossing_v1() {
+                        crossed.settle_at(state, ctx.source);
+                    } else {
+                        state.engine.halted = Some((
+                            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                            ctx.source,
+                        ));
+                    }
                     return;
                 }
             }

@@ -58,6 +58,15 @@ impl ManaColor {
     }
 }
 
+/// Check the complete addition before publishing any part of a mana event.
+pub(crate) fn pool_after_add(mut pool: [u8; 6], colors: &[ManaColor]) -> Option<[u8; 6]> {
+    for &color in colors {
+        let slot = &mut pool[color.pool_index()];
+        *slot = slot.checked_add(1)?;
+    }
+    Some(pool)
+}
+
 /// Fixed-capacity, non-allocating set of mana colors. Bounded by
 /// `ManaColor::ALL.len()`, which every printed mana ability stays within, so
 /// capacity is never exceeded in practice. Exists so hot paths that must not
@@ -133,6 +142,12 @@ pub enum Pip {
     PhyrexianAnyColor(ManaColor),
 }
 
+impl Pip {
+    fn accepts_life(self) -> bool {
+        matches!(self, Self::Phyrexian(_) | Self::PhyrexianAnyColor(_))
+    }
+}
+
 /// A spell/ability's mana requirement. `pips` is `'static` because every
 /// `Cost` this increment constructs comes from the generated `CARD_DEFS`
 /// table (see `card_def.rs` / `build.rs`); nothing here prevents a future
@@ -150,6 +165,10 @@ pub struct Cost {
 }
 
 impl Cost {
+    fn generic_for_x(&self, x: u8) -> u32 {
+        u32::from(self.generic) + u32::from(self.x_count) * u32::from(x)
+    }
+
     pub const fn zero() -> Cost {
         Cost {
             pips: &[],
@@ -167,16 +186,80 @@ impl Cost {
 pub struct ManaSource {
     pub id: ObjectId,
     pub choices: Vec<ManaColor>,
-    /// How many mana of the chosen color one activation of this source
-    /// adds. One for every printed mana ability in the pool except the
-    /// three Urza lands, whose yield is 3 (Tower) or 2 (Mine, Power Plant)
-    /// while their controller has Tron assembled. `gather_sources` samples
-    /// it from `CardDef::conditional_tap_yield` at the moment the plan is
-    /// solved; every other construction site (including the test helper
-    /// below) uses one, which makes this field behavior-neutral for every
-    /// pre-existing source. Clamped to `1..=8` at the sampling site so an
-    /// evaluator fault can never make a source free or unboundedly rich.
+    /// Yield of the printed ability, sampled when planning the payment.
+    /// An independent plain tap always produces one, even on a land with
+    /// a variable printed yield.
     pub yield_per_tap: u8,
+    /// Bits indexed by ManaColor::pool_index for the choices where the
+    /// planner selected a plain grant over the land's original ability.
+    #[cfg(feature = "eternal-fixtures")]
+    pub granted_colors: u8,
+    /// A Tablet's second red is accounted for directly, never through the
+    /// ordinary byte-sized pool. A one-unit alias (e.g. Convoke) has no bonus.
+    #[cfg(feature = "popular-202612-fixtures")]
+    pub tablet_double: bool,
+}
+
+impl ManaSource {
+    fn same_payment_options(&self, other: &Self) -> bool {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.granted_colors != other.granted_colors {
+            return false;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.tablet_double != other.tablet_double {
+            return false;
+        }
+        self.yield_per_tap == other.yield_per_tap && self.choices == other.choices
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn retain_granted_choices(&mut self) {
+        let grants = self.granted_colors;
+        self.choices
+            .retain(|color| grants & (1 << color.pool_index()) != 0);
+        self.yield_per_tap = 1;
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn grants_after_overflow(&self, state: &GameState, land: ObjectId) -> Option<Self> {
+        if self.yield_per_tap <= 1 {
+            return None;
+        }
+        // The first pass assigns a shared color to the printed ability.
+        // Recover a distinct grant of that color, such as Abundant Growth
+        // giving Tolarian Academy a second way to tap for blue.
+        let (_, separate) = crate::standard_legends_v1::mana_grants_v1(state, land);
+        if self.granted_colors == 0 && separate.is_empty() {
+            return None;
+        }
+        let mut grant = self.clone();
+        for color in separate.as_slice() {
+            grant.granted_colors |= 1 << color.pool_index();
+        }
+        grant.retain_granted_choices();
+        (!grant.choices.is_empty()).then_some(grant)
+    }
+
+    fn yield_for(&self, _color: ManaColor) -> u8 {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.granted_colors & (1 << _color.pool_index()) != 0 {
+            return 1;
+        }
+        self.yield_per_tap.max(1)
+    }
+
+    fn generic_yield(&self) -> u8 {
+        self.choices.first().map_or(0, |&c| self.yield_for(c))
+    }
+
+    fn ordinary_credit(&self, extra: u8) -> u8 {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self.tablet_double {
+            return 0;
+        }
+        extra
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,24 +268,26 @@ pub struct PaymentPlan {
     /// Newly tapped sources and the color each was tapped for, in the order
     /// they were committed (provenance).
     pub taps: Vec<(ObjectId, ManaColor)>,
-    /// How much of the already-floating pool was spent, by color ([W, U,
-    /// B, R, G, C], matching `PlayerState::mana_pool`).
+    /// Subset of taps paid by plain grants. Capture the selected ability
+    /// before any source can move or lose its grant during commitment.
+    #[cfg(feature = "eternal-fixtures")]
+    pub granted_taps: Vec<ObjectId>,
+    /// Spending from the running pool ([W, U, B, R, G, C]), including
+    /// credits from earlier taps. Eligible restricted units spent from the
+    /// initial pool are split out into `restricted_pool_used` before commit.
     pub pool_used: [u8; 6],
     /// Life paid for phyrexian pips.
     pub life_paid: i32,
-    /// Mana this plan's taps added beyond what their own tap paid for, by
-    /// color. Always `[0; 6]` for a plan built only from `yield_per_tap ==
-    /// 1` sources, which is every source in the pool except assembled Tron,
-    /// so existing plans are bit-identical to their pre-yield shape.
+    /// Extra yield credited to the pool, by color. Single-yield sources
+    /// never add to this array.
     ///
     /// Accounting contract, relied on by `engine::pay_plan`. Writing
-    /// `taps(c)` for the number of taps whose color is `c`:
+    /// `taps(c)` for the sum of directly spent `tap_amount`s of color `c`:
     ///
     /// * the taps add `taps(c) + surplus[c]` mana of color `c` in total
-    ///   (one "primary" mana per tap plus whatever the extra yield credited
-    ///   here);
+    ///   (direct payment plus credits);
     /// * the cost consumes `taps(c) + pool_used[c]` of color `c` (each
-    ///   tap's primary mana, plus every unit drawn out of the running
+    ///   tap's direct payment, plus every unit drawn out of the running
     ///   pool, whether that unit was already floating or was credited by an
     ///   earlier tap in this same plan);
     /// * so the net effect on the controller's floating pool is exactly
@@ -215,6 +300,69 @@ pub struct PaymentPlan {
     /// records no surplus: the mana was added and spent atomically and
     /// never reaches the pool.
     pub surplus: [u8; 6],
+    /// Extra units spent directly by a single tap, keyed by physical source.
+    /// A tap that pays three generic has one entry with two extra units.
+    /// Credits spent through `pool_used` must not also appear here.
+    pub extra_spent: Vec<(ObjectId, u8)>,
+    /// Only a surviving unit from an actual two-mana Eldrazi Temple tap
+    /// is restricted. Other colorless sources can leave ordinary mana.
+    #[cfg(feature = "eternal-fixtures")]
+    pub temple_surplus: Vec<ObjectId>,
+    /// Each surviving second red keeps its producing Tablet and restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    pub tablet_surplus: Vec<ObjectId>,
+    /// A triggered mana ability fits after the planned pool spend, but
+    /// would overflow if all taps were credited before the debit.
+    #[cfg(feature = "eternal-fixtures")]
+    pub tap_bonus_needs_wide_commit: bool,
+}
+
+impl PaymentPlan {
+    pub(crate) fn tap_amount(&self, id: ObjectId) -> u8 {
+        self.extra_spent
+            .iter()
+            .find(|(source, _)| *source == id)
+            .map_or(1, |&(_, extra)| 1 + extra)
+    }
+
+    pub(crate) fn spent_from_taps(&self) -> usize {
+        self.taps.len()
+            + self
+                .extra_spent
+                .iter()
+                .map(|&(_, n)| usize::from(n))
+                .sum::<usize>()
+    }
+
+    /// The floating mana was spent first. If its ordinary debit plus
+    /// consumed pip credits exceeds a byte, bill the excess to the taps
+    /// that produced those credits, in the same order they were spent.
+    fn charge_spent_credits(
+        &mut self,
+        index: usize,
+        mut excess: u8,
+        sources: &[ManaSource],
+        choices: Option<&SpellSourceChoicesV1>,
+    ) -> Option<()> {
+        for &(token, color) in &self.taps {
+            if color.pool_index() != index {
+                continue;
+            }
+            let (source, id) = tapped_source(token, sources, choices);
+            let credit = source.ordinary_credit(source.yield_for(color) - 1);
+            if credit == 0 || self.tap_amount(id) != 1 {
+                continue;
+            }
+            let direct = excess.min(credit);
+            self.extra_spent.push((id, direct));
+            self.surplus[index] = self.surplus[index].checked_sub(direct)?;
+            excess -= direct;
+            if excess == 0 {
+                return Some(());
+            }
+        }
+        None
+    }
 }
 
 /// One floating restricted unit, retaining its producing incarnation after
@@ -286,6 +434,143 @@ fn authenticated_restricted_unit_v60(state: &GameState, unit: &RestrictedManaUni
     }
 }
 
+/// Ordinary and restricted mana live in separate stores. A spell may use
+/// more than 255 of one color across those stores, even though each ordinary
+/// lane is a byte. Keep the running balance wide until the solution is known.
+struct FloatingPool {
+    available: [u32; 6],
+    eligible: Vec<(usize, ManaColor)>,
+}
+
+impl FloatingPool {
+    fn ordinary(pool: [u8; 6]) -> Self {
+        Self {
+            available: pool.map(u32::from),
+            eligible: Vec::new(),
+        }
+    }
+
+    /// Limit the combined balance and report whether any color changed.
+    fn cap_per_color(&mut self) -> bool {
+        if self.eligible.is_empty() {
+            return false;
+        }
+        let full = self.available;
+        self.available = full.map(|amount| amount.min(u32::from(u8::MAX)));
+        self.available != full
+    }
+
+    /// A narrower balance can free room for a tap trigger or use more of
+    /// a land's printed yield. For each quoted cost, try both balances
+    /// before using a recovered grant. Only redirect generic mana if all
+    /// those payments fail. Prefer the wider balance on ties.
+    fn solve_spell<T>(
+        mut self,
+        solve: impl Fn(&Self) -> Option<TapSolution<T>>,
+    ) -> Option<TapSolution<T>> {
+        let mut fallback = None;
+        loop {
+            if let Some(solution) = solve(&self).and_then(|s| s.defer_retry(&mut fallback)) {
+                return Some(solution);
+            }
+            if !self.cap_per_color() {
+                return fallback;
+            }
+        }
+    }
+
+    /// Reserve room in tap order. If generic mana runs out, the first
+    /// still-overflowing tap identifies a different payer to try skipping.
+    #[cfg(feature = "eternal-fixtures")]
+    fn limits_after_bonuses(
+        &self,
+        state: &GameState,
+        player: PlayerId,
+        plan: &PaymentPlan,
+    ) -> Option<Vec<(usize, u32)>> {
+        let initial = state.players[player.index()].mana_pool;
+        let mut eligible = [0u32; 6];
+        for &(_, color) in &self.eligible {
+            let count = &mut eligible[color.pool_index()];
+            *count = count.saturating_add(1);
+        }
+        // Restore credits billed directly to taps by record_spending.
+        // If a generic tap was needed, all floating mana is spent anyway.
+        let mut surplus = plan.surplus;
+        for &(id, color) in &plan.taps {
+            let amount = &mut surplus[color.pool_index()];
+            *amount = amount.saturating_add(plan.tap_amount(id) - 1);
+        }
+        let mut room = [u32::from(u8::MAX); 6];
+        let mut limits = Vec::new();
+        'taps: for &(id, _) in &plan.taps {
+            let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(
+                state,
+                id,
+                !plan.granted_taps.contains(&id),
+            );
+            for (i, added) in bonus.into_iter().enumerate() {
+                if added == 0 {
+                    continue;
+                }
+                let Some(left) = room[i].checked_sub(u32::try_from(added).ok()?) else {
+                    // No debit can fit this tap. Keep the earlier reservations.
+                    break 'taps;
+                };
+                room[i] = left;
+                let projected = self.available[i].checked_sub(u32::from(initial[i]))?;
+                let mut limit = projected.saturating_add(left);
+                // Same-color swaps stop at the initial ordinary balance.
+                // To spend a tap credit too, record_spending must first
+                // exhaust every eligible tag, even on a capped projection.
+                if u32::from(surplus[i]) > left {
+                    limit = limit.saturating_sub(eligible[i]);
+                }
+                limits.push((i, limit));
+            }
+        }
+        (!limits.is_empty()).then_some(limits)
+    }
+
+    /// Each tap's direct contribution is already spent. Only its surplus was
+    /// credited to the running balance. Spend eligible restricted units in
+    /// their original order before narrowing the ordinary portion of the plan.
+    fn record_spending(
+        &self,
+        remaining: [u32; 6],
+        plan: &mut PaymentPlan,
+        sources: &[ManaSource],
+        choices: Option<&SpellSourceChoicesV1>,
+    ) -> Option<()> {
+        let mut spent = self.available;
+        for (i, count) in spent.iter_mut().enumerate() {
+            *count = count
+                .checked_add(u32::from(plan.surplus[i]))?
+                .checked_sub(remaining[i])?;
+        }
+        for &(index, color) in &self.eligible {
+            let count = &mut spent[color.pool_index()];
+            if *count > 0 {
+                *count -= 1;
+                plan.restricted_pool_used.push(index);
+            }
+        }
+        for (index, count) in spent.into_iter().enumerate() {
+            // A wide balance can spend a whole ordinary pool before a
+            // later pip tap earns a credit. Keep other lanes unchanged.
+            let cap = u32::from(u8::MAX);
+            plan.pool_used[index] = if count > cap && self.available[index] > cap {
+                let excess = u8::try_from(count - cap).ok()?;
+                plan.charge_spent_credits(index, excess, sources, choices)?;
+                u8::MAX
+            } else {
+                u8::try_from(count).ok()?
+            };
+        }
+        Some(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spell_floating_pool(
     state: &GameState,
@@ -297,11 +582,15 @@ fn spell_floating_pool(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
-) -> [u8; 6] {
-    let mut pool = state.players[player.index()].mana_pool;
-    for unit in &state.players[player.index()].restricted_mana_pool.0 {
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
+) -> FloatingPool {
+    let seat = &state.players[player.index()];
+    let mut pool = FloatingPool::ordinary(seat.mana_pool);
+    for (index, unit) in seat.restricted_mana_pool.0.iter().enumerate() {
         if authenticated_restricted_unit_v60(state, unit)
             && restriction_permits(
+                state,
+                unit.source,
                 unit.restriction,
                 creature_spell,
                 legendary_spell,
@@ -310,55 +599,16 @@ fn spell_floating_pool(
                 artifact_spell,
                 colorless_eldrazi_spell,
                 noncreature_spell,
+                #[cfg(feature = "popular-202612-fixtures")]
+                instant_or_sorcery,
             )
         {
-            pool[unit.color.pool_index()] = pool[unit.color.pool_index()].saturating_add(1);
+            let amount = &mut pool.available[unit.color.pool_index()];
+            *amount = amount.saturating_add(1);
+            pool.eligible.push((index, unit.color));
         }
     }
     pool
-}
-
-#[allow(clippy::too_many_arguments)]
-fn separate_restricted_spending(
-    plan: &mut PaymentPlan,
-    state: &GameState,
-    player: PlayerId,
-    creature_spell: bool,
-    legendary_spell: bool,
-    spell_subtypes: &[u16],
-    all_creature_types: bool,
-    artifact_spell: bool,
-    colorless_eldrazi_spell: bool,
-    noncreature_spell: bool,
-) {
-    {
-        for (index, unit) in state.players[player.index()]
-            .restricted_mana_pool
-            .0
-            .iter()
-            .enumerate()
-        {
-            if !authenticated_restricted_unit_v60(state, unit)
-                || !restriction_permits(
-                    unit.restriction,
-                    creature_spell,
-                    legendary_spell,
-                    spell_subtypes,
-                    all_creature_types,
-                    artifact_spell,
-                    colorless_eldrazi_spell,
-                    noncreature_spell,
-                )
-            {
-                continue;
-            }
-            let used = &mut plan.pool_used[unit.color.pool_index()];
-            if *used > 0 {
-                *used -= 1;
-                plan.restricted_pool_used.push(index);
-            }
-        }
-    }
 }
 
 /// Parallel source alternatives may refer to the same physical permanent:
@@ -367,6 +617,95 @@ struct SpellSourceChoicesV1 {
     aliases: Vec<ObjectId>,
     convoke: Vec<bool>,
     require_convoke: bool,
+}
+
+/// Translate a successful solver token before convoke aliases are removed.
+fn tapped_source<'a>(
+    token: ObjectId,
+    sources: &'a [ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+) -> (&'a ManaSource, ObjectId) {
+    if let Some(choices) = choices {
+        let index = token.0 as usize;
+        (&sources[index], choices.aliases[index])
+    } else {
+        let source = sources
+            .iter()
+            .find(|source| source.id == token)
+            .expect("each tap has a planned source");
+        (source, token)
+    }
+}
+
+/// As with Tablet, spend the starting pool first and credit the surviving
+/// suffix in tap order. Temple's second mana is already included in the
+/// ordinary debit or surplus, so this only records its spending restriction.
+#[cfg(feature = "eternal-fixtures")]
+fn record_temple_surplus(
+    state: &GameState,
+    plan: &mut PaymentPlan,
+    sources: &[ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+    remaining: &[u32; 6],
+) {
+    let c = ManaColor::C.pool_index();
+    let mut unspent = remaining[c].min(u32::from(plan.surplus[c]));
+    for &(token, color) in plan.taps.iter().rev() {
+        if unspent == 0 {
+            break;
+        }
+        if color != ManaColor::C {
+            continue;
+        }
+        let (source, id) = tapped_source(token, sources, choices);
+        let kept = unspent.min(u32::from(source.yield_for(color).saturating_sub(1)));
+        if kept != 0
+            && crate::eternal_legacy_e5b_v1::eldrazi_spell_yield(state, id, true)
+                == Some(source.yield_per_tap)
+        {
+            plan.temple_surplus.push(id);
+        }
+        unspent -= kept;
+    }
+    plan.temple_surplus.reverse();
+}
+
+/// Spend the initial eligible pool first, then extra red in tap order.
+/// The surviving extras are a suffix of the successful plan's yields. This
+/// also covers generic taps, which start with an empty pool. Only the last
+/// can leave mana. Include other red producers when locating that suffix.
+#[cfg(feature = "popular-202612-fixtures")]
+fn record_tablet_yields(
+    plan: &mut PaymentPlan,
+    sources: &[ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+    remaining: &[u32; 6],
+) -> Option<()> {
+    if !sources.iter().any(|source| source.tablet_double) {
+        return Some(());
+    }
+    let red = ManaColor::R.pool_index();
+    let mut unspent = remaining[red];
+    let first_tablet = plan.extra_spent.len();
+    for &(token, color) in plan.taps.iter().rev() {
+        if color != ManaColor::R {
+            continue;
+        }
+        let (source, id) = tapped_source(token, sources, choices);
+        let kept = unspent.min(u32::from(source.yield_for(color).saturating_sub(1)));
+        if source.tablet_double && source.yield_per_tap == 2 {
+            if kept == 0 {
+                plan.extra_spent.push((id, 1));
+            } else {
+                plan.surplus[red] = plan.surplus[red].checked_add(1)?;
+                plan.tablet_surplus.push(id);
+            }
+        }
+        unspent -= kept;
+    }
+    plan.extra_spent[first_tablet..].reverse();
+    plan.tablet_surplus.reverse();
+    Some(())
 }
 
 fn set_spell_source_used_v1(
@@ -410,9 +749,9 @@ fn noncast_payment_admits_v1(unit: &RestrictedManaUnitV1) -> bool {
 
 /// Runs `plan` for a payment that is not part of casting a spell. The
 /// restricted units `noncast_payment_admits_v1` admits join a projected
-/// ordinary pool, as `plan_activation_mana_v1` admits ability mana, and the
+/// ordinary pool for this noncast payment, and the
 /// returned plan spends them before ordinary mana of the same color (the
-/// convention of `separate_restricted_spending`), so the payment committer
+/// convention of `FloatingPool::record_spending`), so the payment committer
 /// removes exactly those units. Without such units this is `plan` itself.
 pub(crate) fn plan_noncast_payment_v1(
     state: &GameState,
@@ -478,38 +817,25 @@ pub fn can_pay_spell(
     creature_spell: bool,
 ) -> Option<PaymentPlan> {
     let sources = gather_sources_for_spell(player, state, creature_spell);
-    let pool = spell_floating_pool(
-        state,
-        player,
-        creature_spell,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-    );
-    let mut plan = solve_with_policy(
-        cost,
-        x_value,
-        pool,
-        &sources,
-        PipManaPolicyV72::for_state(state),
-    )
-    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        creature_spell,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-    );
-    Some(plan)
+    let generic = cost.generic_for_x(x_value);
+    TapPayment::SpellOrActivation.plan(|pass| {
+        let pool = spell_floating_pool(
+            state,
+            player,
+            creature_spell,
+            false,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            false,
+        );
+        pool.solve_spell(|balance| {
+            solve_unaliased(cost.pips, generic, balance, &sources, state, player, pass)
+        })
+    })
 }
 
 /// Owned-pip counterpart to `can_pay` for serialized resolution-time costs.
@@ -538,43 +864,33 @@ pub(crate) fn can_pay_owned_from_sources(
     sources: &[ManaSource],
     nonartifact_cast: bool,
 ) -> Option<PaymentPlan> {
+    // Keep both resolution passes on the same planner. A retry on the first
+    // pass could replace an existing payment that uses a Treasure on the next.
+    let quote = |state: &GameState| {
+        plan_owned_from_sources_v1(
+            pips,
+            u32::from(generic),
+            player,
+            state,
+            sources,
+            TapPayment::Other,
+        )
+    };
     if nonartifact_cast {
-        return plan_owned_from_sources_v1(pips, generic, player, state, sources);
+        return quote(state);
     }
-    plan_noncast_payment_v1(state, player, |state| {
-        plan_owned_from_sources_v1(pips, generic, player, state, sources)
-    })
+    plan_noncast_payment_v1(state, player, quote)
 }
 
 fn plan_owned_from_sources_v1(
     pips: &[Pip],
-    generic: u8,
+    generic: u32,
     player: PlayerId,
     state: &GameState,
     sources: &[ManaSource],
+    payment: TapPayment,
 ) -> Option<PaymentPlan> {
-    let pool = spell_floating_pool(state, player, false, false, &[], false, false, false, false);
-    let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
-    let mut used = vec![false; sources.len()];
-    if !solve_pips(
-        pips,
-        sources,
-        &mut used,
-        &mut pool_remaining,
-        &mut plan,
-        PipManaPolicyV72::for_state(state),
-    ) || !pay_generic(
-        u32::from(generic),
-        sources,
-        &mut used,
-        &mut pool_remaining,
-        &mut plan,
-    ) {
-        return None;
-    }
-    separate_restricted_spending(
-        &mut plan,
+    let mut pool = spell_floating_pool(
         state,
         player,
         false,
@@ -584,8 +900,13 @@ fn plan_owned_from_sources_v1(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     );
-    life_payment_affordable(plan.life_paid, state.players[player.index()].life).then_some(plan)
+    // Resolution payments keep the existing byte-sized projection, even
+    // when unrestricted tagged mana is available alongside ordinary mana.
+    pool.cap_per_color();
+    solve_in_state(pips, generic, &pool, sources, state, player, payment)
 }
 
 /// Like `can_pay`, but checks/solves 2+ costs *together* against the same
@@ -732,7 +1053,10 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_v1_typed_v60(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
+    .map(|solution| solution.plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -751,13 +1075,14 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
     any_type_mana: bool,
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
-) -> Option<PaymentPlan> {
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
+) -> Option<TapSolution<()>> {
     let life = i64::from(state.players[player.index()].life);
     if additional_life != 0 && i64::from(additional_life) > life {
         return None;
     }
     let mana_life_budget = (life - i64::from(additional_life)).max(0);
-    let sources = gather_sources_for_spell_restrictions_v1(
+    let (mut sources, caverns) = gather_sources_for_spell_restrictions_v1(
         player,
         state,
         creature_spell,
@@ -766,10 +1091,10 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         all_creature_types,
         artifact_spell,
         colorless_eldrazi_spell,
-    )
-    .into_iter()
-    .filter(|source| !excluded.contains(&source.id))
-    .collect::<Vec<_>>();
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
+    );
+    sources.retain(|source| !excluded.contains(&source.id));
     let pool = spell_floating_pool(
         state,
         player,
@@ -780,39 +1105,29 @@ pub(crate) fn plan_spell_mana_total_with_restrictions_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
 
-    let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
-    let mut used = vec![false; sources.len()];
-    if !solve_pips_with_mana_policy_v72(
-        pips,
-        0,
-        &sources,
-        &mut used,
-        &mut pool_remaining,
-        &mut plan,
-        mana_life_budget,
-        Some(generic),
-        None,
-        PipManaPolicyV72::for_spell(state, grant, any_type_mana),
-    ) {
-        return None;
-    }
-    separate_restricted_spending(
-        &mut plan,
+    let TapSolution { plan, rank, .. } = solve_spell_sources(
         state,
         player,
-        creature_spell,
-        legendary_spell,
-        spell_subtypes,
-        all_creature_types,
-        artifact_spell,
+        pips,
+        generic,
+        &sources,
+        None,
+        pool,
+        mana_life_budget,
         colorless_eldrazi_spell,
-        !creature_spell,
-    );
+        PipManaPolicyV72::for_spell(state, grant, any_type_mana),
+        &caverns,
+    )?;
     let total_life = i64::from(plan.life_paid) + i64::from(additional_life);
-    (total_life == 0 || total_life <= i64::from(state.players[player.index()].life)).then_some(plan)
+    (total_life == 0 || total_life <= life).then_some(TapSolution {
+        plan,
+        extra: (),
+        rank,
+    })
 }
 
 /// Solve a determined spell total with Convoke and ordinary mana together.
@@ -920,6 +1235,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_v1_typed_v60(
         false,
         false,
         true,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
 }
 
@@ -943,6 +1260,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
     colorless_eldrazi_spell: bool,
     improvise: bool,
     require_convoke: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> Option<(PaymentPlan, Vec<ObjectId>)> {
     let tapper_type = if improvise {
         crate::card_def::CardType::Artifact
@@ -996,11 +1314,15 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
             id: ObjectId(u32::try_from(sources.len()).ok()?),
             choices,
             yield_per_tap: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            granted_colors: 0,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         });
         source_choices.aliases.push(creature);
         source_choices.convoke.push(true);
     }
-    for mut source in gather_sources_for_spell_restrictions_v1(
+    let (mana_sources, caverns) = gather_sources_for_spell_restrictions_v1(
         player,
         state,
         creature_spell,
@@ -1009,7 +1331,10 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         all_creature_types,
         artifact_spell,
         colorless_eldrazi_spell,
-    ) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
+    );
+    for mut source in mana_sources {
         if excluded.contains(&source.id) {
             continue;
         }
@@ -1020,8 +1345,7 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         source.id = ObjectId(u32::try_from(sources.len()).ok()?);
         sources.push(source);
     }
-    let mut plan = PaymentPlan::default();
-    let mut pool = spell_floating_pool(
+    let floating = spell_floating_pool(
         state,
         player,
         creature_spell,
@@ -1031,46 +1355,333 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
         artifact_spell,
         colorless_eldrazi_spell,
         !creature_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        instant_or_sorcery,
     );
-    let mut used = vec![false; sources.len()];
-    if !solve_pips_with_mana_policy_v72(
+    solve_spell_sources(
+        state,
+        player,
         pips,
-        0,
+        generic,
         &sources,
-        &mut used,
-        &mut pool,
-        &mut plan,
-        (life - i64::from(additional_life)).max(0),
-        Some(generic),
         Some(&source_choices),
+        floating,
+        (life - i64::from(additional_life)).max(0),
+        colorless_eldrazi_spell,
         PipManaPolicyV72::for_spell(state, grant, any_type_mana),
-    ) {
+        &caverns,
+    )
+    .map(|solution| (solution.plan, solution.extra))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_spell_sources(
+    state: &GameState,
+    player: PlayerId,
+    pips: &[Pip],
+    generic: u32,
+    sources: &[ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+    floating: FloatingPool,
+    life_budget: i64,
+    _colorless_eldrazi_spell: bool,
+    policy: PipManaPolicyV72,
+    caverns: &[ObjectId],
+) -> Option<TapSolution<Vec<ObjectId>>> {
+    let solve = |sources: &[ManaSource], floating: &FloatingPool, cost: GenericCost<'_>| {
+        let mut plan = PaymentPlan::default();
+        let mut pool = floating.available;
+        let mut used = vec![false; sources.len()];
+        if !solve_pips_with_mana_policy_v72(
+            pips,
+            0,
+            sources,
+            &mut used,
+            &mut pool,
+            &mut plan,
+            life_budget,
+            Some(cost),
+            choices,
+            policy,
+            caverns,
+        ) {
+            return None;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        record_tablet_yields(&mut plan, sources, choices, &pool)?;
+        #[cfg(feature = "eternal-fixtures")]
+        if _colorless_eldrazi_spell {
+            record_temple_surplus(state, &mut plan, sources, choices, &pool);
+        }
+        floating.record_spending(pool, &mut plan, sources, choices)?;
+        let mut convoked = Vec::new();
+        if let Some(choices) = choices {
+            plan.taps.retain_mut(|(id, _)| {
+                let index = id.0 as usize;
+                *id = choices.aliases[index];
+                if choices.convoke[index] {
+                    convoked.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        Some((plan, convoked))
+    };
+    floating.solve_spell(|balance| {
+        // Restart from all sources, including any that overflowed solely
+        // because the first payment left a different color unspent.
+        solve_with_tap_bonuses(
+            state,
+            player,
+            sources,
+            choices,
+            Some(balance),
+            generic,
+            |sources, cost| solve(sources, balance, cost),
+        )
+    })
+}
+
+/// Compare retries only while choosing a payment. The actual ability used
+/// by each source is recorded separately in the plan. A first-pass grant
+/// is normal. A generic retry, including a different payer found only
+/// on the alternate pass, ranks last even if its final debit fits as is.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TapRank {
+    Normal,
+    #[cfg(feature = "eternal-fixtures")]
+    RecoveredGrant,
+    #[cfg(feature = "eternal-fixtures")]
+    GenericRetry,
+}
+
+pub(crate) struct TapSolution<T> {
+    pub(crate) plan: PaymentPlan,
+    extra: T,
+    rank: TapRank,
+}
+
+impl<T> TapSolution<T> {
+    /// Keep the first plan in each rank across balances and Convoke assignments.
+    pub(crate) fn defer_retry(self, fallback: &mut Option<Self>) -> Option<Self> {
+        if self.rank == TapRank::Normal {
+            return Some(self);
+        }
+        if fallback.as_ref().is_none_or(|saved| self.rank < saved.rank) {
+            *fallback = Some(self);
+        }
+        None
+    }
+}
+
+/// All state-backed payment routes must account for triggered mana before
+/// committing a tap. Retry without a source only if the final pool cannot fit.
+fn solve_with_tap_bonuses<T: PartialEq>(
+    _state: &GameState,
+    _player: PlayerId,
+    sources: &[ManaSource],
+    _choices: Option<&SpellSourceChoicesV1>,
+    _redirect_pool: Option<&FloatingPool>,
+    generic: u32,
+    solve: impl Fn(&[ManaSource], GenericCost<'_>) -> Option<(PaymentPlan, T)>,
+) -> Option<TapSolution<T>> {
+    let cost = GenericCost::new(generic);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        solve(sources, cost).map(|(plan, extra)| TapSolution {
+            plan,
+            extra,
+            rank: TapRank::Normal,
+        })
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        // Rebuild the receipts from the running balance. The only choice
+        // this retry can change is which floating mana pays generic.
+        let redirect = |sources: &[ManaSource], plan: &PaymentPlan, payment: &T| {
+            let limits = _redirect_pool?.limits_after_bonuses(_state, _player, plan)?;
+            let cost = GenericCost {
+                limits: Some(&limits),
+                ..GenericCost::new(generic)
+            };
+            let (mut retry, extra) = solve(sources, cost)?;
+            if retry.taps != plan.taps || retry.life_paid != plan.life_paid || &extra != payment {
+                return None;
+            }
+            retry.granted_taps.clone_from(&plan.granted_taps);
+            Some(TapSolution {
+                plan: retry,
+                extra,
+                rank: TapRank::GenericRetry,
+            })
+        };
+        let mut redirected = None;
+        let mut different_overflow = false;
+        // Preserve the original payer and grant search, including its first
+        // successful redirect. Only if all fail, replay once skipping the
+        // payer that still overflowed after reserving the generic debits.
+        for alternate in [false, true] {
+            if alternate && (redirected.is_some() || !different_overflow) {
+                break;
+            }
+            let mut sources = std::borrow::Cow::Borrowed(sources);
+            let mut deferred_grants = Vec::<(usize, ManaSource)>::new();
+            let mut rank = TapRank::Normal;
+            loop {
+                while let Some((mut plan, payment)) = solve(&sources, cost) {
+                    // The solver has restored physical ids and removed Convoke taps.
+                    let mut max_yield = 1;
+                    for (i, source) in sources.iter().enumerate() {
+                        max_yield = max_yield.max(source.yield_per_tap);
+                        if source.granted_colors == 0 {
+                            continue;
+                        }
+                        let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
+                        if plan.taps.iter().any(|&(tapped, color)| {
+                            tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
+                        }) {
+                            plan.granted_taps.push(id);
+                        }
+                    }
+                    let source_for = |id| {
+                        sources.iter().enumerate().find(|(i, source)| {
+                            !source.choices.is_empty()
+                                && _choices.map_or(source.id == id, |aliases| {
+                                    !aliases.convoke[*i] && aliases.aliases[*i] == id
+                                })
+                        })
+                    };
+                    let overflow = |plan: &mut PaymentPlan| {
+                        overflowing_tap(_state, _player, plan, max_yield, |id, color| {
+                            source_for(id).map_or(1, |(_, source)| source.yield_for(color))
+                        })
+                    };
+                    let Some(mut full) = overflow(&mut plan) else {
+                        return Some(TapSolution {
+                            plan,
+                            extra: payment,
+                            rank: if alternate {
+                                TapRank::GenericRetry
+                            } else {
+                                rank
+                            },
+                        });
+                    };
+                    if generic != 0 && redirected.is_none() {
+                        if let Some(mut retry) = redirect(&sources, &plan, &payment) {
+                            match overflow(&mut retry.plan) {
+                                None if alternate => return Some(retry),
+                                None => redirected = Some(retry),
+                                Some(other) if alternate => full = other,
+                                Some(other) => different_overflow |= other != full,
+                            }
+                        }
+                    }
+                    // At most two removals per source per pass. A grant-only
+                    // retry has yield one and cannot be deferred again.
+                    let (index, _) = source_for(full)?;
+                    let source = &mut sources.to_mut()[index];
+                    if !plan.granted_taps.contains(&full) {
+                        if let Some(grant) = source.grants_after_overflow(_state, full) {
+                            deferred_grants.push((index, grant));
+                        }
+                    }
+                    source.choices.clear();
+                }
+                // Try grants only after the remaining payers fail. Restore
+                // the same slots so Convoke and Improvise aliases stay valid.
+                if deferred_grants.is_empty() {
+                    break;
+                }
+                for (index, grant) in deferred_grants.drain(..) {
+                    sources.to_mut()[index] = grant;
+                }
+                rank = TapRank::RecoveredGrant;
+            }
+        }
+        redirected
+    }
+}
+
+/// Triggered mana is added at the tap, outside the solver's ordinary
+/// yields. Reject a source whose bonus would exceed the final pool, or
+/// use the wide committer if spending the quoted debit first is enough.
+#[cfg(feature = "eternal-fixtures")]
+fn overflowing_tap(
+    state: &GameState,
+    player: PlayerId,
+    plan: &mut PaymentPlan,
+    max_yield: u8,
+    yield_for: impl Fn(ObjectId, ManaColor) -> u8,
+) -> Option<ObjectId> {
+    let initial = state.players[player.index()].mana_pool;
+    let cap = usize::from(u8::MAX);
+    // Each battlefield permanent can add at most one bonus unit per tap.
+    // Avoid rescanning sources for ordinary, small payments.
+    let permanents = state
+        .players
+        .iter()
+        .map(|p| p.battlefield.len())
+        .sum::<usize>();
+    let upper = plan
+        .taps
+        .len()
+        .saturating_mul(permanents.saturating_add(usize::from(max_yield)));
+    if plan.taps.is_empty()
+        || (0..6).all(|i| {
+            (usize::from(initial[i]) + usize::from(plan.surplus[i])).saturating_add(upper) <= cap
+        })
+    {
         return None;
     }
-    let mut convoked = Vec::new();
-    plan.taps.retain_mut(|(id, _)| {
-        let index = id.0 as usize;
-        *id = source_choices.aliases[index];
-        if source_choices.convoke[index] {
-            convoked.push(*id);
-            false
-        } else {
-            true
+    let mut credited = initial.map(usize::from);
+    for (amount, &extra) in credited.iter_mut().zip(&plan.surplus) {
+        *amount += usize::from(extra);
+    }
+    let mut peak = credited;
+    for &(id, color) in &plan.taps {
+        peak[color.pool_index()] += usize::from(plan.tap_amount(id));
+    }
+    for &(id, color) in &plan.taps {
+        for (index, extra) in
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !plan.granted_taps.contains(&id))
+                .into_iter()
+                .enumerate()
+        {
+            // A tap spent in full contributed nothing to ordinary surplus.
+            if extra == 0
+                && (index != color.pool_index()
+                    || credited[index] <= cap
+                    || yield_for(id, color) <= plan.tap_amount(id))
+            {
+                continue;
+            }
+            credited[index] += extra;
+            // Restricted mana normally goes first, but spending it leaves
+            // the ordinary pool full. Swap only the required same-color
+            // debits, keeping the earliest eligible restricted units spent.
+            while credited[index] > cap + usize::from(plan.pool_used[index]) {
+                if plan.pool_used[index] >= initial[index] {
+                    return Some(id);
+                }
+                let restricted = &state.players[player.index()].restricted_mana_pool.0;
+                let Some(position) = plan
+                    .restricted_pool_used
+                    .iter()
+                    .rposition(|&unit| restricted[unit].color.pool_index() == index)
+                else {
+                    return Some(id);
+                };
+                plan.restricted_pool_used.remove(position);
+                plan.pool_used[index] += 1;
+            }
+            peak[index] += extra;
+            plan.tap_bonus_needs_wide_commit |= peak[index] > cap;
         }
-    });
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        creature_spell,
-        legendary_spell,
-        spell_subtypes,
-        all_creature_types,
-        artifact_spell,
-        colorless_eldrazi_spell,
-        !creature_spell,
-    );
-    Some((plan, convoked))
+    }
+    None
 }
 
 /// Delve (702.65a): "For each generic mana in this spell's total cost, you
@@ -1102,10 +1713,8 @@ pub(crate) fn plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
 /// existing push-order/insertion order -- the first card that entered the
 /// graveyard is exiled first). This fixed, card-name-free order keeps the
 /// plan space to exactly one candidate per `k` instead of `C(graveyard, k)`,
-/// and is deterministic and reproducible across an offer-time affordability
-/// check and the later payment-time re-derivation (both call this function
-/// against the live graveyard, same as every other cast cost in this
-/// engine).
+/// and matches the minimum-exile, oldest-first policy of the live spell
+/// quote, which also accounts for reserved cards and cost modifiers.
 pub fn delve_payment_plan(
     cost: &Cost,
     x_value: u8,
@@ -1128,27 +1737,14 @@ pub fn delve_payment_plan(
     None
 }
 
-/// Lowest and highest per-tap yield the planner will admit. One keeps a
-/// source from ever being free; eight bounds the pool arithmetic (the pool
-/// is `[u8; 6]`) well below overflow for any realistic board, and is far
-/// above the largest printed yield in this pool (3, an assembled Urza's
-/// Tower).
-const MIN_YIELD_PER_TAP: i32 = 1;
-const MAX_YIELD_PER_TAP: i32 = 8;
-
-/// Samples `CardDef::conditional_tap_yield` for a source whose controller is
-/// `controller`. `None` (every card but the three Urza lands) is one, which
-/// is the pre-existing behavior of every mana source in the pool.
-fn conditional_tap_yield(
-    def: &crate::card_def::CardDef,
+/// The planner and the printed tap program share the pool's byte limit.
+pub(crate) fn conditional_tap_yield(
+    value: crate::card_def::DynamicValueDef,
     controller: PlayerId,
     state: &GameState,
 ) -> u8 {
-    let Some(value) = def.conditional_tap_yield else {
-        return 1;
-    };
-    let evaluated = crate::engine::evaluate_dynamic_value(state, value, controller);
-    evaluated.clamp(MIN_YIELD_PER_TAP, MAX_YIELD_PER_TAP) as u8
+    crate::engine::evaluate_dynamic_value(state, value, controller).clamp(0, i32::from(u8::MAX))
+        as u8
 }
 
 pub fn gather_sources(player: PlayerId, state: &GameState) -> Vec<ManaSource> {
@@ -1170,11 +1766,16 @@ pub fn gather_sources_for_spell(
         false,
         false,
         false,
+        #[cfg(feature = "popular-202612-fixtures")]
+        false,
     )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
 fn restriction_permits(
+    state: &GameState,
+    source: crate::state::ObjectLinkV4,
     restriction: crate::card_def::ManaSpendRestrictionDef,
     creature_spell: bool,
     legendary_spell: bool,
@@ -1183,6 +1784,7 @@ fn restriction_permits(
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
     noncreature_spell: bool,
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
 ) -> bool {
     match restriction {
         crate::card_def::ManaSpendRestrictionDef::Unrestricted => true,
@@ -1204,8 +1806,11 @@ fn restriction_permits(
                     }))
         }
         crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(None) => false,
-        // Offered only while paying a spell of the chosen type; never floats.
-        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => false,
+        crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1 => {
+            creature_spell
+                && crate::eternal_cards_v1::e3::cavern_type_at_entry(state, source)
+                    .is_some_and(|ty| ty.is_in_subtype_ids(spell_subtypes))
+        }
         crate::card_def::ManaSpendRestrictionDef::ArtifactSpellV1 => artifact_spell,
         crate::card_def::ManaSpendRestrictionDef::ColorlessEldraziSpellV1 => {
             colorless_eldrazi_spell
@@ -1216,9 +1821,13 @@ fn restriction_permits(
         // every payment that is not part of casting a spell takes it through
         // `plan_noncast_payment_v1` or `plan_activation_mana_v1`.
         crate::card_def::ManaSpendRestrictionDef::PowerstoneV1 => artifact_spell,
+        #[cfg(feature = "popular-202612-fixtures")]
+        crate::card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1 => instant_or_sorcery,
     }
 }
 
+/// Also return the physical Caverns whose restricted mana can pay this
+/// spell. Keep that information local to planning, including Convoke aliases.
 #[allow(clippy::too_many_arguments)]
 fn gather_sources_for_spell_restrictions_v1(
     player: PlayerId,
@@ -1229,10 +1838,21 @@ fn gather_sources_for_spell_restrictions_v1(
     all_creature_types: bool,
     artifact_spell: bool,
     colorless_eldrazi_spell: bool,
-) -> Vec<ManaSource> {
+    #[cfg(feature = "popular-202612-fixtures")] instant_or_sorcery: bool,
+) -> (Vec<ManaSource>, Vec<ObjectId>) {
     let mut sources = Vec::new();
+    let mut caverns = Vec::new();
+    #[cfg(feature = "eternal-fixtures")]
+    let gloom = crate::eternal_premodern_p3b_v1::statics::gloom_active(state);
     for &id in &state.players[player.index()].battlefield {
         let obj = state.objects.get(id);
+        // Like a printed filter cost, a Gloom tax requires an explicit
+        // activation. Exclude the source before any granted-color lookup
+        // can reenter the planner to price that very tap.
+        #[cfg(feature = "eternal-fixtures")]
+        if gloom && crate::eternal_premodern_p3b_v1::statics::gloom_activation_tax(state, id) > 0 {
+            continue;
+        }
         if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, id) {
             if !obj.tapped
                 && !crate::engine::creature_summoning_sick(
@@ -1245,11 +1865,15 @@ fn gather_sources_for_spell_restrictions_v1(
                     id,
                     choices: vec![ManaColor::C],
                     yield_per_tap: 1,
+                    #[cfg(feature = "eternal-fixtures")]
+                    granted_colors: 1 << ManaColor::C.pool_index(),
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
                 });
             }
             continue;
         }
-        let granted_colors = crate::standard_legends_v1::katilda_mana_colors(state, id);
+        let (granted_colors, separate) = crate::standard_legends_v1::mana_grants_v1(state, id);
         // A permanent whose printed abilities an effect removed and that has
         // granted mana abilities (Blood Moon, Harbinger of the Seas,
         // Spreading Seas, Alpine Moon): nothing of its printed definition
@@ -1265,8 +1889,14 @@ fn gather_sources_for_spell_restrictions_v1(
             if !choices.is_empty() {
                 sources.push(ManaSource {
                     id,
+                    #[cfg(feature = "eternal-fixtures")]
+                    granted_colors: choices
+                        .iter()
+                        .fold(0, |mask, color| mask | (1 << color.pool_index())),
                     choices,
                     yield_per_tap: 1,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
                 });
             }
             continue;
@@ -1285,28 +1915,50 @@ fn gather_sources_for_spell_restrictions_v1(
         // contract, including an incarnation-local chosen color. A creature
         // source also obeys summoning sickness for the tap symbol in its
         // activation cost.
-        if crate::engine::creature_summoning_sick(state, id, def)
-            || !crate::standard_cards_v1::mana_abilities_active(state, id, def)
-        {
+        if crate::engine::creature_summoning_sick(state, id, def) {
             continue;
         }
-        // Tolarian Academy adds nothing while its controller controls no
-        // artifact; the planner's yield floor of one must not apply to it.
+        if !crate::standard_cards_v1::mana_abilities_active(state, id, def) {
+            // A land card that became a Vehicle has no mana of its own, but
+            // Katilda can still grant it some. A lock stops that as well.
+            #[cfg(feature = "eternal-fixtures")]
+            if (!granted_colors.is_empty() || !separate.is_empty())
+                && (crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                    || (!crate::standard_cards_v1::activations_locked(state, id)
+                        && crate::standard_cards_v1::mana_left_with_land_types(state, id, def)))
+            {
+                let choices = granted_colors
+                    .into_iter()
+                    .chain(separate.as_slice().iter().copied())
+                    .collect();
+                sources.push(ManaSource {
+                    id,
+                    choices,
+                    yield_per_tap: 1,
+                    granted_colors: u8::MAX,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    tablet_double: false,
+                });
+            }
+            continue;
+        }
+        // An Academy with zero artifacts cannot fund a spell with its
+        // printed ability. The land can still tap for a different ability.
+        let yield_per_tap = def.conditional_tap_yield.map_or(1, |value| {
+            conditional_tap_yield(value, obj.controller, state)
+        });
+        let printable = def.is_automatic_payment_mana_source() && yield_per_tap > 0;
         #[cfg(feature = "eternal-fixtures")]
-        if def.conditional_tap_yield.is_some_and(|value| {
-            crate::engine::evaluate_dynamic_value(state, value, obj.controller) <= 0
-        }) {
-            continue;
-        }
-        let mut choices = if def.is_automatic_payment_mana_source() {
-            def.primary_mana_ability_choices(obj.v4.chosen_color)
+        let printable =
+            printable && !crate::eternal_premodern_p1a_v1::statics::mana_ability_blocked(state, id);
+        let mut choices = if printable {
+            def.primary_mana_ability_choices(obj.mana_choice_color())
         } else {
             Vec::new()
         };
-        for color in granted_colors {
-            if !choices.contains(&color) {
-                choices.push(color);
-            }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(mask) = crate::popular_w04_v1::amber_mask(state, player, def) {
+            choices.retain(|&color| crate::card_def::mana_color_mask(color) & mask != 0);
         }
         // Reflecting Pool's colors (Premodern wave P2c).
         #[cfg(feature = "eternal-fixtures")]
@@ -1329,25 +1981,24 @@ fn gather_sources_for_spell_restrictions_v1(
                 else {
                     continue;
                 };
-                let permitted = if restriction
-                    == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOfChosenTypeV1
-                {
-                    // Cavern of Souls: a creature spell of the chosen type.
-                    creature_spell
-                        && crate::eternal_cards_v1::e3::cavern_permits(state, id, spell_subtypes)
-                } else {
-                    restriction_permits(
-                        restriction,
-                        creature_spell,
-                        legendary_spell,
-                        spell_subtypes,
-                        all_creature_types,
-                        artifact_spell,
-                        colorless_eldrazi_spell,
-                        false,
-                    )
+                let source = crate::state::ObjectLinkV4 {
+                    object: id,
+                    zone_change_count: obj.zone_change_count,
                 };
-                if !permitted {
+                if !restriction_permits(
+                    state,
+                    source,
+                    restriction,
+                    creature_spell,
+                    legendary_spell,
+                    spell_subtypes,
+                    all_creature_types,
+                    artifact_spell,
+                    colorless_eldrazi_spell,
+                    false,
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    instant_or_sorcery,
+                ) {
                     continue;
                 }
                 for &color in restricted.colors {
@@ -1355,10 +2006,19 @@ fn gather_sources_for_spell_restrictions_v1(
                         choices.push(color);
                     }
                 }
+                // Generic payment takes the first choice. Use Cavern's
+                // restricted ability whenever possible, keeping ordinary
+                // colorless available for an explicit {C} pip.
+                if def.name == crate::eternal_cards_v1::e3::CAVERN_OF_SOULS
+                    && choices.first() == Some(&ManaColor::C)
+                {
+                    caverns.push(id);
+                    choices.rotate_left(1);
+                }
             }
         }
-        if !choices.is_empty() {
-            let yield_per_tap = conditional_tap_yield(def, obj.controller, state);
+        if !choices.is_empty() || !granted_colors.is_empty() || !separate.is_empty() {
+            let yield_per_tap = yield_per_tap.max(1);
             // Eldrazi Temple's "{T}: Add {C}{C}" for a colorless Eldrazi spell.
             #[cfg(feature = "eternal-fixtures")]
             let yield_per_tap = crate::eternal_legacy_e5b_v1::eldrazi_spell_yield(
@@ -1367,22 +2027,63 @@ fn gather_sources_for_spell_restrictions_v1(
                 colorless_eldrazi_spell,
             )
             .unwrap_or(yield_per_tap);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let tablet_double =
+                instant_or_sorcery && crate::popular_w07_v1::tablet_choice(state, id, &choices);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let yield_per_tap = if tablet_double {
+                choices = vec![ManaColor::R];
+                2
+            } else {
+                yield_per_tap
+            };
+            // Apply Damping Sphere to the multi-mana ability only. A
+            // second ability with a yield of one retains its own color.
+            #[cfg(feature = "eternal-fixtures")]
+            let yield_per_tap =
+                if yield_per_tap >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, id) {
+                    choices.clear();
+                    choices.push(ManaColor::C);
+                    1
+                } else {
+                    yield_per_tap
+                };
+            #[cfg(feature = "eternal-fixtures")]
+            let mut granted_mask = 0u8;
+            for color in granted_colors
+                .into_iter()
+                .chain(separate.as_slice().iter().copied())
+            {
+                // If a restricted tap was admitted for this spell, keep it
+                // (in particular Cavern's protection). Prefer the free tap
+                // to removing a mining counter or scheduling a return.
+                #[cfg(feature = "eternal-fixtures")]
+                if matches!(
+                    def.name,
+                    crate::eternal_premodern_p1a_v1::GEMSTONE_MINE
+                        | crate::eternal_premodern_p2c_v1::UNDISCOVERED_PARADISE
+                ) {
+                    choices.retain(|&c| c != color);
+                    choices.insert(0, color);
+                    granted_mask |= 1 << color.pool_index();
+                }
+                if !choices.contains(&color) {
+                    choices.push(color);
+                    #[cfg(feature = "eternal-fixtures")]
+                    {
+                        granted_mask |= 1 << color.pool_index();
+                    }
+                }
+            }
             sources.push(ManaSource {
+                #[cfg(feature = "eternal-fixtures")]
+                granted_colors: granted_mask,
                 id,
                 choices,
                 yield_per_tap,
+                #[cfg(feature = "popular-202612-fixtures")]
+                tablet_double,
             });
-        }
-    }
-    // Damping Sphere: a land tapped for two or more mana produces one {C}
-    // instead (Legacy wave S1g). The planner's sources that yield more than
-    // one are an assembled Urza land, Serra's Sanctum, Tolarian Academy and
-    // Eldrazi Temple paying for a colorless Eldrazi spell.
-    #[cfg(feature = "eternal-fixtures")]
-    for source in &mut sources {
-        if source.yield_per_tap >= 2 && crate::eternal_sideboard_s1g_v1::damps(state, source.id) {
-            source.choices = vec![ManaColor::C];
-            source.yield_per_tap = 1;
         }
     }
     // Contamination: a land tapped for mana produces one {B} instead
@@ -1390,11 +2091,14 @@ fn gather_sources_for_spell_restrictions_v1(
     #[cfg(feature = "eternal-fixtures")]
     for source in &mut sources {
         if crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source.id) {
+            if source.granted_colors != 0 {
+                source.granted_colors = 1 << ManaColor::B.pool_index();
+            }
             source.choices = vec![ManaColor::B];
             source.yield_per_tap = 1;
         }
     }
-    sources
+    (sources, caverns)
 }
 
 /// Solves a mana cost while reserving permanents for other components of the
@@ -1410,43 +2114,31 @@ pub fn can_pay_excluding_sources(
     state: &GameState,
     excluded: &[ObjectId],
 ) -> Option<PaymentPlan> {
-    plan_noncast_payment_v1(state, player, |state| {
-        plan_excluding_sources_v1(cost, x_value, player, state, excluded)
-    })
+    plan_noncast_total_v1(
+        cost.pips,
+        cost.generic_for_x(x_value),
+        player,
+        state,
+        excluded,
+    )
 }
 
-fn plan_excluding_sources_v1(
-    cost: &Cost,
-    x_value: u8,
+/// A resolution-time amount (for example, Shanna's X) can exceed 255
+/// without being a spell cost or changing the mana it may spend.
+pub(crate) fn plan_noncast_total_v1(
+    pips: &[Pip],
+    generic: u32,
     player: PlayerId,
     state: &GameState,
     excluded: &[ObjectId],
 ) -> Option<PaymentPlan> {
-    let sources = gather_sources(player, state)
-        .into_iter()
-        .filter(|source| !excluded.contains(&source.id))
-        .collect::<Vec<_>>();
-    let mut plan = solve_with_policy(
-        cost,
-        x_value,
-        spell_floating_pool(state, player, false, false, &[], false, false, false, false),
-        &sources,
-        PipManaPolicyV72::for_state(state),
-    )
-    .filter(|plan| life_payment_affordable(plan.life_paid, state.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        state,
-        player,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-    );
-    Some(plan)
+    plan_noncast_payment_v1(state, player, |state| {
+        let sources = gather_sources(player, state)
+            .into_iter()
+            .filter(|source| !excluded.contains(&source.id))
+            .collect::<Vec<_>>();
+        plan_owned_from_sources_v1(pips, generic, player, state, &sources, TapPayment::Other)
+    })
 }
 
 /// One-source convenience wrapper for paid mana abilities whose own tap cost
@@ -1474,68 +2166,225 @@ pub fn solve(
     pool: [u8; 6],
     sources: &[ManaSource],
 ) -> Option<PaymentPlan> {
-    solve_with_policy(cost, x_value, pool, sources, PipManaPolicyV72::Ordinary)
+    solve_with_policy(
+        cost.pips,
+        GenericCost::new(cost.generic_for_x(x_value)),
+        &FloatingPool::ordinary(pool),
+        sources,
+        i64::MAX,
+        PipManaPolicyV72::Ordinary,
+        PipPass::Other,
+    )
+}
+
+/// Only the spell and activation planners own the whole choice of payers.
+/// Other callers can have a further payment pass outside this solver.
+enum TapPayment {
+    SpellOrActivation,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum PipPass<'a> {
+    Other,
+    Direct(&'a std::cell::Cell<bool>),
+    WithGeneric,
+}
+
+impl TapPayment {
+    fn plan(self, quote: impl Fn(PipPass<'_>) -> Option<TapSolution<()>>) -> Option<PaymentPlan> {
+        if matches!(self, Self::Other) {
+            return quote(PipPass::Other).map(|solution| solution.plan);
+        }
+        // A shortfall on one balance or inventory must not displace a
+        // successful capped payment, deferred grant or generic redirect.
+        let shortfall = std::cell::Cell::new(false);
+        if let Some(solution) = quote(PipPass::Direct(&shortfall)) {
+            return Some(solution.plan);
+        }
+        if !shortfall.get() {
+            return None;
+        }
+        // One replay reserves enough for generic. The original life
+        // budget, balances and tap limits apply.
+        quote(PipPass::WithGeneric).map(|solution| solution.plan)
+    }
+}
+
+fn solve_in_state(
+    pips: &[Pip],
+    generic: u32,
+    pool: &FloatingPool,
+    sources: &[ManaSource],
+    state: &GameState,
+    player: PlayerId,
+    payment: TapPayment,
+) -> Option<PaymentPlan> {
+    payment.plan(|pass| solve_unaliased(pips, generic, pool, sources, state, player, pass))
+}
+
+fn solve_unaliased(
+    pips: &[Pip],
+    generic: u32,
+    pool: &FloatingPool,
+    sources: &[ManaSource],
+    state: &GameState,
+    player: PlayerId,
+    pass: PipPass<'_>,
+) -> Option<TapSolution<()>> {
+    let policy = PipManaPolicyV72::for_state(state);
+    let life = state.players[player.index()].life;
+    // As in the combined spell search, reject unaffordable Phyrexian
+    // branches before they can discard a payer or displace a deferred
+    // grant, even with no generic cost. Other payments keep the final
+    // life check alone so both resolution passes retain their choices.
+    let (redirect_pool, life_budget) = match pass {
+        PipPass::Direct(_) | PipPass::WithGeneric => (Some(pool), i64::from(life.max(0))),
+        PipPass::Other => (None, i64::MAX),
+    };
+    let solution = solve_with_tap_bonuses(
+        state,
+        player,
+        sources,
+        None,
+        redirect_pool,
+        generic,
+        |candidates, cost| {
+            solve_with_policy(pips, cost, pool, candidates, life_budget, policy, pass)
+                .map(|plan| (plan, ()))
+        },
+    )?;
+    life_payment_affordable(solution.plan.life_paid, life).then_some(solution)
+}
+
+/// Each source supplies its first-choice generic yield and, if eligible,
+/// its yield for the single colored pip. Only that payer changes yield.
+/// Two linear scans suffice even when identical grants alternate with
+/// different payers.
+fn first_payer_preserving_generic(
+    generic: u32,
+    floating: &[u32; 6],
+    mut yields: impl Iterator<Item = (u8, Option<u8>)> + Clone,
+) -> Option<usize> {
+    let capacity = yields.clone().fold(
+        floating.iter().map(|&n| u64::from(n)).sum::<u64>(),
+        |total, (amount, _)| total.saturating_add(u64::from(amount)),
+    );
+    yields.position(|(usual, colored)| {
+        colored.is_some_and(|amount| {
+            (capacity - u64::from(usual)).saturating_add(u64::from(amount)) > u64::from(generic)
+        })
+    })
 }
 
 /// `solve` with the spending permission `policy` grants the pips.
 fn solve_with_policy(
-    cost: &Cost,
-    x_value: u8,
-    pool: [u8; 6],
+    pips: &[Pip],
+    generic_needed: GenericCost<'_>,
+    pool: &FloatingPool,
     sources: &[ManaSource],
+    life_budget: i64,
     policy: PipManaPolicyV72,
+    pass: PipPass<'_>,
 ) -> Option<PaymentPlan> {
     let mut plan = PaymentPlan::default();
-    let mut pool_remaining = pool;
+    let mut pool_remaining = pool.available;
     let mut used = vec![false; sources.len()];
 
-    if !solve_pips(
-        cost.pips,
-        sources,
-        &mut used,
-        &mut pool_remaining,
-        &mut plan,
-        policy,
-    ) {
-        return None;
-    }
-
-    let generic_needed = u32::from(cost.generic) + u32::from(cost.x_count) * u32::from(x_value);
-    if !pay_generic(
-        generic_needed,
-        sources,
-        &mut used,
-        &mut pool_remaining,
-        &mut plan,
-    ) {
-        return None;
-    }
-
-    Some(plan)
-}
-
-/// Pays every pip of `pips`, with no life limit and no generic total, under
-/// the spending permission `policy`.
-fn solve_pips(
-    pips: &[Pip],
-    sources: &[ManaSource],
-    used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
-    plan: &mut PaymentPlan,
-    policy: PipManaPolicyV72,
-) -> bool {
-    solve_pips_with_mana_policy_v72(
+    let single_color = match (pips, policy) {
+        ([Pip::Colored(color)], PipManaPolicyV72::Ordinary) => Some(*color),
+        _ => None,
+    };
+    let mut pip_start = 0;
+    let pip_cost = if let (PipPass::WithGeneric, Some(color)) = (pass, single_color) {
+        // Skip only for the pip. Generic still sees the entire inventory,
+        // including the earlier land's higher printed yield.
+        if pool_remaining[color.pool_index()] == 0 {
+            let yields = sources.iter().map(|source| {
+                let colored = source
+                    .choices
+                    .contains(&color)
+                    .then(|| source.yield_for(color));
+                (source.generic_yield(), colored)
+            });
+            pip_start =
+                first_payer_preserving_generic(generic_needed.amount, &pool_remaining, yields)?;
+        }
+        None
+    } else if matches!(pass, PipPass::WithGeneric) {
+        // Every missing mana needs a two-life substitution. Count only
+        // sources still in this inventory, at their best possible yield.
+        let capacity = sources
+            .iter()
+            .filter(|source| !source.choices.is_empty())
+            .fold(
+                pool_remaining.iter().map(|&n| u64::from(n)).sum::<u64>(),
+                |total, source| total.saturating_add(u64::from(source.yield_per_tap.max(1))),
+            );
+        let total = u64::from(generic_needed.amount).saturating_add(pips.len() as u64);
+        let minimum_life = i32::try_from(total.saturating_sub(capacity).saturating_mul(2)).ok()?;
+        if i64::from(minimum_life) > life_budget {
+            return None;
+        }
+        Some(GenericCost {
+            replay_minimum_life: Some(minimum_life),
+            ..generic_needed
+        })
+    } else {
+        None
+    };
+    if !solve_pips_with_mana_policy_v72(
         pips,
         0,
-        sources,
-        used,
-        pool_remaining,
-        plan,
-        i64::MAX,
-        None,
+        &sources[pip_start..],
+        &mut used[pip_start..],
+        &mut pool_remaining,
+        &mut plan,
+        life_budget,
+        pip_cost,
         None,
         policy,
-    )
+        &[],
+    ) {
+        return None;
+    }
+
+    let pip_tap = plan.taps.first().copied();
+    if pip_cost.is_none()
+        && !pay_generic(
+            generic_needed,
+            sources,
+            &mut used,
+            &mut pool_remaining,
+            &mut plan,
+        )
+    {
+        if let PipPass::Direct(shortfall) = pass {
+            // Outside the Phyrexian retry, reconsider only a single pip
+            // that actually spent a lower-yield grant. A failed surplus
+            // credit leaves a nonempty pool and stays outside both retries.
+            let lost_yield = || {
+                single_color.is_some()
+                    && pip_tap.is_some_and(|(id, color)| {
+                        sources
+                            .iter()
+                            .find(|source| source.id == id)
+                            .is_some_and(|source| source.yield_for(color) < source.generic_yield())
+                    })
+            };
+            if pool_remaining == [0; 6]
+                && (pips.iter().any(|pip| pip.accepts_life()) || lost_yield())
+            {
+                shortfall.set(true);
+            }
+        }
+        return None;
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    record_tablet_yields(&mut plan, sources, None, &pool_remaining)?;
+    pool.record_spending(pool_remaining, &mut plan, sources, None)?;
+    Some(plan)
 }
 
 /// A selected spell's remaining life budget participates in pip backtracking,
@@ -1547,7 +2396,7 @@ fn solve_pips_with_life_budget_v1(
     idx: usize,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     max_life_payment: i64,
     generic_needed: Option<u32>,
@@ -1561,9 +2410,10 @@ fn solve_pips_with_life_budget_v1(
         pool_remaining,
         plan,
         max_life_payment,
-        generic_needed,
+        generic_needed.map(GenericCost::new),
         source_choices,
         PipManaPolicyV72::Ordinary,
+        &[],
     )
 }
 
@@ -1609,12 +2459,13 @@ fn solve_pips_with_mana_policy_v72(
     idx: usize,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     max_life_payment: i64,
-    generic_needed: Option<u32>,
+    generic_needed: Option<GenericCost<'_>>,
     source_choices: Option<&SpellSourceChoicesV1>,
     policy: PipManaPolicyV72,
+    caverns: &[ObjectId],
 ) -> bool {
     if let Some(generic) = generic_needed.filter(|_| idx == 0) {
         // Reject an impossible total before permuting interchangeable pip
@@ -1623,11 +2474,8 @@ fn solve_pips_with_mana_policy_v72(
         // Phyrexian pips may use life. Counting every unused source at its
         // full yield, including Convoke aliases, overestimates capacity.
         // A feasible branch therefore retains its exact original order.
-        let minimum_mana = pips.iter().fold(u64::from(generic), |total, pip| {
-            total.saturating_add(u64::from(!matches!(
-                pip,
-                Pip::Phyrexian(_) | Pip::PhyrexianAnyColor(_)
-            )))
+        let minimum_mana = pips.iter().fold(u64::from(generic.amount), |total, pip| {
+            total.saturating_add(u64::from(!pip.accepts_life()))
         });
         let capacity = sources.iter().zip(used.iter()).fold(
             pool_remaining
@@ -1643,6 +2491,19 @@ fn solve_pips_with_mana_policy_v72(
             },
         );
         if minimum_mana > capacity {
+            return false;
+        }
+    }
+    #[cfg(test)]
+    if let Some(visits) = generic_needed.and_then(|cost| cost.replay_visits) {
+        visits.set(visits.get() + 1);
+    }
+    // A direct retry can already know that an earlier Phyrexian pip
+    // had to use life. Do not permute every later colored source first.
+    let replay_minimum = generic_needed.and_then(|cost| cost.replay_minimum_life);
+    if let Some(minimum) = replay_minimum.filter(|&minimum| minimum > plan.life_paid) {
+        let missing = (minimum - plan.life_paid) / 2;
+        if pips[idx..].iter().filter(|pip| pip.accepts_life()).count() < missing as usize {
             return false;
         }
     }
@@ -1681,7 +2542,6 @@ fn solve_pips_with_mana_policy_v72(
         let pi = c.pool_index();
         if pool_remaining[pi] > 0 {
             pool_remaining[pi] -= 1;
-            plan.pool_used[pi] += 1;
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -1693,23 +2553,51 @@ fn solve_pips_with_mana_policy_v72(
                 generic_needed,
                 source_choices,
                 policy,
+                caverns,
             ) {
                 return true;
             }
             pool_remaining[pi] += 1;
-            plan.pool_used[pi] -= 1;
         }
     }
 
-    // Try tapping each untapped source capable of one of the candidate
-    // colors. This is the branch that requires real backtracking: a wrong
-    // choice here can strand a later pip.
-    for i in 0..sources.len() {
+    // Reserve an eligible Cavern for colored or generic payment when
+    // another source can pay {C}. Keep its ordinary tap as a fallback
+    // in the same backtracking search, without disturbing generic order.
+    let cavern_can_protect = |i: usize| {
+        if let Some(choices) = source_choices {
+            !choices.convoke[i] && caverns.contains(&choices.aliases[i])
+        } else {
+            caverns.contains(&sources[i].id)
+        }
+    };
+    let order = (!caverns.is_empty() && mana_colors == [ManaColor::C]).then(|| {
+        let mut order = (0..sources.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&i| cavern_can_protect(i));
+        order
+    });
+    let replay = replay_minimum.is_some() && source_choices.is_none() && caverns.is_empty();
+    let mut failed: Option<&ManaSource> = None;
+    for i in (0..sources.len()).map(|i| order.as_ref().map_or(i, |order| order[i])) {
         if used[i] {
+            continue;
+        }
+        // Once every color failed, the next identical unused source leaves
+        // the same ordered inventory up to swapping two IDs. The direct
+        // search checks physical tap bonuses only after a successful leaf.
+        // Keep the first success and never skip across a different payer.
+        if failed.is_some_and(|source| source.same_payment_options(&sources[i])) {
             continue;
         }
         let colors = if source_choices.is_some_and(|choices| choices.convoke[i]) {
             &candidate_colors[..]
+        } else if !caverns.is_empty()
+            && mana_colors == GENERIC_POOL_PAYMENT_ORDER
+            && cavern_can_protect(i)
+        {
+            // When any mana can pay this pip, use Cavern's colored-first
+            // order just as we do for generic payment.
+            &sources[i].choices[..]
         } else {
             mana_colors
         };
@@ -1719,17 +2607,22 @@ fn solve_pips_with_mana_policy_v72(
             }
             // One mana of the tap pays this pip; a multi-yield source's
             // remaining mana joins the running pool (so later pips and the
-            // generic pass can spend it) and is recorded as surplus (so
-            // `engine::pay_plan` can float whatever survives). Both are
+            // generic pass can spend it). Record ordinary surplus now.
+            // Tablet's second unit is split into direct spend or restricted
+            // surplus once the successful path is known. Both updates are
             // undone on backtrack, exactly like the tap itself. `extra` is
             // zero for every single-yield source, which keeps this branch
             // bit-identical to its pre-yield form for the whole pool.
-            let extra = sources[i].yield_per_tap.saturating_sub(1);
+            let extra = sources[i].yield_for(c).saturating_sub(1);
             let pi = c.pool_index();
+            let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
+            else {
+                continue;
+            };
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
-            pool_remaining[pi] += extra;
-            plan.surplus[pi] += extra;
+            pool_remaining[pi] += u32::from(extra);
+            plan.surplus[pi] = credit;
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -1741,20 +2634,22 @@ fn solve_pips_with_mana_policy_v72(
                 generic_needed,
                 source_choices,
                 policy,
+                caverns,
             ) {
                 return true;
             }
-            plan.surplus[pi] -= extra;
-            pool_remaining[pi] -= extra;
+            plan.surplus[pi] -= sources[i].ordinary_credit(extra);
+            pool_remaining[pi] -= u32::from(extra);
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
+        }
+        if replay {
+            failed = Some(&sources[i]);
         }
     }
 
     // Phyrexian pips may also be paid with 2 life instead of mana.
-    if matches!(pip, Pip::Phyrexian(_) | Pip::PhyrexianAnyColor(_))
-        && i64::from(plan.life_paid) + 2 <= max_life_payment
-    {
+    if pip.accepts_life() && i64::from(plan.life_paid) + 2 <= max_life_payment {
         plan.life_paid += 2;
         if solve_pips_with_mana_policy_v72(
             pips,
@@ -1767,6 +2662,7 @@ fn solve_pips_with_mana_policy_v72(
             generic_needed,
             source_choices,
             policy,
+            caverns,
         ) {
             return true;
         }
@@ -1781,10 +2677,10 @@ fn solve_pips_with_mana_policy_v72(
 /// for one generic before paying the rest. Trying each alias matters when a
 /// different creature must retain its multi-yield mana ability.
 fn finish_spell_generic_payment_v1(
-    generic: u32,
+    generic: GenericCost<'_>,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool: &mut [u8; 6],
+    pool: &mut [u32; 6],
     plan: &mut PaymentPlan,
     choices: Option<&SpellSourceChoicesV1>,
 ) -> bool {
@@ -1795,7 +2691,7 @@ fn finish_spell_generic_payment_v1(
                 .iter()
                 .any(|(id, _)| choices.convoke[id.0 as usize])
     });
-    if requires_creature && generic == 0 {
+    if requires_creature && generic.amount == 0 {
         return false;
     }
     let candidates = if requires_creature { sources.len() } else { 1 };
@@ -1806,7 +2702,8 @@ fn finish_spell_generic_payment_v1(
         let mut candidate_plan = plan.clone();
         let mut candidate_pool = *pool;
         let mut candidate_used = used.to_vec();
-        let remaining = if requires_creature {
+        let mut remaining = generic;
+        if requires_creature {
             set_spell_source_used_v1(&mut candidate_used, index, true, choices);
             candidate_plan.taps.push((
                 sources[index].id,
@@ -1816,10 +2713,8 @@ fn finish_spell_generic_payment_v1(
                     .copied()
                     .unwrap_or(ManaColor::C),
             ));
-            generic - 1
-        } else {
-            generic
-        };
+            remaining.amount -= 1;
+        }
         if pay_generic_with_source_choices_v1(
             remaining,
             sources,
@@ -1837,32 +2732,66 @@ fn finish_spell_generic_payment_v1(
     false
 }
 
+#[derive(Clone, Copy)]
+struct GenericCost<'a> {
+    amount: u32,
+    limits: Option<&'a [(usize, u32)]>,
+    // Some(0) still marks a direct replay. A grant may yield less than
+    // the printed ability counted in the initial capacity bound.
+    replay_minimum_life: Option<i32>,
+    #[cfg(test)]
+    replay_visits: Option<&'a std::cell::Cell<usize>>,
+}
+
+impl GenericCost<'_> {
+    fn new(amount: u32) -> Self {
+        Self {
+            amount,
+            limits: None,
+            replay_minimum_life: None,
+            #[cfg(test)]
+            replay_visits: None,
+        }
+    }
+}
+
 fn pay_generic(
-    needed: u32,
+    needed: GenericCost<'_>,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
 ) -> bool {
     pay_generic_with_source_choices_v1(needed, sources, used, pool_remaining, plan, None)
 }
 
 fn pay_generic_with_source_choices_v1(
-    mut needed: u32,
+    cost: GenericCost<'_>,
     sources: &[ManaSource],
     used: &mut [bool],
-    pool_remaining: &mut [u8; 6],
+    pool_remaining: &mut [u32; 6],
     plan: &mut PaymentPlan,
     source_choices: Option<&SpellSourceChoicesV1>,
 ) -> bool {
+    let mut needed = cost.amount;
+    if let Some(limits) = cost.limits {
+        // Pips and any required convoker are already fixed. Reserve only
+        // the necessary floating debits, then keep the usual order. Even
+        // when the limits cannot all be met, spend the same total here so
+        // the retry cannot change pip backtracking or add another tap.
+        for &(index, limit) in limits {
+            let amount = &mut pool_remaining[index];
+            let spent = needed.min(amount.saturating_sub(limit));
+            *amount -= spent;
+            needed -= spent;
+        }
+    }
     for color in GENERIC_POOL_PAYMENT_ORDER {
         let pi = color.pool_index();
         let amt = &mut pool_remaining[pi];
-        while needed > 0 && *amt > 0 {
-            *amt -= 1;
-            plan.pool_used[pi] += 1;
-            needed -= 1;
-        }
+        let spent = needed.min(*amt);
+        *amt -= spent;
+        needed -= spent;
     }
     let order = source_choices.map(|_| {
         let mut order = (0..sources.len()).collect::<Vec<_>>();
@@ -1892,23 +2821,134 @@ fn pay_generic_with_source_choices_v1(
             // remaining requirement joins the running pool and the plan's
             // surplus. For a single-yield source `spent` is 1 and `extra`
             // is 0, which is the pre-yield behavior exactly.
-            let produced = u32::from(sources[i].yield_per_tap.max(1));
-            let spent = produced.min(needed);
-            needed -= spent;
+            let produced = sources[i].yield_for(c);
+            let spent = u8::try_from(u32::from(produced).min(needed)).expect("bounded by yield");
+            needed -= u32::from(spent);
+            // Generic taps pay several units directly here. Pip taps
+            // credit the running pool first. Finalize their spent credits
+            // and Tablet's extra mana once the successful path is known.
+            let direct_extra = sources[i].ordinary_credit(spent - 1);
+            if direct_extra != 0 {
+                let id = source_choices.map_or(sources[i].id, |choices| choices.aliases[i]);
+                plan.extra_spent.push((id, direct_extra));
+            }
             let extra = produced - spent;
             if extra > 0 {
                 let pi = c.pool_index();
-                let extra = u8::try_from(extra).expect("yield_per_tap is clamped to 1..=8");
-                pool_remaining[pi] += extra;
-                plan.surplus[pi] += extra;
+                pool_remaining[pi] += u32::from(extra);
+                let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
+                else {
+                    return false;
+                };
+                plan.surplus[pi] = credit;
             }
         }
     }
     needed == 0
 }
 
-/// Creature-card activations may spend Gwenna mana, including from the hand
-/// and graveyard. Other restricted pools remain unavailable.
+/// Additional floating mana a creature source can spend on its abilities,
+/// including activations from hand or graveyard.
+fn permits_creature_ability(
+    state: &GameState,
+    source: ObjectId,
+    unit: &RestrictedManaUnitV1,
+) -> bool {
+    use crate::card_def::ManaSpendRestrictionDef as Restriction;
+    match unit.restriction {
+        Restriction::CreatureSpellOrCreatureAbility => true,
+        Restriction::ChosenCreatureTypeV60(Some(chosen)) => {
+            authenticated_restricted_unit_v60(state, unit)
+                && crate::creature_types_v60::matches_effective_creature(state, source, chosen)
+                    == Ok(true)
+        }
+        // The Eternal lands share their spell restriction. Only Courtyard
+        // also pays for abilities of creatures of the chosen type.
+        Restriction::CreatureSpellOfChosenTypeV1 => {
+            crate::eternal_e9b_v1::chooses_creature_type(unit.source_card_def)
+                && crate::eternal_cards_v1::e3::cavern_type_at_entry(state, unit.source)
+                    .is_some_and(|chosen| {
+                        crate::engine::has_effective_subtype(state, source, chosen)
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// If the usual generic payment would leave too little room for a tap
+/// and its triggers, reserve the necessary ordinary debits first. Spending
+/// a tagged unit never frees a slot in the ordinary pool.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_generic_with_room(
+    mut generic: u8,
+    pool: [u8; 6],
+    incoming: [usize; 6],
+) -> Option<PaymentPlan> {
+    let mut plan = PaymentPlan::default();
+    for (index, &amount) in incoming.iter().enumerate() {
+        let free = usize::from(u8::MAX - pool[index]);
+        let debit = u8::try_from(amount.saturating_sub(free)).ok()?;
+        if debit > pool[index] {
+            return None;
+        }
+        generic = generic.checked_sub(debit)?;
+        plan.pool_used[index] = debit;
+    }
+    for color in GENERIC_POOL_PAYMENT_ORDER {
+        let index = color.pool_index();
+        let debit = generic.min(pool[index] - plan.pool_used[index]);
+        plan.pool_used[index] += debit;
+        generic -= debit;
+    }
+    (generic == 0).then_some(plan)
+}
+
+/// A tap trigger can require a particular ordinary slot to be freed.
+/// Test that debit with the same spending permissions as the normal plan.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_from_ordinary_color_v1(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    index: usize,
+) -> Option<PaymentPlan> {
+    let mut pool = [0; 6];
+    pool[index] = state.players[player.index()].mana_pool[index];
+    solve_in_state(
+        cost.pips,
+        cost.generic_for_x(0),
+        &FloatingPool::ordinary(pool),
+        &[],
+        state,
+        player,
+        TapPayment::Other,
+    )
+}
+
+/// Retry a single land without its multi-mana ability. Keep the ordinary
+/// solver's color permissions, grant provenance and tap observers.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pay_from_granted_tap_v1(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    payer: ObjectId,
+) -> Option<PaymentPlan> {
+    let mut land = gather_sources(player, state)
+        .into_iter()
+        .find(|source| source.id == payer)?;
+    land.retain_granted_choices();
+    solve_in_state(
+        cost.pips,
+        cost.generic_for_x(0),
+        &FloatingPool::ordinary([0; 6]),
+        &[land],
+        state,
+        player,
+        TapPayment::Other,
+    )
+}
+
 pub(crate) fn plan_activation_mana_v1(
     cost: &Cost,
     x: u8,
@@ -1916,6 +2956,49 @@ pub(crate) fn plan_activation_mana_v1(
     state: &GameState,
     source: ObjectId,
     excluded: &[ObjectId],
+) -> Option<PaymentPlan> {
+    plan_activation_from_inventory(cost, x, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter(|land| !excluded.contains(&land.id))
+            .collect()
+    })
+}
+
+/// If the subsequent mana ability would overflow, retry its cost with
+/// one-mana grants on the affected payers. Keep the same eligible units,
+/// order, physical sources and trigger checks as any other activation.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn retry_activation_with_grants(
+    cost: &Cost,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    excluded: &[ObjectId],
+    grants: &[ObjectId],
+) -> Option<PaymentPlan> {
+    plan_activation_from_inventory(cost, 0, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter(|land| !excluded.contains(&land.id))
+            .filter_map(|land| {
+                if grants.contains(&land.id) {
+                    land.grants_after_overflow(s, land.id)
+                } else {
+                    Some(land)
+                }
+            })
+            .collect()
+    })
+}
+
+fn plan_activation_from_inventory(
+    cost: &Cost,
+    x: u8,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    inventory: impl FnOnce(&GameState) -> Vec<ManaSource>,
 ) -> Option<PaymentPlan> {
     let eligible =
         crate::engine::object_has_type(state, source, crate::card_def::CardType::Creature);
@@ -1936,33 +3019,40 @@ pub(crate) fn plan_activation_mana_v1(
             .is_empty()
             && !has_courtyard)
     {
-        return can_pay_excluding_sources(cost, x, player, state, excluded);
+        return plan_noncast_payment_v1(state, player, |s| {
+            plan_owned_from_sources_v1(
+                cost.pips,
+                cost.generic_for_x(x),
+                player,
+                s,
+                &inventory(s),
+                TapPayment::SpellOrActivation,
+            )
+        });
     }
-    let mut projected = state.clone();
-    let allowed = state.players[player.index()]
+    // Eligible units can pay for this activation, but never occupy ordinary
+    // pool slots. Keep the real pool for tap bonuses and split the restricted
+    // debit before checking how much room the payment will free.
+    let mut pool = FloatingPool::ordinary(state.players[player.index()].mana_pool);
+    pool.eligible = state.players[player.index()]
         .restricted_mana_pool
         .0
         .iter()
         .enumerate()
         .filter(|(_, unit)| {
-            noncast_payment_admits_v1(unit)
-                || (eligible
-                    && (unit.restriction == crate::card_def::ManaSpendRestrictionDef::CreatureSpellOrCreatureAbility
-                        || matches!(unit.restriction,
-                            crate::card_def::ManaSpendRestrictionDef::ChosenCreatureTypeV60(Some(chosen))
-                            if authenticated_restricted_unit_v60(state, unit)
-                                && crate::creature_types_v60::matches_effective_creature(state, source, chosen) == Ok(true))))
+            // Arena of Glory's units have a source tag for haste, but no
+            // spending restriction. The ordinary planner admits them too.
+            unit.restriction == crate::card_def::ManaSpendRestrictionDef::Unrestricted
+                || noncast_payment_admits_v1(unit)
+                || (eligible && permits_creature_ability(state, source, unit))
         })
         .map(|(index, unit)| (index, unit.color))
         .collect::<Vec<_>>();
-    for &(_, color) in &allowed {
-        projected.players[player.index()].mana_pool[color.pool_index()] =
-            projected.players[player.index()].mana_pool[color.pool_index()].checked_add(1)?;
+    for &(_, color) in &pool.eligible {
+        let amount = &mut pool.available[color.pool_index()];
+        *amount = amount.checked_add(1)?;
     }
-    let mut sources = gather_sources(player, &projected)
-        .into_iter()
-        .filter(|s| !excluded.contains(&s.id))
-        .collect::<Vec<_>>();
+    let mut sources = inventory(state);
     for mana_source in sources.iter_mut().filter(|_| eligible) {
         // The eternal catalog's Secluded Courtyard (wave E9b).
         if crate::eternal_e9b_v1::courtyard_permits_ability(state, mana_source.id, source) {
@@ -2008,48 +3098,19 @@ pub(crate) fn plan_activation_mana_v1(
             }
         }
     }
-    let mut plan = solve_with_policy(
-        cost,
-        x,
-        spell_floating_pool(
-            &projected,
-            player,
-            false,
-            false,
-            &[],
-            false,
-            false,
-            false,
-            false,
-        ),
+    solve_in_state(
+        cost.pips,
+        cost.generic_for_x(x),
+        &pool,
         &sources,
-        PipManaPolicyV72::for_state(&projected),
-    )
-    .filter(|p| life_payment_affordable(p.life_paid, projected.players[player.index()].life))?;
-    separate_restricted_spending(
-        &mut plan,
-        &projected,
+        state,
         player,
-        false,
-        false,
-        &[],
-        false,
-        false,
-        false,
-        false,
-    );
-    for (index, color) in allowed {
-        let used = &mut plan.pool_used[color.pool_index()];
-        if *used > 0 {
-            *used -= 1;
-            plan.restricted_pool_used.push(index);
-        }
-    }
-    // The payment committer removes indices in reverse order. Preserve the
-    // original vector positions when eligible restrictions are interleaved.
-    plan.restricted_pool_used.sort_unstable();
-    Some(plan)
+        TapPayment::SpellOrActivation,
+    )
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod conditional_tap_1325;
 
 #[cfg(test)]
 mod tests {
@@ -2060,6 +3121,10 @@ mod tests {
             id: ObjectId(id),
             choices: choices.to_vec(),
             yield_per_tap: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            granted_colors: 0,
+            #[cfg(feature = "popular-202612-fixtures")]
+            tablet_double: false,
         }
     }
 
@@ -2135,6 +3200,104 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[tower]).expect("payable");
         assert_eq!(plan.taps.len(), 1);
         assert_eq!(plan.surplus, [0; 6]);
+        assert_eq!(plan.tap_amount(ObjectId(0)), 3);
+        assert_eq!(plan.spent_from_taps(), 3);
+    }
+
+    #[test]
+    fn multi_mana_taps_split_direct_spend_from_pip_credits() {
+        for color in ManaColor::ALL {
+            for produced in 1..=8 {
+                let mut source = src(42, &[color]);
+                source.yield_per_tap = produced;
+                for generic in 1..=produced {
+                    let cost = Cost {
+                        generic,
+                        ..Cost::zero()
+                    };
+                    let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&source)).unwrap();
+                    assert_eq!(plan.taps, [(source.id, color)]);
+                    assert_eq!(plan.tap_amount(source.id), generic);
+                    assert_eq!(plan.spent_from_taps(), usize::from(generic));
+                    assert_eq!(plan.surplus[color.pool_index()], produced - generic);
+                    assert_eq!(plan.pool_used, [0; 6]);
+                }
+            }
+        }
+        let mut source = src(42, &[ManaColor::C]);
+        source.yield_per_tap = 3;
+        let cost = Cost {
+            pips: &[Pip::Colored(ManaColor::C)],
+            generic: 2,
+            x_count: 0,
+        };
+        let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&source)).unwrap();
+        assert_eq!(plan.tap_amount(source.id), 1);
+        assert_eq!(plan.spent_from_taps(), 1);
+        assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
+        assert_eq!(plan.pool_used[ManaColor::C.pool_index()], 2);
+    }
+
+    #[test]
+    fn wide_debits_charge_only_spent_credits_to_the_physical_sources_in_tap_order() {
+        let color = ManaColor::U;
+        let blue = color.pool_index();
+        // Token 0 is the unused Convoke alternative for the first land.
+        let choices = SpellSourceChoicesV1 {
+            aliases: vec![ObjectId(42), ObjectId(42), ObjectId(17)],
+            convoke: vec![true, false, false],
+            require_convoke: false,
+        };
+        let mut sources = [src(0, &[color]), src(1, &[color]), src(2, &[color])];
+        sources[1].yield_per_tap = 2;
+        sources[2].yield_per_tap = 3;
+        let mut pool = FloatingPool::ordinary([0; 6]);
+        pool.available[blue] = 256;
+        pool.eligible.push((4, color));
+        for kept in 0..=2u8 {
+            let mut plan = PaymentPlan {
+                taps: vec![(ObjectId(1), color), (ObjectId(2), color)],
+                ..PaymentPlan::default()
+            };
+            plan.surplus[blue] = 3;
+            let mut remaining = [0; 6];
+            remaining[blue] = u32::from(kept);
+            pool.record_spending(remaining, &mut plan, &sources, Some(&choices))
+                .unwrap();
+            assert_eq!(plan.restricted_pool_used, [4]);
+            assert_eq!(plan.pool_used[blue], 255);
+            assert_eq!(plan.tap_amount(ObjectId(42)), 2);
+            assert_eq!(plan.tap_amount(ObjectId(17)), 3 - kept);
+            assert_eq!(plan.surplus[blue], kept);
+            assert_eq!(plan.spent_from_taps(), usize::from(5 - kept));
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn direct_nonspell_payment_can_spend_both_mine_units_at_the_byte_limit() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let mine = put(&mut state, player, "Urza's Mine", Zone::Battlefield);
+            for name in ["Urza's Tower", "Urza's Power Plant"] {
+                let land = put(&mut state, player, name, Zone::Battlefield);
+                state.objects.get_mut(land).tapped = true;
+            }
+            state.players[player.index()].mana_pool[ManaColor::C.pool_index()] = 254;
+            let cost = Cost {
+                pips: &[],
+                generic: 1,
+                x_count: 1,
+            };
+            let plan = can_pay(&cost, 255, player, &state).unwrap();
+            assert_eq!(plan.taps, [(mine, ManaColor::C)]);
+            assert_eq!(plan.tap_amount(mine), 2);
+            assert_eq!(crate::engine::pay_plan(&mut state, player, &plan), 256);
+            assert!(state.objects.get(mine).tapped);
+            assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        }
     }
 
     #[test]
@@ -2149,6 +3312,77 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[tower]).expect("payable");
         assert_eq!(plan.taps.len(), 1);
         assert_eq!(plan.surplus[ManaColor::C.pool_index()], 2);
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn solve_separates_a_tablet_credit_from_the_floating_pool() {
+        let red = ManaColor::R;
+        let mut tablet = src(9, &[red]);
+        tablet.yield_per_tap = 2;
+        tablet.tablet_double = true;
+        for generic in [0, 1] {
+            let cost = Cost {
+                pips: &[Pip::Colored(ManaColor::R)],
+                generic,
+                x_count: 0,
+            };
+            let plan = solve(&cost, 0, [0; 6], std::slice::from_ref(&tablet)).unwrap();
+            assert_eq!(plan.taps, [(tablet.id, red)]);
+            assert_eq!(plan.pool_used, [0; 6]);
+            assert_eq!(plan.surplus[red.pool_index()], 1 - generic);
+            assert_eq!(plan.spent_from_taps(), 1 + usize::from(generic));
+            assert_eq!(plan.tablet_surplus.contains(&tablet.id), generic == 0);
+            assert_eq!(plan.tap_amount(tablet.id), 1 + generic);
+        }
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn convoke_binds_unspent_red_to_the_second_tablet() {
+        use crate::policy_observation_v6::tests::{put, ready_state};
+        use crate::state::Zone;
+        let mut state = ready_state();
+        let player = PlayerId::P0;
+        let first = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        let second = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        let elf = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let red = ManaColor::R;
+        state.players[0].mana_pool[red.pool_index()] = 1;
+        // The pips spend the floating red and both units from the first
+        // Tablet. The Elf and the second Tablet pay the generic remainder.
+        for generic in [2, 3] {
+            let (plan, convoked) = plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
+                &[Pip::Colored(red); 3],
+                generic,
+                player,
+                &state,
+                false,
+                &[],
+                0,
+                false,
+                &[],
+                false,
+                None,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(convoked, [elf]);
+            assert_eq!(plan.taps, [(first, red), (second, red)]);
+            assert_eq!(plan.pool_used[red.pool_index()], 1);
+            if generic == 2 {
+                assert_eq!(plan.extra_spent, [(first, 1)]);
+                assert_eq!(plan.tablet_surplus, [second]);
+            } else {
+                assert_eq!(plan.extra_spent, [(first, 1), (second, 1)]);
+                assert!(plan.tablet_surplus.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -2242,6 +3476,311 @@ mod tests {
         let plan = solve(&cost, 0, [0; 6], &[]).expect("should pay via life");
         assert_eq!(plan.life_paid, 2);
         assert!(plan.taps.is_empty());
+    }
+
+    #[test]
+    fn direct_phyrexian_shortfall_keeps_generic_and_extra_life_in_one_budget() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::R;
+
+        let cost = Cost {
+            pips: &[Pip::Phyrexian(R)],
+            generic: 1,
+            ..Cost::zero()
+        };
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let source = put(&mut state, player, "Island", Zone::Battlefield);
+            state.objects.get_mut(source).tapped = true;
+            for (red, life) in [(1, 1), (1, 2), (1, 3), (2, 3)] {
+                let pool = [0, 0, 0, red, 0, 0];
+                state.players[player.index()].mana_pool = pool;
+                state.players[player.index()].life = life;
+                let before = state.clone();
+                let expected = (red == 2 || life >= 2).then_some(PaymentPlan {
+                    pool_used: pool,
+                    life_paid: if red == 1 { 2 } else { 0 },
+                    ..Default::default()
+                });
+                assert_eq!(can_pay_spell(&cost, 0, player, &state, false), expected);
+                assert_eq!(
+                    can_pay_combined_spell(&[&cost], 0, player, &state, false),
+                    expected
+                );
+                assert_eq!(
+                    plan_activation_mana_v1(&cost, 0, player, &state, source, &[source]),
+                    expected
+                );
+                assert_eq!(
+                    plan_spell_mana_total_v1(cost.pips, 1, player, &state, false, &[], 1),
+                    expected.clone().filter(|plan| plan.life_paid < life)
+                );
+                // Resolution first quotes the ordinary inventory. Its next
+                // pass may add a one-shot source instead of spending life.
+                let other = expected.filter(|plan| plan.life_paid == 0);
+                assert_eq!(can_pay(&cost, 0, player, &state), other);
+                assert_eq!(can_pay_owned(cost.pips, 1, player, &state), other);
+                assert_eq!(solve(&cost, 0, pool, &[]), other);
+                assert_eq!(state, before);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_wide_x_requires_life_before_assigning_the_three_green_pips() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::G;
+
+        let cost = Cost {
+            pips: &[
+                Pip::Phyrexian(G),
+                Pip::Colored(G),
+                Pip::Colored(G),
+                Pip::Colored(G),
+            ],
+            generic: 1,
+            x_count: 1,
+        };
+        let player = PlayerId::P0;
+        let mut state = ready_state_for(player);
+        state.players[player.index()].life = 2;
+        let taps = (0..259)
+            .map(|_| (put(&mut state, player, "Forest", Zone::Battlefield), G))
+            .collect::<Vec<_>>();
+        // At X=254 the first plan fits. At X=255 every land is needed
+        // for GGG and the 256 generic, so the first pip must cost life.
+        for (x, life_paid) in [(254, 0), (255, 2)] {
+            let plan = can_pay_spell(&cost, x, player, &state, false).unwrap();
+            assert_eq!(plan.taps, taps);
+            assert_eq!(plan.life_paid, life_paid);
+            assert_eq!(plan.pool_used, [0; 6]);
+            assert_eq!(plan.surplus, [0; 6]);
+        }
+        assert_eq!(
+            plan_activation_mana_v1(&cost, 255, player, &state, taps[0].0, &[taps[0].0]),
+            None
+        );
+    }
+
+    #[test]
+    fn single_pip_recovery_visits_separated_grants_at_most_twice() {
+        let check = |yields: &[(u8, Option<u8>)], generic, floating, expected: Option<usize>| {
+            let visits = std::cell::Cell::new(0usize);
+            let counted = yields
+                .iter()
+                .copied()
+                .inspect(|_| visits.set(visits.get() + 1));
+            assert_eq!(
+                first_payer_preserving_generic(generic, &floating, counted),
+                expected
+            );
+            assert_eq!(
+                visits.get(),
+                yields.len() + expected.map_or(yields.len(), |i| i + 1)
+            );
+        };
+        for count in [6, 258] {
+            // A three-mana land, an unrelated payer, a removed source,
+            // a two-mana land and another unrelated payer. Both grants
+            // produce one. No two equivalent payers are adjacent.
+            let mut yields = Vec::new();
+            for _ in 0..count {
+                yields.extend([(3, Some(1)), (1, None), (0, None), (2, Some(1)), (1, None)]);
+            }
+            let capacity = count * 7;
+            check(&yields, capacity - 1, [0; 6], None);
+            check(&yields, capacity - 1, [0, 0, 1, 0, 0, 0], Some(3));
+            yields.push((1, Some(1)));
+            check(&yields, capacity, [0; 6], Some(yields.len() - 1));
+        }
+    }
+
+    #[test]
+    fn ordinary_shortfalls_without_a_lost_yield_do_not_replay() {
+        use ManaColor::{G, U};
+        let mut sources = vec![src(0, &[G]), src(1, &[U, G])];
+        sources[1].yield_per_tap = 3;
+        for pips in [
+            &[Pip::Colored(G)][..],
+            &[Pip::Colored(U)],
+            &[Pip::Hybrid(U, G)],
+            &[Pip::Colored(G), Pip::Colored(G)],
+        ] {
+            let retry = std::cell::Cell::new(false);
+            assert_eq!(
+                solve_with_policy(
+                    pips,
+                    GenericCost::new(4),
+                    &FloatingPool::ordinary([0; 6]),
+                    &sources,
+                    20,
+                    PipManaPolicyV72::Ordinary,
+                    PipPass::Direct(&retry),
+                ),
+                None
+            );
+            assert!(!retry.get());
+        }
+    }
+
+    #[test]
+    fn direct_replay_visits_each_run_of_unused_payers_once_per_pip() {
+        use ManaColor::{G, W};
+        let pips = [
+            Pip::Phyrexian(G),
+            Pip::Colored(G),
+            Pip::Colored(G),
+            Pip::Colored(G),
+            Pip::Colored(W),
+        ];
+        let replay = |sources: &[ManaSource], generic| {
+            let visits = std::cell::Cell::new(0);
+            let plan = solve_with_policy(
+                &pips,
+                GenericCost {
+                    replay_visits: Some(&visits),
+                    ..GenericCost::new(generic)
+                },
+                &FloatingPool::ordinary([0; 6]),
+                sources,
+                2,
+                PipManaPolicyV72::Ordinary,
+                PipPass::WithGeneric,
+            );
+            (plan, visits.get())
+        };
+        for count in [6, 12] {
+            let mut sources = (1..=count).map(|id| src(id, &[G])).collect::<Vec<_>>();
+            // No white. Check the root and four levels each for the
+            // mana and life branches, regardless of the run length.
+            assert_eq!(replay(&sources, count - 5), (None, 9));
+
+            // A dual land first must survive all four green symbols.
+            // At depth d there are d ways to have used it and one to
+            // have saved it. Only that last path reaches the paid leaf.
+            sources.insert(0, src(0, &[G, W]));
+            let (plan, visits) = replay(&sources, count - 4);
+            assert_eq!(visits, 1 + 2 + 3 + 4 + 5 + 1);
+            let mut taps = (1..=count).map(|id| (ObjectId(id), G)).collect::<Vec<_>>();
+            taps.insert(4, (ObjectId(0), W));
+            assert_eq!(
+                plan,
+                Some(PaymentPlan {
+                    taps,
+                    ..Default::default()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn direct_phyrexian_shortfall_respects_prior_life_and_reserved_sources() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::{R, U};
+
+        let cost = Cost {
+            pips: &[Pip::Phyrexian(U), Pip::PhyrexianAnyColor(R)],
+            x_count: 1,
+            ..Cost::zero()
+        };
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let mountain = put(&mut state, player, "Mountain", Zone::Battlefield);
+            let island = put(&mut state, player, "Island", Zone::Battlefield);
+            for life in [3, 4] {
+                state.players[player.index()].life = life;
+                let before = state.clone();
+                // The first pip already needs two life without the Island.
+                // Paying the second with life would leave the Mountain for X.
+                let expected = (life == 4).then_some(PaymentPlan {
+                    life_paid: 4,
+                    taps: vec![(mountain, R)],
+                    ..Default::default()
+                });
+                assert_eq!(
+                    plan_activation_mana_v1(&cost, 1, player, &state, island, &[island]),
+                    expected
+                );
+                assert_eq!(
+                    plan_spell_mana_total_v1(cost.pips, 1, player, &state, false, &[island], 0),
+                    expected
+                );
+                // With the Island available the first pip takes U, then
+                // the Mountain pays generic. Keep this physical tap order.
+                let payable = Some(PaymentPlan {
+                    life_paid: 2,
+                    taps: vec![(island, U), (mountain, R)],
+                    ..Default::default()
+                });
+                assert_eq!(can_pay_spell(&cost, 1, player, &state, false), payable);
+                assert_eq!(
+                    can_pay_combined_spell(&[&cost], 1, player, &state, false),
+                    payable
+                );
+                assert_eq!(
+                    plan_activation_mana_v1(&cost, 1, player, &state, island, &[]),
+                    payable
+                );
+                assert_eq!(can_pay_spell(&cost, 255, player, &state, false), None);
+                assert_eq!(state, before);
+            }
+        }
+    }
+
+    #[test]
+    fn spell_and_activation_backtrack_hybrid_mana_within_the_phyrexian_life_budget() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::{R, U, W};
+
+        let cost = Cost {
+            pips: &[Pip::Hybrid(U, R), Pip::Phyrexian(U), Pip::Phyrexian(W)],
+            ..Cost::zero()
+        };
+        let pool = [0, 1, 0, 1, 0, 0];
+        let first = PaymentPlan {
+            pool_used: [0, 1, 0, 0, 0, 0],
+            life_paid: 4,
+            ..Default::default()
+        };
+        assert_eq!(solve(&cost, 0, pool, &[]).unwrap(), first);
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            let source = put(&mut state, player, "Island", Zone::Battlefield);
+            state.objects.get_mut(source).tapped = true;
+            state.players[player.index()].mana_pool = pool;
+            for life in [1, 2, 3, 4] {
+                state.players[player.index()].life = life;
+                // Only white has to cost life. Revisit the hybrid pip to
+                // keep blue for the second pip when four life is too much.
+                let expected = match life {
+                    1 => None,
+                    2 | 3 => Some(PaymentPlan {
+                        pool_used: pool,
+                        life_paid: 2,
+                        ..Default::default()
+                    }),
+                    _ => Some(first.clone()),
+                };
+                assert_eq!(can_pay_spell(&cost, 0, player, &state, false), expected);
+                assert_eq!(
+                    can_pay_combined_spell(&[&cost], 0, player, &state, false),
+                    expected
+                );
+                assert_eq!(
+                    plan_activation_mana_v1(&cost, 0, player, &state, source, &[source]),
+                    expected
+                );
+                // The noncast planner checks life only after choosing its pips.
+                assert_eq!(
+                    can_pay(&cost, 0, player, &state),
+                    (life == 4).then(|| first.clone())
+                );
+            }
+        }
     }
 
     /// The scenario greedy gets wrong: pip 0 (W) is satisfiable by either
@@ -2577,6 +4116,45 @@ mod tests {
     }
 
     #[test]
+    fn cavern_uses_a_color_for_a_colorless_symbol_only_with_any_type_permission() {
+        // The planner's second token is the physical Cavern. The green
+        // convoker must pay the generic cost and cannot supply {C}.
+        let sources = [
+            src(0, &[ManaColor::G]),
+            src(1, &[ManaColor::W, ManaColor::C]),
+        ];
+        let choices = SpellSourceChoicesV1 {
+            aliases: vec![ObjectId(5), ObjectId(6)],
+            convoke: vec![true, false],
+            require_convoke: true,
+        };
+        for (policy, color) in [
+            (PipManaPolicyV72::Ordinary, ManaColor::C),
+            (PipManaPolicyV72::AnyColor, ManaColor::C),
+            (PipManaPolicyV72::AnyType, ManaColor::W),
+        ] {
+            let mut plan = PaymentPlan::default();
+            assert!(solve_pips_with_mana_policy_v72(
+                &[Pip::Colored(ManaColor::C)],
+                0,
+                &sources,
+                &mut [false; 2],
+                &mut [0; 6],
+                &mut plan,
+                0,
+                Some(GenericCost::new(1)),
+                Some(&choices),
+                policy,
+                &[ObjectId(6)],
+            ));
+            assert_eq!(
+                plan.taps,
+                [(ObjectId(1), color), (ObjectId(0), ManaColor::G)]
+            );
+        }
+    }
+
+    #[test]
     fn any_type_mana_matching_primitive_preserves_convoke_colors_and_phyrexian_life() {
         let solve = |pips: &[Pip],
                      generic,
@@ -2586,9 +4164,10 @@ mod tests {
                      life,
                      policy| {
             let mut plan = PaymentPlan::default();
-            let mut remaining = pool;
+            let floating = FloatingPool::ordinary(pool);
+            let mut remaining = floating.available;
             let mut used = vec![false; sources.len()];
-            solve_pips_with_mana_policy_v72(
+            if !solve_pips_with_mana_policy_v72(
                 pips,
                 0,
                 sources,
@@ -2596,11 +4175,15 @@ mod tests {
                 &mut remaining,
                 &mut plan,
                 life,
-                Some(generic),
+                Some(GenericCost::new(generic)),
                 choices,
                 policy,
-            )
-            .then_some(plan)
+                &[],
+            ) {
+                return None;
+            }
+            floating.record_spending(remaining, &mut plan, sources, choices)?;
+            Some(plan)
         };
         let red = [src(0, &[ManaColor::R])];
         assert!(solve(
@@ -2752,6 +4335,8 @@ mod tests {
             Some(&alternatives)
         ));
         assert_eq!(plan.taps, vec![(ObjectId(1), ManaColor::G)]);
+        assert_eq!(plan.tap_amount(ObjectId(50)), 3);
+        assert_eq!(plan.spent_from_taps(), 3);
         assert_eq!(used, [true; 2]);
         assert_eq!(plan.surplus, [0; 6]);
         let mut plan = PaymentPlan::default();

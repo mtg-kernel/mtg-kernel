@@ -10,11 +10,12 @@ use super::{
 use crate::cube_pod_runner_v1::client_swiss::{ClientSwiss, SwissResult};
 use crate::cube_pod_runner_v1::{attempt_seeds, A2_GAME_CAPS};
 use crate::cube_seat_package_v1::SeatPackage;
-use crate::cube_seat_v1::TypedUniformPilot;
 use crate::rl::PlayerSeatV1;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
+
+mod bot_hand;
 
 const POD_SCHEMA: &str = "mtg-kernel-cube-client-pod-response/v1";
 
@@ -45,9 +46,8 @@ fn serve_pod(
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), String> {
-    let human_chair = config.human_chair;
-    let mut swiss =
-        ClientSwiss::new(config.run, config.pod_index, human_chair).map_err(|e| e.to_string())?;
+    let (run, pod_index, human_chair) = (config.run, config.pod_index, config.human_chair);
+    let mut swiss = ClientSwiss::new(run, pod_index, human_chair).map_err(|e| e.to_string())?;
     let draft = serve_draft_build(package, config, card_text, &mut input, &mut output)?;
     let decks = draft.decks;
     let private = draft.journal;
@@ -62,7 +62,8 @@ fn serve_pod(
         } else {
             PlayerSeatV1::P1
         };
-        journal(&private, "round_started", json!(round))?;
+        let pilot = bot_hand::RoundPilot::new(run, pod_index, human_chair, &round, &decks);
+        journal(&private, "round_started", pilot.round_payload())?;
         send(
             &mut output,
             "round",
@@ -77,8 +78,8 @@ fn serve_pod(
         let (_, environment_seed, action_seed) = attempt_seeds(human_table.game_seed, 0);
         let (human, bots) = std::thread::scope(|scope| {
             let games = scope.spawn(|| {
-                swiss.play_bot_tables(&round, &decks, &TypedUniformPilot, &|game, _| {
-                    journal(&private, "bot_game", json!(game))
+                swiss.play_bot_tables(&round, &decks, &pilot, &|game, _| {
+                    journal(&private, "bot_game", pilot.game_payload(game)?)
                 })
             });
             let human = serve_uniform_human_game(
@@ -98,7 +99,8 @@ fn serve_pod(
             let bots = games
                 .join()
                 .map_err(|_| "The bot tables stopped unexpectedly.".to_owned())
-                .and_then(|result| result.map_err(|e| e.to_string()));
+                .and_then(|result| result.map_err(|e| e.to_string()))
+                .and_then(|_| pilot.finish());
             (human, bots)
         });
 
@@ -220,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn stand_in_pod_records_three_human_and_nine_bot_games() {
+    fn issue1342_swiss_stand_in_pod_records_three_human_and_nine_bot_games() {
         let dir = test_directory();
         let package = load_manifest(&dir, &uniform_manifest(&dir, false)).unwrap();
         let human_chair = 3;
@@ -323,11 +325,8 @@ mod tests {
             .unwrap();
         assert_eq!(human["points"], 0);
 
-        let private: Vec<Value> = std::fs::read_to_string(&journal_path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let raw = std::fs::read_to_string(&journal_path).unwrap();
+        let private = super::bot_hand::check_stand_in(&raw, &published);
         assert_eq!(private[0]["payload"]["namespace"], CLIENT_NAMESPACE);
         assert_eq!(private[0]["payload"]["use"], "client");
         assert_eq!(

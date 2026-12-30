@@ -1,6 +1,8 @@
 //! Genuine casts and native actions; explicit setup/suppression/copy operands
 //! are identified in their cases. No free mana pool or fabricated permission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{policy_observation_v6::tests::put, state::Step};
 const NAME: &str = "Omniscience";
 fn id(name: &str) -> u16 {
@@ -62,7 +64,7 @@ fn pass(s: &mut GameState, d: Decision) {
         ),
         d => panic!("Omniscience native priority {d:?}"),
     };
-    step(s, action).unwrap();
+    issue_and_step_for_test(s, action).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -117,7 +119,7 @@ fn pay(
             })
             .collect::<Vec<_>>()
     );
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..48 {
         let action = match next(s) {
@@ -181,8 +183,8 @@ fn pay(
         };
         // The restored decision is answered independently through native step.
         let mut r = restore(s);
-        step(&mut r, action.clone()).unwrap();
-        step(s, action).unwrap();
+        issue_and_step_for_test(&mut r, action.clone()).unwrap();
+        issue_and_step_for_test(s, action).unwrap();
         assert_eq!(*s, r);
     }
     panic!("selected cast not paid");
@@ -542,7 +544,7 @@ fn exact_waiting_answered_finalized_bindings_refuse_forgery_readonly_and_restore
         paid(&mut s, p);
         let card = put(&mut s, p, "Lightning Bolt", Zone::Hand);
         priority(&mut s, p);
-        step(&mut s, Action::CastSpell(card)).unwrap();
+        issue_and_step_for_test(&mut s, Action::CastSpell(card)).unwrap();
         assert!(matches!(
             next(&mut s),
             Decision::ChooseEffectOption {
@@ -584,15 +586,15 @@ fn exact_waiting_answered_finalized_bindings_refuse_forgery_readonly_and_restore
                 }
             }
             let before = bad.clone();
-            assert!(step(&mut bad, Action::ChooseEffectOption(1)).is_err());
+            assert!(issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(1)).is_err());
             assert_eq!(bad, before);
         }
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseEffectOption(2)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ChooseEffectOption(2)).is_err());
         assert_eq!(s, before);
         let mut r = restore(&s);
-        step(&mut s, Action::ChooseEffectOption(1)).unwrap();
-        step(&mut r, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(1)).unwrap();
+        issue_and_step_for_test(&mut r, Action::ChooseEffectOption(1)).unwrap();
         assert_eq!(s, r);
         let mut bad_x = restore(&s);
         bad_x.engine.pending_cast.as_mut().unwrap().x_value = Some(1);
@@ -603,8 +605,10 @@ fn exact_waiting_answered_finalized_bindings_refuse_forgery_readonly_and_restore
         assert_eq!(bad_x, before);
         assert_eq!(next(&mut s), next(&mut r));
         assert_eq!(s, r);
-        step(&mut s, Action::ChooseTarget(Target::Player(p.opponent()))).unwrap();
-        step(&mut r, Action::ChooseTarget(Target::Player(p.opponent()))).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Player(p.opponent())))
+            .unwrap();
+        issue_and_step_for_test(&mut r, Action::ChooseTarget(Target::Player(p.opponent())))
+            .unwrap();
         assert_eq!(next(&mut s), next(&mut r));
         assert_eq!(s, r);
         let row = s.stack.last().unwrap().clone();
@@ -644,7 +648,7 @@ fn exact_waiting_answered_finalized_bindings_refuse_forgery_readonly_and_restore
                 }
                 _ => {
                     let event = bad.engine.event_history[index].clone();
-                    bad.engine.event_history.push(event);
+                    bad.engine.event_history.push(event).defer_crossing_v1();
                 }
             }
             let before = bad.clone();
@@ -782,8 +786,9 @@ fn genuine_paid_replication_copy_and_free_only_resource_window_restore_both_seat
         }
         assert!(selected);
         let mut replay = restore(&s);
-        step(&mut s, Action::ChooseTarget(Target::Object(original))).unwrap();
-        step(&mut replay, Action::ChooseTarget(Target::Object(original))).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(original))).unwrap();
+        issue_and_step_for_test(&mut replay, Action::ChooseTarget(Target::Object(original)))
+            .unwrap();
         finish(&mut s);
         finish(&mut replay);
         assert_eq!(s, replay);
@@ -818,14 +823,15 @@ fn genuine_paid_replication_copy_and_free_only_resource_window_restore_both_seat
         let bolt = put(&mut s, p, "Lightning Bolt", Zone::Hand);
         assert!(!is_castable_now(p, bolt, CastMethodV4::Normal, &s));
         assert!(offered_free(&s, bolt, p));
-        step(&mut s, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut s, Action::CastSpell(bolt)).unwrap();
         let pending = s.engine.pending_cast.as_ref().unwrap();
         assert_eq!(pending.omniscience_v1.unwrap().free, Some(true));
         assert_eq!(pending.x_value, Some(0));
         assert!(matches!(next(&mut s), Decision::ChooseTargets { .. }));
         let mut replay = restore(&s);
         for branch in [&mut s, &mut replay] {
-            step(branch, Action::ChooseTarget(Target::Player(p.opponent()))).unwrap();
+            issue_and_step_for_test(branch, Action::ChooseTarget(Target::Player(p.opponent())))
+                .unwrap();
             assert!(matches!(next(branch),Decision::CastSpellOrPass{player,..}if player==p));
             let row = branch.stack.last().unwrap();
             validated_stack_item_target_spec(row, branch).unwrap();

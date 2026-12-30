@@ -40,6 +40,7 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deal  # noqa: E402
+import deck_signal_summary as dss  # noqa: E402
 import pod_record  # noqa: E402
 import read_plans  # noqa: E402
 import read_sets  # noqa: E402
@@ -230,7 +231,8 @@ def verify_countersigned_a6(a6_source: Path | bytes, expected_sha256: str) -> di
         raise ReadError("expected A6 sha256 must be a lowercase sha256 hex string")
     if isinstance(a6_source, (str, Path)):
         try:
-            raw = Path(a6_source).read_bytes()
+            # PR4 round B4 (Neon class A 3): the one read path.
+            raw = pod_record.read_regular(a6_source)
         except OSError as exc:
             raise ReadError(f"cannot read countersigned A6 file {a6_source}: {exc}") from exc
     elif isinstance(a6_source, bytes):
@@ -370,10 +372,11 @@ def validate_declaration(doc: Any) -> dict[str, Any]:
 
 
 def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
-    data = Path(path).read_bytes()
+    # PR4 round B4 (Neon class A 3): the one read path.
+    data = pod_record.read_regular(path)
     try:
-        doc = json.loads(data.decode("utf-8"), parse_float=Decimal)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = read_plans.strict_loads(data, parse_float=Decimal)
+    except ValueError as exc:
         raise DeclarationError(f"declaration is not UTF-8 JSON: {exc}") from exc
     return validate_declaration(doc), hashlib.sha256(data).hexdigest()
 
@@ -382,20 +385,52 @@ def load_declaration(path: str | Path) -> tuple[dict[str, Any], str]:
 # Sizing (A6.18)
 
 
-def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any]) -> dict[str, Any]:
-    """D14's count from a probe's drop unit statistics. n_raw = z_sum^2 s^2 / delta^2 from the exact
-    sample variance (denominator m - 1), rounded up, clamped to [floor, cap]. Zero spread, or some
-    undefined units with at least two defined, uses the cap and flags it. Fewer than two defined
-    units supply no count."""
+SIZING_VOID_INCOMPLETE = "void probe (incomplete plan or technical stop): no count"
+SIZING_VOID_FEW_UNITS = "fewer than two defined units: no count"
+SIZING_VOID_BY_DROP = "the drop statistic supplies no count, so no completion does: "
+# A6.18: the first look's one-sided level 0.025 (z = 1.96), the alpha part of z_sum = 1.96 + 0.84.
+A6_FIRST_LOOK_Z = Fraction(49, 25)
+POWER_BASIS = ("approximate first-look power at the selected count, by the normal approximation A6.18 designs "
+               "to: Phi(Delta * sqrt(n) / s - 1.96); for display only, never an input to the count")
+
+
+def approximate_power(variance: Fraction, n: int, sizing: dict[str, Any]) -> float:
+    """A6.18's disclosure: the approximate first-look power at the selected count n for a positive finite
+    spread (s^2 = `variance`), Phi(Delta sqrt(n) / s - z), z = 1.96, rounded to 4 places for display. It is
+    computed after the exact count and never feeds it."""
+    from statistics import NormalDist
+    z = float(sizing["delta"]) * math.sqrt(n) / math.sqrt(float(variance)) - float(A6_FIRST_LOOK_Z)
+    return round(NormalDist().cdf(z), 4)
+
+
+def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any], *, completed: bool) -> dict[str, Any]:
+    """D14's count from a probe's drop unit statistics, under signed A6.18's precedence (A6-READS-b2.md; PR5
+    rulings, 2026-12-09 Q10, which withdraw R3:49's 512 below two defined units).
+
+    1. No count, with its reason: an incomplete plan or a technical stop (process_death, hang, watchdog_stop
+       or an A2.5 firing), so `completed` is False; or fewer than two defined units.
+    2. The cap (512), with its reason: a valid completed probe with zero spread, or with some undefined units
+       and at least two defined.
+    3. Otherwise n_raw = z_sum^2 s^2 / delta^2 from the exact sample variance (denominator m - 1), rounded up
+       and clamped to [floor, cap].
+    A unit statistic that is not an exact rational (a non-finite spread cannot arise from one) is a probe
+    error."""
+    if any(v is not None and not isinstance(v, Fraction) for v in values):
+        raise ReadError("a D14 unit statistic is not an exact rational: probe error")
     defined = [v for v in values if v is not None]
     m = len(defined)
     out: dict[str, Any] = {"units_defined": m, "units_planned": len(values), "n_raw": None, "n": None, "flag": None}
-    if m < 2:
-        out["flag"] = "fewer than two defined units: no count"
+    # PR5 round 3 (item 4): the spread of the defined units is descriptive evidence, reported whenever it is
+    # estimable (two or more defined units), a probe that supplies no count included.
+    variance = sample_variance(defined)
+    if variance is not None:
+        out["s_squared"] = _num(variance)
+    if not completed:
+        out["flag"] = SIZING_VOID_INCOMPLETE
         return out
-    mean = sum(defined, Fraction(0)) / m
-    variance = sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
-    out["s_squared"] = _num(variance)
+    if m < 2:
+        out["flag"] = SIZING_VOID_FEW_UNITS
+        return out
     if variance == 0:
         out.update(n=sizing["cap"], flag="zero spread: the cap")
         return out
@@ -409,6 +444,129 @@ def size_from_probe(values: list[Fraction | None], sizing: dict[str, Any]) -> di
     out["n"] = clamped
     if clamped != n:
         out["flag"] = "floor binds" if clamped > n else "cap binds"
+    return out
+
+
+def sample_variance(defined: list[Fraction]) -> Fraction | None:
+    """The exact sample variance (denominator m - 1) of the defined unit statistics; None below two units, where
+    no sample spread is estimable."""
+    m = len(defined)
+    if m < 2:
+        return None
+    mean = sum(defined, Fraction(0)) / m
+    return sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
+
+
+SIZING_NO_SPREAD = "fewer than two defined units: no estimable sample spread"
+
+
+def check_one_probe_attempt(read: str, section: dict[str, Any], sets: list[dict[str, Any]]) -> None:
+    """PR5 round 4 (finding 5): a D14 probe reads one declared attempt, checked before any void or count is
+    computed: exactly one set (an interrupted attempt and its replacement are never pooled; a duplicate is no
+    second set), whose declared units are the section's number of units, a restart at its new origin included,
+    and whose plans cover exactly those units. An attempt whose execution is incomplete is still one attempt."""
+    if len(sets) != 1:
+        raise ReadError(f"the probe {read} reads one declared attempt in one set, not {len(sets)} sets")
+    first, end = sets[0]["manifest"]["units"]
+    units = range(first, end)
+    if len(units) != section["units"]:
+        raise ReadError(f"the probe has {section['units']} units in one set")
+    planned = sorted({p["unit"] for p in sets[0]["plans"].values()})
+    if planned != list(units):
+        raise ReadError(f"the probe's plans cover units {planned}, not its declared units [{first}, {end})")
+
+
+def void_probe_sizing(read: str, family: str, records: dict[int, dict[str, Any]],
+                      plans: dict[int, dict[str, Any]], reason: str) -> tuple[dict[str, Any], list[Any]]:
+    """PR5 round 3 (item 4; A6.18, A6.3, A6.7 and the signed December 10 erratum): a void probe supplies no count,
+    so every scoring reports n, n_raw and power as none, with the void's own reason; but what its recorded
+    observations show is reported. Units are the planned layout's; a unit counts only when every planned game
+    of each of its pods was recorded (a partial final pod leaves its unit unavailable, never filled with halts,
+    never paired with another unit), and an unplayed game is never imputed. Per scoring: planned, complete,
+    unavailable and defined units, and the sample spread when two or more units are defined (a zero spread
+    included). Returns the rows and the complete units' statistics (for the (c) diagnostics).
+
+    PR5 round 4 (finding 6; A6.3, A6.10-11): an (a) unit's contrasts are available separately. Its two mirrors
+    interleave candidate games (even indices) and stated games (odd indices; read_plans.pairing_games), so the
+    candidate row is complete when, in both mirrors, the recorded candidate games are exactly the planned ones,
+    the stated row likewise, and the interaction needs both. The probe's count statistic is the candidate edge:
+    its complete units give the spread; each contrast's availability is reported by scoring."""
+    layout = read_plans.FAMILIES[family]["layout"]
+    planned = sorted({p["unit"] for p in plans.values()})
+
+    def pods(unit: int) -> tuple[int, ...]:
+        return (2 * unit, 2 * unit + 1) if layout == "a" else (unit,)
+
+    def row_complete(unit: int, parity: int) -> bool:
+        for pod in pods(unit):
+            if pod not in records or pod not in plans:
+                return False
+            want = {g["game"] for g in plans[pod]["games"] if g["game"] % 2 == parity}
+            have = [g["game"] for g in records[pod]["games"] if g["game"] % 2 == parity]
+            if len(have) != len(set(have)) or set(have) != want:
+                return False
+        return True
+    contrasts: dict[str, tuple[list[int], Callable]] = {}
+    if layout == "a":
+        candidate = [u for u in planned if row_complete(u, 0)]
+        stated = [u for u in planned if row_complete(u, 1)]
+        contrasts = {"candidate_edge": (candidate, stat_a_candidate),
+                     "stated_edge": (stated, stat_a_stated),
+                     "interaction": ([u for u in candidate if u in stated], stat_a_interaction)}
+        complete = candidate
+    else:
+        complete = [u for u in planned
+                    if all(pod in records and pod in plans
+                           and len(records[pod]["games"]) == len(plans[pod]["games"]) for pod in pods(u))]
+    if layout == "a":
+        unit_list = units_a(records, plans, complete)
+        primary = stat_a_candidate
+    elif layout == "b":
+        unit_list = units_b(records, complete)
+        primary = stat_pools
+    elif layout == "c":
+        unit_list = units_paired(records, complete)
+        primary = stat_paired
+    else:
+        raise ReadError(f"{read} is no D14 probe")
+    rows: dict[str, dict[str, Any]] = {}
+    for sc in SCORINGS:
+        defined = [v for v in (primary(u, sc) for u in unit_list) if v is not None]
+        row: dict[str, Any] = {"units_planned": len(planned), "units_complete": len(complete),
+                               "units_unavailable": len(planned) - len(complete), "units_defined": len(defined),
+                               "n_raw": None, "n": None, "flag": f"void probe ({reason}): no count"}
+        variance = sample_variance(defined)
+        if variance is None:
+            row["spread"] = SIZING_NO_SPREAD
+        else:
+            row["s_squared"] = _num(variance)
+        if contrasts:
+            row["contrasts"] = {
+                name: {"units_complete": len(units), "units_unavailable": len(planned) - len(units),
+                       "units_defined": sum(stat(u, sc) is not None for u in units_a(records, plans, units))}
+                for name, (units, stat) in contrasts.items()}
+        rows[sc] = row
+    return rows, unit_list
+
+
+def disclose_power(out: dict[str, Any], values: list[Fraction | None], sizing: dict[str, Any]) -> dict[str, Any]:
+    """PR5 round 2 (finding 6; A6.18): beside a count with a positive finite spread, the approximate power at
+    the selected count and which bound (floor or cap) it binds at, if any. Separate from the exact count."""
+    if out.get("n") is None or out.get("s_squared") is None:
+        return out
+    defined = [v for v in values if v is not None]
+    m = len(defined)
+    mean = sum(defined, Fraction(0)) / m
+    variance = sum(((v - mean) ** 2 for v in defined), Fraction(0)) / (m - 1)
+    if variance <= 0:
+        return out
+    bound = None
+    if out["n"] == sizing["cap"] and out["flag"] in ("cap binds", "some units undefined: the cap"):
+        bound = "cap"
+    elif out["flag"] == "floor binds":
+        bound = "floor"
+    out["disclosure"] = {"approximate_power": approximate_power(variance, out["n"], sizing),
+                         "bound": bound, "basis": POWER_BASIS}
     return out
 
 
@@ -1193,9 +1351,27 @@ def _dose_provenance(namespace: str, section: dict[str, Any], sets: list[dict[st
         "mark": mark0,
         "panel_pairing_note": "marks on different panels are not paired",
     }
-    if shakedown_manifest is not None:
+    if isinstance(shakedown_manifest, read_sets.M5ManifestSpec):
+        prov["m5_manifest_sha256"] = shakedown_manifest[1]
+    elif shakedown_manifest is not None:
         prov["shakedown_manifest_sha256"] = shakedown_manifest[1]
     return prov
+
+
+def _add_m5_pilot_path(report: dict[str, Any], sets: list[dict[str, Any]]) -> None:
+    """D11.7 item 3 (PR5): an M5 read reports its sampled pilot-path counts per read set, summed from the
+    executed pods' sidecars (a stopped pod's prefix included), with the mandatory disclosure."""
+    m5_sets = [s for s in sets if s["manifest"]["namespace"] in read_plans.M5_RESTART_NAMESPACES
+               and s["execution"] is not None]
+    if not m5_sets:
+        return
+    import pilot_path  # local import keeps the module graph acyclic
+    try:
+        report["pilot_path"] = [pilot_path.read_set_rollup(s["set_dir"], s["manifest"], s["execution"])
+                                for s in m5_sets]
+    except (pilot_path.RollupError, read_sets.SetError) as exc:
+        raise ReadError(f"pilot-path rollup: {exc}") from exc
+    report["pilot_path_disclosure"] = pilot_path.DISCLOSURE
 
 
 def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
@@ -1206,13 +1382,19 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
              shakedown_manifest: read_sets.ShakedownManifestSpec | None = None) -> dict[str, Any]:
     """One read's report. `sets` are read_sets.open_plan_set results: one set, or for a gate's look 2
     the look-1 and look-2 sets. For dose and D13 the look is the mark ordinal (D13 may take one set
-    per pilot)."""
+    per pilot). For dose-m5, the B1 referral (D11.5 item 2) is reported on the lineage's B1 final mark,
+    derived from its pinned Q8 record in M5-MANIFEST.md (ruling 6; PR4 round A2 finding 10)."""
     if read not in READS:
         raise ReadError(f"unknown read {read!r}")
     family = READ_FAMILY[read]
     sec_name = "c" if read == "b_prime" else read
     section = declaration["reads"][sec_name]
     namespace = section["namespace"]
+    # PR5 round 2 (finding 6): a live probe sizes only with its gate's screened constants, never with a gate
+    # section marked `test`, whose constants no signed rule checked.
+    if read in SIZED_GATE and namespace != TEST and declaration["reads"][SIZED_GATE[read]]["namespace"] == TEST:
+        raise ReadError(f"live probe {read} sizes with its gate section {SIZED_GATE[read]}, which is a test "
+                        "section with unscreened constants")
     a6_info = _require_signed(declaration, sec_name, namespace, a6_file)
     a6_pilot, a6_picker, a6_builders = _a6_expected_policies(sec_name, family, namespace, a6_info)
     if a6_pilot is not None:
@@ -1251,6 +1433,8 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
             shakedown_manifest=shakedown_manifest,
         )
     _check_declared_pins(declaration, family, sets, a6_info)
+    if read in SIZED_GATE:
+        check_one_probe_attempt(read, section, sets)
     if peer_sets is not None:
         if read not in ("b", "c", "b_prime"):
             raise ReadError(f"peer_sets is only valid for reads b, c, or b_prime (not {read!r})")
@@ -1310,6 +1494,14 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         a2_3, a2_1_warn = _halts_and_lengths(read, records_all, plans_all, scoped_void)
         report.update(verdict="void", void=reason, next=next_step, games=g_counts,
                       a2_3=a2_3, a2_1_warning=a2_1_warn)
+        _add_m5_pilot_path(report, sets)
+        if read in SIZED_GATE:
+            # A6.18 precedence 1 (D11.8 item 4): a void probe supplies no count, never the cap; round 3 (item 4):
+            # its recorded observations are still reported, by scoring.
+            report["sizing"], void_units = void_probe_sizing(read, family, records_all, plans_all, reason)
+            report["count"] = report["sizing"]["drop"]
+            if read == "size_c" and void_units:
+                report["diagnostics"] = _c_diagnostics(void_units)
         if read == "dose":
             report["provenance"] = _dose_provenance(
                 namespace, section, sets, plans_all, d0_sha256, shakedown_manifest
@@ -1374,6 +1566,7 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
     a2_3, a2_1_warn = _halts_and_lengths(read, records, plans, scoped)
     report["a2_3"] = a2_3
     report["a2_1_warning"] = a2_1_warn
+    _add_m5_pilot_path(report, sets)
     all_halted = report["games"]["played"] > 0 and report["games"]["completed"] == 0
 
     def block(stats: dict[str, Callable], unit_list: list[Any]) -> dict[str, dict[str, Any]]:
@@ -1433,6 +1626,10 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         report["provenance"] = _dose_provenance(
             namespace, section, sets, plans, d0_sha256, shakedown_manifest
         )
+        if namespace == "dose-m5":
+            final = lineage_b1_final_mark(shakedown_manifest, sets[0]["manifest"]["run"])
+            report["referral"] = dose_referral(raw["current_minus_initial"],
+                                               next(iter(plans.values()))["mark"], final["label"])
         if look == 0:
             timing0 = sets[0].get("timing")
             basic_ids0 = sets[0].get("basic_ids")
@@ -1465,14 +1662,39 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
     elif read in SIZED_GATE:
         gate = declaration["reads"][SIZED_GATE[read]]
         primary = next(iter(stats))
-        report["sizing"] = {sc: size_from_probe([stats[primary](u, sc) for u in unit_list], gate["sizing"])
+        # A6.18 (PR5 rulings Q10): a probe is complete when every planned game was played; its sets are not void
+        # (a void set returned above). Halted games in a completed probe are dropped and ledgered.
+        planned = sum(len(p["games"]) for p in plans.values())
+        completed = planned > 0 and report["games"]["played"] == planned
+        unit_values = {sc: [stats[primary](u, sc) for u in unit_list] for sc in SCORINGS}
+        report["sizing"] = {sc: size_from_probe(unit_values[sc], gate["sizing"], completed=completed)
                             for sc in SCORINGS}
+        # Rulings Q10-a: an invalid probe (every unit identical by construction in a required contrast, judged on
+        # the records' own chairs and deck bytes) supplies no count, whatever its spread.
+        if read_plans.invalid_probe(family, [records[i] for i in sorted(records)]):
+            for sc in SCORINGS:
+                report["sizing"][sc].update(n=None, n_raw=None, flag=read_plans.INVALID_PROBE_REASON)
+        # Round 2 (finding 6; the signed December 10 erratum): eligibility is the drop statistic's, so a drop
+        # that supplies no count leaves none in either completion; their spreads and unit totals stay.
+        drop = report["sizing"]["drop"]
+        if drop["n"] is None:
+            for sc in SCORINGS[1:]:
+                report["sizing"][sc].update(n=None, n_raw=None, flag=SIZING_VOID_BY_DROP + str(drop["flag"]))
+        for sc in SCORINGS:
+            disclose_power(report["sizing"][sc], unit_values[sc], gate["sizing"])
         report["count"] = report["sizing"]["drop"]
         if read == "size_c":
             report["diagnostics"] = _c_diagnostics(unit_list)
-        report["verdict"] = "void" if all_halted else None
-        if all_halted:
-            report["void"] = "all games halted"
+        # A probe that supplies no count is void, with its reason; Gate 7 stays closed.
+        report["verdict"] = None
+        if report["count"]["n"] is None:
+            report["verdict"] = "void"
+            report["void"] = ("all games halted: " if all_halted and report["count"]["flag"] != read_plans.INVALID_PROBE_REASON
+                              else "") + report["count"]["flag"]
+            if not completed:
+                report["void"] = (f"incomplete plan: {report['games']['played']} of {planned} planned games "
+                                  "played; no count")
+            report["next"] = "technical recovery (A6.7)"
     else:
         report["drop_interval_undefined"] = any(raw[name]["drop"]["interval"] is None for name in raw)
         if all_halted:
@@ -1481,6 +1703,54 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         else:
             report["verdict"] = None
     return report
+
+
+def lineage_b1_final_mark(spec: Any, run: str) -> dict[str, Any]:
+    """The B1 final mark of dose-m5 run v<n>'s lineage, from its pinned Q8 record: lineage 1's is the
+    m5_sizing entry's; a restart lineage's is its restart entry's own record when it has one, else the
+    m5_sizing entry's (as the launcher's lineage_plan sizes it)."""
+    if not isinstance(spec, read_sets.M5ManifestSpec):
+        raise ReadError("a dose-m5 read takes its pinned M5-MANIFEST.md, whose Q8 record places the B1 referral")
+    entries = read_sets.m5_manifest_entries(spec)
+    lineage = read_plans.run_number(run)
+    sizing = [e for e in entries if e.get("kind") == "m5_sizing"]
+    if len(sizing) != 1:
+        raise ReadError("M5-MANIFEST.md needs exactly one m5_sizing entry (Gate 4's Q8 record)")
+    record = sizing[0].get("q8")
+    if lineage >= 2:
+        restarts = [e for e in entries if e.get("kind") == "restart" and e.get("lineage") == lineage]
+        if len(restarts) != 1:
+            raise ReadError(f"M5-MANIFEST.md needs exactly one restart entry for lineage {lineage}")
+        record = restarts[0].get("q8", record)
+    try:
+        return dss.b1_final_mark(record)
+    except ValueError as exc:
+        raise ReadError(f"lineage {lineage}'s Q8 record: {exc}") from exc
+
+
+def dose_referral(raw_stat: dict[str, dict[str, Any]], mark: dict[str, Any],
+                  b1_final_label: str | None) -> dict[str, Any]:
+    """D11.5 item 2 (SC condition 12) and M5 ruling 6: B1's final dose-m5 read refers the design back to
+    the research lead when BOTH signed halt completions have their 95% upper percentile strictly below 0,
+    whether the drop interval is defined or not (an undefined drop cannot suppress referral). Report only:
+    K1 continues as declared. `raw_stat` maps each scoring to its bootstrap block (exact Fractions)."""
+    def upper(scoring: str) -> Fraction | None:
+        interval = raw_stat[scoring]["interval"]
+        return None if interval is None else interval[1]
+    lower_completion, upper_completion = upper("lower"), upper("upper")
+    both_below = (lower_completion is not None and upper_completion is not None
+                  and lower_completion < 0 and upper_completion < 0)
+    b1_final = b1_final_label is not None and mark.get("label") == b1_final_label
+    return {
+        "rule": "D11.5 item 2: B1's final read refers when both completion upper percentiles are below 0",
+        "mark": mark,
+        "b1_final": b1_final,
+        "drop_interval_defined": raw_stat["drop"]["interval"] is not None,
+        "upper_95_lower_completion": _num(lower_completion),
+        "upper_95_upper_completion": _num(upper_completion),
+        "both_completion_uppers_below_zero": both_below,
+        "refer_to_lead": b1_final and both_below,
+    }
 
 
 def _c_diagnostics(unit_list: list[list[tuple[list, list]]]) -> dict[str, Any]:
@@ -1588,8 +1858,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--constants", type=Path)
     parser.add_argument("--card-index", type=Path)
     parser.add_argument("--cube-table", type=Path)
+    parser.add_argument("--m5-manifest", type=Path, help="M5-MANIFEST.md binding dose-m5 sets (D11.5, D11.8)")
+    parser.add_argument("--m5-manifest-sha256", help="sha256 pin for --m5-manifest")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if (args.m5_manifest is None) != (args.m5_manifest_sha256 is None):
+        raise ReadError("--m5-manifest and --m5-manifest-sha256 must be given together")
+    if args.m5_manifest is not None and args.shakedown_manifest is not None:
+        raise ReadError("a read takes the D0.3b shakedown manifest or M5-MANIFEST.md, not both")
     if (args.shakedown_manifest is None) != (args.shakedown_manifest_sha256 is None):
         raise ReadError("--shakedown-manifest and --shakedown-manifest-sha256 must be given together")
     if args.manifest_repo is not None and args.shakedown_manifest is None:
@@ -1600,6 +1876,8 @@ def main(argv: list[str] | None = None) -> int:
         (args.shakedown_manifest, args.shakedown_manifest_sha256, args.manifest_repo, args.lead_branch)
         if args.shakedown_manifest else None
     )
+    if args.m5_manifest is not None:
+        sm = read_sets.M5ManifestSpec(args.m5_manifest, args.m5_manifest_sha256)
     declaration, decl_sha = load_declaration(args.declaration)
     pool = read_plans.load_json(args.pool) if args.pool else None
     constants = read_plans.load_json(args.constants) if args.constants else None

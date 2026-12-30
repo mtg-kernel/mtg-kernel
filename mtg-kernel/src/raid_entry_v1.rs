@@ -4,6 +4,8 @@ use crate::effect::EffectOp;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn owns_definition(card: u16) -> bool {
     if !cfg!(all(
@@ -54,7 +56,8 @@ pub(crate) fn record_entry(state: &mut GameState, entry_history_index: usize) ->
         .push(CommittedEvent::RaidEntrySourceV1 {
             source,
             entry_history_index,
-        });
+        })
+        .defer_crossing_v1();
     Some(index)
 }
 

@@ -1,14 +1,16 @@
 use super::*;
 use crate::engine::{self, Action, Decision};
 use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 #[test]
 fn unrelated_actual_bolt_private_loan_publication_and_restore_preserve_bytes_both_seats() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         let mut state = ready_state_with_turn_authority(actor);
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-        engine::step(
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -35,8 +37,8 @@ fn unrelated_actual_bolt_private_loan_publication_and_restore_preserve_bytes_bot
         assert_eq!(before, serde_json::to_vec(&state).unwrap());
         assert_eq!(hash, state.state_hash());
         let mut restored: GameState = serde_json::from_slice(&before).unwrap();
-        engine::step(&mut state, Action::Pass).unwrap();
-        engine::step(&mut restored, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut restored, Action::Pass).unwrap();
         assert_eq!(
             serde_json::to_vec(&state).unwrap(),
             serde_json::to_vec(&restored).unwrap()
@@ -68,7 +70,7 @@ mod future_printed {
         );
         let nonzombie = put(&mut state, actor, "Llanowar Elves", Zone::Graveyard);
         let land = put(&mut state, actor, "Forest", Zone::Graveyard);
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
             panic!("actual target choice")
         };
@@ -78,9 +80,14 @@ mod future_printed {
             assert!(!legal_targets.contains(&Target::Object(id)));
         }
         let bytes = serde_json::to_vec(&state).unwrap();
-        assert!(engine::step(&mut state, Action::ChooseTarget(Target::Object(foreign))).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(foreign))
+        )
+        .is_err());
         assert_eq!(bytes, serde_json::to_vec(&state).unwrap());
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let _ = next(&mut state);
         assert!(state.objects.get(source).tapped);
         (state, source, target)
@@ -92,7 +99,7 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("resolution");
     }
@@ -116,11 +123,11 @@ mod future_printed {
                 s.priority_player = actor;
                 s.players[actor.index()].mana_pool.fill(0);
                 let bytes = serde_json::to_vec(s).unwrap();
-                assert!(engine::step(s, Action::CastSpell(target)).is_err());
+                assert!(engine::issue_and_step_for_test(s, Action::CastSpell(target)).is_err());
                 assert_eq!(bytes, serde_json::to_vec(s).unwrap());
                 s.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
                 s.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 2;
-                engine::step(s, Action::CastSpell(target)).unwrap();
+                engine::issue_and_step_for_test(s, Action::CastSpell(target)).unwrap();
                 let _ = next(s);
                 assert_eq!(s.objects.get(target).zone, Zone::Stack);
                 settle(s);
@@ -154,7 +161,7 @@ mod future_printed {
                 .event_history
                 .retain(|e| !matches!(e, CommittedEvent::ZulAshurPublishedV1 { .. }));
             let bytes = serde_json::to_vec(&bad).unwrap();
-            assert!(engine::step(&mut bad, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
             assert_eq!(bytes, serde_json::to_vec(&bad).unwrap());
             let mut countered = state.clone();
             engine::counter_stack_item_by_id(&mut countered, item.v4.stack_item_id)
@@ -183,7 +190,7 @@ mod future_printed {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut resolved, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut resolved, Action::Pass).unwrap();
             }
             assert_eq!(resolved.active_player, actor.opponent());
             assert!(!has_active(&resolved));
@@ -214,7 +221,7 @@ mod future_printed {
                 let source = put(&mut state, actor, "Zul Ashur, Lich Lord", Zone::Hand);
                 state.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
                 state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 1;
-                engine::step(&mut state, Action::CastSpell(source)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
                 let _ = next(&mut state);
                 settle(&mut state);
                 assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
@@ -223,8 +230,12 @@ mod future_printed {
                 let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
                 state.priority_player = caster;
                 state.players[caster.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-                engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(source)),
+                )
+                .unwrap();
                 let _ = next(&mut state);
                 for _ in 0..20 {
                     match next(&mut state) {
@@ -233,7 +244,7 @@ mod future_printed {
                             break;
                         }
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap();
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                         }
                         other => panic!("actual life Ward {other:?}"),
                     }
@@ -246,7 +257,8 @@ mod future_printed {
                 let mut restored: GameState =
                     serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
                 for branch in [&mut state, &mut restored] {
-                    engine::step(branch, Action::ChooseEffectBoolean(pay)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseEffectBoolean(pay))
+                        .unwrap();
                     settle(branch);
                     assert_eq!(
                         branch.players[caster.index()].life,
@@ -309,9 +321,10 @@ mod future_printed {
                             installation,
                             cleanup: bad.engine.event_history.len() as u32,
                         },
-                    });
+                    })
+                    .defer_crossing_v1();
                 let bytes = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(bytes, serde_json::to_vec(&bad).unwrap());
             }
             assert_eq!(
@@ -329,9 +342,14 @@ mod future_printed {
                 Zone::Battlefield,
             );
             let target = put(&mut offturn, actor, "Diregraf Ghoul", Zone::Graveyard);
-            engine::step(&mut offturn, Action::ActivateAbility(source, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut offturn, Action::ActivateAbility(source, 0))
+                .unwrap();
             let _ = next(&mut offturn);
-            engine::step(&mut offturn, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut offturn,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             let _ = next(&mut offturn);
             settle(&mut offturn);
             assert!(permission(
@@ -343,7 +361,9 @@ mod future_printed {
             offturn.priority_player = actor;
             offturn.players[actor.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
             let bytes = serde_json::to_vec(&offturn).unwrap();
-            assert!(engine::step(&mut offturn, Action::CastSpell(target)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut offturn, Action::CastSpell(target)).is_err()
+            );
             assert_eq!(bytes, serde_json::to_vec(&offturn).unwrap());
             crate::engine::time_stop_v1::tests::until(&mut offturn, |state| {
                 state.active_player == actor.opponent() && state.step == crate::state::Step::End
@@ -354,7 +374,7 @@ mod future_printed {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut offturn, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut offturn, Action::Pass).unwrap();
             }
             assert_eq!(offturn.active_player, actor);
             assert!(!has_active(&offturn));
@@ -367,7 +387,7 @@ mod future_printed {
         for branch in [&mut bad, &mut replay] {
             let before = serde_json::to_vec(branch).unwrap();
             assert!(validate_state(branch).is_err());
-            assert!(engine::step(branch, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(branch, Action::Pass).is_err());
             assert_eq!(before, serde_json::to_vec(branch).unwrap());
             assert!(crate::zul_ashur_observation_v1::observe_v1(
                 branch,
@@ -430,7 +450,8 @@ mod future_printed {
                             turn: forged.turn_key_v1(),
                             active_player: forged.active_player,
                         }),
-                    });
+                    })
+                    .defer_crossing_v1();
                 assert_eq!(
                     original_journal,
                     forged.engine.event_history[..original_journal.len()]

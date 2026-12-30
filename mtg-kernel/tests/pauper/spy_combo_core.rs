@@ -90,7 +90,7 @@ fn pass_until_source_finishes(state: &mut GameState, source: ObjectId) -> Decisi
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::GameOver { .. } | Decision::Halted { .. } => return decision,
             other => panic!("unexpected decision while resolving {source}: {other:?}"),
         }
@@ -103,7 +103,7 @@ fn advance_to_targeted_etb(state: &mut GameState, source: ObjectId) -> Decision 
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::ChooseTargets { spell, .. } if spell == source => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before targeted ETB: {other:?}"),
         }
     }
@@ -118,7 +118,7 @@ fn advance_to_effect_targets(state: &mut GameState, source: ObjectId) -> Decisio
                 source: decision_source,
                 ..
             } if decision_source == source => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before effect target choice: {other:?}"),
         }
     }
@@ -209,7 +209,7 @@ fn land_grant_alternative_reveals_only_a_landless_hand_and_searches_a_forest() {
         .known_hand_cards(PlayerId::P1, PlayerId::P0)
         .is_empty());
 
-    engine::step(&mut state, Action::CastSpell(grant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(grant)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -233,7 +233,7 @@ fn land_grant_alternative_reveals_only_a_landless_hand_and_searches_a_forest() {
         .collect::<Vec<_>>();
     assert_eq!(offered, vec!["Forest", "Gingerbread Cabin"]);
     let selected = legal_targets[1];
-    engine::step(&mut state, Action::ChooseEffectTarget(selected)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(selected)).unwrap();
     let _ = pass_until_source_finishes(&mut state, grant);
     let Target::Object(selected) = selected else {
         unreachable!()
@@ -260,7 +260,7 @@ fn land_grant_normal_payment_does_not_reveal_the_rest_of_the_hand() {
     let bolt = put_object(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
     put_object(&mut state, PlayerId::P0, "Forest", Zone::Hand);
     add_mana(&mut state, ManaColor::G, 2);
-    engine::step(&mut state, Action::CastSpell(grant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(grant)).unwrap();
     assert!(state
         .known_hand_cards(PlayerId::P1, PlayerId::P0)
         .iter()
@@ -275,7 +275,7 @@ fn dread_return_normal_and_flashback_use_exact_graveyard_and_creature_costs() {
     let _own_noncreature = put_object(&mut normal, PlayerId::P0, "Lightning Bolt", Zone::Graveyard);
     let opponent_creature = put_object(&mut normal, PlayerId::P1, "Elvish Mystic", Zone::Graveyard);
     add_mana(&mut normal, ManaColor::B, 4);
-    engine::step(&mut normal, Action::CastSpell(dread)).unwrap();
+    crate::issue_v1::step(&mut normal, Action::CastSpell(dread)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut normal)
     else {
         panic!("Dread Return target choice")
@@ -288,7 +288,7 @@ fn dread_return_normal_and_flashback_use_exact_graveyard_and_creature_costs() {
     )
     .is_err());
     assert_eq!(normal, before);
-    engine::step(
+    crate::issue_v1::step(
         &mut normal,
         Action::ChooseTarget(Target::Object(own_creature)),
     )
@@ -326,13 +326,13 @@ fn dread_return_normal_and_flashback_use_exact_graveyard_and_creature_costs() {
         "Lotus Petal",
         Zone::Battlefield,
     );
-    engine::step(&mut flashback, Action::CastSpell(dread)).unwrap();
+    crate::issue_v1::step(&mut flashback, Action::CastSpell(dread)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut flashback),
         Decision::ChooseTargets { ref legal_targets, .. }
             if legal_targets == &vec![Target::Object(target)]
     ));
-    engine::step(&mut flashback, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut flashback, Action::ChooseTarget(Target::Object(target))).unwrap();
     for &chosen in &creatures[..3] {
         let Decision::ChooseCostTargets {
             cost_kind,
@@ -345,7 +345,7 @@ fn dread_return_normal_and_flashback_use_exact_graveyard_and_creature_costs() {
         assert_eq!(cost_kind, CostKind::SacrificeCreatures);
         assert!(candidates.contains(&chosen));
         assert!(!candidates.contains(&artifact));
-        engine::step(&mut flashback, Action::ChooseCostTarget(chosen)).unwrap();
+        crate::issue_v1::step(&mut flashback, Action::ChooseCostTarget(chosen)).unwrap();
     }
     assert!(matches!(
         engine::advance_until_decision(&mut flashback),
@@ -370,7 +370,7 @@ fn balustrade_spy_targets_then_publicly_reveals_and_mills_through_land_inclusive
     let library = state.players[1].library.clone();
     let spy = put_object(&mut state, PlayerId::P0, "Balustrade Spy", Zone::Hand);
     add_mana(&mut state, ManaColor::B, 4);
-    engine::step(&mut state, Action::CastSpell(spy)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spy)).unwrap();
     let target = advance_to_targeted_etb(&mut state, spy);
     let Decision::ChooseTargets { legal_targets, .. } = &target else {
         unreachable!()
@@ -397,7 +397,7 @@ fn balustrade_spy_targets_then_publicly_reveals_and_mills_through_land_inclusive
     assert!(pending.placement_ordered);
     assert!(pending.targets.is_empty());
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -453,14 +453,14 @@ fn balustrade_spy_targets_then_publicly_reveals_and_mills_through_land_inclusive
         ));
     }
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(library[1])),
     )
     .unwrap();
     let next = engine::advance_until_decision(&mut state);
     if matches!(next, Decision::ChooseEffectTargets { .. }) {
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(library[0])),
         )
@@ -480,9 +480,9 @@ fn balustrade_reveal_continuation_rejects_tampered_prefix_without_moving_cards()
     let mut state = ready_main(&[], &["Lightning Bolt", "Lotleth Giant", "Forest"]);
     let spy = put_object(&mut state, PlayerId::P0, "Balustrade Spy", Zone::Hand);
     add_mana(&mut state, ManaColor::B, 4);
-    engine::step(&mut state, Action::CastSpell(spy)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(spy)).unwrap();
     let _ = advance_to_targeted_etb(&mut state, spy);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -520,7 +520,7 @@ fn lotleth_giant_targets_only_opponent_and_counts_creature_cards_at_resolution()
     put_object(&mut state, PlayerId::P0, "Elvish Mystic", Zone::Graveyard);
     put_object(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Graveyard);
     add_mana(&mut state, ManaColor::B, 7);
-    engine::step(&mut state, Action::CastSpell(giant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(giant)).unwrap();
     let decision = advance_to_targeted_etb(&mut state, giant);
     let Decision::ChooseTargets { legal_targets, .. } = decision else {
         unreachable!()
@@ -533,7 +533,7 @@ fn lotleth_giant_targets_only_opponent_and_counts_creature_cards_at_resolution()
     )
     .is_err());
     assert_eq!(state, before);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -552,9 +552,9 @@ fn targeted_etb_metadata_tamper_halts_before_lotleth_damage() {
     let giant = put_object(&mut state, PlayerId::P0, "Lotleth Giant", Zone::Hand);
     put_object(&mut state, PlayerId::P0, "Elvish Mystic", Zone::Graveyard);
     add_mana(&mut state, ManaColor::B, 7);
-    engine::step(&mut state, Action::CastSpell(giant)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(giant)).unwrap();
     let _ = advance_to_targeted_etb(&mut state, giant);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -565,9 +565,9 @@ fn targeted_etb_metadata_tamper_halts_before_lotleth_damage() {
         .last_mut()
         .expect("Lotleth Giant trigger on stack");
     item.v4.target_spec = Some(TargetSpec::AnyPlayer);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::Halted {

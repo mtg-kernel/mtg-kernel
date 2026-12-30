@@ -14,6 +14,7 @@ use crate::rl::PlayerSeatV1;
 use crate::rl_session::{FastActorSessionV1, SessionDeckHashesV1, SessionDeckIdsV1};
 use crate::sideboard::DeckFormatV1;
 use crate::state::{GameState, Step, Zone};
+use crate::step_bound_v1::{carry_staged_work_v1, crossed_native_v1, StopV1};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -65,6 +66,7 @@ pub struct HumanOpeningV1 {
     deck_ids: SessionDeckIdsV1,
     deck_hashes: SessionDeckHashesV1,
     deck_format: Option<DeckFormatV1>,
+    cube: bool,
     max_stack_objects: Option<u32>,
 }
 
@@ -76,6 +78,7 @@ pub(crate) struct ReadyHumanOpeningPartsV1 {
     pub(crate) deck_ids: SessionDeckIdsV1,
     pub(crate) deck_hashes: SessionDeckHashesV1,
     pub(crate) deck_format: Option<DeckFormatV1>,
+    pub(crate) cube: bool,
     pub(crate) max_stack_objects: Option<u32>,
 }
 
@@ -128,6 +131,25 @@ impl HumanOpeningV1 {
         mainboards: [Vec<u16>; 2],
         human_seat: PlayerId,
     ) -> Result<Self, String> {
+        Self::cube_limited_with_hand_knowledge(
+            episode_id,
+            pair_environment_seed,
+            caps,
+            mainboards,
+            human_seat,
+            true,
+        )
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn cube_limited_with_hand_knowledge(
+        episode_id: u64,
+        pair_environment_seed: u64,
+        caps: crate::cube_draft_v1::GameCaps,
+        mainboards: [Vec<u16>; 2],
+        human_seat: PlayerId,
+        hand_knowledge_by_name_v2: bool,
+    ) -> Result<Self, String> {
         if mainboards
             .iter()
             .any(|deck| deck.len() != crate::cube_draft_v1::DECK_CARDS as usize)
@@ -135,7 +157,7 @@ impl HumanOpeningV1 {
         {
             return Err("Cube human games require two 40-card mainboards and a stack cap.".into());
         }
-        Self::new_with_format(
+        let mut opening = Self::new_with_format(
             episode_id,
             pair_environment_seed,
             caps.max_physical_decisions,
@@ -146,7 +168,13 @@ impl HumanOpeningV1 {
             human_seat,
             Some(DeckFormatV1::Limited40V1),
             caps.max_stack_objects,
-        )
+        )?;
+        // Limited40 controls deck size. Only this client opts into Cube actions.
+        opening.cube = true;
+        if hand_knowledge_by_name_v2 {
+            opening.state.enable_hand_knowledge_by_name_v2();
+        }
+        Ok(opening)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -186,6 +214,7 @@ impl HumanOpeningV1 {
             deck_ids,
             deck_hashes,
             deck_format,
+            cube: false,
             max_stack_objects,
         })
     }
@@ -259,38 +288,32 @@ impl HumanOpeningV1 {
     }
 
     pub(crate) fn mulligan_checked(&mut self) -> Result<(), HumanOpeningErrorV1> {
+        crossed_native_v1(&self.state).map_err(HumanOpeningErrorV1::Engine)?;
         if self.phase != HumanOpeningPhaseV1::Mulligan || self.mulligans_taken >= 7 {
             return Err(HumanOpeningErrorV1::InvalidChoice(
                 "mulligan is not available",
             ));
         }
-        let mut candidate = self.state.clone();
-        let hand = candidate.players[self.human_seat.index()].hand.clone();
-        if hand.len() != 7 {
-            return Err(HumanOpeningErrorV1::Engine(
-                "opening hand is not seven cards".into(),
-            ));
-        }
-        for object in hand {
-            event::propose_and_commit(
-                &mut candidate,
-                ProposedEvent::zone_change(object, Zone::Library),
-            );
-        }
-        candidate
-            .shuffle_library(self.human_seat)
-            .map_err(|e| HumanOpeningErrorV1::Engine(format!("opening shuffle: {e:?}")))?;
-        for _ in 0..7 {
-            event::propose_and_commit(&mut candidate, ProposedEvent::draw(self.human_seat));
-        }
-        validate_opening_state(&candidate, self.deck_format)
-            .map_err(HumanOpeningErrorV1::Engine)?;
-        if candidate.players[self.human_seat.index()].hand.len() != 7 {
-            return Err(HumanOpeningErrorV1::Engine(
-                "mulligan did not redraw seven cards".into(),
-            ));
-        }
-        self.state = candidate;
+        let player = self.human_seat;
+        self.update_opening_hand(7, "mulligan did not redraw seven cards", |candidate| {
+            let hand = candidate.players[player.index()].hand.clone();
+            if hand.len() != 7 {
+                return Err("opening hand is not seven cards".into());
+            }
+            for object in hand {
+                event::try_propose_and_commit(
+                    candidate,
+                    ProposedEvent::zone_change(object, Zone::Library),
+                )?;
+            }
+            candidate
+                .shuffle_library(player)
+                .map_err(|error| format!("opening shuffle: {error:?}"))?;
+            for _ in 0..7 {
+                event::try_propose_and_commit(candidate, ProposedEvent::draw(player))?;
+            }
+            Ok(())
+        })?;
         self.mulligans_taken += 1;
         if self.mulligans_taken == 7 {
             self.phase = HumanOpeningPhaseV1::Bottom;
@@ -304,6 +327,7 @@ impl HumanOpeningV1 {
     }
 
     pub(crate) fn keep_checked(&mut self) -> Result<(), HumanOpeningErrorV1> {
+        crossed_native_v1(&self.state).map_err(HumanOpeningErrorV1::Engine)?;
         if self.phase != HumanOpeningPhaseV1::Mulligan {
             return Err(HumanOpeningErrorV1::InvalidChoice("keep is not available"));
         }
@@ -328,6 +352,7 @@ impl HumanOpeningV1 {
         &mut self,
         ordered_hand_indices: &[u32],
     ) -> Result<(), HumanOpeningErrorV1> {
+        crossed_native_v1(&self.state).map_err(HumanOpeningErrorV1::Engine)?;
         if self.phase != HumanOpeningPhaseV1::Bottom {
             return Err(HumanOpeningErrorV1::InvalidChoice(
                 "bottom selection is not available",
@@ -352,27 +377,47 @@ impl HumanOpeningV1 {
             .iter()
             .map(|index| hand[*index as usize])
             .collect();
+        self.update_opening_hand(
+            7 - usize::from(self.mulligans_taken),
+            "bottoming did not produce the kept hand size",
+            |candidate| {
+                for object in selected {
+                    let mut proposal = ProposedEvent::zone_change(object, Zone::Library);
+                    let ProposedEvent::ZoneChange(change) = &mut proposal else {
+                        unreachable!()
+                    };
+                    change.library_placement = LibraryPlacement::Bottom;
+                    change.library_insert_visibility = LibraryInsertVisibility::Owner;
+                    event::try_propose_and_commit(candidate, proposal)?;
+                }
+                Ok(())
+            },
+        )?;
+        self.phase = HumanOpeningPhaseV1::Ready;
+        Ok(())
+    }
+
+    fn update_opening_hand(
+        &mut self,
+        expected_size: usize,
+        size_error: &'static str,
+        update: impl FnOnce(&mut GameState) -> Result<(), StopV1>,
+    ) -> Result<(), HumanOpeningErrorV1> {
         let mut candidate = self.state.clone();
-        for object in selected {
-            let mut proposal = ProposedEvent::zone_change(object, Zone::Library);
-            let ProposedEvent::ZoneChange(change) = &mut proposal else {
-                unreachable!()
-            };
-            change.library_placement = LibraryPlacement::Bottom;
-            change.library_insert_visibility = LibraryInsertVisibility::Owner;
-            event::propose_and_commit(&mut candidate, proposal);
+        match update(&mut candidate) {
+            Ok(()) => {}
+            Err(StopV1::Crossed(crossed)) => {
+                carry_staged_work_v1(&mut self.state, &mut candidate);
+                return Err(HumanOpeningErrorV1::Engine(crossed.into_native_v1()));
+            }
+            Err(StopV1::Refused(reason)) => return Err(HumanOpeningErrorV1::Engine(reason)),
         }
         validate_opening_state(&candidate, self.deck_format)
             .map_err(HumanOpeningErrorV1::Engine)?;
-        if candidate.players[self.human_seat.index()].hand.len()
-            != 7 - usize::from(self.mulligans_taken)
-        {
-            return Err(HumanOpeningErrorV1::Engine(
-                "bottoming did not produce the kept hand size".into(),
-            ));
+        if candidate.players[self.human_seat.index()].hand.len() != expected_size {
+            return Err(HumanOpeningErrorV1::Engine(size_error.into()));
         }
         self.state = candidate;
-        self.phase = HumanOpeningPhaseV1::Ready;
         Ok(())
     }
 
@@ -409,6 +454,7 @@ impl HumanOpeningV1 {
             deck_ids: self.deck_ids,
             deck_hashes: self.deck_hashes,
             deck_format: self.deck_format,
+            cube: self.cube,
             max_stack_objects: self.max_stack_objects,
         })
     }
@@ -418,6 +464,7 @@ fn validate_opening_state(
     state: &GameState,
     deck_format: Option<DeckFormatV1>,
 ) -> Result<(), String> {
+    crossed_native_v1(state)?;
     let mainboard_size = match deck_format {
         None => 60,
         Some(DeckFormatV1::Limited40V1) => 40,
@@ -640,3 +687,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "human_opening_bound_tests.rs"]
+mod opening_bound_tests;

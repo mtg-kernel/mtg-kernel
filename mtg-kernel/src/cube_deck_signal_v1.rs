@@ -458,6 +458,24 @@ pub fn deal_part_a_pair(pool: &SmokePool, pair: u64) -> Result<[DealtDeck; 2], C
 /// seed without the nonbasic cards of decks already dealt within ring
 /// distance [`PART_B_REACH`].
 pub fn deal_part_b_ring(pool: &SmokePool) -> Result<Vec<DealtDeck>, CubeDraftError> {
+    deal_ring(pool, part_b_deck_seed)
+}
+
+/// D12's calibration ring (D11.4; M5 rulings, 2026-12-08 02:11Z item 2): part
+/// B's deal rules and ring layout, each deck from
+/// `seed(["m5-calibration", "deck", run, d])`, so a fresh run draws a fresh
+/// ring and the run's watchdog rerun deals the same one.
+pub fn deal_calibration_ring(
+    pool: &SmokePool,
+    run: &str,
+) -> Result<Vec<DealtDeck>, CubeDraftError> {
+    deal_ring(pool, |deck| calibration_deck_seed(run, deck))
+}
+
+fn deal_ring(
+    pool: &SmokePool,
+    deck_seed: impl Fn(u64) -> u64,
+) -> Result<Vec<DealtDeck>, CubeDraftError> {
     let mut decks: Vec<DealtDeck> = Vec::with_capacity(PART_B_DECKS);
     for deck in 0..PART_B_DECKS {
         let excluded: BTreeSet<u16> = decks
@@ -466,10 +484,51 @@ pub fn deal_part_b_ring(pool: &SmokePool) -> Result<Vec<DealtDeck>, CubeDraftErr
             .filter(|(other, _)| ring_distance(deck, *other) <= PART_B_REACH)
             .flat_map(|(_, dealt)| dealt.nonbasic_ids(&pool.basics))
             .collect();
-        let mut rng = SplitMix64::seed(part_b_deck_seed(deck as u64));
+        let mut rng = SplitMix64::seed(deck_seed(deck as u64));
         decks.push(deal_coherent(pool, &mut rng, &excluded)?);
     }
     Ok(decks)
+}
+
+/// D12's namespace (D11.4 item 1).
+pub const CALIBRATION_NAMESPACE: &str = "m5-calibration";
+
+/// D12, ring deck `deck` of run `run`: `seed(["m5-calibration", "deck", run,
+/// deck])`. Never keyed by ordinal or execution.
+pub fn calibration_deck_seed(run: &str, deck: u64) -> u64 {
+    seed(&[
+        SeedPart::Str(CALIBRATION_NAMESPACE),
+        SeedPart::Str("deck"),
+        SeedPart::Str(run),
+        SeedPart::Int(deck),
+    ])
+}
+
+/// D12, deal `deal` of matchup `matchup` of run `run`: `seed(["m5-calibration",
+/// "game", run, matchup, deal])`, shared by the deal's two seat orders.
+pub fn calibration_game_seed(run: &str, matchup: u64, deal: u64) -> u64 {
+    seed(&[
+        SeedPart::Str(CALIBRATION_NAMESPACE),
+        SeedPart::Str("game"),
+        SeedPart::Str(run),
+        SeedPart::Int(matchup),
+        SeedPart::Int(deal),
+    ])
+}
+
+/// Where logical game `index` of a part B ring sits: `(matchup, deal, seat,
+/// [anchor, other], seat_decks)`, the anchor deck being p0 when `seat` is 0.
+pub fn part_b_position(index: u64) -> (u64, u64, u64, [usize; 2], [usize; 2]) {
+    let matchup = index / PART_B_GAMES_PER_MATCHUP;
+    let within = index % PART_B_GAMES_PER_MATCHUP;
+    let (deal, seat) = (within / 2, within % 2);
+    let [anchor, other] = part_b_matchup_decks(matchup);
+    let seat_decks = if seat == 0 {
+        [anchor, other]
+    } else {
+        [other, anchor]
+    };
+    (matchup, deal, seat, [anchor, other], seat_decks)
 }
 
 // ---------------------------------------------------------------------------

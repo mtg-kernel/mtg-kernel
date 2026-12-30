@@ -1,6 +1,8 @@
 //! Actual native Leyline482. Library/land/host operands are labelled setup;
 //! opening draws, London choices, casting, equip and response payments are native.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{engine, policy_observation_v6::tests::put, state::Target};
 
 const AXE: &str = "Leyline Axe";
@@ -20,8 +22,8 @@ fn next(s: &mut GameState) -> Decision {
 }
 fn answer(s: &mut GameState, a: Action) {
     let mut r = restore(s);
-    engine::step(s, a.clone()).unwrap();
-    engine::step(&mut r, a).unwrap();
+    engine::issue_and_step_for_test(s, a.clone()).unwrap();
+    engine::issue_and_step_for_test(&mut r, a).unwrap();
     assert_eq!(next(s), next(&mut r));
     assert_eq!(*s, r);
 }
@@ -94,13 +96,13 @@ pub(super) fn deal(p: PlayerId, own_axes: usize, other_axes: usize) -> GameState
 fn paid_cast(s: &mut GameState, p: PlayerId, source: ObjectId, lands: &[ObjectId]) {
     assert_eq!(s.priority_player, p);
     for land in lands {
-        engine::step(s, Action::ActivateManaAbility(*land)).unwrap();
+        engine::issue_and_step_for_test(s, Action::ActivateManaAbility(*land)).unwrap();
     }
     assert!(
         matches!(next(s), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == p && castable_spells.contains(&source))
     );
-    engine::step(s, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(s), Decision::CastSpellOrPass { player, .. } if player == p));
     assert!(s.engine.pending_cast.is_none());
     assert_eq!(s.players[p.index()].mana_pool, [0; 6]);
@@ -121,9 +123,9 @@ fn paid_axe(p: PlayerId) -> (GameState, ObjectId, ObjectId, Vec<ObjectId>) {
 }
 fn equip(s: &mut GameState, p: PlayerId, axe: ObjectId, host: ObjectId, lands: &[ObjectId]) {
     for land in lands {
-        engine::step(s, Action::ActivateManaAbility(*land)).unwrap();
+        engine::issue_and_step_for_test(s, Action::ActivateManaAbility(*land)).unwrap();
     }
-    engine::step(s, Action::ActivateAbility(axe, 0)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(axe, 0)).unwrap();
     assert!(
         matches!(next(s), Decision::ChooseTargets { player, spell, legal_targets, .. }
         if player == p && spell == axe && legal_targets.contains(&Target::Object(host)))
@@ -255,7 +257,7 @@ fn original_opening_choice_erasure_duplicates_foreign_indices_and_bounds_refuse_
                 3 => {
                     let row =
                         bad.engine.event_history[pending.input_history_index as usize].clone();
-                    bad.engine.event_history.push(row);
+                    bad.engine.event_history.push(row).defer_crossing_v1();
                 }
                 4 | 5 => {
                     let CommittedEvent::LeylineOpeningV1 {
@@ -273,12 +275,14 @@ fn original_opening_choice_erasure_duplicates_foreign_indices_and_bounds_refuse_
                 _ => unreachable!(),
             }
             let before = bad.clone();
-            assert!(engine::step(&mut bad, Action::ChooseEffectOption(1)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(1)).is_err()
+            );
             assert_eq!(bad, before);
         }
         for action in [Action::ChooseEffectOption(2), Action::Pass] {
             let mut bad = original.clone();
-            assert!(engine::step(&mut bad, action).is_err());
+            assert!(engine::issue_and_step_for_test(&mut bad, action).is_err());
             assert_eq!(bad, original);
         }
     }
@@ -316,9 +320,9 @@ fn genuine_counterspell_response_to_paid_ordinary_axe_keeps_costs_and_no_opening
         paid_cast(&mut s, p, axe, &lands);
         answer(&mut s, Action::Pass);
         for land in &islands {
-            engine::step(&mut s, Action::ActivateManaAbility(*land)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ActivateManaAbility(*land)).unwrap();
         }
-        engine::step(&mut s, Action::CastSpell(counter)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(counter)).unwrap();
         assert!(
             matches!(next(&mut s), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(axe)))
         );
@@ -370,7 +374,7 @@ fn paid_equipment_sorcery_timing_and_absent_opening_shape_preserve_readonly_refu
     for p in [PlayerId::P0, PlayerId::P1] {
         let (mut s, axe, _, lands) = paid_axe(p);
         for land in &lands[4..] {
-            engine::step(&mut s, Action::ActivateManaAbility(*land)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ActivateManaAbility(*land)).unwrap();
         }
         assert_eq!(
             s.players[p.index()]
@@ -381,14 +385,16 @@ fn paid_equipment_sorcery_timing_and_absent_opening_shape_preserve_readonly_refu
             3
         );
         let mut legal = s.clone();
-        engine::step(&mut legal, Action::ActivateAbility(axe, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut legal, Action::ActivateAbility(axe, 0)).unwrap();
         for (active, phase) in [(p.opponent(), Step::Main1), (p, Step::BeginCombat)] {
             let mut bad = s.clone();
             bad.active_player = active;
             bad.priority_player = p;
             bad.step = phase;
             let before = bad.clone();
-            assert!(engine::step(&mut bad, Action::ActivateAbility(axe, 0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::ActivateAbility(axe, 0)).is_err()
+            );
             assert_eq!(bad, before);
         }
         let clean = ready(p);

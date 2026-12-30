@@ -107,7 +107,8 @@ pub(crate) fn capture(
         .event_history
         .push(E::TwinflameFieryCaptureV38 {
             capture: Box::new(row),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 pub(crate) fn damage(
@@ -179,6 +180,7 @@ pub(crate) fn finish(
         let at = u32::try_from(state.engine.event_history.len())
             .map_err(|_| "Fiery installation index exceeds u32")?;
         crate::event::install_exile_if_dies(state, original.source, ctx.target_contracts[0]);
+        crate::step_bound_v1::crossed_native_v1(state)?;
         if !matches!(
             state.engine.event_history.get(at as usize),
             Some(E::ExileIfDiesReplacementInstalledV1 { .. })
@@ -203,7 +205,8 @@ pub(crate) fn finish(
         .event_history
         .push(E::TwinflameFieryFinishedV38 {
             operation: Box::new(row),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 pub(crate) fn validate_finish(

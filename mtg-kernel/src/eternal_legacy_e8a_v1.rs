@@ -55,6 +55,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind, Step, Target,
     Zone,
 };
+use crate::step_bound_v1::{self, ChargeV1, DeferCrossingV1 as _, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +97,9 @@ pub struct E8aStateV1 {
     /// Lands that have Rain of Filth's ability, and the turn they have it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rain_lands: Vec<(ObjectLinkV4, TurnV1)>,
+    /// The last Rain resolution affecting each land incarnation this turn.
+    #[serde(default, skip_serializing_if = "RainGrantTimestampsV1::is_empty")]
+    pub rain_grant_timestamps: RainGrantTimestampsV1,
     /// Harbinger of the Seas incarnations and the timestamp each entered
     /// with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -112,6 +116,26 @@ pub struct E8aStateV1 {
     /// Upon a Time.
     #[serde(default, skip_serializing_if = "no_spells")]
     pub spells_cast: [bool; 2],
+}
+
+/// Absent from older saves. An empty table adds no bytes to their hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RainGrantTimestampsV1(pub Vec<(ObjectLinkV4, TurnV1, u64)>);
+
+impl RainGrantTimestampsV1 {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::hash::Hash for RainGrantTimestampsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if !self.is_empty() {
+            "rain-grant-timestamps/v1".hash(state);
+            self.0.hash(state);
+        }
+    }
 }
 
 fn no_spells(cast: &[bool; 2]) -> bool {
@@ -716,7 +740,12 @@ fn shuffle(state: &mut GameState, player: PlayerId) -> Result<(), String> {
 
 /// Puts `card` onto the battlefield under `controller`'s control, tapped
 /// if `tapped`.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId, tapped: bool) {
+fn put_onto_battlefield(
+    state: &mut GameState,
+    card: ObjectId,
+    controller: PlayerId,
+    tapped: bool,
+) -> ChargeV1 {
     let proposed = ProposedEvent::zone_change_to_battlefield_under_controller(card, controller);
     let proposed = match proposed {
         ProposedEvent::ZoneChange(mut change) if tapped => {
@@ -725,7 +754,7 @@ fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: Playe
         }
         other => other,
     };
-    event::propose_and_commit(state, proposed);
+    event::try_propose_and_commit(state, proposed)
 }
 
 /// Sacrifices `object` if it is on the battlefield.
@@ -738,14 +767,15 @@ fn sacrifice(state: &mut GameState, object: ObjectId) {
 }
 
 /// Moves `card` to its owner's hand and reveals it to the other player.
-fn to_hand_revealed(state: &mut GameState, card: ObjectId) -> Result<(), String> {
-    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand));
+fn to_hand_revealed(state: &mut GameState, card: ObjectId) -> Result<(), StopV1> {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Hand))?;
     let live = state.objects.get(card);
     if live.zone == Zone::Hand {
         let owner = live.owner;
         // spellbench-public-reveal: hand card revealed by the card rules.
         state.reveal_distinct_hand_card(owner.opponent(), owner, card)?;
     }
+    step_bound_v1::crossed_v1(state)?;
     Ok(())
 }
 
@@ -1323,7 +1353,8 @@ pub(crate) fn trigger_matches(
 
 // ---- Effect leaves ------------------------------------------------------------------
 
-pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     match op {
         E8aOpV1::CabalRitualV1 => {
             let threshold =
@@ -1338,7 +1369,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 state,
             );
         }
-        E8aOpV1::CanoptekV1 => canoptek(ctx, state),
+        E8aOpV1::CanoptekV1 => canoptek(ctx, state)?,
         E8aOpV1::ChandraReturnV1 { card } => {
             let milled = ObjectLinkV4 {
                 object: card.object,
@@ -1347,7 +1378,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if !link_live_in(state, milled, Zone::Graveyard)
                 || state.objects.get(card.object).owner != ctx.controller
             {
-                return;
+                return Ok(());
             }
             let returns = definition(state, card.object).is_some_and(|def| {
                 !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
@@ -1363,7 +1394,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E8aOpV1::ChandraManaV1 => {
             let Some(contract) = ctx.ability_source_contract else {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             };
             let unit = crate::mana::RestrictedManaUnitV1 {
                 color: ManaColor::U,
@@ -1382,7 +1413,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E8aOpV1::ChandraStunV1 => {
             let spec = TargetSpec::StandardV1(StandardTargetV1::ArtifactOrCreatureV1);
             let Some(object) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
             if !state.objects.get(object).tapped {
                 event::propose_and_commit(state, ProposedEvent::tap(object));
@@ -1396,7 +1427,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E8aOpV1::ChandraEmblemV1 => {
             let Some(source) = ctx.ability_source_contract else {
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             };
             e8a_state(state)
                 .chandra_emblems
@@ -1407,12 +1438,12 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E8aOpV1::EmperorExileV1 => {
             let Some(card) = bound_target_in(ctx, state, 0, Zone::Graveyard) else {
-                return;
+                return Ok(());
             };
             let Some(emperor) = source_link(ctx) else {
-                return;
+                return Ok(());
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if state.objects.get(card).zone == Zone::Exile {
                 let exiled = live_link(state, card);
                 e8a_state(state).emperor_exiles.push((emperor, exiled));
@@ -1420,7 +1451,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E8aOpV1::AdaptV1 { count } => {
             let Some(source) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             if state.objects.get(source).counters.plus1_plus1 == 0 {
                 let _ =
@@ -1448,15 +1479,15 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E8aOpV1::FlickerwispV1 => {
             let spec = TargetSpec::StandardV1(StandardTargetV1::AnotherPermanentV1);
             let Some(object) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
             let Some(source) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
             let live = state.objects.get(object);
             if live.zone != Zone::Exile || live.v4.is_token {
-                return;
+                return Ok(());
             }
             let card = live_link(state, object);
             let record = next_end_step(state, source, ctx.controller, vec![card]);
@@ -1476,10 +1507,10 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         E8aOpV1::LichsRelicPayV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], 2, state) {
+            if !crate::engine::pay_effect_mana(ctx.controller, &[], 2, state)? {
                 // The option is offered only while the payment is possible.
                 halt(state, ctx.source);
-                return;
+                return Ok(());
             }
             // "When you do": a reflexive trigger, which targets. Paying
             // commits no event that would make the next trigger collection
@@ -1498,12 +1529,14 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E8aOpV1::LionSashExileV1 => {
             let Some(card) = bound_target_in(ctx, state, 0, Zone::Graveyard) else {
-                return;
+                return Ok(());
             };
             let permanent = definition(state, card).is_some_and(permanent_card);
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))?;
             if permanent && state.objects.get(card).zone == Zone::Exile {
                 if let Some(source) = live_ability_source(ctx, state) {
+                    #[cfg(test)]
+                    step_bound_v1::late_writes_v1::note_if_crossed(state, "Lion Sash counter");
                     let _ = event::add_plus_one_counters(state, source, ctx.controller, 1);
                 }
             }
@@ -1516,16 +1549,16 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         E8aOpV1::FormalwearV1 => {
             let spec = TargetSpec::CreatureCardInOwnGraveyardManaValueAtMost(3);
             let Some(card) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
-            put_onto_battlefield(state, card, ctx.controller, false);
+            put_onto_battlefield(state, card, ctx.controller, false)?;
             let Some(formalwear) = live_ability_source(ctx, state) else {
-                return;
+                return Ok(());
             };
             // CR 301.5c / 701.3b / 702.151b / 702.16d: returning the creature
             // still succeeds even when Formalwear cannot legally attach to it.
             if !crate::engine::can_attach_equipment_to_host(state, formalwear, card) {
-                return;
+                return Ok(());
             }
             let formalwear_count = state.objects.get(formalwear).zone_change_count;
             let card_count = state.objects.get(card).zone_change_count;
@@ -1548,10 +1581,23 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .map(|object| (live_link(state, object), turn))
                 .collect::<Vec<_>>();
-            let granted = &mut e8a_state(state).rain_lands;
-            for land in lands {
-                if !granted.contains(&land) {
-                    granted.push(land);
+            if !lands.is_empty() {
+                // One timestamp per resolution. A second Rain renews only the
+                // lands this player still controls when that spell resolves.
+                let timestamp = crate::engine::next_timestamp(state);
+                let e8a = e8a_state(state);
+                for (land, turn) in lands {
+                    if !e8a.rain_lands.contains(&(land, turn)) {
+                        e8a.rain_lands.push((land, turn));
+                    }
+                    let grants = &mut e8a.rain_grant_timestamps.0;
+                    match grants
+                        .iter_mut()
+                        .find(|(host, when, _)| *host == land && *when == turn)
+                    {
+                        Some((_, _, granted_at)) => *granted_at = timestamp,
+                        None => grants.push((land, turn, timestamp)),
+                    }
                 }
             }
         }
@@ -1567,13 +1613,13 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 StandardTargetV1::UpToOneOpponentNonlandNontokenManaValueAtMostV1(4),
             );
             let Some(object) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
             let Some(skyclave) = source_link(ctx) else {
-                return;
+                return Ok(());
             };
             let owner = state.objects.get(object).owner;
-            event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))?;
             let live = state.objects.get(object);
             if live.zone == Zone::Exile {
                 let mana_value = CARD_DEFS
@@ -1589,11 +1635,14 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(creature) =
                 legal_object_target(ctx, state, 0, TargetSpec::UpToOneOtherCreature)
             else {
-                return;
+                return Ok(());
             };
             let controller = state.objects.get(creature).controller;
             let power = crate::engine::effective_power(state, creature);
-            event::propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(creature, Zone::Exile),
+            )?;
             if power > 0 {
                 crate::effect::execute(
                     &EffectOp::GainLife {
@@ -1629,6 +1678,7 @@ pub(crate) fn execute(op: &E8aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | E8aOpV1::WishclawSearchV1
         | E8aOpV1::BasicLandSearchTappedV1 { .. } => halt(state, ctx.source),
     }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// Unattaches `source` from whatever it is attached to.
@@ -1643,16 +1693,16 @@ fn unattach(state: &mut GameState, source: ObjectId) {
 }
 
 /// Canoptek Scarab Swarm's entry trigger.
-fn canoptek(ctx: &ExecCtx, state: &mut GameState) {
+fn canoptek(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-        return;
+        return Ok(());
     };
     if !ctx.target_incarnation_matches(0, state) {
-        return;
+        return Ok(());
     }
     let cards = state.players[player.index()].graveyard.clone();
     if cards.is_empty() {
-        return;
+        return Ok(());
     }
     let counted = cards
         .iter()
@@ -1662,28 +1712,33 @@ fn canoptek(ctx: &ExecCtx, state: &mut GameState) {
                 .is_some_and(|def| def.has_type(CardType::Artifact) || def.has_type(CardType::Land))
         })
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         cards
             .iter()
             .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
             .collect(),
-    );
+    )?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Canoptek exile roster");
     let exiled = counted
         .into_iter()
         .filter(|&card| state.objects.get(card).zone == Zone::Exile)
         .count();
     let token = token_id(INSECT_ARTIFACT_TOKEN);
     for _ in 0..exiled {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Canoptek token iteration");
+        crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Skyclave Apparition's leave trigger: the owner of the card this
@@ -1701,14 +1756,19 @@ fn skyclave_token(ctx: &ExecCtx, state: &mut GameState) {
     };
     let (_, mana_value, owner) = e8a_state(state).skyclave_exiles.remove(position);
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    // A crossing in the token ends the program: no scan or record follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::CreateToken {
             token_def: token_id(ILLUSION_TOKEN),
             controller: player_ref(ctx.controller, owner),
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let created = state
         .engine
         .event_history
@@ -1794,7 +1854,8 @@ pub(crate) fn drive(
     continuation: &mut EffectContinuation,
     op: &E8aOpV1,
     path: Vec<u16>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
+    step_bound_v1::crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         E8aOpV1::AdNauseamV1 => {
@@ -1802,11 +1863,11 @@ pub(crate) fn drive(
                 return Ok(false);
             }
             let ctx = continuation.ctx.clone();
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::RevealTopCardToHandLoseLifeEqualToManaValue,
                 &ctx,
                 state,
-            );
+            )?;
             // "You may repeat this process any number of times."
             if !state.players[controller.index()].library.is_empty() {
                 push_may(continuation, e8a(E8aOpV1::AdNauseamV1), &path);
@@ -1904,13 +1965,13 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let player = state.objects.get(target).controller;
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DestroyObject {
                     object: ObjectRef::Target(0),
                 },
                 &ctx,
                 state,
-            );
+            )?;
             // Its controller may search; declining does not shuffle.
             let searcher = if player == controller {
                 PlayerRef::Controller
@@ -1983,6 +2044,10 @@ pub(crate) fn drive(
             let hand = hand_cards(state, controller, |_| true);
             if hand.is_empty() {
                 // Hellbent: "search your library for a card".
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                    return Ok(false);
+                }
                 let cards = library_cards(state, controller, |_| true);
                 if cards.is_empty() {
                     shuffle(state, controller)?;
@@ -2112,10 +2177,15 @@ pub(crate) fn drive(
         E8aOpV1::WishclawSearchV1 => {
             let talisman = live_ability_source(&continuation.ctx, state)
                 .map(|object| live_link(state, object));
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, controller)? {
+                give_talisman(state, talisman, controller)?;
+                return Ok(false);
+            }
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 shuffle(state, controller)?;
-                give_talisman(state, talisman, controller);
+                give_talisman(state, talisman, controller)?;
                 return Ok(false);
             }
             offer(
@@ -2130,19 +2200,25 @@ pub(crate) fn drive(
             Ok(true)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            execute(other, &continuation.ctx, state)?;
             Ok(false)
         }
     }
 }
 
 /// Wishclaw Talisman: "An opponent gains control of this artifact."
-fn give_talisman(state: &mut GameState, talisman: Option<ObjectLinkV4>, player: PlayerId) {
+fn give_talisman(
+    state: &mut GameState,
+    talisman: Option<ObjectLinkV4>,
+    player: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     if let Some(talisman) = talisman {
         if link_live_in(state, talisman, Zone::Battlefield) {
-            crate::standard_cards_v1::gain_control(state, talisman.object, player.opponent());
+            crate::standard_cards_v1::try_gain_control(state, talisman.object, player.opponent())?;
         }
     }
+    Ok(())
 }
 
 /// Applies an answered choice of this module.
@@ -2152,7 +2228,7 @@ pub(crate) fn finish_selection(
     choice: &E3ChoiceV1,
     kind: &E8aChoiceV1,
     bindings: Vec<EffectObjectBinding>,
-) -> Result<bool, String> {
+) -> Result<bool, StopV1> {
     let player = choice.player;
     let chosen = bindings.first().copied();
     match kind {
@@ -2167,7 +2243,10 @@ pub(crate) fn finish_selection(
                 return Ok(false);
             }
             let to_battlefield = card.expected_zone == Zone::Battlefield;
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Exile));
+            event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Exile),
+            )?;
             let live = state.objects.get(card.object);
             if live.zone == Zone::Exile && !live.v4.is_token {
                 let exiled = live_link(state, card.object);
@@ -2186,7 +2265,7 @@ pub(crate) fn finish_selection(
             let Some(source) = continuation.ctx.ability_source_contract else {
                 return Ok(false);
             };
-            put_onto_battlefield(state, card.object, player, false);
+            put_onto_battlefield(state, card.object, player, false)?;
             if state.objects.get(card.object).zone != Zone::Battlefield {
                 return Ok(false);
             }
@@ -2207,7 +2286,7 @@ pub(crate) fn finish_selection(
         }
         E8aChoiceV1::BasicLandSearchV1 => {
             if let Some(card) = chosen {
-                put_onto_battlefield(state, card.object, player, true);
+                put_onto_battlefield(state, card.object, player, true)?;
             }
             shuffle(state, player)?;
             Ok(false)
@@ -2221,13 +2300,14 @@ pub(crate) fn finish_selection(
             if objects.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 objects
                     .iter()
                     .map(|&object| ProposedEvent::zone_change(object, Zone::Exile))
                     .collect(),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             let cards = objects
                 .into_iter()
                 .filter(|&object| {
@@ -2247,10 +2327,14 @@ pub(crate) fn finish_selection(
         }
         E8aChoiceV1::InfernalRevealV1 => {
             let Some(card) = chosen else {
-                return Err("Infernal Tutor reveals a card".to_string());
+                return Err("Infernal Tutor reveals a card".into());
             };
             // spellbench-public-reveal: hand card revealed by the card rules.
             state.reveal_hand_card(player.opponent(), player, card.object)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+                return Ok(false);
+            }
             let Some(name) = definition(state, card.object).map(|def| def.object_name) else {
                 return Ok(false);
             };
@@ -2279,13 +2363,13 @@ pub(crate) fn finish_selection(
         }
         E8aChoiceV1::AnyCardSearchV1 { talisman } => {
             if let Some(card) = chosen {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(card.object, Zone::Hand),
-                );
+                )?;
             }
             shuffle(state, player)?;
-            give_talisman(state, *talisman, player);
+            give_talisman(state, *talisman, player)?;
             Ok(false)
         }
         E8aChoiceV1::OverlordReturnV1 => {
@@ -2316,7 +2400,7 @@ pub(crate) fn finish_selection(
                         ProposedEvent::zone_change(card.object, Zone::Graveyard),
                     );
                 } else {
-                    put_onto_battlefield(state, card.object, player, false);
+                    put_onto_battlefield(state, card.object, player, false)?;
                 }
             }
             Ok(false)
@@ -2325,7 +2409,7 @@ pub(crate) fn finish_selection(
             validate_legacy_hand_choice(state, continuation)?;
             if let Some(card) = chosen {
                 if link_live_in(state, binding_link(&card), Zone::Hand) {
-                    put_onto_battlefield(state, card.object, player, false);
+                    put_onto_battlefield(state, card.object, player, false)?;
                 }
             }
             Ok(false)
@@ -2533,11 +2617,19 @@ fn prune(state: &mut GameState) {
         .copied()
         .filter(|(host, _)| crate::state::battlefield_incarnation_holds(state, *host))
         .collect::<Vec<_>>();
+    let live_rain = |land, turn| turn == now && link_live_in(state, land, Zone::Battlefield);
     let rain_lands = e8a
         .rain_lands
         .iter()
         .copied()
-        .filter(|(land, turn)| *turn == now && link_live_in(state, *land, Zone::Battlefield))
+        .filter(|&(land, turn)| live_rain(land, turn))
+        .collect::<Vec<_>>();
+    let rain_timestamps = e8a
+        .rain_grant_timestamps
+        .0
+        .iter()
+        .copied()
+        .filter(|&(land, turn, _)| live_rain(land, turn))
         .collect::<Vec<_>>();
     let harbingers = e8a
         .harbingers
@@ -2550,6 +2642,7 @@ fn prune(state: &mut GameState) {
         || cloak_exiles.len() != e8a.cloak_exiles.len()
         || wish_counters.len() != e8a.wish_counters.len()
         || rain_lands.len() != e8a.rain_lands.len()
+        || rain_timestamps.len() != e8a.rain_grant_timestamps.0.len()
         || harbingers.len() != e8a.harbingers.len();
     if changed {
         let e8a = e8a_state(state);
@@ -2558,6 +2651,7 @@ fn prune(state: &mut GameState) {
         e8a.cloak_exiles = cloak_exiles;
         e8a.wish_counters = wish_counters;
         e8a.rain_lands = rain_lands;
+        e8a.rain_grant_timestamps.0 = rain_timestamps;
         e8a.harbingers = harbingers;
     }
 }
@@ -2606,6 +2700,27 @@ pub(crate) fn graveyard_life_choice(def: &CardDef, zone: Zone, method: CastMetho
         && bitter_triumph_life_cost(def).is_some()
 }
 
+/// The printed life branch never changes a library spell's cast method.
+/// Offering that branch also requires the Citadel payment below.
+pub(crate) fn bitter_triumph_from_library(def: &CardDef, zone: Zone, method: CastMethodV4) -> bool {
+    zone == Zone::Library
+        && method == CastMethodV4::Normal
+        && bitter_triumph_life_cost(def).is_some()
+}
+
+pub(crate) fn independent_life_choice(
+    def: &CardDef,
+    source: ObjectId,
+    zone: Zone,
+    method: CastMethodV4,
+    player: PlayerId,
+    state: &GameState,
+) -> bool {
+    graveyard_life_choice(def, zone, method)
+        || (bitter_triumph_from_library(def, zone, method)
+            && crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))
+}
+
 pub(crate) fn bitter_triumph_life_cost(def: &CardDef) -> Option<&'static [CostComponent]> {
     if def.name != "Bitter Triumph" {
         return None;
@@ -2632,11 +2747,20 @@ pub(crate) fn source_left_battlefield(
     source: ObjectId,
     left_zone_change_count: u32,
 ) {
+    try_source_left_battlefield(state, source, left_zone_change_count).defer_crossing_v1();
+}
+
+pub(crate) fn try_source_left_battlefield(
+    state: &mut GameState,
+    source: ObjectId,
+    left_zone_change_count: u32,
+) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     let Some(e8a) = read_state(state) else {
-        return;
+        return Ok(());
     };
     if e8a.cloak_exiles.is_empty() {
-        return;
+        return Ok(());
     }
     let left = ObjectLinkV4 {
         object: source,
@@ -2648,21 +2772,24 @@ pub(crate) fn source_left_battlefield(
         .copied()
         .partition(|record| record.source == left);
     if returning.is_empty() {
-        return;
+        return Ok(());
     }
     e8a_state(state).cloak_exiles = kept;
     for record in returning {
+        #[cfg(test)]
+        step_bound_v1::late_writes_v1::note_if_crossed(state, "Cloak and Dagger return");
         if !link_live_in(state, record.card, Zone::Exile) {
             continue;
         }
         if record.to_battlefield {
             let owner = state.objects.get(record.card.object).owner;
-            put_onto_battlefield(state, record.card.object, owner, false);
+            put_onto_battlefield(state, record.card.object, owner, false)?;
         } else {
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(record.card.object, Zone::Hand),
-            );
+            )?;
         }
     }
+    Ok(())
 }

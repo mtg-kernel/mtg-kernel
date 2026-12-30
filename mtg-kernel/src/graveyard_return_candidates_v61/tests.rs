@@ -185,7 +185,8 @@ fn paid_raid_target_and_original_current_then_departure_power_have_exact_annotat
             Some(&bound.original)
         );
         assert!(bound.legal_now);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -267,7 +268,7 @@ fn paid_nine_death_and_future_end_step_order_only_genuine_native_rows_both_seats
                         return_base_before_replacements: 7
                     }
                 ))));
-        engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
         settle(&mut state);
         let (_, _, scheduled, _) = current(&mut state);
         assert!(scheduled
@@ -300,7 +301,7 @@ fn paid_nine_death_and_future_end_step_order_only_genuine_native_rows_both_seats
                         return_base_before_replacements: 7
                     }
                 ))));
-        engine::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
         settle(&mut state);
         for familiar in familiars {
             assert_eq!(state.objects.get(familiar).counters.revival, 7);
@@ -327,12 +328,12 @@ fn paid_search(actor: PlayerId, reversed: bool) -> GameState {
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
-    engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(forest)).unwrap();
     assert!(state.objects.get(forest).tapped);
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
-    engine::step(&mut state, Action::ActivateAbility(ent, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(ent, 0)).unwrap();
     // Activation first stages its original source. The native driver then
     // pays forestcycling and publishes the ability before returning priority.
     assert!(state
@@ -571,17 +572,19 @@ fn paid_fishing_equip_keeps_typed_incarnation_relations_without_printing_authori
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
-            engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(forest))
+                .unwrap();
             assert!(state.objects.get(forest).tapped);
         }
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { activatable_abilities, .. } if activatable_abilities.contains(&(pole, 0)))
         );
-        engine::step(&mut state, Action::ActivateAbility(pole, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(pole, 0)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(host)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+            .unwrap();
         settle(&mut state);
         assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
         assert_eq!(state.objects.get(pole).v4.attached_to.unwrap().object, host);

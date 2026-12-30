@@ -49,7 +49,8 @@ const COLORS: [ManaColor; 5] = [
 ];
 
 /// Whether `object` is a nonbasic land on the battlefield, read from its
-/// printed face (no effect in these decks changes a land's card types).
+/// printed face. It can have stopped being a land. `keeps_set_land_type` asks
+/// that for a set land type. Back to Basics doesn't ask it yet (#1451).
 fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
     state.objects.try_get(object).is_some_and(|live| {
         live.zone == Zone::Battlefield
@@ -98,8 +99,12 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// ("Nonbasic lands are Islands.") or wave E9a's Blood Moon and Magus of the
 /// Moon ("Nonbasic lands are Mountains."), the later effect winning
 /// (613.7), with that effect's timestamp and the color of the mana ability
-/// it gives.
-fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
+/// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
+/// types too.
+fn latest_land_type_setter(
+    state: &GameState,
+    object: ObjectId,
+) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
     let mountains = crate::eternal_legacy_e9a_v1::statics::moon_timestamp(state, object)
@@ -116,6 +121,132 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
+}
+
+/// Whether `object` has the type that `latest_land_type_setter` sets. A land card
+/// that stopped being a land has no land type to set (205.3d). It drops the
+/// setter only if it gets no printed ability back with that, see
+/// `regains_no_ability`. By the rules any other one should drop it too and have
+/// its abilities. It doesn't yet: Valgavoth's Lair would then ask for its color
+/// long after it entered (614.12a), and Urborg would add Swamps.
+///
+/// A permanent that shows a nonland card now can still have the type of
+/// Vision Charm or Passage from when it was a land. It should lose that too
+/// and have its abilities. It doesn't yet: as a copy of Agatha's Soul Cauldron
+/// it could then use cards that an earlier Cauldron copy of the same permanent
+/// exiled (607.5).
+fn keeps_set_land_type(state: &GameState, object: ObjectId) -> bool {
+    shows_nonland_card(state, object)
+        || !regains_no_ability(state, object)
+        || crate::engine::object_has_type(state, object, CardType::Land)
+}
+
+/// The latest land type setter, unless `object` drops it.
+fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
+    latest_land_type_setter(state, object).filter(|_| keeps_set_land_type(state, object))
+}
+
+/// Whether `object` drops the land type that an effect would set. It then has no
+/// printed ability on the battlefield: Oko or an Aura took them all, or it could only
+/// use the mana of its own land types and lost that with them, see
+/// `regains_no_ability`.
+///
+/// Only `event` asks this, for the record that a permanent left without its printed
+/// abilities. That record is true for such a permanent, and it stands where it always
+/// did. An older Ultima is played again with it and has to come out the same.
+pub(crate) fn drops_land_type_setter(state: &GameState, object: ObjectId) -> bool {
+    latest_land_type_setter(state, object).is_some() && !keeps_set_land_type(state, object)
+}
+
+/// Whether `object` would have no printed ability without a land type setter
+/// either. Oko or Witness Protection took them all. Or it is a card with a basic
+/// land type, or Multiversal Passage, and all it could use now is the mana of its
+/// land types, which goes with them while it is no land
+/// (`standard_cards_v1::mana_abilities_active`).
+///
+/// The type alone doesn't prove that. A copy can have more than the card it
+/// shows, for example the sacrifice of a Phantasmal Image or a Thespian's Stage's
+/// own ability. And Theorist's Sanctum, an Island, has another activated ability.
+/// Those keep the setter. What else the other cards say matters only as they
+/// enter or in the hand; a test lists them.
+fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
+    lost_all_abilities(state, object)
+        || (shows_its_own_front(state, object)
+            && definition(state, object).is_some_and(|def| {
+                (def.name == crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+                    || crate::standard_cards_v1::has_basic_land_type(def))
+                    && def
+                        .activated_abilities
+                        .iter()
+                        .all(|ability| ability.activation_zone != Zone::Battlefield)
+            }))
+}
+
+/// Whether Oko made `object` an Elk or an Aura such as Witness Protection took its
+/// abilities, whatever card it is.
+fn lost_all_abilities(state: &GameState, object: ObjectId) -> bool {
+    crate::eternal_e5a_v1::statics::elk_timestamp(state, object).is_some()
+        || crate::continuous_characteristics_v1::creature_override(state, object)
+            .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
+}
+
+/// Whether `object` is a card that shows its own front face: not face down, no
+/// token and no copy, whether it entered as one or became one.
+pub(crate) fn shows_its_own_front(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.face_down_v1.is_none() && live.v4.face_index == 0)
+        && !may_be_another_card(state, object)
+}
+
+/// Whether `object` can be another card than the one it shows: a copy, a token, or a
+/// permanent that was a copy. In a new game each of them shows the right card. But an
+/// older save has no order for two copies on one permanent (`copy_order_v1`). There it
+/// can show the wrong card while one of them still runs or after both, and so can a
+/// later copy of it (#1211). Nothing marks such a copy. So the rules for land cards
+/// that are no lands (#1519) don't count for any of these yet.
+fn may_be_another_card(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.is_token)
+        || crate::standard_cards_v1::is_a_copy(state, object)
+        || crate::standard_cards_v1::copies_leave_its_card_open(state, object)
+}
+
+/// Whether the card that `object` is now, copies included, is no land.
+fn shows_nonland_card(state: &GameState, object: ObjectId) -> bool {
+    definition(state, object).is_some_and(|def| {
+        !def.types_for_face(state.objects.get(object).v4.face_index)
+            .contains(&CardType::Land)
+    })
+}
+
+/// Whether effects can add land types to `object`: it is a land now (205.3d). A
+/// land that Swift Reconfiguration made a Vehicle is none. But while such a
+/// Vehicle keeps a set land type, see `land_type_setter`, it keeps added ones as
+/// well: they can be all the mana it has of a color. The same goes for one that can
+/// be another card, unless that card has no abilities now either.
+pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
+    crate::engine::object_has_type(state, object, CardType::Land)
+        || (!shows_nonland_card(state, object)
+            && (land_type_setter(state, object).is_some()
+                || (may_be_another_card(state, object) && !lost_all_abilities(state, object))))
+}
+
+/// Whether `object` keeps the types that Navigator's Compass gave it as a land. A
+/// permanent that can be another card also keeps them if it shows a nonland card by
+/// now, unless it has no abilities. Saheeli makes a copy of Myr Enforcer a Dryad
+/// Arbor, for example. When the first copy ends in an older save without the order of
+/// the two, the game shows the permanent's own card, although it still is that Arbor
+/// (#1211). In a new game it stays the Arbor. There this only leaves the type on a
+/// permanent whose copy of a land has ended, as on `main`; by the rules it has none
+/// then (205.3d). Urborg and Yavimaya don't need this, because they only look for a
+/// land card.
+pub(crate) fn keeps_compass_types(state: &GameState, object: ObjectId) -> bool {
+    takes_land_types(state, object)
+        || (may_be_another_card(state, object) && !lost_all_abilities(state, object))
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
@@ -149,10 +280,15 @@ pub(crate) fn granted_ability_removal_timestamp(
 /// "in addition to its other land types" by an effect later than both
 /// (Yavimaya, Cradle of Growth; Urborg, Tomb of Yawgmoth; Navigator's
 /// Compass) is added again; an earlier one stays removed.
+///
+/// A permanent that drops its setter because it is no land has no land type at
+/// all. Kellan, Planar Trailblazer's ability can leave it the printed ones, and
+/// the setter still takes those. Nothing adds one to it, see `takes_land_types`.
 pub(crate) fn adjust_subtypes(state: &GameState, object: ObjectId, subtype_ids: &mut Vec<u16>) {
-    let setter = land_type_setter(state, object);
+    let latest = latest_land_type_setter(state, object);
+    let setter = latest.filter(|_| keeps_set_land_type(state, object));
     let alpine = crate::eternal_sideboard_s1g_v1::alpine_timestamp(state, object);
-    if setter.is_none() && alpine.is_none() {
+    if latest.is_none() && alpine.is_none() {
         return;
     }
     subtype_ids.retain(|&id| LAND_TYPES.iter().all(|land| land.stable_id() != id));
@@ -179,7 +315,10 @@ pub(crate) fn adjust_subtypes(state: &GameState, object: ObjectId, subtype_ids: 
 fn additional_land_types(state: &GameState, object: ObjectId) -> Vec<(Subtype, u64)> {
     let mut types =
         crate::eternal_sideboard_s1d_v1::statics::extra_land_type_timestamps(state, object);
-    if let Some(timestamp) = crate::eternal_legacy_e7a_v1::extra_forest_timestamp(state, object) {
+    // Yavimaya's reader looks at the printed land only.
+    if let Some(timestamp) = crate::eternal_legacy_e7a_v1::extra_forest_timestamp(state, object)
+        .filter(|_| takes_land_types(state, object))
+    {
         types.push((Subtype::Forest, timestamp));
     }
     if let Some(timestamp) =
@@ -213,7 +352,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 // ---- Valgavoth's Lair ---------------------------------------------------------------
 
 /// The Valgavoth's Lair that entered without a chosen color.
-fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(VALGAVOTHS_LAIR)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
@@ -431,17 +570,25 @@ fn rain_granted(state: &GameState, land: ObjectId) -> bool {
     if e8a.rain_lands.is_empty() {
         return false;
     }
-    let Some(live) = state.objects.try_get(land) else {
+    let now = TurnV1::now(state);
+    let Some(&(link, _)) = e8a.rain_lands.iter().find(|&&(host, turn)| {
+        host.object == land && turn == now && link_live_in(state, host, Zone::Battlefield)
+    }) else {
         return false;
     };
-    if live.zone != Zone::Battlefield {
-        return false;
-    }
-    let link = live_link(state, land);
-    let now = TurnV1::now(state);
-    e8a.rain_lands
+    let mut stamps = e8a
+        .rain_grant_timestamps
+        .0
         .iter()
-        .any(|(granted, turn)| *granted == link && *turn == now)
+        .filter_map(|&(host, turn, timestamp)| (host == link && turn == now).then_some(timestamp));
+    // Legacy grants predate any active removal. A current grant has one
+    // timestamp from an actual resolution, strictly below the next one.
+    let timestamp = match (stamps.next(), stamps.next()) {
+        (None, None) => 0,
+        (Some(stamp), None) if stamp < state.engine.next_effect_timestamp => stamp,
+        _ => return false,
+    };
+    crate::continuous_characteristics_v1::granted_ability_survives(state, land, timestamp)
 }
 
 /// The ability Rain of Filth granted `land`: 'Sacrifice this land: Add
@@ -461,19 +608,49 @@ pub(crate) fn granted_rain_ability(
         .copied()
 }
 
-/// The index the granted ability takes on `land`: one past its printed
-/// abilities. A land that keeps another granted ability there (a Thespian's
-/// Stage copy) is not offered this one, nor is a land whose activated
-/// abilities can't be activated (an animated land under Cursed Totem).
+// The two Saga actions, Crew, Lurker and turning face up use 251..=255.
+// Leave the ordinary Rain index unchanged unless another ability owns it.
+const RAIN_OVERLAP_INDEX: u8 = 250;
+
+// The land is the source of the granted ability. Sacrificing it produces
+// one black even if it was tapped, and causes no tap-for-mana triggers.
+fn rain_payment(
+    state: &GameState,
+    land: ObjectId,
+) -> Result<Option<crate::mana::PaymentPlan>, &'static str> {
+    let ability = granted_rain_ability(state, land).ok_or("no live Rain of Filth grant")?;
+    if crate::standard_cards_v1::activations_locked(state, land) {
+        return Err("cannot activate the land's abilities");
+    }
+    crate::engine::immediate_mana_payment(
+        state,
+        state.objects.get(land).controller,
+        land,
+        ability.cost,
+        Some(ManaColor::B),
+    )
+}
+
+/// Reserve the retained copy and Equipment slots even when the host is
+/// tapped. Paying a tap cost must not change which action sacrifices it.
 pub(crate) fn rain_ability_index(state: &GameState, land: ObjectId) -> Option<u8> {
-    granted_rain_ability(state, land)?;
-    if crate::eternal_legacy_e7a_v1::retained_stage_ability(state, land).is_some()
-        || crate::standard_cards_v1::activations_locked(state, land)
-    {
+    if rain_payment(state, land).is_err() {
         return None;
     }
-    let def = definition(state, land)?;
-    u8::try_from(def.activated_abilities.len()).ok()
+    let printed = definition(state, land)?.activated_abilities.len();
+    if crate::eternal_legacy_e7a_v1::retained_stage_ability(state, land).is_none()
+        && !crate::engine::equipment_activation_slot_reserved(state, land)
+        && crate::fishing_pole_v39::granted_ability(state, land).is_none()
+        && crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability(state, land).is_none()
+    {
+        return u8::try_from(printed).ok();
+    }
+    // Dense Cauldron grants keep their original indices. Never give a
+    // sacrifice the same action as an existing donor.
+    let occupied = crate::standard_cards_v1::cauldron_granted_abilities(state, land)
+        .iter()
+        .any(|&(index, ..)| index == RAIN_OVERLAP_INDEX);
+    (!occupied).then_some(RAIN_OVERLAP_INDEX)
 }
 
 /// Whether activating `source`'s ability `index` is Rain of Filth's granted
@@ -482,21 +659,34 @@ pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: 
     rain_ability_index(state, source) == Some(index)
 }
 
-/// Performs Rain of Filth's granted ability: `player` sacrifices `land` and
-/// adds {B}.
-pub(crate) fn special_activation(
+/// Claim only the offered sacrifice action. Its index can change when
+/// the land becomes a copy or gains an Equipment ability.
+pub(crate) fn try_rain_activation(
     state: &mut GameState,
     player: PlayerId,
     land: ObjectId,
-) -> Result<(), String> {
-    let live = state.objects.get(land);
-    if live.zone != Zone::Battlefield || live.controller != player || !rain_granted(state, land) {
+    index: u8,
+) -> Result<bool, String> {
+    if !is_special_activation(state, land, index) {
+        return Ok(false);
+    }
+    if state.objects.get(land).controller != player {
         return Err("Rain of Filth's ability is not available on that land".to_string());
     }
-    event::log_sacrifice(state, land);
-    event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
+    if let Some(plan) = rain_payment(state, land)? {
+        crate::engine::pay_plan(state, player, &plan);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(true);
+        }
+    }
+    if event::log_sacrifice_owned(state, land, None).is_err()
+        || event::try_propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard))
+            .is_err()
+    {
+        return Ok(true);
+    }
     event::propose_and_commit(state, ProposedEvent::mana_add(player, vec![ManaColor::B]));
-    Ok(())
+    Ok(true)
 }
 
 // ---- Hogaak, Arisen Necropolis -----------------------------------------------------------

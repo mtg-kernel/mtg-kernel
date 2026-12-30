@@ -905,6 +905,8 @@ pub fn capture_for_stack_item(state: &mut GameState, item: StackItemId, source: 
 /// Removes stack item `item`'s color-word capture once it has finished
 /// resolving, fizzled, or been countered/removed.
 pub fn remove_capture(state: &mut GameState, item: StackItemId) {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "text color capture cleanup");
     let Some(record) = state.text_color_changes_v1.as_mut() else {
         return;
     };
@@ -1267,16 +1269,17 @@ mod tests {
         });
         state.players[0].hand.push(hydro);
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(hydro)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(hydro)).unwrap();
         if let engine::Decision::ChooseSpellMode { .. } = engine::advance_until_decision(&mut state)
         {
-            engine::step(&mut state, Action::ChooseSpellMode(1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseSpellMode(1)).unwrap();
         }
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             engine::Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(mountain))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(mountain)))
+            .unwrap();
         let _ = engine::advance_until_decision(&mut state);
         let stack_item_id = state.stack.last().unwrap().v4.stack_item_id;
 

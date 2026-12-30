@@ -612,9 +612,13 @@ fn prevent_packets(
     mut work: Vec<HallowPacketV1>,
     batch: Option<u32>,
     residuals: &mut Vec<(usize, event::DamageProposed)>,
-) -> Result<bool, String> {
+) -> Result<bool, crate::step_bound_v1::StopV1> {
+    crate::step_bound_v1::crossed_v1(state)?;
     let mut steps = vec![0u32; work.iter().map(|item| item.event + 1).max().unwrap_or(0)];
     while !work.is_empty() {
+        // A packet's shield, choice or receipt may be the crossing: no later
+        // packet, child split or residual follows it (`step_bound_v1`).
+        crate::step_bound_v1::crossed_v1(state)?;
         let at = work
             .iter()
             .enumerate()
@@ -630,7 +634,8 @@ fn prevent_packets(
             .expect("nonempty Hallow frontier");
         let at = if let Some(batch) = batch {
             let Some(selected) =
-                redirect_source::choose(state, &work, at, batch, steps[work[at].event])?
+                redirect_source::choose(state, &work, at, batch, steps[work[at].event])
+                    .map_err(|error| crate::step_bound_v1::classify_refusal_v1(state, error))?
             else {
                 return Ok(false);
             };
@@ -722,7 +727,8 @@ fn prevent_packets(
                 return Err("Hallow replacement options exceed the native decision width".into());
             }
             let Some(effect) =
-                crate::linked_aura_operation_v1::choose_hallow(state, choice.clone())?
+                crate::linked_aura_operation_v1::choose_hallow(state, choice.clone())
+                    .map_err(|error| crate::step_bound_v1::classify_refusal_v1(state, error))?
             else {
                 return Ok(false);
             };
@@ -745,7 +751,7 @@ fn prevent_packets(
                     state,
                     choice.ordinary[usize::from(index)].clone(),
                     &mut children,
-                );
+                )?;
                 work.splice(
                     at..at,
                     children.into_iter().rev().map(|packet| HallowPacketV1 {
@@ -784,7 +790,7 @@ pub(crate) fn prevent_hallow_batch(
     state: &mut GameState,
     events: &mut Vec<ProposedEvent>,
     batch: u32,
-) -> Result<crate::eternal_prevention_order_v1::BatchDamageResultV1, String> {
+) -> Result<crate::eternal_prevention_order_v1::BatchDamageResultV1, crate::step_bound_v1::StopV1> {
     use crate::eternal_prevention_order_v1::{
         BatchDamageResultV1 as ResultV1, PreparedDamageBatchV1,
     };
@@ -811,6 +817,7 @@ pub(crate) fn prevent_hallow_batch(
     if !prevent_packets(state, work, Some(batch), &mut residuals)? {
         return Ok(ResultV1::Suspended);
     }
+    crate::step_bound_v1::crossed_v1(state)?;
     let mut prepared = Vec::new();
     let mut next = Vec::new();
     for (at, event) in std::mem::take(events).into_iter().enumerate() {
@@ -842,6 +849,9 @@ pub(crate) fn replace_damage(
         && crate::eternal_premodern_p2c_v1::statics::begin_nishoba_cohort(state);
     let mut residuals = Vec::new();
     let result = prevent_packets(state, vec![packet], None, &mut residuals);
+    if matches!(result, Err(crate::step_bound_v1::StopV1::Crossed(_))) {
+        return DamageResultV1::Prevented;
+    }
     crate::eternal_premodern_p2c_v1::statics::end_damage_batch(state, cohort);
     if result.is_err() || residuals.len() > 1 {
         state.engine.halted = Some((
@@ -861,20 +871,22 @@ pub(crate) fn replace_damage(
 /// Hallow shields are owed for that event or batch, as one life-gain event
 /// per controller (simultaneous damage prevented at once is one gain), in
 /// the order the damage was prevented. Free when nothing is owed.
-pub(crate) fn gain_hallow_life(state: &mut GameState) {
+pub(crate) fn gain_hallow_life(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
     // Direct Event/Batch wrappers may return a public saved checkpoint. Its
     // original operation, not this already-returned wrapper, owns the gain.
+    // A crossed interval pays nothing (`step_bound_v1`).
+    crate::step_bound_v1::crossed_v1(state)?;
     if crate::linked_aura_operation_v1::has_pending(state) {
-        return;
+        return Ok(());
     }
     let owed = match state.eternal_v1.as_mut() {
         Some(eternal) if !eternal.pf1c.hallow_life_owed.is_empty() => {
             std::mem::take(&mut eternal.pf1c.hallow_life_owed)
         }
-        _ => return,
+        _ => return Ok(()),
     };
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     let mut totals: Vec<(PlayerId, i32)> = Vec::new();
     for (controller, amount) in owed {
@@ -884,8 +896,9 @@ pub(crate) fn gain_hallow_life(state: &mut GameState) {
         }
     }
     for (controller, amount) in totals {
-        event::propose_and_commit(state, ProposedEvent::life_gain(controller, amount));
+        event::try_propose_and_commit(state, ProposedEvent::life_gain(controller, amount))?;
     }
+    Ok(())
 }
 
 // ---- Triggered abilities ------------------------------------------------------------

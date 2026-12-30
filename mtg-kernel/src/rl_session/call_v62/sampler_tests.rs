@@ -1,5 +1,7 @@
 //! Paid Call decisions with a native, later-hidden Alesha departure source.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     call_observation_v62::tests::ready,
     event::{self, CommittedEvent, ProposedEvent},
@@ -147,7 +149,7 @@ fn paid_archived_alesha_suffix_forgery_refuses_readonly_both_seats() {
             shifted
         }] {
             let mut state = original.clone();
-            state.engine.event_history.push(forged);
+            state.engine.event_history.push(forged).defer_crossing_v1();
             let before = state.clone();
             assert!(crate::call_observation_v62::validate_state(&state).is_err());
             assert!(

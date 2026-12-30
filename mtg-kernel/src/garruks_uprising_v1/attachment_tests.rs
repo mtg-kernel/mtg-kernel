@@ -15,7 +15,7 @@ fn exile(state: &mut GameState, controller: PlayerId, target: ObjectId) -> Objec
     assert!(
         matches!(next(state),Decision::ChooseTargets {player,legal_targets,..} if player==controller && legal_targets.contains(&Target::Object(target)))
     );
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     settle(state);
     assert_eq!(state.objects.get(target).zone, Zone::Exile);
     source
@@ -76,7 +76,7 @@ pub(crate) fn pending_returns(
     for object in [creature, uprising, own_aura, other_aura] {
         assert_eq!(state.objects.get(object).zone, Zone::Exile);
     }
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(eagles[0])),
     )
@@ -101,7 +101,11 @@ fn actual_apnap_return_batch_applies_all_attachments_before_power_and_ferocious_
                 let start = state.engine.event_history.len();
                 let mut replay = restore(&state);
                 for branch in [&mut state, &mut replay] {
-                    engine::step(branch, Action::ChooseEffectTarget(Target::Object(host))).unwrap();
+                    engine::issue_and_step_for_test(
+                        branch,
+                        Action::ChooseEffectTarget(Target::Object(host)),
+                    )
+                    .unwrap();
                     for object in [uprising, creature, own_aura, other_aura] {
                         assert_eq!(branch.objects.get(object).zone, Zone::Battlefield);
                     }

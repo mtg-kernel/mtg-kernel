@@ -6,6 +6,8 @@ use super::*;
 use crate::card_def::card_id_by_name;
 use crate::engine::{Action, Decision};
 use crate::ids::{PlayerId, StackItemId};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::surface_v2::HarnessSurfaceV2;
 use std::hash::DefaultHasher;
 
@@ -63,7 +65,7 @@ fn a_drawn_state_reports_the_draw_and_refuses_every_action() {
         );
     }
     let before = state.state_hash();
-    assert!(crate::engine::step(&mut state, Action::Pass).is_err());
+    assert!(crate::engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
     assert_eq!(state.state_hash(), before);
     let mut surface = HarnessSurfaceV2::new();
     assert_eq!(
@@ -113,10 +115,14 @@ fn watching_restores_the_state_exactly() {
     let mut state = fresh_state();
     state.engine.priority_round = 41;
     state.engine.next_stack_item_id = 9;
-    state.engine.event_history.push(CommittedEvent::LifeGain {
-        player: PlayerId::P0,
-        amount: 1,
-    });
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::LifeGain {
+            player: PlayerId::P0,
+            amount: 1,
+        })
+        .defer_crossing_v1();
     let before = state.state_hash();
     let json = serde_json::to_string(&state).unwrap();
     let mut detector = ForcedLoopDetectorV1::default();
@@ -143,10 +149,14 @@ fn a_cycle_differing_only_in_bookkeeping_is_found_with_its_period() {
         state.players[0].life = lives[phase];
         state.engine.priority_round += 1;
         state.engine.next_stack_item_id += 1;
-        state.engine.event_history.push(CommittedEvent::LifeGain {
-            player: PlayerId::P0,
-            amount: lives[phase],
-        });
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::LifeGain {
+                player: PlayerId::P0,
+                amount: lives[phase],
+            })
+            .defer_crossing_v1();
         if let Some(draw) = detector.observe(&mut state) {
             found = Some(draw);
             break;
@@ -175,10 +185,14 @@ fn a_new_distinct_event_is_a_change() {
     // The visible state repeats, but each transition commits an event that
     // never happened before in this call: the position is not the same.
     for amount in 1..2_000 {
-        state.engine.event_history.push(CommittedEvent::LifeGain {
-            player: PlayerId::P1,
-            amount,
-        });
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::LifeGain {
+                player: PlayerId::P1,
+                amount,
+            })
+            .defer_crossing_v1();
         assert_eq!(detector.observe(&mut state), None);
     }
 }
@@ -187,10 +201,14 @@ fn a_new_distinct_event_is_a_change() {
 fn a_rewritten_history_restarts_the_search() {
     let mut state = fresh_state();
     for amount in 0..4 {
-        state.engine.event_history.push(CommittedEvent::LifeGain {
-            player: PlayerId::P0,
-            amount,
-        });
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::LifeGain {
+                player: PlayerId::P0,
+                amount,
+            })
+            .defer_crossing_v1();
     }
     let mut detector = ForcedLoopDetectorV1::default();
     skip_gate(&mut detector, &mut state);

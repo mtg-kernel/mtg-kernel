@@ -3591,6 +3591,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn compact_and_full_prepared_authorities_emit_identical_update_groups() {
         let fixture = fixture_v1();
         let run = decode_train_run_v2(&fixture.run_bytes).unwrap();
@@ -3731,6 +3735,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn prepared_authority_binds_every_execution_config_field() {
         let run = decode_train_run_v2(&test_fixture_bytes_v2()).unwrap();
         let expected = execution_config_v1(&run);
@@ -4017,6 +4025,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn real_k2_prepared_update_roundtrips_and_advances_exact_chain() {
         let fixture = fixture_v1();
         let (run, context) = run_and_context_v1();
@@ -4325,6 +4337,10 @@ mod tests {
     /// Both classifications admit the same matching config, and ordinary
     /// config drift still rejects under both run modes.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn prepared_execution_config_admits_both_modes_and_still_binds_config() {
         let legacy = legacy_run_v1();
         let v2 = coherent_v2_run_v1();
@@ -6223,6 +6239,10 @@ mod tests {
     /// off-diagonal run/producer pairings reject before predecessor export
     /// with zero evidence projections.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn full_prepared_guard_path_admits_v2_and_rejects_the_off_diagonals() {
         let _lock = crate::async_flat_scored_rollout_v1::acquire_async_flat_scored_test_lock_v1();
         let legacy = live_c2_authorities_v1(false);

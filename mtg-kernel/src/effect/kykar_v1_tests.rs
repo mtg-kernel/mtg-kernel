@@ -1,6 +1,8 @@
 //! Genuine paid native Kykar fixtures. Native zone/control primitives are
 //! labelled explicitly and never described as paid spell coverage.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     policy_observation_v6::tests::put,
@@ -60,7 +62,7 @@ pub(crate) fn pass(s: &mut GameState, d: Decision) {
         }
         d => panic!("Kykar native decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -92,7 +94,7 @@ pub(crate) fn cast(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..16 {
         match next(s) {
@@ -103,7 +105,7 @@ pub(crate) fn cast(
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -160,7 +162,7 @@ pub(crate) fn start_named(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&spell))
     );
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     match next(s) {
         Decision::ChooseTriggerMode {
             player,
@@ -191,7 +193,7 @@ pub(crate) fn choose(
     mode: u8,
     target: Option<ObjectId>,
 ) -> StackItem {
-    engine::step(s, Action::ChooseTriggerMode(mode)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseTriggerMode(mode)).unwrap();
     if let Some(t) = target {
         match next(s) {
             Decision::ChooseTargets {
@@ -203,7 +205,8 @@ pub(crate) fn choose(
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&Target::Object(t)));
                 assert!(!can_finish);
-                engine::step(s, Action::ChooseTarget(Target::Object(t))).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(t)))
+                    .unwrap();
             }
             d => panic!("mode target {d:?}"),
         }
@@ -353,9 +356,9 @@ fn paid_printing_modes_announce_before_targets_and_spirit_batch_season_restore_b
                 matches!(next(&mut s),Decision::ChooseTriggerMode{legal_modes,..}if legal_modes==vec![1])
             );
             let before = s.clone();
-            assert!(engine::step(&mut s, Action::ChooseTriggerMode(0)).is_err());
+            assert!(engine::issue_and_step_for_test(&mut s, Action::ChooseTriggerMode(0)).is_err());
             assert_eq!(s, before);
-            assert!(engine::step(&mut s, Action::ChooseTriggerMode(2)).is_err());
+            assert!(engine::issue_and_step_for_test(&mut s, Action::ChooseTriggerMode(2)).is_err());
             assert_eq!(s, before);
             let mut r = restore(&s);
             let row = choose(&mut s, p, 1, None);
@@ -608,7 +611,7 @@ fn delayed_receipt_forgery_and_hidden_opponent_roster_refuse_without_change_both
                         })
                         .unwrap()
                         .clone();
-                    bad.engine.event_history.push(e)
+                    bad.engine.event_history.push(e).defer_crossing_v1()
                 }
             };
             let old = bad.clone();
@@ -1185,7 +1188,7 @@ fn genuine_native_spell_copies_of_paid_spirit_copy_spells_keep_ancestry_and_rest
                 let mut bad = restore(&s);
                 bad.objects.get_mut(copy).spell_copy_origin = None;
                 let corrupt = bad.clone();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(bad, corrupt);
                 let mut replay = restore(&s);
                 finish(&mut s);
@@ -1247,7 +1250,7 @@ fn paid_off_turn_madness_resolution_priority_with_and_without_kykar_restore_both
                 if let Decision::Discard { player, count, .. } = d {
                     assert_eq!((player, count), (p, 1));
                     assert!(s.players[p.index()].hand.contains(&temper));
-                    engine::step(&mut s, Action::Discard(vec![temper])).unwrap();
+                    engine::issue_and_step_for_test(&mut s, Action::Discard(vec![temper])).unwrap();
                     break;
                 }
                 pass(&mut s, d);
@@ -1271,13 +1274,17 @@ fn paid_off_turn_madness_resolution_priority_with_and_without_kykar_restore_both
             let life = s.players[p.opponent().index()].life;
             let mut replay = restore(&s);
             for branch in [&mut s, &mut replay] {
-                engine::step(branch, Action::ChooseMadnessCast(true)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseMadnessCast(true)).unwrap();
                 assert_eq!(branch.engine.priority_round, round);
                 assert!(
                     matches!(next(branch), Decision::ChooseTargets { player, legal_targets, .. }
                     if player == p && legal_targets.contains(&Target::Player(p.opponent())))
                 );
-                engine::step(branch, Action::ChooseTarget(Target::Player(p.opponent()))).unwrap();
+                engine::issue_and_step_for_test(
+                    branch,
+                    Action::ChooseTarget(Target::Player(p.opponent())),
+                )
+                .unwrap();
                 let d = next(branch);
                 assert_eq!(branch.engine.priority_round, round + 1);
                 assert_eq!(branch.priority_player, p.opponent());
@@ -1307,7 +1314,7 @@ fn paid_off_turn_madness_resolution_priority_with_and_without_kykar_restore_both
                         matches!(d, Decision::ChooseTriggerMode { player, source, mode_count: 2, legal_modes }
                         if player == p && source == k && legal_modes.contains(&1))
                     );
-                    engine::step(branch, Action::ChooseTriggerMode(1)).unwrap();
+                    engine::issue_and_step_for_test(branch, Action::ChooseTriggerMode(1)).unwrap();
                     assert!(
                         matches!(next(branch), Decision::CastSpellOrPass { player, .. }
                         if player == p.opponent())

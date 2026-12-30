@@ -101,6 +101,9 @@ fn priority(surface: &mut HarnessSurfaceV2, state: &mut GameState) -> Decision {
 }
 
 fn apply(surface: &mut HarnessSurfaceV2, state: &mut GameState, action: Action) {
+    // The answer replies to the decision the surface's driver issues for this
+    // world, which the test may have changed since its last decision.
+    let _ = surface.next_decision(state);
     surface.apply(state, SurfaceAction::Action(action)).unwrap();
 }
 

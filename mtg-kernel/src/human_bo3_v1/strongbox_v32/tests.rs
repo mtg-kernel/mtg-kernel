@@ -177,8 +177,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -306,11 +307,14 @@ mod future_printed {
                 {
                     return None
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => {
-                    engine::step(state, Action::OrderTriggers((0..pending.len()).collect()))
-                        .unwrap()
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
                 }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                    state,
+                    Action::OrderTriggers((0..pending.len()).collect()),
+                )
+                .unwrap(),
                 other => return Some(other),
             }
         }
@@ -322,7 +326,7 @@ mod future_printed {
         assert!(
             matches!(next(state), Decision::DeclareAttackers { player, .. } if player == actor)
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             state,
             Action::DeclareAttackers(if nonempty { vec![attacker] } else { vec![] }),
         )
@@ -335,9 +339,11 @@ mod future_printed {
                 return;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(state, Action::DeclareBlockers(vec![])).unwrap()
                 }
                 other => panic!("unexpected combat decision {other:?}"),
             }
@@ -352,7 +358,7 @@ mod future_printed {
             matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
         assert!(state.stack.iter().any(|item| item.source == source));
         source
@@ -559,7 +565,7 @@ mod future_printed {
                 .copied()
                 .find(|id| state.objects.get(*id).name == "Lightning Bolt")
                 .unwrap();
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(selected)),
             )
@@ -593,8 +599,8 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state),Decision::CastSpellOrPass {player,castable_spells,..} if player==actor && castable_spells.contains(&selected))
             );
-            engine::step(&mut state, Action::CastSpell(selected)).unwrap();
-            engine::step(
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(selected)).unwrap();
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Player(actor.opponent())),
             )
@@ -685,7 +691,7 @@ mod future_printed {
                     break row.v4.stack_item_id;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             };
             let removed = engine::counter_stack_item_by_id(&mut state, stack_id)
                 .unwrap()
@@ -696,7 +702,7 @@ mod future_printed {
             let mut damaged = closed.clone();
             damaged.stack.push(removed);
             let before = serde_json::to_vec(&damaged).unwrap();
-            assert!(engine::step(&mut damaged, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut damaged, Action::Pass).is_err());
             assert_eq!(serde_json::to_vec(&damaged).unwrap(), before);
         }
     }

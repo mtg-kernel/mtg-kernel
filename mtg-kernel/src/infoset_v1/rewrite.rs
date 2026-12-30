@@ -2,14 +2,15 @@
 //!
 //! The state is serialized with object ids tagged ([`ObjectIdTaggingV1`]),
 //! so every object reference is found by value. Generations are paired with
-//! their object by field name; timestamps are found by field name. Any
-//! generation-like or timestamp-like field this module cannot classify is a
-//! refusal (R2): the schema fails closed instead of exporting a value with
-//! no map entry.
+//! their object by field name; timestamps are found by field name, or in
+//! [`TIMESTAMP_FIELDS_V1`] if the name doesn't say so. Any generation-like or
+//! timestamp-like field this module cannot classify is a refusal (R2): the
+//! schema fails closed instead of exporting a value with no map entry.
 
 use super::{ExportErrorV1, RefusalCodeV1};
 use crate::ids::{ObjectId, ObjectIdTaggingV1, OBJECT_ID_TAG_PREFIX_V1};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// Where a reference sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,49 @@ pub(crate) fn is_timestamp_key(key: &str) -> bool {
     key.contains("timestamp")
 }
 
+/// Where a field of [`TIMESTAMP_FIELDS_V1`] holds its timestamps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StampsV1 {
+    /// The field is a timestamp.
+    Value,
+    /// A tuple of so many entries. The last one is the timestamp.
+    Last(usize),
+    /// A list of such tuples.
+    Rows(usize),
+    /// A list of slots. Each one is empty or a timestamp.
+    Slots,
+}
+
+/// Fields that hold a timestamp under a name that doesn't say so: the field
+/// their holder is saved in, their own name, and the place of the timestamp.
+/// The holder counts, because names like `color` mean something else in other
+/// places. `issue1711_a_new_saved_number_is_sorted_into_a_list` fails if a
+/// field is missing here.
+pub(crate) const TIMESTAMP_FIELDS_V1: &[(&str, &str, StampsV1)] = &[
+    ("v4", "temporary_base_pt_v1", StampsV1::Last(3)),
+    ("creature_upgrade", "temporary_creature", StampsV1::Last(3)),
+    ("creature_upgrade", "creature_types", StampsV1::Last(2)),
+    ("creature_upgrade", "base_stats", StampsV1::Last(3)),
+    ("creature_upgrade", "color", StampsV1::Last(2)),
+    ("creature_upgrade", "keyword_grants", StampsV1::Rows(2)),
+    ("creature_upgrade", "keyword_losses", StampsV1::Rows(2)),
+    ("creature_upgrade", "combat_impulse", StampsV1::Value),
+    ("e5a", "elks", StampsV1::Rows(2)),
+    ("e7a", "dress_downs", StampsV1::Rows(2)),
+    ("e8a", "harbingers", StampsV1::Rows(2)),
+    ("e9a", "moons", StampsV1::Rows(2)),
+    ("p1b", "opalescences", StampsV1::Rows(2)),
+    ("p2c", "life_lands", StampsV1::Rows(3)),
+    ("p3f", "skirges", StampsV1::Rows(2)),
+    ("s1e", "hasty_spells", StampsV1::Rows(3)),
+    ("s1e", "hasty_permanents", StampsV1::Rows(3)),
+    ("s1g", "spirits", StampsV1::Rows(2)),
+    ("c9b", "crewed_after_reconfig", StampsV1::Rows(2)),
+    ("c9c", "nissa_emblems", StampsV1::Slots),
+    ("c9c", "breach_haste", StampsV1::Rows(2)),
+    ("popular_w07", "suppressed", StampsV1::Rows(3)),
+];
+
 /// Fingerprints the export recomputes after renumbering
 /// (`effect::refresh_binding_fingerprints_v1`) or that bind no object.
 const FINGERPRINTS_V1: &[&str] = &[
@@ -122,6 +166,20 @@ const FINGERPRINTS_V1: &[&str] = &[
 
 /// Fields whose value is a `(value, timestamp)` pair.
 const TIMESTAMP_PAIRS_V1: &[&str] = &["added_subtype_v1"];
+
+/// The generation in a tuple of the copy records, by name and by position:
+/// `aegis` and `host` hold `(object, generation)`, and `copied_card_defs`
+/// holds `(object, generation, card)`. Every other tuple of an object and
+/// numbers has no meaning here, so the walk refuses it.
+fn tuple_generation(parent: &str, items: &[Value]) -> Option<u32> {
+    let (object, generation) = match (parent, items) {
+        ("aegis" | "host", [object, generation]) => (object, generation),
+        ("copied_card_defs", [object, generation, card]) if card.is_u64() => (object, generation),
+        _ => return None,
+    };
+    parse_tag(object)?;
+    u32::try_from(generation.as_u64()?).ok()
+}
 
 pub(crate) fn generation_partner(id_key: &str, map: &Map<String, Value>) -> Option<String> {
     let stem = id_key.strip_suffix("_id").unwrap_or(id_key);
@@ -165,6 +223,8 @@ pub(crate) struct WalkerV1<'a> {
     pub turn_scoped: bool,
     /// Walking an announcement (see [`RefV1::announcing`]).
     pub announcing: bool,
+    /// Walking the `route` of a `spell_cast_origin` record.
+    pub in_cast_origin_route: bool,
 }
 
 /// A stack item whose source activated it from the hand at epoch g and paid
@@ -223,10 +283,14 @@ impl WalkerV1<'_> {
             Value::Array(items) => {
                 let tagged = items.iter().filter(|x| parse_tag(x).is_some()).count();
                 let numbers = items.iter().filter(|x| x.is_u64() || x.is_i64()).count();
+                let mut generation = None;
                 if tagged > 0 && numbers > 0 {
-                    return Err(r2(format!(
-                        "an unregistered tuple holds an object and numbers under `{parent}`"
-                    )));
+                    generation = tuple_generation(parent, items);
+                    if generation.is_none() {
+                        return Err(r2(format!(
+                            "an unregistered tuple holds an object and numbers under `{parent}`"
+                        )));
+                    }
                 }
                 if TIMESTAMP_PAIRS_V1.contains(&parent) && items.len() == 2 {
                     if let Some(t) = items[1].as_u64() {
@@ -236,13 +300,14 @@ impl WalkerV1<'_> {
                     }
                     return self.walk(&mut items[0], class, parent);
                 }
+                let mut new_generation = None;
                 for item in items.iter_mut() {
                     if let Some(object) = parse_tag(item) {
                         let r = RefV1 {
                             class,
                             slot: self.next_slot(),
                             object,
-                            generations: Vec::new(),
+                            generations: generation.into_iter().collect(),
                             paid_cost: false,
                             detached_paid_v4: None,
                             cast_receipt: false,
@@ -254,12 +319,16 @@ impl WalkerV1<'_> {
                             announcing: self.announcing,
                             discarded: parent == "discarded",
                         };
-                        if let Some((id, _)) = (self.resolve)(r)? {
+                        if let Some((id, generations)) = (self.resolve)(r)? {
                             *item = Value::from(id);
+                            new_generation = generations.first().copied();
                         }
                     } else {
                         self.walk(item, class, parent)?;
                     }
+                }
+                if let Some(generation) = new_generation {
+                    items[1] = Value::from(generation);
                 }
                 Ok(())
             }
@@ -289,6 +358,47 @@ impl WalkerV1<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Replaces the timestamps of the field `key`, which holds them as `stamps`
+    /// says. Any other shape refuses.
+    fn replace_timestamps(
+        &mut self,
+        value: &mut Value,
+        stamps: StampsV1,
+        key: &str,
+    ) -> Result<(), ExportErrorV1> {
+        let wrong = || r2(format!("timestamp field `{key}` has an unexpected shape"));
+        let mut found: Vec<&mut Value> = Vec::new();
+        match (stamps, value) {
+            (StampsV1::Value | StampsV1::Last(_), Value::Null) => {}
+            (StampsV1::Value, stamp) => found.push(stamp),
+            (StampsV1::Last(length), Value::Array(tuple)) => {
+                if tuple.len() != length {
+                    return Err(wrong());
+                }
+                found.extend(tuple.last_mut());
+            }
+            (StampsV1::Rows(length), Value::Array(rows)) => {
+                for row in rows {
+                    match row {
+                        Value::Array(row) if row.len() == length => found.extend(row.last_mut()),
+                        _ => return Err(wrong()),
+                    }
+                }
+            }
+            (StampsV1::Slots, Value::Array(slots)) => {
+                found.extend(slots.iter_mut().filter(|slot| !slot.is_null()));
+            }
+            _ => return Err(wrong()),
+        }
+        for stamp in found {
+            let old = stamp.as_u64().ok_or_else(wrong)?;
+            if let Some(new) = (self.timestamp)(old) {
+                *stamp = Value::from(new);
+            }
+        }
+        Ok(())
     }
 
     fn next_slot(&mut self) -> u32 {
@@ -390,8 +500,19 @@ impl WalkerV1<'_> {
             [(Some(_), object, _)] => Some(*object),
             _ => None,
         };
+        // These routes record the spell's permission generation in a map
+        // inside the cast origin. It belongs to the same cast as the origin.
+        let cast_receipt = parent == "spell_cast_origin"
+            || (self.in_cast_origin_route
+                && matches!(
+                    parent,
+                    "ExilePermission"
+                        | "ExileFreePermission"
+                        | "GraveyardPermissionV1"
+                        | "LibraryPermissionV1"
+                ));
         for (k, object, gens) in pairs {
-            let generations = gens
+            let mut generations = gens
                 .iter()
                 .map(|g| {
                     map[g]
@@ -400,6 +521,12 @@ impl WalkerV1<'_> {
                         .ok_or_else(|| r2(format!("generation `{g}` is not a u32")))
                 })
                 .collect::<Result<Vec<u32>, _>>()?;
+            // The retarget prompt names the freshly allocated copy, whose
+            // generation is implicit in expected_spell_copy_source_object.
+            // There is no serialized field to rewrite for this epoch.
+            if parent == "pending_spell_copy" && k.as_deref() == Some("copy_source") {
+                generations.push(0);
+            }
             let paid_cost = parent == "paid_cost_refs" && k.as_deref() == Some("object");
             let r = RefV1 {
                 class,
@@ -408,7 +535,7 @@ impl WalkerV1<'_> {
                 generations,
                 paid_cost,
                 detached_paid_v4: if paid_cost { detached_paid_v4 } else { None },
-                cast_receipt: parent == "spell_cast_origin" && k.is_none(),
+                cast_receipt: cast_receipt && k.is_none(),
                 item_self_paid: self.item_self_paid,
                 container: self.container,
                 container_seq: self.container_seq,
@@ -426,7 +553,10 @@ impl WalkerV1<'_> {
                 }
             }
         }
-        // Object-keyed maps.
+        // Object-keyed maps (planeswalkers' loyalty, a copy choice's values).
+        // Each value is walked here and nowhere else: a resolved id is a plain
+        // number, which a second walk could not pair with its generation.
+        let mut keyed: BTreeSet<String> = BTreeSet::new();
         let tagged_keys: Vec<String> = map
             .keys()
             .filter(|k| parse_tag_str(k).is_some())
@@ -434,11 +564,18 @@ impl WalkerV1<'_> {
             .collect();
         for k in tagged_keys {
             let object = parse_tag_str(&k).expect("filtered");
+            // A loyalty entry links its planeswalker with the generation. The
+            // key names that same permanent, not a card that was in a hand.
+            let link = &map[&k]["permanent"];
+            let generation = (parse_tag(&link["object"]) == Some(object))
+                .then(|| link["zone_change_count"].as_u64())
+                .flatten()
+                .and_then(|g| u32::try_from(g).ok());
             let r = RefV1 {
                 class,
                 slot: self.next_slot(),
                 object,
-                generations: Vec::new(),
+                generations: generation.into_iter().collect(),
                 paid_cost: false,
                 detached_paid_v4: None,
                 cast_receipt: false,
@@ -452,17 +589,16 @@ impl WalkerV1<'_> {
             };
             let mut inner = map.remove(&k).expect("present");
             self.walk(&mut inner, class, parent)?;
-            match (self.resolve)(r)? {
-                Some((id, _)) => {
-                    map.insert(id.to_string(), inner);
-                }
-                None => {
-                    map.insert(k, inner);
-                }
-            }
+            let k = (self.resolve)(r)?.map_or(k, |(id, _)| id.to_string());
+            map.insert(k.clone(), inner);
+            keyed.insert(k);
         }
         // Timestamps and nested values.
-        let keys: Vec<String> = map.keys().cloned().collect();
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| !keyed.contains(*k))
+            .cloned()
+            .collect();
         for k in keys {
             let v = map.get_mut(&k).expect("present");
             if parse_tag(v).is_some() || (v.is_number() && is_generation_key(&k)) {
@@ -495,12 +631,22 @@ impl WalkerV1<'_> {
                 }
                 continue;
             }
+            let field = TIMESTAMP_FIELDS_V1
+                .iter()
+                .find(|(holder, field, _)| *holder == parent && *field == k);
+            if let Some((_, _, stamps)) = field {
+                self.replace_timestamps(v, *stamps, &k)?;
+            }
+            // The rest of the field is walked like any other.
             let inherited = self.self_object;
+            let inherited_route = self.in_cast_origin_route;
             if single.is_some() {
                 self.self_object = single;
             }
+            self.in_cast_origin_route |= parent == "spell_cast_origin" && k == "route";
             let walked = self.walk(v, class, &k);
             self.self_object = inherited;
+            self.in_cast_origin_route = inherited_route;
             walked?;
         }
         Ok(())

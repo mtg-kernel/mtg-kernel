@@ -259,6 +259,28 @@ class ChainTests(unittest.TestCase):
                 with self.assertRaisesRegex(chains.Stop, 'divides 4096 and divides or is a multiple of 64'):
                     chains.make_plan(path)
 
+    def test_persist_sync_is_an_opt_in_scratch_arm_key(self):
+        """`persist_sync: "syncfs"` reaches the arm file of a scratch arm and stays out of the recipe identity;
+        absent, the arm file has no such key; any other value, or a non-scratch arm, is refused."""
+        _, plan = chains.make_plan(jwrite(self.node.t / 'ps0.json', self.scratch_inputs('ps0', 16)))
+        plain = json.loads(Path(plan['arms']['C']['file']['path']).read_text())
+        self.assertNotIn('persist_sync', plain)
+        inputs = self.scratch_inputs('ps1', 16)
+        inputs['arms']['C'] = dict(inputs['arms']['C'], persist_sync='syncfs')
+        _, plan = chains.make_plan(jwrite(self.node.t / 'ps1.json', inputs))
+        arm = json.loads(Path(plan['arms']['C']['file']['path']).read_text())
+        self.assertEqual(arm['persist_sync'], 'syncfs')
+        self.assertEqual(chains.recipe_identity(arm), chains.recipe_identity(plain))
+        self.assertEqual({k: v for k, v in arm.items() if k != 'persist_sync'}, plain)
+        bad = self.scratch_inputs('ps2', 16)
+        bad['arms']['C'] = dict(bad['arms']['C'], persist_sync='fsync')
+        with self.assertRaisesRegex(chains.Stop, 'persist_sync is one of'):
+            chains.make_plan(jwrite(self.node.t / 'ps2.json', bad))
+        unscratched = self.scratch_inputs('ps3', 16)
+        unscratched['arms']['C'] = dict(unscratched['arms']['C'], scratch=False, persist_sync='syncfs')
+        with self.assertRaisesRegex(chains.Stop, 'persist_sync is for scratch arms'):
+            chains.make_plan(jwrite(self.node.t / 'ps3.json', unscratched))
+
     def test_short_scratch_segments_keep_every_other_scratch_refusal(self):
         cases = {
             'look': (self.scratch_inputs('rlook', 16, r_nom_usec=10**9), 'no look state'),
@@ -491,8 +513,75 @@ class ChainTests(unittest.TestCase):
         for c in ('c1', 'c2'):
             chains.write_once(self.node.root / 'chains' / c / 'END.json', {'reason': 'c-wall'})
         _, plan = self.node.plan('1b', specs)
+        record = plan['pairs']['1'].pop('c_arm_lag')  # the partner's arm decision and its pins
         self.assertEqual(plan['pairs']['1'], {'C': 'c1', 'X': 'xs-1', 'c_external': True})
+        c_man = json.loads((self.node.root / 'chains' / 'c1' / 'chain.json').read_text())
+        self.assertEqual((record['status'], record['arm'], record['pin']),
+                         (retention.LAG_PLAIN, c_man['arm_file'], c_man['arm_file']))
         self.assertEqual(plan['xs_recipe_differences'], {'1': ['initial_source'], '2': ['initial_source']})
+
+    def stage1b_ready(self):
+        self.stage1a()
+        for c in ('c1', 'c2'):
+            chains.write_once(self.node.root / 'chains' / c / 'END.json', {'reason': 'c-wall'})
+        return {'xs-1': {'arm': 'XS', 'slot': 0, 'pair': 1, 'seed_root': 'w5/chain1', 'partner': 'c1'},
+                'xs-2': {'arm': 'XS', 'slot': 1, 'pair': 2, 'seed_root': 'w5/chain2', 'partner': 'c2'},
+                'f2': {'arm': 'F', 'slot': 2, 'seed_root': 'w5/filler2'},
+                'f3': {'arm': 'F', 'slot': 3, 'seed_root': 'w5/filler3'}}
+
+    def repin_c1_arm(self, lag):
+        """c1's manifest pins a copy of its arm (with a lag base when `lag`); returns (manifest, arm path)."""
+        man_path = self.node.root / 'chains' / 'c1' / 'chain.json'
+        man = json.loads(man_path.read_text())
+        arm = json.loads(Path(man['arm_file']['path']).read_text())
+        if lag:
+            base = dict(json.loads(Path(arm['base']['path']).read_text()), collection_policy_lag_v1=1)
+            lag_base = jwrite(self.node.t / 'lag-base.json', base)
+            arm = dict(arm, base={'path': lag_base.as_posix(), 'sha256': chains.sha(lag_base)})
+        copy = jwrite(self.node.t / ('lag-arm.json' if lag else 'arm-copy.json'), arm)
+        man['arm_file'] = {'path': copy.as_posix(), 'sha256': chains.sha(copy)}
+        man_path.write_text(json.dumps(man))
+        return man, copy
+
+    def test_r10_stage1b_refuses_a_lag_partner_at_planning(self):
+        """Round 10: Stage 1b with a lag (or unverifiable) external C partner is not supported in this version: the
+        plan refuses it."""
+        specs = self.stage1b_ready()
+        self.repin_c1_arm(lag=True)
+        with self.assertRaisesRegex(chains.Stop, 'Stage 1b with a lag or unverifiable partner is not supported'):
+            self.node.plan('1b', specs)
+
+    def test_r10_an_external_partner_is_finalized_only_as_recorded(self):
+        """Round 10: external_partner_ok refuses an UNKNOWN recheck even when UNKNOWN was recorded, and a current
+        manifest whose arm pin differs from the recorded one; a recorded plain partner, unchanged, passes, and so
+        does a recorded absent arm; a plan without the record refuses."""
+        specs = self.stage1b_ready()
+        _, plan = self.node.plan('1b', specs)
+        pair = plan['pairs']['1']
+        c_man = json.loads((self.node.root / 'chains' / 'c1' / 'chain.json').read_text())
+        self.assertEqual(pair['c_arm_lag']['status'], retention.LAG_PLAIN)
+        self.assertEqual(pair['c_arm_lag']['pin'], c_man['arm_file'])
+        chains.external_partner_ok(pair, c_man)  # plain, as recorded
+        # An UNKNOWN recorded and found again (the arm's base differs from its pin): refused.
+        base_pin = json.loads(Path(c_man['arm_file']['path']).read_text())['base']
+        base = Path(base_pin['path'])
+        kept = base.read_bytes()
+        base.write_bytes(kept + b' ')
+        unknown = dict(pair, c_arm_lag={'status': retention.LAG_UNKNOWN, 'arm': c_man['arm_file'], 'base': base_pin,
+                                        'pin': c_man['arm_file']})
+        self.assertEqual(retention.arm_lag_recorded(unknown['c_arm_lag']), retention.LAG_UNKNOWN)
+        with self.assertRaisesRegex(chains.Stop, 'not supported in this version'):
+            chains.external_partner_ok(unknown, c_man)
+        base.write_bytes(kept)
+        # The current manifest pins another arm path (same recipe, as a Stage 1a replan can publish): refused.
+        moved, _ = self.repin_c1_arm(lag=False)
+        with self.assertRaisesRegex(chains.Stop, 'pins another arm'):
+            chains.external_partner_ok(pair, moved)
+        # A partner recorded with no arm (and a manifest without the pin) keeps main's behaviour.
+        absent = dict(pair, c_arm_lag={'status': retention.LAG_PLAIN, 'arm': None, 'base': None, 'pin': None})
+        chains.external_partner_ok(absent, {k: v for k, v in c_man.items() if k != 'arm_file'})
+        with self.assertRaisesRegex(chains.Stop, 'plan again'):  # a plan made before the record
+            chains.external_partner_ok({k: v for k, v in pair.items() if k != 'c_arm_lag'}, c_man)
 
     # ------------------------------------------------------------ the in-box driver
 
@@ -1017,6 +1106,134 @@ class ChainTests(unittest.TestCase):
         expected = chains.vector_tanh_dir(arm['root'])
         self.assertEqual(captured['env']['MTG_KERNEL_VECTOR_TANH_DIR'], str(expected))
         self.assertTrue(expected.is_dir())
+
+
+
+class LagChainTests(unittest.TestCase):
+    """mtg-kernel `collection_policy_lag_v1` through the chain controller with the stand-in trainer's lag model
+    (off in every chain until a signed declaration): every continuation carries the lag or is refused by name,
+    retention keeps each kept state's behaviour predecessor, and after actual pruning the chain's next segment still
+    runs; endpoint replay of a lag chain is refused in this release."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.node = Node(self.tmp.name)
+        env = mock.patch.dict(os.environ, {'FAKE_CPU_STEP': str(STEP_C), 'FAKE_SLEEP': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def lag_plan(self, **arms):
+        """The plan path and plan of an unpaired Stage 0 C chain `c1` whose arms take a lag base; `arms` overrides
+        arm keys (per arm)."""
+        base = jwrite(self.node.t / 'lag-base.json', dict(base_doc(), collection_policy_lag_v1=1))
+        inputs = json.loads(self.node.inputs('0', {'c1': {'arm': 'C', 'slot': 0, 'seed_root': 'w5/lag1'}},
+                                             label='lag').read_text())
+        for name in ('C', 'F'):
+            inputs['arms'][name]['base'] = str(base)
+            inputs['arms'][name].update(arms.get(name, {}))
+        return chains.make_plan(jwrite(self.node.t / 'inputs-lag.json', inputs))
+
+    def run_segments(self, plan, count):
+        """`count` segments of c1 through the driver's own continuation (current_segment), each run to its end."""
+        arm = chains.load_arm(plan['arms']['C']['file']['path'])
+        man_path = Path(plan['chains']['c1']['manifest'])
+        ledger = self.node.ledger_source('c1')
+        for _ in range(count):
+            _, cfg_path, native = chains.current_segment(arm, json.loads(man_path.read_text()), man_path,
+                                                         str(ledger))
+            self.assertEqual(chains.run_trainer(arm, cfg_path)[0], 0)
+            self.assertTrue((native / 'completion.json').exists())
+        return arm, man_path, ledger
+
+    @staticmethod
+    def receipt(man, update):
+        """The receipt of global update `update` of a chain of one-update segments."""
+        return json.loads(Path(man['segments'][update]['root'], 'iterations', '000000', 'complete.json').read_text())
+
+    def test_a_lag_chain_carries_its_lag_and_continues_after_actual_pruning(self):
+        _, plan = self.lag_plan(C={'segment_updates': 1})
+        arm, man_path, ledger = self.run_segments(plan, 10)
+        chain, records = retention.index(man_path)
+        self.assertEqual([r['boundary'] for r in records], list(range(1, 11)))
+        self.assertTrue(all(r.get('lag') for r in records))
+        man = json.loads(man_path.read_text())
+        # Every continuation carries the source the previous segment's last update started from.
+        for s, seg in enumerate(man['segments']):
+            cfg = json.loads(Path(seg['config']).read_text())
+            self.assertEqual(cfg['collection_policy_lag_v1'], 1)
+            if s == 0:
+                self.assertNotIn('collection_policy_lag_carry_v1', cfg)
+            else:
+                self.assertEqual(cfg['collection_policy_lag_carry_v1'], self.receipt(man, s - 1)['source'])
+        # So the segmented chain reaches the states of one whole lag run (a fork at any segment would not).
+        whole = self.node.t / 'whole'
+        path = jwrite(self.node.t / 'whole.json', chains.arm_config(arm, 'w5/lag1', 0, 10, whole))
+        self.assertEqual(chains.run_trainer(arm, path)[0], 0)
+        states = [json.loads(Path(json.loads(p.read_text())['update']['path']).read_text())['after_state_sha256']
+                  for p in sorted((whole / 'iterations').glob('*/complete.json'))]
+        self.assertEqual(states, [r['after_state_sha256'] for r in records])
+        # A continuation without its carry is refused by name rather than started as a fork.
+        with self.assertRaises(chains.Stop) as refused:
+            chains.arm_config(arm, 'w5/lag1', 10, 1, self.node.t / 'fork',
+                              chains.next_source(man['segments'][-1]['root']))
+        self.assertIn('collection_policy_lag_v1 continuation needs its carry', str(refused.exception))
+
+        # Rolling retention at a stride of 4, actually applied: the strides 4 and 8, the latest (10) and each one's
+        # behaviour predecessor (3, 7, 9) keep their states; the rest are deleted.
+        with mock.patch.object(retention, 'FULL_STRIDE', 4):
+            doc = retention.plan(man_path)
+        self.assertEqual(sorted(c['boundary'] for c in doc['checkpoints']), [1, 2, 5, 6])
+        retention.apply(doc, self.node.t / 'retention.jsonl')
+        present = {r['boundary'] for r in records if Path(r['checkpoint']['path']).exists()}
+        self.assertEqual(present, {3, 4, 7, 8, 9, 10})
+        by_boundary = {r['boundary']: r for r in records}
+
+        # Boundary 6 is gone: endpoint replay of a lag chain is not supported in this release, so its selection is
+        # refused by name before anything is written; kept endpoint 8 (its predecessor 7 intact) stands.
+        chain, records = retention.index(man_path)
+        before = sorted(p.as_posix() for p in self.node.t.rglob('*'))
+        with self.assertRaisesRegex(SystemExit, 'not supported in this release'):
+            retention.select(chain, records, STEP_C * 6)
+        self.assertEqual(sorted(p.as_posix() for p in self.node.t.rglob('*')), before)
+        self.assertIsNone(retention.select(chain, records, STEP_C * 8)['replay'])
+
+        # The selected endpoint 10 keeps its behaviour predecessor in the PRUNE manifest.
+        manifest = retention.prune_manifest(chain, records, 10)
+        self.assertEqual([k['boundary'] for k in manifest['keep']['selected_checkpoint']], [10])
+        self.assertEqual([k['boundary'] for k in manifest['keep']['behaviour_predecessor']], [9])
+        self.assertNotIn(9, [p['boundary'] for p in manifest['prune']])
+
+        # The chain's next segment after the pruning carries state 9, still on disk, and runs.
+        _, cfg_path, native = chains.current_segment(arm, json.loads(man_path.read_text()), man_path, str(ledger))
+        self.assertEqual(json.loads(Path(cfg_path).read_text())['collection_policy_lag_carry_v1']['checkpoint'],
+                         by_boundary[9]['checkpoint'])
+        self.assertEqual(chains.run_trainer(arm, cfg_path)[0], 0)
+        self.assertTrue((native / 'completion.json').exists())
+
+    def test_a_lag_filler_of_one_update_segments_keeps_the_segment_of_its_carry(self):
+        _, plan = self.lag_plan(F={'segment_updates': 1})
+        arm = chains.load_arm(plan['arms']['F']['file']['path'])
+        out = self.node.root / 'fillers' / 'slot1'
+        calls = []
+        code = chains.run_filler(arm, out, 'w5/filler1', lambda: calls.append(1) or len(calls) > 4)
+        self.assertEqual(code, chains.EXIT_STOP)
+        run = next(out.glob('run-*'))
+        # Segment 3's carry was segment 2's source, segment 1's output: one more segment is kept than without it.
+        self.assertEqual(sorted(p.name for p in run.glob('seg-*')), ['seg-00002', 'seg-00003'])
+        for s in (1, 2, 3):
+            self.assertIn('collection_policy_lag_carry_v1',
+                          json.loads((run / 'segments' / f'seg-{s:05d}.json').read_text()))
+
+    def test_segcheck_carries_the_lag(self):
+        path, _ = self.lag_plan()
+        out = self.node.t / 'segcheck-lag.json'
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(chains.main(['segcheck', '--plan', str(path), '--arm', 'C', '--out', str(out)]), 0)
+        # Two one-update segments (seg-b carrying the lag) reach the states of one two-update lag run.
+        record = json.loads(out.read_text())
+        self.assertTrue(record['pass'])
+        self.assertEqual(record['states_whole'], record['states_segmented'])
 
 
 if __name__ == '__main__':

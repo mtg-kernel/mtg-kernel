@@ -68,6 +68,7 @@ use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -747,21 +748,30 @@ pub(crate) fn swift_reconfiguration_type_override(
     Some(false)
 }
 
-/// Applies C9b Layer 4 subtype changes (Figure of Destiny, Figure of Fable,
-/// and Swift Reconfiguration) in timestamp order relative to each other and
-/// any earlier subtype replacement.
+/// Apply Oko, Swift Reconfiguration and the Figures in timestamp order
+/// relative to each other and any earlier subtype replacement.
 pub(crate) fn adjust_subtypes(
     state: &GameState,
     id: ObjectId,
     subtype_ids: &mut Vec<u16>,
     replacement_timestamp: &mut Option<u64>,
 ) {
-    let elk_ts = crate::eternal_e5a_v1::statics::elk_timestamp(state, id);
+    // Face-down characteristics replace the printed face in layer 1b.
+    // Apply the Elk in layer 4 even when that leaves no base subtypes.
+    if let Some(ts) = crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
+        .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other))
+        .filter(|&ts| {
+            crate::eternal_premodern_p3f_v1::skirge_timestamp(state, id)
+                .is_none_or(|other| ts > other)
+        })
+    {
+        subtype_ids.clear();
+        subtype_ids.push(Subtype::Elk.stable_id());
+        *replacement_timestamp = Some(ts);
+    }
     let sr_ts = swift_reconfiguration_timestamp(state, id)
-        .filter(|&ts| elk_ts.is_none_or(|oko| ts > oko))
         .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other));
     let fig = latest_figure_form(state, id)
-        .filter(|form| elk_ts.is_none_or(|oko| form.timestamp > oko))
         .filter(|form| replacement_timestamp.is_none_or(|other| form.timestamp > other));
 
     match (sr_ts, fig) {
@@ -1108,10 +1118,10 @@ pub(crate) fn note_targeting(state: &mut GameState, item: &StackItem) {
     }
 }
 
-fn resolve_nadu_trigger(ctx: &ExecCtx, state: &mut GameState) {
+fn resolve_nadu_trigger(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let player = ctx.controller;
     let Some(&top) = state.players[player.index()].library.first() else {
-        return;
+        return Ok(());
     };
     // spellbench-public-reveal: Nadu publicly reveals the top card of its
     // controller's library to both players.
@@ -1122,12 +1132,12 @@ fn resolve_nadu_trigger(ctx: &ExecCtx, state: &mut GameState) {
         .get(usize::from(state.objects.get(top).card_def))
         .is_some_and(|def| def.has_type(CardType::Land));
     if is_land {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_to_battlefield_under_controller(top, player),
-        );
+        )?;
     } else {
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Hand));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Hand))?;
         if state.objects.get(top).zone == Zone::Hand {
             // spellbench-public-reveal: revealed nonland card goes to hand
             // (not a draw) and remains publicly known.
@@ -1137,11 +1147,12 @@ fn resolve_nadu_trigger(ctx: &ExecCtx, state: &mut GameState) {
                     .is_err()
                 {
                     halt(state, ctx.source);
-                    return;
+                    return Ok(());
                 }
             }
         }
     }
+    Ok(())
 }
 
 // ---- Serra Paragon ------------------------------------------------------------------
@@ -1263,6 +1274,8 @@ pub(crate) fn begin_graveyard_land_play(
         || crate::eternal_vintage_e7b_v1::statics::extra_land_candidates(state, player)
             .contains(&card)
         || crate::eternal_cube_c5b_v1::extra_land_candidates(state, player).contains(&card);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let other_covers = other_covers || crate::popular_w07_v1::granted_land(state, player, card);
     if other_covers {
         return None;
     }
@@ -1543,9 +1556,13 @@ pub(crate) fn delayed_triggers(
         .collect()
 }
 
-fn resolve_serra_paragon_dies(ctx: &ExecCtx, state: &mut GameState, dead: ObjectLinkV4) {
+fn resolve_serra_paragon_dies(
+    ctx: &ExecCtx,
+    state: &mut GameState,
+    dead: ObjectLinkV4,
+) -> ChargeV1 {
     if link_live_in(state, dead, Zone::Graveyard) {
-        event::propose_and_commit(state, ProposedEvent::zone_change(dead.object, Zone::Exile));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(dead.object, Zone::Exile))?;
     }
     // CR 609.3: even if the card already left the graveyard before resolution,
     // its controller still gains 2 life.
@@ -1557,6 +1574,7 @@ fn resolve_serra_paragon_dies(ctx: &ExecCtx, state: &mut GameState, dead: Object
         ctx,
         state,
     );
+    crossed_v1(state)
 }
 
 // ---- Turn and cleanup housekeeping --------------------------------------------------
@@ -1628,6 +1646,13 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C9bOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+fn try_execute(op: &C9bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C9bOpV1::FigureOfDestinyTier1V1 => {
             apply_figure_form(ctx, state, None, FigureTierV1::DestinySpiritV1);
@@ -1668,9 +1693,12 @@ pub(crate) fn execute(op: &C9bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             );
         }
         C9bOpV1::HexdrinkerLevelUpV1 => resolve_hexdrinker_level_up(ctx, state),
-        C9bOpV1::NaduTriggerV1 => resolve_nadu_trigger(ctx, state),
-        C9bOpV1::SerraParagonDiesV1 { dead } => resolve_serra_paragon_dies(ctx, state, *dead),
+        C9bOpV1::NaduTriggerV1 => return resolve_nadu_trigger(ctx, state),
+        C9bOpV1::SerraParagonDiesV1 { dead } => {
+            return resolve_serra_paragon_dies(ctx, state, *dead)
+        }
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -1680,6 +1708,9 @@ pub(crate) fn drive(
     op: &C9bOpV1,
     _path: Vec<u16>,
 ) -> Result<bool, String> {
-    execute(op, &continuation.ctx, state);
+    try_execute(op, &continuation.ctx, state).map_err(|crossed| {
+        crossed.settle_at(state, continuation.ctx.source);
+        crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+    })?;
     Ok(false)
 }

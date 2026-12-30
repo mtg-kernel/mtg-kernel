@@ -89,7 +89,7 @@ pub(crate) fn pass(s: &mut GameState, d: Decision) {
         ),
         d => panic!("Progenitus native priority {d:?}"),
     };
-    step(s, action).unwrap();
+    issue_and_step_for_test(s, action).unwrap();
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -135,7 +135,7 @@ fn pay(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..48 {
         let action = match next(s) {
@@ -199,8 +199,8 @@ fn pay(
         };
         // The restored decision is answered independently through native step.
         let mut r = restore(s);
-        step(&mut r, action.clone()).unwrap();
-        step(s, action).unwrap();
+        issue_and_step_for_test(&mut r, action.clone()).unwrap();
+        issue_and_step_for_test(s, action).unwrap();
         assert_eq!(*s, r);
     }
     panic!("selected cast not paid");
@@ -303,7 +303,9 @@ fn paid_battlefield_all_source_targets_damage_block_and_attachment_protection_bo
             assert_eq!(s, before);
         }
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseTarget(Target::Object(card))).is_err());
+        assert!(
+            issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(card))).is_err()
+        );
         assert_eq!(s, before);
         assert_eq!(restore(&s), s);
     }
@@ -697,11 +699,17 @@ fn paid_inspiration_orders_only_actual_graveyard_entrants_and_restores_both_seat
         assert!(crate::effect::validate_pending_effect_choice(&bad).is_err());
         assert_eq!(bad, before);
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseEffectTarget(Target::Object(top[0]))).is_err());
+        assert!(issue_and_step_for_test(
+            &mut s,
+            Action::ChooseEffectTarget(Target::Object(top[0]))
+        )
+        .is_err());
         assert_eq!(s, before);
         let mut r = restore(&s);
-        step(&mut s, Action::ChooseEffectTarget(Target::Object(top[2]))).unwrap();
-        step(&mut r, Action::ChooseEffectTarget(Target::Object(top[2]))).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectTarget(Target::Object(top[2])))
+            .unwrap();
+        issue_and_step_for_test(&mut r, Action::ChooseEffectTarget(Target::Object(top[2])))
+            .unwrap();
         assert_eq!(s, r);
         finish(&mut s);
         finish(&mut r);
@@ -780,8 +788,10 @@ fn paid_tutelage_same_green_creature_pair_native_harvester_receipts_repeat_resto
             matches!(next(&mut s),Decision::ChooseEffectTargets{legal_targets,..}if legal_targets==vec![Target::Object(top[0]),Target::Object(top[1])])
         );
         let mut r = restore(&s);
-        step(&mut s, Action::ChooseEffectTarget(Target::Object(top[1]))).unwrap();
-        step(&mut r, Action::ChooseEffectTarget(Target::Object(top[1]))).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectTarget(Target::Object(top[1])))
+            .unwrap();
+        issue_and_step_for_test(&mut r, Action::ChooseEffectTarget(Target::Object(top[1])))
+            .unwrap();
         let d = next(&mut s);
         assert_eq!(d, next(&mut r));
         assert_eq!(s, r);

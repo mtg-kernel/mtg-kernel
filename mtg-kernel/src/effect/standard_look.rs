@@ -101,10 +101,11 @@ pub(super) fn finish(
         .map_err(|e| e.to_string())?;
     drop(token);
     for card in cards {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             event::ProposedEvent::zone_change(card.object, Zone::Hand),
-        );
+        )
+        .map_err(BoundCrossedV1::into_native_v1)?;
         if state.objects.get(card.object).zone == Zone::Hand {
             // spellbench-public-reveal: hand card revealed by the card rules.
             for observer in [PlayerId::P0, PlayerId::P1] {

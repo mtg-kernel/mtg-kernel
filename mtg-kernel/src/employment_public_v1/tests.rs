@@ -75,7 +75,7 @@ pub(crate) fn cleanup(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("control cleanup did not occur");
 }
@@ -245,8 +245,12 @@ pub(crate) fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(recipient)),
+        )
+        .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -295,12 +299,13 @@ pub(crate) fn printed(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(recipient)))
+        .unwrap();
     for _ in 0..12 {
         let decision = engine::advance_until_decision(&mut state);
         assert!(
@@ -310,7 +315,7 @@ pub(crate) fn printed(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
         if state.stack.is_empty() && state.objects.get(source).zone == Zone::Graveyard {
             return (state, source, recipient);
         }
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     panic!("Employment did not resolve");
 }

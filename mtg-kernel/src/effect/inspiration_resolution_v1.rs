@@ -5,6 +5,8 @@ use crate::card_def::CARD_DEFS;
 use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::state::{AbilitySourceContractV4, InspirationStartedV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InspirationResolutionReceiptV1 {
@@ -93,7 +95,8 @@ fn input(
                 pending: Box::new(before),
                 mill,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 fn record_operation(state: &mut GameState, at: u32) -> Result<(), String> {
@@ -132,7 +135,8 @@ fn record_operation(state: &mut GameState, at: u32) -> Result<(), String> {
         .event_history
         .push(CommittedEvent::InspirationResolutionOperationV1 {
             operation: Box::new(operation),
-        });
+        })
+        .defer_crossing_v1();
     record_boundary(state)
 }
 pub(super) fn prepare_answer(
@@ -1116,7 +1120,8 @@ pub(crate) fn finish_owned(
         .event_history
         .push(CommittedEvent::InspirationEngineDepartureV1 {
             departure: Box::new(departure),
-        });
+        })
+        .defer_crossing_v1();
     validate(state)
 }
 
@@ -1190,7 +1195,8 @@ pub(super) fn record_begin(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::InspirationResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::InspirationResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -1219,7 +1225,8 @@ pub(super) fn record_boundary(state: &mut GameState) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::InspirationResolutionBoundaryV1 { receipt });
+        .push(CommittedEvent::InspirationResolutionBoundaryV1 { receipt })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -1312,10 +1319,15 @@ mod absence_tests {
                     ..
                 } => {
                     if let Some(&target) = legal_targets.first() {
-                        engine::step(&mut state, Action::ChooseEffectTarget(target)).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::ChooseEffectTarget(target),
+                        )
+                        .unwrap();
                     } else {
                         assert_eq!(min_targets, 0);
-                        engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection)
+                            .unwrap();
                     }
                 }
                 Decision::CastSpellOrPass { .. } => break,
@@ -1340,7 +1352,8 @@ mod absence_tests {
                 .event_history
                 .push(CommittedEvent::UpkeepBegan {
                     player: PlayerId::P0,
-                });
+                })
+                .defer_crossing_v1();
         }
         let uses_before = proof_tests_v1::uses();
         validate(&state).unwrap();

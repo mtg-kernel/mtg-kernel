@@ -11,6 +11,8 @@ use super::*;
 use crate::sideboard_play_policy_v1::{FrozenPlayObservationTransferV3, FRESH_FEATURE_IDENTITY_V4};
 use std::fs;
 
+mod concurrent;
+
 #[test]
 fn counts_add_keep_peaks_and_never_fall_below_zero() {
     let count = CountV1::new();

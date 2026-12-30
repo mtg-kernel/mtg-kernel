@@ -30,10 +30,12 @@ pub enum CounterKindV1 {
     Charge,
     Net,
     Loyalty,
+    #[cfg(feature = "popular-202612-fixtures")]
+    NamedV1(crate::popular_counters_v1::CounterV1),
 }
 
 impl CounterKindV1 {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 12 + 4 * cfg!(feature = "popular-202612-fixtures") as usize] = [
         Self::PlusOne,
         Self::MinusOne,
         Self::MinusToughness,
@@ -46,6 +48,14 @@ impl CounterKindV1 {
         Self::Charge,
         Self::Net,
         Self::Loyalty,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::NamedV1(crate::popular_counters_v1::CounterV1::Flying),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::NamedV1(crate::popular_counters_v1::CounterV1::Deathtouch),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::NamedV1(crate::popular_counters_v1::CounterV1::Indestructible),
+        #[cfg(feature = "popular-202612-fixtures")]
+        Self::NamedV1(crate::popular_counters_v1::CounterV1::Quest),
     ];
 }
 
@@ -63,6 +73,8 @@ pub(crate) fn counter_count(
         CounterKindV1::Lore => i32::from(o.counters.lore),
         CounterKindV1::Oil => i32::from(o.counters.oil),
         CounterKindV1::Lifelink => i32::from(o.v4.lifelink_keyword_counters),
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::NamedV1(kind) => crate::popular_counters_v1::counter_count(state, id, kind),
         CounterKindV1::Time => i32::from(o.v4.time_counters_v1),
         CounterKindV1::Finality => {
             i32::from(o.v4.creature_upgrade.as_ref().map_or(0, |u| u.finality))
@@ -93,6 +105,8 @@ fn remove_counter(state: &mut GameState, id: crate::ids::ObjectId, kind: Counter
         CounterKindV1::Lore => o.counters.lore -= 1,
         CounterKindV1::Oil => o.counters.oil -= 1,
         CounterKindV1::Lifelink => o.v4.lifelink_keyword_counters -= 1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::NamedV1(kind) => crate::popular_counters_v1::remove_counter(state, id, kind),
         CounterKindV1::Time => o.v4.time_counters_v1 -= 1,
         CounterKindV1::Finality => o.v4.creature_upgrade.as_mut().unwrap().finality -= 1,
         #[cfg(feature = "standard-magezero-fixtures")]
@@ -113,7 +127,7 @@ pub(crate) fn options(kind: CreatureChoiceV1, ctx: &ExecCtx, state: &GameState) 
             host,
             attachment_timestamp,
         } => {
-            answers = (0..crate::standard_cards_v1::aegis_copy_candidates(
+            answers = (0..crate::standard_cards_v1::aegis_choice_candidates(
                 state,
                 ctx,
                 host,
@@ -183,7 +197,7 @@ pub(crate) fn answer(
             host,
             attachment_timestamp,
         } => {
-            let choices = crate::standard_cards_v1::aegis_copy_candidates(
+            let choices = crate::standard_cards_v1::aegis_choice_candidates(
                 state,
                 ctx,
                 host,
@@ -206,50 +220,57 @@ pub(crate) fn answer(
             return Ok((remaining > 1).then_some(CreatureChoiceV1::GlissaCounters(remaining - 1)));
         }
         CreatureChoiceV1::FrillbackPayment | CreatureChoiceV1::ZoralinePayment => {
-            let mut projected = state.clone();
-            let colored = if kind == CreatureChoiceV1::FrillbackPayment {
-                vec![ManaColor::G; usize::from(answer)]
-            } else {
-                vec![ManaColor::W, ManaColor::B]
-            };
-            if kind == CreatureChoiceV1::ZoralinePayment {
-                crate::event::propose_and_commit(
-                    &mut projected,
-                    crate::event::ProposedEvent::life_payment(ctx.controller, 2),
-                );
-            }
-            if !crate::engine::pay_effect_mana(ctx.controller, &colored, 0, &mut projected) {
-                return Err("creature payment became unaffordable".into());
-            }
-            let source = ctx
-                .ability_source_contract
-                .ok_or("reflexive trigger lost its source contract")?;
-            let effect = if kind == CreatureChoiceV1::FrillbackPayment {
-                frillback_marker(answer)
-            } else {
-                zoraline_return()
-            };
-            let spec = trigger_target_spec(source.card_def, &effect)
-                .ok_or("reflexive trigger is not definition-owned")?;
-            projected
-                .engine
-                .pending_triggers
-                .push(crate::trigger::PendingTrigger {
-                    controller: ctx.controller,
-                    source: ctx.source,
-                    effect,
-                    target_spec: spec,
-                    is_madness_offer: false,
-                    kicked: false,
-                    targets: vec![],
-                    target_contracts: vec![],
-                    placement_ordered: false,
-                    source_contract: Some(source),
-                    granted_by: None,
-                    optional_additional_cost_paid: None,
-                    paid_cost_refs: vec![],
-                });
-            *state = projected;
+            // The payment and the reflexive trigger commit together; every
+            // exit carries the staged work back, and a crossing is then
+            // latched in `state` (round 21, A1).
+            crate::step_bound_v1::staged_transaction_v1(state, |projected| {
+                let colored = if kind == CreatureChoiceV1::FrillbackPayment {
+                    vec![ManaColor::G; usize::from(answer)]
+                } else {
+                    vec![ManaColor::W, ManaColor::B]
+                };
+                if kind == CreatureChoiceV1::ZoralinePayment {
+                    crate::event::propose_and_commit(
+                        projected,
+                        crate::event::ProposedEvent::life_payment(ctx.controller, 2),
+                    );
+                }
+                match crate::engine::pay_effect_mana(ctx.controller, &colored, 0, projected) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("creature payment became unaffordable".into()),
+                    Err(crossed) => return Err(crossed.into()),
+                }
+                let source = ctx
+                    .ability_source_contract
+                    .ok_or("reflexive trigger lost its source contract")?;
+                let effect = if kind == CreatureChoiceV1::FrillbackPayment {
+                    frillback_marker(answer)
+                } else {
+                    zoraline_return()
+                };
+                let spec = trigger_target_spec(source.card_def, &effect)
+                    .ok_or("reflexive trigger is not definition-owned")?;
+                projected
+                    .engine
+                    .pending_triggers
+                    .push(crate::trigger::PendingTrigger {
+                        controller: ctx.controller,
+                        source: ctx.source,
+                        effect,
+                        target_spec: spec,
+                        is_madness_offer: false,
+                        kicked: false,
+                        targets: vec![],
+                        target_contracts: vec![],
+                        placement_ordered: false,
+                        source_contract: Some(source),
+                        granted_by: None,
+                        optional_additional_cost_paid: None,
+                        paid_cost_refs: vec![],
+                    });
+                Ok(())
+            })
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         }
     }
     Ok(None)
@@ -412,6 +433,8 @@ impl CreatureChoiceOptionV1 {
                     CounterKindV1::Lore => "lore",
                     CounterKindV1::Oil => "oil",
                     CounterKindV1::Lifelink => "lifelink",
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    CounterKindV1::NamedV1(kind) => kind.label(),
                     CounterKindV1::Time => "time",
                     CounterKindV1::Finality => "finality",
                     CounterKindV1::Charge => "charge",
@@ -437,13 +460,16 @@ pub(crate) fn public_option(
         CreatureChoiceV1::AegisCopy {
             host,
             attachment_timestamp,
-        } => {
-            crate::standard_cards_v1::aegis_copy_candidates(state, ctx, host, attachment_timestamp)
-                .get(usize::from(answer))
-                .map(|chosen| CreatureChoiceOptionV1::CopyExiledCreature {
-                    card_def: state.objects.get(chosen.object).card_def,
-                })
-        }
+        } => crate::standard_cards_v1::aegis_choice_candidates(
+            state,
+            ctx,
+            host,
+            attachment_timestamp,
+        )
+        .get(usize::from(answer))
+        .map(|chosen| CreatureChoiceOptionV1::CopyExiledCreature {
+            card_def: state.objects.get(chosen.object).card_def,
+        }),
         CreatureChoiceV1::FrillbackPayment => Some(CreatureChoiceOptionV1::PayGreen(answer)),
         CreatureChoiceV1::ZoralinePayment => Some(CreatureChoiceOptionV1::PayWhiteBlackAndTwoLife),
         CreatureChoiceV1::GlissaCounters(_) => CounterKindV1::ALL

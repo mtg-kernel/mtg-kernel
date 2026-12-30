@@ -121,7 +121,8 @@ mod tests {
         let mut state = ready_state_for(actor);
         state.step = Step::DeclareAttackers;
         let attacker = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
-        engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+            .unwrap();
         // Model the public state after combat has been cleared. The engine
         // history lifecycle itself is checked by the real engine primitives.
         state.step = Step::Main2;
@@ -178,7 +179,11 @@ mod tests {
                     match engine::advance_until_decision(&mut state) {
                         engine::Decision::CastSpellOrPass { .. } => {}
                         engine::Decision::DeclareAttackers { .. } => {
-                            engine::step(&mut state, Action::DeclareAttackers(Vec::new())).unwrap();
+                            engine::issue_and_step_for_test(
+                                &mut state,
+                                Action::DeclareAttackers(Vec::new()),
+                            )
+                            .unwrap();
                             continue;
                         }
                         other => panic!("unexpected real turn transition {other:?}"),
@@ -189,10 +194,10 @@ mod tests {
                             break;
                         }
                         // Leave this upkeep before counting another boundary.
-                        engine::step(&mut state, Action::Pass).unwrap();
-                        engine::step(&mut state, Action::Pass).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                     } else {
-                        engine::step(&mut state, Action::Pass).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                     }
                 }
                 assert_eq!(crossed, following_turns);

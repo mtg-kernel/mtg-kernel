@@ -60,7 +60,7 @@ fn put_object(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -
 }
 
 fn begin_mode(state: &mut GameState, spell: ObjectId, mode: u8, mode_count: u8) -> Decision {
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     let choose_mode = engine::advance_until_decision(state);
     match choose_mode {
         Decision::ChooseSpellMode {
@@ -72,7 +72,7 @@ fn begin_mode(state: &mut GameState, spell: ObjectId, mode: u8, mode_count: u8) 
             assert_eq!(source, spell);
             assert_eq!(actual, mode_count);
             assert!(legal_modes.contains(&mode));
-            engine::step(state, Action::ChooseSpellMode(mode)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseSpellMode(mode)).unwrap();
             engine::advance_until_decision(state)
         }
         decision => {
@@ -95,7 +95,7 @@ fn choose_target(state: &mut GameState, decision: Decision, target: Target) -> D
         decision,
         Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&target)
     ));
-    engine::step(state, Action::ChooseTarget(target)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
     engine::advance_until_decision(state)
 }
 
@@ -106,7 +106,7 @@ fn resolve_spell(state: &mut GameState, spell: ObjectId) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving spell: {other:?}"),
         }
     }
@@ -201,7 +201,7 @@ fn optional_spell_targets_have_an_executable_flat_finish_action_and_roundtrip() 
     ));
 
     let before = state.diagnostic_state_hash();
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     assert_ne!(state.diagnostic_state_hash(), before);
     assert!(state
         .engine
@@ -227,7 +227,7 @@ fn sparse_three_mode_choices_preserve_printed_indices_on_the_rl_surface() {
     let mut state = ready_game(0x5448_5241_4245_0000);
     put_object(&mut state, PlayerId::P0, "Faerie Seer", Zone::Battlefield);
     let charm = put_object(&mut state, PlayerId::P0, "Thraben Charm", Zone::Hand);
-    engine::step(&mut state, Action::CastSpell(charm)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(charm)).unwrap();
     let decision = engine::advance_until_decision(&mut state);
     assert!(matches!(
         decision,
@@ -252,7 +252,7 @@ fn sparse_three_mode_choices_preserve_printed_indices_on_the_rl_surface() {
         .collect::<Vec<_>>();
     assert_eq!(modes, vec![(0, 3), (2, 3)]);
     assert!(engine::step(&mut state, Action::ChooseSpellMode(1)).is_err());
-    engine::step(&mut state, Action::ChooseSpellMode(2)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseSpellMode(2)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets {
@@ -320,7 +320,7 @@ fn dust_to_dust_requires_two_distinct_artifacts_and_ignores_a_stale_one() {
         Decision::CastSpellOrPass { ref castable_spells, .. }
             if castable_spells.contains(&dust)
     ));
-    engine::step(&mut state, Action::CastSpell(dust)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(dust)).unwrap();
     let first = engine::advance_until_decision(&mut state);
     let second = choose_target(&mut state, first, Target::Object(first_artifact));
     assert!(matches!(
@@ -403,7 +403,7 @@ fn thraben_charm_graveyard_mode_accepts_zero_one_or_both_players() {
                     ..
                 }
             ));
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
         } else {
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
         }

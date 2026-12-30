@@ -10,6 +10,8 @@ use crate::state::{
     AbilityKindV4, AbilitySourceContractV4, GameState, StackItem, StackItemKind,
     StackTargetContractV4, Target, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,7 +118,8 @@ fn append(state: &mut GameState, j: JournalV42) {
         .event_history
         .push(CommittedEvent::AjaniJournalV42 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
 }
 fn relevant(state: &GameState) -> bool {
     state
@@ -511,10 +514,14 @@ pub(crate) fn complete(
                     (0..count)
                         .map(|_| ProposedEvent::create_token(token, item.controller))
                         .collect(),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             _ => return Err("Ajani unknown removed root".into()),
         }
+    }
+    if crate::engine::stop_crossed_at_v1(state, item.source) {
+        return Ok(());
     }
     if state.engine.halted.is_some() {
         return Err("Ajani atomic operation halted".into());
@@ -538,6 +545,11 @@ pub(crate) fn complete(
             boost,
         },
     );
+    // Both a resolution and a counter can end the interval at either
+    // receipt. Leave settlement to the caller that owns the stack action.
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(
         state,
         JournalV42::Closed {
@@ -545,6 +557,9 @@ pub(crate) fn complete(
             operation,
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     validate_state(state)
 }
 fn eligible_boosts_before(state: &GameState, boundary: u64) -> Vec<UntilEndOfTurnEffect> {
@@ -606,6 +621,9 @@ pub(crate) fn cleanup(state: &mut GameState) -> Result<(), String> {
                 boosts: boosts.clone(),
             },
         );
+    }
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
     }
     append(
         state,

@@ -107,7 +107,7 @@ mod registered {
                     if flashback { 5 } else { 2 };
                 state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] =
                     if flashback { 2 } else { 1 };
-                engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { .. }

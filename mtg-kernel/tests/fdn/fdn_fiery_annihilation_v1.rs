@@ -56,7 +56,9 @@ fn actual_fiery_cast_during_madness_cleanup_priority_expires_before_player_flip(
         let mut discarded = false;
         for _ in 0..20 {
             match next(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+                }
                 Decision::Discard {
                     player,
                     count,
@@ -64,7 +66,8 @@ fn actual_fiery_cast_during_madness_cleanup_priority_expires_before_player_flip(
                 } => {
                     assert_eq!((player, count), (actor, 2));
                     assert!(choices.contains(&temper) && choices.contains(&discard_land));
-                    engine::step(&mut state, Action::Discard(vec![temper, discard_land])).unwrap();
+                    crate::issue_v1::step(&mut state, Action::Discard(vec![temper, discard_land]))
+                        .unwrap();
                     discarded = true;
                     break;
                 }
@@ -98,7 +101,7 @@ fn actual_fiery_cast_during_madness_cleanup_priority_expires_before_player_flip(
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(branch, Action::Pass).unwrap();
+                crate::issue_v1::step(branch, Action::Pass).unwrap();
             }
             assert!(installed);
         }
@@ -114,10 +117,12 @@ fn actual_fiery_cast_during_madness_cleanup_priority_expires_before_player_flip(
                     break;
                 }
                 match decision {
-                    Decision::CastSpellOrPass { .. } => engine::step(branch, Action::Pass).unwrap(),
+                    Decision::CastSpellOrPass { .. } => {
+                        crate::issue_v1::step(branch, Action::Pass).unwrap()
+                    }
                     Decision::ChooseMadnessCast { player, card } => {
                         assert_eq!((player, card), (actor, temper));
-                        engine::step(branch, Action::ChooseMadnessCast(false)).unwrap();
+                        crate::issue_v1::step(branch, Action::ChooseMadnessCast(false)).unwrap();
                         declined = true;
                     }
                     other => panic!("actual Cleanup response {other:?}"),
@@ -201,7 +206,7 @@ fn settle(state: &mut GameState) {
             } => Action::ChooseEffectOption(3), // Prismatic Strands: red
             other => panic!("unexpected Fiery Annihilation decision: {other:?}"),
         };
-        engine::step(state, action).unwrap();
+        crate::issue_v1::step(state, action).unwrap();
     }
     panic!("Fiery Annihilation resolution did not settle");
 }
@@ -222,11 +227,11 @@ fn equipped(caster: PlayerId, owner: PlayerId, survives: bool) -> (GameState, Ob
     }
     let equipment = put(&mut state, caster, "Viridian Longbow", Zone::Battlefield);
     state.players[caster.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-    engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
     assert!(
         matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(creature)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
     settle(&mut state);
     assert_eq!(
         state.objects.get(equipment).v4.attached_to.unwrap().object,
@@ -242,7 +247,7 @@ fn begin(state: &mut GameState, caster: PlayerId, creature: ObjectId) -> ObjectI
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     assert!(
         matches!(next(state), Decision::ChooseTargets { can_finish: false, legal_targets, .. } if legal_targets.contains(&Target::Object(creature)))
     );
@@ -256,7 +261,7 @@ fn announce(
     equipment: Option<ObjectId>,
 ) -> ObjectId {
     let spell = begin(state, caster, creature);
-    engine::step(state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(creature))).unwrap();
     assert!(matches!(
         next(state),
         Decision::ChooseTargets {
@@ -264,7 +269,7 @@ fn announce(
             ..
         }
     ));
-    engine::step(
+    crate::issue_v1::step(
         state,
         equipment
             .map(|equipment| Action::ChooseTarget(Target::Object(equipment)))
@@ -370,7 +375,8 @@ fn fiery_printed_metadata_real_equip_optional_target_and_pending_stack_restore()
                     assert!(mtg_kernel::fiery_public_v1::facts_v1(&forged).is_err());
                     assert_eq!(serde_json::to_vec(&forged).unwrap(), before);
                 }
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(creature)))
+                    .unwrap();
                 let public = mtg_kernel::fiery_public_v1::facts_v1(&state).unwrap();
                 let context = public.pending_cast_targets.as_ref().unwrap();
                 assert_eq!(
@@ -398,7 +404,7 @@ fn fiery_printed_metadata_real_equip_optional_target_and_pending_stack_restore()
                 }
                 let mut restored = copy(&state); // pending optional Equipment target
                 for current in [&mut state, &mut restored] {
-                    engine::step(
+                    crate::issue_v1::step(
                         current,
                         if optional {
                             Action::ChooseTarget(Target::Object(equipment))
@@ -449,7 +455,7 @@ fn fiery_actual_strands_prevention_still_exiles_equipment_and_later_death_after_
         let spell = announce(&mut state, caster, creature, Some(equipment));
         let strands = put(&mut state, caster, "Prismatic Strands", Zone::Hand);
         state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 3;
-        engine::step(&mut state, Action::CastSpell(strands)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(strands)).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         state = copy(&state);
         settle(&mut state);
@@ -636,7 +642,7 @@ fn fiery_cleanup_expires_replacement_and_restored_forgery_refuses_before_mutatio
             if state.step != Step::End {
                 break;
             }
-            engine::step(&mut state, Action::Pass).unwrap();
+            crate::issue_v1::step(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(shield_count(&state), 0);
         assert_eq!(state.objects.get(creature).damage, 0);

@@ -67,7 +67,7 @@ fn pass_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected halt {mechanic:?} from {source}")
             }
@@ -80,21 +80,21 @@ fn pass_until_idle(state: &mut GameState) {
 /// Casts Nyxborn Hydra for its bestow cost with X = 0 onto `host`.
 fn bestow_hydra(state: &mut GameState, me: PlayerId, hydra: ObjectId, host: ObjectId) {
     state.players[me.index()].mana_pool[ManaColor::G.pool_index()] = 2;
-    engine::step(state, Action::CastSpell(hydra)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(hydra)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseSpellMode { mode_count: 2, .. }
     ));
-    engine::step(state, Action::ChooseSpellMode(1)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseSpellMode(1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
     // With only {G}{G} available X can only be 0; answer the X choice if
     // the engine asks it.
     if let Decision::ChooseEffectOption { .. } = engine::advance_until_decision(state) {
-        engine::step(state, Action::ChooseEffectOption(0)).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectOption(0)).unwrap();
     }
     pass_until_idle(state);
     assert_eq!(state.objects.get(hydra).zone, Zone::Battlefield);
@@ -109,7 +109,7 @@ fn bestow_hydra(state: &mut GameState, me: PlayerId, hydra: ObjectId, host: Obje
 fn cast_offering(state: &mut GameState, me: PlayerId, offering: ObjectId) -> Vec<ObjectId> {
     state.players[me.index()].mana_pool[ManaColor::B.pool_index()] = 1;
     state.players[me.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(state, Action::CastSpell(offering)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(offering)).unwrap();
     match engine::advance_until_decision(state) {
         Decision::ChooseCostTargets {
             player,
@@ -153,7 +153,7 @@ fn bestowed_nyxborn_hydra_is_not_a_creature_to_sacrifice_until_unattached() {
         let before = state.clone();
         assert!(engine::step(&mut state, Action::ChooseCostTarget(hydra)).is_err());
         assert_eq!(state, before);
-        engine::step(&mut state, Action::ChooseCostTarget(other)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseCostTarget(other)).unwrap();
         pass_until_idle(&mut state);
         assert_eq!(state.objects.get(other).zone, Zone::Graveyard);
         assert_eq!(state.objects.get(hydra).zone, Zone::Battlefield);
@@ -175,7 +175,7 @@ fn bestowed_nyxborn_hydra_is_not_a_creature_to_sacrifice_until_unattached() {
         let candidates = cast_offering(&mut state, me, second);
         assert!(candidates.contains(&hydra));
         assert!(candidates.contains(&extra));
-        engine::step(&mut state, Action::ChooseCostTarget(hydra)).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseCostTarget(hydra)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

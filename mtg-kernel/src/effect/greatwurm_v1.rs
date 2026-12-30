@@ -1,5 +1,7 @@
 //! Quilled Greatwurm native source, exact counter costs and final combat waves.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 /// Native storage kinds, in fixed menu order. No signed or unsigned width is lost.
@@ -23,6 +25,8 @@ pub enum CounterKindV1 {
     Time,
     Finality,
     Stash,
+    #[cfg(feature = "popular-202612-fixtures")]
+    NamedV1(crate::popular_counters_v1::CounterV1),
 }
 pub const KINDS: [CounterKindV1; 18] = [
     CounterKindV1::PlusOne,
@@ -69,6 +73,8 @@ pub(crate) fn count(state: &GameState, id: ObjectId, kind: CounterKindV1) -> Res
         CounterKindV1::Revival => c.revival,
         CounterKindV1::Fellowship => c.fellowship,
         CounterKindV1::Stash => c.stash,
+        #[cfg(feature = "popular-202612-fixtures")]
+        CounterKindV1::NamedV1(kind) => crate::popular_counters_v1::counter_count(state, id, kind),
         CounterKindV1::Loyalty => {
             return Ok(crate::planeswalker_v1::loyalty(state, id).unwrap_or(0))
         }
@@ -106,6 +112,10 @@ pub(crate) fn remove_unit(state: &mut GameState, unit: UnitV1) {
         Revival => o.counters.revival -= 1,
         Fellowship => o.counters.fellowship -= 1,
         Stash => o.counters.stash -= 1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        NamedV1(kind) => {
+            crate::popular_counters_v1::remove_counter(state, unit.permanent.object, kind)
+        }
         Lifelink => o.v4.lifelink_keyword_counters -= 1,
         Time => o.v4.time_counters_v1 -= 1,
         Finality => {
@@ -139,7 +149,16 @@ pub(crate) fn units(
             expected_zone: o.zone,
             expected_zone_change_count: o.zone_change_count,
         };
-        for kind in KINDS {
+        // Keep the pinned public roster unchanged. Only the native menu
+        // can spend the additional kinds in this catalog.
+        let kinds = KINDS.into_iter();
+        #[cfg(feature = "popular-202612-fixtures")]
+        let kinds = kinds.chain(
+            crate::popular_counters_v1::CounterV1::ALL
+                .into_iter()
+                .map(CounterKindV1::NamedV1),
+        );
+        for kind in kinds {
             let unit = UnitV1 { permanent, kind };
             let used = u32::try_from(prefix.iter().filter(|old| **old == unit).count())
                 .map_err(|_| "counter prefix width")?;
@@ -235,7 +254,12 @@ pub(crate) fn capture_wave(
     Ok(WaveV1 { sources })
 }
 impl WaveV1 {
-    pub(crate) fn finish(self, state: &mut GameState, history_start: usize) -> Result<(), String> {
+    pub(crate) fn finish(
+        self,
+        state: &mut GameState,
+        history_start: usize,
+    ) -> Result<(), crate::step_bound_v1::StopV1> {
+        crossed_v1(state)?;
         let damage_window_end =
             u64::try_from(state.engine.event_history.len()).map_err(|_| "damage window width")?;
         for (creature, observers, packets) in self.sources {
@@ -272,7 +296,7 @@ impl WaveV1 {
                     amount,
                 }),
             };
-            state.engine.event_history.push(receipt.clone());
+            state.engine.event_history.push(receipt.clone())?;
             state.engine.event_log.push(receipt);
         }
         Ok(())
@@ -280,7 +304,12 @@ impl WaveV1 {
 }
 /// Called only by the existing actual native combat finish owner, including
 /// the private Twinflame replacement owner. A generic event commit lacks it.
-pub(crate) fn bind_wave(state: &mut GameState, log_start: usize) -> Result<(), String> {
+/// Binds each Greatwurm capture of the wave. A crossing at one binding
+/// stops the wave at once: no further binding receipt or scan runs.
+pub(crate) fn bind_wave(
+    state: &mut GameState,
+    log_start: usize,
+) -> Result<(), crate::step_bound_v1::StopV1> {
     let events = state
         .engine
         .event_log
@@ -320,15 +349,19 @@ pub(crate) fn bind_wave(state: &mut GameState, log_start: usize) -> Result<(), S
             indices.push((*index, capture.clone()));
         }
     }
-    for (capture_history_index, original) in indices {
-        state
-            .engine
-            .event_history
-            .push(event::CommittedEvent::GreatwurmCombatBoundV1 {
-                capture_history_index,
-                original,
-            });
-    }
+    state
+        .engine
+        .event_history
+        .try_extend(
+            indices
+                .into_iter()
+                .map(|(capture_history_index, original)| {
+                    event::CommittedEvent::GreatwurmCombatBoundV1 {
+                        capture_history_index,
+                        original,
+                    }
+                }),
+        )?;
     Ok(())
 }
 pub(crate) fn capture(state: &GameState, index: u64) -> Result<&CaptureV1, String> {
@@ -403,6 +436,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut pending = vec![];
     let mut consumed = vec![];
     for e in events {
@@ -451,7 +485,8 @@ pub(crate) fn collect(
             .push(event::CommittedEvent::GreatwurmCollectedV1 {
                 capture_history_index,
                 observer,
-            });
+            })
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     Ok(pending)
 }
@@ -528,7 +563,8 @@ pub(crate) fn publish(state: &mut GameState, item: &StackItem) -> Result<(), Str
             capture_history_index,
             observer,
             item: Box::new(item.clone()),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn validate_published(state: &GameState, item: &StackItem) -> Result<(), String> {
@@ -590,34 +626,37 @@ pub(super) fn execute(
         let original = state.objects.get(creature.source);
         let controller = original.controller;
         let before = original.counters.plus1_plus1;
-        let mut staged = state.clone();
-        let start = staged.engine.event_history.len();
-        crate::greatwurm_receipts_v1::record_dispatch(
-            &mut staged,
-            id,
-            crate::greatwurm_receipts_v1::DispatchV1::Resolve {
-                recipient: Some((controller, before)),
-            },
-        );
-        let mut counters = crate::standard_creatures_v1::CounterTransferV1::default();
-        counters.counters.plus1_plus1 = amount;
-        crate::standard_creatures_v1::place_counters_checked_v1(
-            &mut staged,
-            creature.source,
-            controller,
-            counters,
-        )
-        .ok_or("combat counter placement overflow")?;
-        crate::engine::validate_battlefield_pt(&staged).map_err(|_| "combat PT envelope")?;
-        let result = if state.greatwurm_commit_receipts_v1 {
-            Some(crate::greatwurm_receipts_v1::capture_placement(
-                &staged, creature, controller, start, before,
-            )?)
-        } else {
-            None
-        };
-        *state = staged;
-        result
+        // The receipt and the counters commit together; every exit carries the
+        // staged work back, and a crossing is then latched in `state`
+        // (round 21, A1).
+        crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            let start = staged.engine.event_history.len();
+            crate::greatwurm_receipts_v1::record_dispatch(
+                staged,
+                id,
+                crate::greatwurm_receipts_v1::DispatchV1::Resolve {
+                    recipient: Some((controller, before)),
+                },
+            );
+            let mut counters = crate::standard_creatures_v1::CounterTransferV1::default();
+            counters.counters.plus1_plus1 = amount;
+            crate::standard_creatures_v1::place_counters_checked_v1(
+                staged,
+                creature.source,
+                controller,
+                counters,
+            )
+            .ok_or("combat counter placement overflow")?;
+            crate::engine::validate_battlefield_pt(staged).map_err(|_| "combat PT envelope")?;
+            Ok(if staged.greatwurm_commit_receipts_v1 {
+                Some(crate::greatwurm_receipts_v1::capture_placement(
+                    staged, creature, controller, start, before,
+                )?)
+            } else {
+                None
+            })
+        })
+        .map_err(crate::step_bound_v1::StopV1::into_native_v1)?
     } else {
         crate::greatwurm_receipts_v1::record_dispatch(
             state,
@@ -634,7 +673,8 @@ pub(super) fn execute(
         .event_history
         .push(event::CommittedEvent::GreatwurmFinishedV1 {
             stack_item_id: proof.owner.item.v4.stack_item_id,
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {

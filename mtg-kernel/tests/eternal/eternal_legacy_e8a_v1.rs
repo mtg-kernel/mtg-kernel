@@ -175,6 +175,8 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
     engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
@@ -772,6 +774,11 @@ fn cabal_ritual_adds_three_black_or_five_with_threshold() {
     cast(&mut state, ritual, &[]);
     settled(&mut state);
     assert_eq!(mana(&state, P0, ManaColor::B), 5);
+}
+
+#[test]
+fn erode_offers_the_stolen_metamorphs_last_controller_a_search() {
+    crate::eternal_cube_c1a_v1::metamorph_search::check("Erode", Zone::Graveyard);
 }
 
 #[test]

@@ -48,6 +48,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{ChargeV1, DeferCrossingV1 as _};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -519,9 +520,11 @@ pub(crate) fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
                 && !crate::engine::has_effective_keyword(state, id, Keywords::INDESTRUCTIBLE)
         })
         .collect::<Vec<_>>();
+    let Ok(destroyed) = crate::effect::without_regenerated_v1(state, destroyed) else {
+        return;
+    };
     let events = destroyed
         .into_iter()
-        .filter(|&id| !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, id))
         .map(|id| ProposedEvent::zone_change(id, Zone::Graveyard))
         .collect::<Vec<_>>();
     if !events.is_empty() {
@@ -531,17 +534,17 @@ pub(crate) fn destroy_batch(state: &mut GameState, objects: Vec<ObjectId>) {
 
 /// Destroys `object` through the engine's destroy leaf (indestructible and
 /// regeneration apply).
-pub(crate) fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) {
+pub(crate) fn destroy(ctx: &ExecCtx, state: &mut GameState, object: ObjectId) -> ChargeV1 {
     let mut ctx = ctx.clone();
     ctx.targets = vec![Target::Object(object)];
     ctx.target_contracts = Vec::new();
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::DestroyObject {
             object: ObjectRef::Target(0),
         },
         &ctx,
         state,
-    );
+    )
 }
 
 /// Records that `creature`'s current incarnation can't be regenerated this
@@ -1043,13 +1046,13 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if let Some(object) =
                 legal_object_target(ctx, state, 0, TargetSpec::ArtifactOrEnchantmentPermanent)
             {
-                destroy(ctx, state, object);
+                destroy(ctx, state, object).defer_crossing_v1();
             }
         }
-        P1aOpV1::FireV1 => fire_damage(ctx, state),
+        P1aOpV1::FireV1 => resolve_fire(ctx, state).defer_crossing_v1(),
         P1aOpV1::IceV1 => {
-            if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::AnyPermanent) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
+            if tap_ice_target(ctx, state).is_err() {
+                return;
             }
             crate::effect::execute(
                 &EffectOp::DrawCards {
@@ -1074,7 +1077,10 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let before = state.engine.event_history.len();
-            event::propose_and_commit(state, event::damage_from_exec_ctx_v1(ctx, target, 3));
+            let damage = event::damage_from_exec_ctx_v1(ctx, target, 3);
+            if event::try_propose_and_commit(state, damage).is_err() {
+                return;
+            }
             if let Target::Object(creature) = target {
                 let dealt = state.engine.event_history.iter().skip(before).any(|event| {
                     matches!(
@@ -1159,7 +1165,9 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
                 added
             };
-            destroy(ctx, state, creature);
+            if destroy(ctx, state, creature).is_err() {
+                return;
+            }
             if added {
                 p1a_state(state)
                     .no_regeneration
@@ -1202,7 +1210,11 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(contract) = ctx.ability_source_contract else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             let live = state.objects.get(source);
             if live.zone != Zone::Exile || live.v4.is_token {
                 return;
@@ -1328,11 +1340,17 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         P1aOpV1::VandalDestroyV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::R], 0, state) {
+            // A crossing in the payment stays latched for the dispatcher.
+            if !matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::R], 0, state),
+                Ok(true)
+            ) {
                 return;
             }
-            if let Some(artifact) = legal_object_target(ctx, state, 0, vandal_target_spec()) {
-                destroy(ctx, state, artifact);
+            if legal_object_target(ctx, state, 0, vandal_target_spec())
+                .is_some_and(|artifact| destroy(ctx, state, artifact).is_err())
+            {
+                return;
             }
             let vandal = live_ability_source(ctx, state).or_else(|| {
                 (state.objects.get(ctx.source).zone == Zone::Battlefield).then_some(ctx.source)
@@ -1403,14 +1421,23 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P1aOpV1::SiegeGangTokensV1 => {
             let token = token_id(GOBLIN_TOKEN);
             for _ in 0..3 {
-                crate::effect::execute(
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Goblin token iteration",
+                );
+                if crate::effect::try_execute_v1(
                     &EffectOp::CreateToken {
                         token_def: token,
                         controller: PlayerRef::Controller,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
         }
         P1aOpV1::VortexDamageV1 { player } => {
@@ -1440,10 +1467,65 @@ pub(crate) fn execute(op: &P1aOpV1, ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
+fn tap_ice_target(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    let target = |game: &GameState| legal_object_target(ctx, game, 0, TargetSpec::AnyPermanent);
+    let legal = if let Some(source) = state.objects.try_get(ctx.source).filter(|source| {
+        source.spell_copy_origin.is_some()
+            && source.zone == Zone::Stack
+            && ctx.stack_item_id.is_some()
+            && crate::eternal_premodern_p3d_v1::resolving_source(state) == Some(ctx.source)
+    }) {
+        // IceV1 identifies the half after the copy's row is popped. Supply its
+        // intrinsic colors only for the read-only query, before any event or draw.
+        let printed = source.v4.effective_color_mask;
+        let def = &CARD_DEFS[usize::from(source.card_def)];
+        state.objects.get_mut(ctx.source).v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, true);
+        let result = target(state);
+        state.objects.get_mut(ctx.source).v4.effective_color_mask = printed;
+        result
+    } else {
+        target(state)
+    };
+    // A tapped permanent stays legal for Ice, but only an untapped one can become tapped.
+    if let Some(object) = legal.filter(|&object| !state.objects.get(object).tapped) {
+        event::try_propose_and_commit(state, ProposedEvent::tap(object))?;
+    }
+    Ok(())
+}
+
+/// The resolver has popped this spell. FireV1 identifies the chosen half,
+/// and the resolving context names the copy that must supply its colors.
+fn resolve_fire(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    let Some(source) = state.objects.try_get(ctx.source).filter(|source| {
+        source.spell_copy_origin.is_some()
+            && source.zone == Zone::Stack
+            && ctx.stack_item_id.is_some()
+            && crate::eternal_premodern_p3d_v1::resolving_source(state) == Some(ctx.source)
+    }) else {
+        return fire_damage(ctx, state);
+    };
+
+    // Project only the intrinsic mask for both legality and prevention.
+    // Painter and Lattice still apply at each read. Stage the batch so a
+    // crossing needs no late write to restore the copy's printed colors.
+    let printed = source.v4.effective_color_mask;
+    let def = &CARD_DEFS[usize::from(source.card_def)];
+    let mut staged = state.clone();
+    crate::step_bound_v1::try_staged_effect_v1(state, &mut staged, ctx.source, |game| {
+        game.objects.get_mut(ctx.source).v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, false);
+        fire_damage(ctx, game)
+    })?;
+    staged.objects.get_mut(ctx.source).v4.effective_color_mask = printed;
+    *state = staged;
+    Ok(())
+}
+
 /// Fire's divided damage: each target still legal on resolution is dealt
 /// its share, as one simultaneous batch; an illegal target's share is not
 /// dealt (608.2b).
-fn fire_damage(ctx: &ExecCtx, state: &mut GameState) {
+fn fire_damage(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let filter = StandardTargetV1::DividedTwoDamageAnyTargetsV1;
     let spec = TargetSpec::StandardV1(filter);
     let damage = crate::eternal_legacy_e9a_v1::targets::division(filter, &ctx.targets, 2)
@@ -1466,8 +1548,9 @@ fn fire_damage(ctx: &ExecCtx, state: &mut GameState) {
         .map(|(target, amount)| event::damage_from_exec_ctx_v1(ctx, target, amount))
         .collect::<Vec<_>>();
     if !damage.is_empty() {
-        event::propose_and_commit_batch(state, damage);
+        event::try_propose_and_commit_batch(state, damage)?;
     }
+    Ok(())
 }
 
 /// Cursed Scroll's reveal: a card at random from its controller's hand is
@@ -1576,12 +1659,16 @@ fn drawn_this_turn(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
 /// owner's private choice (rule 401.4), so their positions stay private.
 pub(crate) fn put_on_bottom(state: &mut GameState, cards: &[ObjectId]) {
     for &card in cards {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Scrounger bottom iteration");
         let insert = if cards.len() == 1 {
             ProposedEvent::public_library_insert(card, LibraryPlacement::Bottom)
         } else {
             ProposedEvent::private_bottom_library_insert(card)
         };
-        event::propose_and_commit(state, insert);
+        if event::try_propose_and_commit(state, insert).is_err() {
+            return;
+        }
     }
 }
 
@@ -1765,7 +1852,7 @@ pub(crate) fn drive(
                 })
                 .collect::<Vec<_>>();
             if !goblins.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     goblins
                         .iter()
@@ -1774,7 +1861,8 @@ pub(crate) fn drive(
                             ProposedEvent::zone_change_preserving_known_identity(card, Zone::Hand)
                         })
                         .collect(),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             let rest = top
                 .into_iter()
@@ -1870,10 +1958,8 @@ pub(crate) fn drive(
         // Draws as frames, so each can be dredged; frames run last pushed
         // first, so a later instruction is pushed before the draw.
         P1aOpV1::IceV1 => {
-            let ctx = continuation.ctx.clone();
-            if let Some(object) = legal_object_target(&ctx, state, 0, TargetSpec::AnyPermanent) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
-            }
+            tap_ice_target(&continuation.ctx, state)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             push_draw_then_lose(continuation, 1, 0, path);
             Ok(false)
         }
@@ -2029,7 +2115,8 @@ pub(crate) fn finish_selection(
             let affordable = usize::try_from((life / 4).max(0)).unwrap_or(0);
             let keep = bindings.len().min(affordable);
             if keep == 0 {
-                sylvan_finish(state, player, &bindings, &[]);
+                sylvan_finish(state, player, &bindings, &[])
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let keep = u16::try_from(keep).unwrap_or(u16::MAX);
@@ -2053,7 +2140,8 @@ pub(crate) fn finish_selection(
                 .iter()
                 .map(|binding| binding.object)
                 .collect::<Vec<_>>();
-            sylvan_finish(state, player, chosen, &kept);
+            sylvan_finish(state, player, chosen, &kept)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             Ok(false)
         }
     }
@@ -2066,22 +2154,28 @@ fn sylvan_finish(
     player: PlayerId,
     chosen: &[EffectObjectBinding],
     kept: &[ObjectId],
-) {
+) -> ChargeV1 {
     for card in chosen {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Sylvan Library card iteration",
+        );
         if state.objects.get(card.object).zone != Zone::Hand
             || state.objects.get(card.object).zone_change_count != card.expected_zone_change_count
         {
             continue;
         }
         if kept.contains(&card.object) {
-            event::propose_and_commit(state, ProposedEvent::life_loss(player, 4));
+            event::try_propose_and_commit(state, ProposedEvent::life_loss(player, 4))?;
         } else {
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::private_top_library_insert(card.object),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 // ---- Hooks: triggers ----------------------------------------------------------------
@@ -2092,6 +2186,9 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     if !cfg!(feature = "eternal-fixtures") {
         return Vec::new();
     }
@@ -2100,6 +2197,11 @@ pub(crate) fn delayed_triggers(
     note_deaths(state, events);
     note_end_step(state, events);
     note_upkeep(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent observer cleanup");
     prune(state);
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
@@ -2346,9 +2448,16 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
         let CommittedEvent::UpkeepBegan { player } = *event else {
             continue;
         };
-        if let Err(source) =
-            crate::eternal_cards_v1::owned_draws_v1::portent::queue_due(state, player)
-        {
+        let queued = crate::eternal_cards_v1::owned_draws_v1::portent::queue_due(state, player);
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return;
+        }
+        if let Err(source) = queued {
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Portent observer refusal",
+            );
             halt(state, source);
             return;
         }

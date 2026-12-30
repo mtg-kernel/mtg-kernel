@@ -68,7 +68,7 @@ pub(crate) fn pass(s: &mut GameState, d: Decision) {
         }
         d => panic!("Sphinx Lore native decision {d:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 pub(crate) fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..32 {
@@ -100,7 +100,7 @@ pub(crate) fn cast(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..16 {
         match next(s) {
@@ -111,7 +111,7 @@ pub(crate) fn cast(
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1;
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -191,7 +191,7 @@ pub(crate) fn attack(
         match d {
             Decision::DeclareAttackers { player, eligible } if player == p && !declared => {
                 assert!(eligible.contains(&sphinx));
-                engine::step(s, Action::DeclareAttackers(vec![sphinx])).unwrap();
+                engine::issue_and_step_for_test(s, Action::DeclareAttackers(vec![sphinx])).unwrap();
                 declared = true;
             }
             Decision::ChooseTargets {
@@ -205,11 +205,20 @@ pub(crate) fn attack(
                 assert!(legal_targets.contains(&Target::Object(target)));
                 assert!(legal_targets.iter().all(|t|matches!(t,Target::Object(id)if s.objects.get(*id).owner==p&&s.objects.get(*id).zone==Zone::Graveyard&&card_def::CARD_DEFS[s.objects.get(*id).card_def as usize].types.iter().any(|t|matches!(t,CardType::Instant|CardType::Sorcery)))));
                 let before = s.clone();
-                assert!(engine::step(s, Action::ChooseTarget(Target::Object(sphinx))).is_err());
+                assert!(engine::issue_and_step_for_test(
+                    s,
+                    Action::ChooseTarget(Target::Object(sphinx))
+                )
+                .is_err());
                 assert_eq!(*s, before);
                 let mut replay = restore(s);
-                engine::step(&mut replay, Action::ChooseTarget(Target::Object(target))).unwrap();
-                engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut replay,
+                    Action::ChooseTarget(Target::Object(target)),
+                )
+                .unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target)))
+                    .unwrap();
                 assert_eq!(*s, replay);
                 targeted = true;
             }
@@ -264,7 +273,7 @@ pub(crate) fn pay_existing(
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut target_index = 0;
     for _ in 0..48 {
         match next(s) {
@@ -295,13 +304,14 @@ pub(crate) fn pay_existing(
                 };
                 assert!(ordinal < option_count);
                 let mut replay = restore(s);
-                engine::step(s, Action::ChooseEffectOption(ordinal)).unwrap();
-                engine::step(&mut replay, Action::ChooseEffectOption(ordinal)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseEffectOption(ordinal)).unwrap();
+                engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectOption(ordinal))
+                    .unwrap();
                 assert_eq!(*s, replay);
             }
             Decision::ChooseKicker { player, spell } => {
                 assert_eq!((player, spell), (p, card));
-                engine::step(s, Action::ChooseKicker(kick)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseKicker(kick)).unwrap();
             }
             Decision::ChooseTargets {
                 player,
@@ -310,7 +320,8 @@ pub(crate) fn pay_existing(
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[target_index]));
-                engine::step(s, Action::ChooseTarget(targets[target_index])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[target_index]))
+                    .unwrap();
                 target_index += 1;
             }
             Decision::ChooseCostTargets {
@@ -325,13 +336,13 @@ pub(crate) fn pay_existing(
                     .iter()
                     .find(|o| s.objects.get(**o).card_def == id("Mountain"))
                     .unwrap();
-                engine::step(s, Action::ChooseCostTarget(mountain)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseCostTarget(mountain)).unwrap();
             }
             Decision::Discard { player, count, .. } => {
                 assert_eq!((player, count), (p, 1));
                 let chosen = discard.unwrap();
                 assert!(s.players[p.index()].hand.contains(&chosen));
-                engine::step(s, Action::Discard(vec![chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::Discard(vec![chosen])).unwrap();
             }
             Decision::CastSpellOrPass { player, .. } => {
                 assert_eq!(player, p);
@@ -420,6 +431,74 @@ fn paid_attack_target_response_source_death_installs_original_controller_and_pai
         assert_eq!(s.players[p.opponent().index()].life, life - 3);
     }
 }
+#[test]
+fn restore_refuses_a_sphinx_grant_with_no_target_printing() {
+    use crate::state::StackTargetContractV4;
+
+    let p = PlayerId::P0;
+    let (mut state, _, card, _) = scenario(p, "Lightning Bolt");
+    let installed_at = install(&mut state, p, card);
+    pay_existing(
+        &mut state,
+        p,
+        card,
+        true,
+        &[Target::Player(p.opponent())],
+        (0, false, None),
+    );
+    assert!(engine::validate_restored_cast_receipts_v1(&mut restore(&state)).is_ok());
+
+    let missing = u16::try_from(card_def::CARD_DEFS.len()).unwrap();
+    let history = &mut state.engine.event_history;
+    let event::CommittedEvent::SphinxLoreV1 {
+        journal:
+            JournalV1::Installed {
+                target: StackTargetContractV4::Object { card_def, .. },
+                stack_item_id,
+                ..
+            },
+    } = &mut history[installed_at as usize]
+    else {
+        panic!("expected a Sphinx grant");
+    };
+    *card_def = missing;
+    let stack_item_id = *stack_item_id;
+    let published_at = history
+        .iter()
+        .position(|event| {
+            matches!(
+                event, event::CommittedEvent::SphinxLoreV1 {
+                    journal: JournalV1::Published { item, .. },
+                } if item.v4.stack_item_id == stack_item_id
+            )
+        })
+        .unwrap();
+    let event::CommittedEvent::SphinxLoreV1 {
+        journal: JournalV1::Published { item, .. },
+    } = &mut history[published_at]
+    else {
+        unreachable!();
+    };
+    let StackTargetContractV4::Object { card_def, .. } = &mut item.v4.target_contracts[0] else {
+        panic!("expected the Sphinx's card target");
+    };
+    *card_def = missing;
+
+    let mut restored = restore(&state);
+    assert_eq!(
+        installation(&restored, installed_at).unwrap_err(),
+        "Sphinx grant names no matching printing"
+    );
+    let (source, error) = engine::validate_restored_cast_receipts_v1(&mut restored).unwrap_err();
+    // Restore can reject the unusable printing before authenticating the cast route.
+    assert!(
+        error == "stack target printing names a card printing outside the catalog"
+            || (source == card
+                && error == "spell cast method is incompatible with its exact pre-stack route"),
+        "{source:?}: {error}"
+    );
+}
+
 #[test]
 fn actual_deep_analysis_printed_and_granted_costs_remain_distinct_with_restore_both_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {
@@ -693,7 +772,7 @@ fn real_published_attack_public_apis_and_grant_cast_tampering_refuse_readonly_bo
         install(&mut s, p, card);
         main2(&mut s, p);
         priority(&mut s, p);
-        engine::step(&mut s, Action::CastSpell(card)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(card)).unwrap();
         assert!(matches!(
             next(&mut s),
             Decision::ChooseEffectOption {
@@ -733,19 +812,22 @@ fn real_published_attack_public_apis_and_grant_cast_tampering_refuse_readonly_bo
                 }
             }
             let before = bad.clone();
-            assert!(engine::step(&mut bad, Action::ChooseEffectOption(0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(0)).is_err()
+            );
             assert_eq!(bad, before);
         }
         let mut replay = restore(&s);
-        engine::step(&mut s, Action::ChooseEffectOption(1)).unwrap();
-        engine::step(&mut replay, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectOption(1)).unwrap();
         assert_eq!(next(&mut s), next(&mut replay));
         assert_eq!(s, replay);
         assert!(
             matches!(next(&mut s),Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Player(p)))
         );
-        engine::step(&mut s, Action::ChooseTarget(Target::Player(p))).unwrap();
-        engine::step(&mut replay, Action::ChooseTarget(Target::Player(p))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Player(p))).unwrap();
+        engine::issue_and_step_for_test(&mut replay, Action::ChooseTarget(Target::Player(p)))
+            .unwrap();
         assert!(matches!(next(&mut s),Decision::CastSpellOrPass{player,..}if player==p));
         assert_eq!(next(&mut s), next(&mut replay));
         assert_eq!(s, replay);

@@ -184,7 +184,8 @@ mod tests {
         let mut state = crate::policy_observation_v6::tests::ready_state_with_turn_authority(actor);
         state.step = Step::DeclareAttackers;
         let attacker = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
-        engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+            .unwrap();
         state.step = Step::Main2;
         state.engine.combat = Default::default();
         put(&mut state, actor, "Mountain", Zone::Hand);

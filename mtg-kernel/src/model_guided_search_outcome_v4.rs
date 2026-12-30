@@ -41,10 +41,9 @@
 //! STRING only. [`CeilingStatusV4`] is produced after the search has
 //! already finished and its result is already fixed; there is no code path
 //! by which a slow decision selects differently from a fast one. The
-//! bit-identical replay test in the scorer proves the consequence: two
-//! runs produce byte-identical diagnostics apart from the wall-time
-//! fields, which are grouped into [`WallTimeV4`] precisely so a test (or
-//! an auditor) can excise them in one move rather than by naming fields.
+//! scorer's replay test checks each search status against its own timer,
+//! then compares diagnostics after normalizing the timers and their
+//! derived status and recomputing the chain and footer digest.
 //!
 //! **Atomic publication, by REPLACEMENT.** The whole episode file is
 //! rewritten after every record and moved into place with a single
@@ -322,10 +321,8 @@ pub struct WallTimeV4 {
     pub previous_record_response_micros: u64,
 }
 
-/// The footer's timing surface. Kept in a field literally named
-/// `wall_time`, like the decision record's, so one normalization rule
-/// ("replace the `wall_time` member") covers every record kind and cannot
-/// silently miss a timing field on a kind it did not know about.
+/// The footer groups its timers under `wall_time` like a decision record.
+/// Only a decision also carries a status derived from its search time.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FooterWallTimeV4 {
@@ -1455,7 +1452,9 @@ mod tests {
                 halves_agree_with_full_budget: true,
             }),
             protocol_request_kind: ProtocolRequestKindV4::Step,
-            search_ceiling_status: CeilingStatusV4::WithinSlo,
+            search_ceiling_status: CeilingStatusV4::classify_v4(
+                wall.search_micros as f64 / 1_000_000.0,
+            ),
             wall_time: wall,
         }
     }
@@ -2335,8 +2334,11 @@ mod tests {
             },
         );
         assert_ne!(fast, slow);
+        assert_eq!(fast.search_ceiling_status, CeilingStatusV4::WithinSlo);
+        assert_eq!(slow.search_ceiling_status, CeilingStatusV4::SloExceeded);
         let mut normalized = slow;
         normalized.wall_time = WallTimeV4::default();
+        normalized.search_ceiling_status = fast.search_ceiling_status;
         assert_eq!(fast, normalized);
     }
 

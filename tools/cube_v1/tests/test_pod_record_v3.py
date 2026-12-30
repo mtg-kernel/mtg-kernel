@@ -165,6 +165,17 @@ class PodRecordV3Tests(unittest.TestCase):
         with self.assertRaises(pod_record.RecordError):
             pod_record.validate_record(panic_bad)
 
+    def test_v4_names_are_unknown(self):
+        # The kernel reserves them for by-name pods, which can't be stored yet (#1342).
+        plan = synth.plan("aa", 0, mirror=0)
+        rec_v3 = _upgrade_record_to_v3(synth.record(plan, lambda _p, _g, _f: "draw"))
+        pod_record.validate_record(rec_v3)
+        schema = {"schema": "mtg-kernel-cube-pod-record/v4"}
+        interfaces = {"interfaces": "m4-interfaces/v4"}
+        for names in (schema, interfaces, {**schema, **interfaces}):
+            with self.subTest(names=names), self.assertRaisesRegex(pod_record.RecordError, "unknown version"):
+                pod_record.validate_record({**rec_v3, **names})
+
     def test_readers_halts_and_lengths_emits_v3_breakdowns_and_preserves_v2(self):
         plan = synth.plan("aa", 0, mirror=0)
         rec_v2 = synth.record(plan, lambda _p, _g, _f: "draw")

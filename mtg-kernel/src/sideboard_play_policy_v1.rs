@@ -459,6 +459,11 @@ struct FrozenPlayFreshSuccessorStateV1 {
     flat_v9: bool,
     tensorizer_v9: crate::native_flat_tensorizer_v9::NativeFlatTensorizerV9,
     columns_v9: crate::flat_policy_v6::FlatV9ColumnsV1,
+    /// Encoder-checked uniform selection (`encoder_checked_uniform_v1`) of a
+    /// FlatV9 collection policy: None for every constructed policy; only the
+    /// explicit collection mode sets it. Forks and sampling resets keep the
+    /// mode with zero counts; conversions and opponent forks drop it.
+    uniform: Option<crate::encoder_checked_uniform_v1::EncoderCheckedUniformV1>,
 }
 
 impl FrozenPlayFreshSuccessorStateV1 {
@@ -468,6 +473,10 @@ impl FrozenPlayFreshSuccessorStateV1 {
             flat_v7: self.flat_v7,
             flat_v8: self.flat_v8,
             flat_v9: self.flat_v9,
+            uniform: self
+                .uniform
+                .as_ref()
+                .map(crate::encoder_checked_uniform_v1::EncoderCheckedUniformV1::fresh_like_v1),
             ..Self::default()
         }
     }
@@ -1550,7 +1559,7 @@ impl FrozenPlayPolicyV1 {
 
     /// The FlatV9 conversion of a FlatV8 policy (M2 task T6): its net becomes
     /// the FlatV9 net with `object_columns` (`[64, 33]`) and `state_columns`
-    /// (`[64, 51]`) as the new first-layer columns, and it scores FlatV9 rows
+    /// (`[64, 53]`) as the new first-layer columns, and it scores FlatV9 rows
     /// of FlatV9 games (`flat_v9_history_v1` enabled). Refused for every
     /// other policy.
     pub(crate) fn into_flat_v9_v1(
@@ -1656,6 +1665,7 @@ impl FrozenPlayPolicyV1 {
         require(
             !self.sampling_initialized
                 && self.collection_sampler.is_none()
+                && !self.uniform_selector_active_v1()
                 && !self.fast_search_forward
                 && self.inference_cache.is_none()
                 && self.inference_key.is_empty()
@@ -1706,6 +1716,45 @@ impl FrozenPlayPolicyV1 {
         self.collection_sampler = Some(UnclampedSoftmaxScratchV1::default());
     }
 
+    /// Switch this FlatV9 policy's own decisions, in every chair it plays, to
+    /// encoder-checked uniform selection (`encoder_checked_uniform_v1`): each
+    /// decision is still encoded, tensorized and scored, and only then drawn
+    /// uniformly. Collection forks inherit it; opponents never do. Refused
+    /// for every other policy.
+    pub(crate) fn enable_encoder_checked_uniform_v1(&mut self) -> Result<(), String> {
+        require(
+            self.s_model.is_none()
+                && self.w_model.is_none()
+                && self.input_contract.is_none()
+                && self.collection_sampler.is_none(),
+            "encoder-checked uniform selection requires a plain FlatV9 policy",
+        )?;
+        let fresh = self
+            .fresh_successor
+            .as_mut()
+            .filter(|fresh| fresh.flat_v9)
+            .ok_or("encoder-checked uniform selection requires the FlatV9 encoder")?;
+        fresh.uniform = Some(Default::default());
+        Ok(())
+    }
+
+    /// This game's checked and selected uniform decisions by chair, or None
+    /// when the mode is off. Refused while a check awaits its selection.
+    pub(crate) fn uniform_selection_counts_v1(
+        &self,
+    ) -> Option<Result<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1, String>> {
+        self.fresh_successor
+            .as_ref()
+            .and_then(|fresh| fresh.uniform.as_ref())
+            .map(|uniform| uniform.counts_v1())
+    }
+
+    fn uniform_selector_active_v1(&self) -> bool {
+        self.fresh_successor
+            .as_ref()
+            .is_some_and(|fresh| fresh.uniform.is_some())
+    }
+
     /// Score with the search-only fast forward from now on (and in forks).
     /// Outputs differ from the ordinary forward only in the last bits of
     /// each tanh; ordinary play, training and evaluation never set this.
@@ -1744,11 +1793,20 @@ impl FrozenPlayPolicyV1 {
     /// production sampler, never the learner's collection mode.
     pub(crate) fn with_legacy_collection_sampler_v1(mut self) -> Self {
         self.collection_sampler = None;
+        if let Some(fresh) = &mut self.fresh_successor {
+            fresh.uniform = None;
+        }
         self
     }
 
-    /// The collection sampler identity when the line (b) mode is active.
+    /// The collection sampler identity when the line (b) mode or the
+    /// encoder-checked uniform mode is active.
     pub(crate) fn collection_sampler_identity_v1(&self) -> Option<&'static str> {
+        if self.uniform_selector_active_v1() {
+            return Some(
+                crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1,
+            );
+        }
         self.collection_sampler
             .as_ref()
             .map(|_| UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1)
@@ -1759,7 +1817,9 @@ impl FrozenPlayPolicyV1 {
     /// generations (V3's `successor` and V4's `fresh_successor`) share the
     /// same wide sampler identity and action bound.
     pub fn runtime_sampler_identity_v1(&self) -> &'static str {
-        if self.collection_sampler.is_some() {
+        if self.uniform_selector_active_v1() {
+            crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1
+        } else if self.collection_sampler.is_some() {
             UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1
         } else if self.successor.is_some() || self.fresh_successor.is_some() {
             WIDE_CATEGORICAL_SAMPLER_VERSION_V1
@@ -1769,7 +1829,7 @@ impl FrozenPlayPolicyV1 {
     }
 
     pub fn runtime_sampler_max_actions_v1(&self) -> usize {
-        if self.collection_sampler.is_some() {
+        if self.collection_sampler.is_some() || self.uniform_selector_active_v1() {
             UNCLAMPED_SOFTMAX_MAX_ACTIONS_V1
         } else if self.successor.is_some() || self.fresh_successor.is_some() {
             WIDE_CATEGORICAL_MAX_ACTIONS_V1
@@ -2575,6 +2635,23 @@ impl FrozenPlayPolicyV1 {
         &mut self,
         session: &FastActorSessionV1,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV3), String> {
+        let (selected, scores) = self.select_training_v3(session)?;
+        #[cfg(test)]
+        OWNED_TRAINING_TENSORS_V1.with(|copies| copies.set(copies.get() + 1));
+        let tensor = self
+            .successor
+            .as_ref()
+            .ok_or("missing successor tensor")?
+            .tensor
+            .clone();
+        Ok((selected, scores, tensor))
+    }
+
+    /// Leaves the scored tensor in the policy for immediate capture.
+    pub(crate) fn select_training_v3(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), String> {
         require(
             self.successor.is_some(),
             "training requires explicit successor features",
@@ -2588,13 +2665,7 @@ impl FrozenPlayPolicyV1 {
             decision.acting_player,
             decision.legal_action_count,
         )?;
-        let tensor = self
-            .successor
-            .as_ref()
-            .ok_or("missing successor tensor")?
-            .tensor
-            .clone();
-        Ok((selected, scores, tensor))
+        Ok((selected, scores))
     }
 
     /// V4 sibling of `select_with_training_tensor_v3`, for a policy with an
@@ -2632,6 +2703,23 @@ impl FrozenPlayPolicyV1 {
         >,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, NativeFlatDecisionTensorV4), SelectionErrorV1>
     {
+        let (selected, scores) =
+            self.select_training_offset_typed_v4(session, london_keep_offset)?;
+        #[cfg(test)]
+        OWNED_TRAINING_TENSORS_V1.with(|copies| copies.set(copies.get() + 1));
+        let tensor = self.last_scored_training_tensor_v4()?.clone();
+        Ok((selected, scores, tensor))
+    }
+
+    /// Borrow the scored tensor for the offset. Sampling advances the seat stream
+    /// and leaves both the tensor and any blocker pairs intact until the next score.
+    pub(crate) fn select_training_offset_typed_v4(
+        &mut self,
+        session: &FastActorSessionV1,
+        london_keep_offset: Option<
+            crate::expanded_deck_training_v1::london_keep_offset_v1::OffsetVectorV1,
+        >,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), SelectionErrorV1> {
         require(
             self.fresh_successor.is_some(),
             "training requires explicit V4 successor features",
@@ -2640,12 +2728,11 @@ impl FrozenPlayPolicyV1 {
             return Err("cannot collect a terminal decision".into());
         };
         let scores = self.score_fast_session_typed_v1(session)?;
-        let tensor = self
+        let tensor = &self
             .fresh_successor
             .as_ref()
             .ok_or("missing fresh successor tensor")?
-            .tensor
-            .clone();
+            .tensor;
         let adjusted = match london_keep_offset {
             Some(offset) => {
                 crate::expanded_deck_training_v1::london_keep_offset_v1::offset_logits_v1(
@@ -2665,7 +2752,40 @@ impl FrozenPlayPolicyV1 {
             decision.legal_action_count,
             adjusted.is_some(),
         )?;
-        Ok((selected, scores, tensor))
+        Ok((selected, scores))
+    }
+
+    /// One decision of a chair that another player than this policy holds, the
+    /// uniform one (`cube_m3_panel_v1`). The decision gets the same encoder,
+    /// tensor and scorer checks as this policy's own. Then the chair's own
+    /// stream picks the action (`cube_draft_v1::uniform_index`), also from a
+    /// single one. The scores never reach the draw.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn select_uniform_chair_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+    ) -> Result<(u32, FrozenPlayDecisionScoresV1), SelectionErrorV1> {
+        require(
+            self.sampling_initialized
+                && self.collection_sampler_identity_v1().is_none()
+                && self
+                    .fresh_successor
+                    .as_ref()
+                    .is_some_and(|fresh| fresh.flat_v9),
+            "a uniform chair needs a started FlatV9 policy with its ordinary sampler",
+        )?;
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            return Err("cannot collect a terminal decision".into());
+        };
+        let scores = self.score_fast_session_typed_v1(session)?;
+        let width = scores.logits.len();
+        require(
+            width > 0 && width == decision.legal_action_count as usize,
+            "scorer and legal action counts differ",
+        )?;
+        let chair = usize::from(seat_index_v1(decision.acting_player));
+        let drawn = crate::cube_draft_v1::uniform_index(&mut self.seat_rng[chair], width);
+        Ok((drawn as u32, scores))
     }
     pub fn embedding_rows_v1(&self) -> &[f32] {
         &self.embeddings
@@ -2815,9 +2935,22 @@ impl FrozenPlayPolicyV1 {
             fresh.extensions = encoded.v4.extensions;
             fresh.columns_v9 = encoded.columns;
             drop(span);
-            return self.score_owned().map_err(|error| {
+            let scores = self.score_owned().map_err(|error| {
                 SelectionErrorV1::Other(format!("{error}; decision={decision:?}"))
-            });
+            })?;
+            // The FlatV9 encoding, tensorization and its checks, and the
+            // scorer's output check passed: the uniform draw may follow.
+            if let Some(uniform) = self
+                .fresh_successor
+                .as_mut()
+                .and_then(|fresh| fresh.uniform.as_mut())
+            {
+                uniform.record_check_v1(
+                    seat_index_v1(decision.acting_player),
+                    decision.legal_action_count,
+                )?;
+            }
+            return Ok(scores);
         }
         if let Some(fresh) = &mut self.fresh_successor {
             let span =
@@ -3000,6 +3133,7 @@ impl FrozenPlayPolicyV1 {
             self.fresh_successor.is_some()
                 && self.successor.is_none()
                 && self.collection_sampler.is_none()
+                && !self.uniform_selector_active_v1()
                 && !self.fast_search_forward,
             "ensemble members require ordinary V4 scoring and the deployed wide sampler",
         )?;
@@ -3071,7 +3205,10 @@ impl FrozenPlayPolicyV1 {
         &mut self,
         session: &FastActorSessionV1,
     ) -> Result<(u32, FrozenPlayDecisionScoresV1, Vec<String>), String> {
-        if self.collection_sampler.is_some() || self.trace.is_some() {
+        if self.collection_sampler.is_some()
+            || self.uniform_selector_active_v1()
+            || self.trace.is_some()
+        {
             return Err("viewer capture requires the frozen sampler without a legacy trace".into());
         }
         let FastActorResponseV1::Decision(decision) = session.current_response() else {
@@ -3198,6 +3335,10 @@ impl FrozenPlayPolicyV1 {
                         &mut fresh.tensor,
                     )
                     .map_err(|e| format!("V4 visible tensorization: {e:?}"))?;
+                #[cfg(feature = "fixture-flat-v4-json")]
+                crate::spellbench_scorer_v1::fixture_transport_v1::after_fill_v1(
+                    &mut fresh.tensor,
+                )?;
                 (
                     ForwardPathV1::TransferV4,
                     encoded_decision_view_v4(&fresh.tensor),
@@ -3540,7 +3681,7 @@ impl FrozenPlayPolicyV1 {
     /// would use for `logits`, without drawing. The unclamped collection
     /// sampler has no integer masses and is refused.
     pub fn deployed_masses_v1(&mut self, logits: &[f32]) -> Result<Vec<u128>, String> {
-        if self.collection_sampler.is_some() {
+        if self.collection_sampler.is_some() || self.uniform_selector_active_v1() {
             return Err(
                 "deployed masses are not defined for the unclamped collection sampler".into(),
             );
@@ -3584,10 +3725,7 @@ impl FrozenPlayPolicyV1 {
             logits.len() == legal_count as usize,
             "scorer and legal action counts differ",
         )?;
-        let index = match seat {
-            PlayerSeatV1::P0 => 0,
-            PlayerSeatV1::P1 => 1,
-        };
+        let index = usize::from(seat_index_v1(seat));
         #[cfg(feature = "gameplay-decision-trace-v1")]
         let before = self
             .trace
@@ -3608,6 +3746,19 @@ impl FrozenPlayPolicyV1 {
                     "sampler_seed_sha256":hash(&seed.to_le_bytes()),
                     "inverse_cdf_draw_sha256":hash(&crate::fast_sampler::splitmix64_first(seed).to_le_bytes())}));
             }
+        }
+        if let Some(uniform) = self
+            .fresh_successor
+            .as_mut()
+            .and_then(|fresh| fresh.uniform.as_mut())
+        {
+            // The draw consumes the check this decision's scoring recorded;
+            // the London keep offset never applies to uniform chairs.
+            require(
+                !force_unclamped,
+                "encoder-checked uniform selection refuses the London keep offset",
+            )?;
+            return uniform.select_v1(seat_index_v1(seat), legal_count, seed);
         }
         if force_unclamped {
             let selected = UnclampedSoftmaxScratchV1::default()
@@ -3811,6 +3962,9 @@ fn cached_forward_v1(
 
 #[cfg(test)]
 thread_local! {
+    /// Number of independent owned training tensors requested by this thread.
+    pub(crate) static OWNED_TRAINING_TENSORS_V1: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// Tests only: whether this thread's search forks skip S's state digest
     /// (on, as in production), so a test can run both paths and compare.
     pub(crate) static S_SEARCH_DIGEST_SKIP_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -4028,6 +4182,13 @@ impl PairedBo1PolicyV1 for FrozenPlayPolicyV1 {
     }
 }
 
+fn seat_index_v1(seat: PlayerSeatV1) -> u8 {
+    match seat {
+        PlayerSeatV1::P0 => 0,
+        PlayerSeatV1::P1 => 1,
+    }
+}
+
 fn policy_error(message: String) -> RlSessionError {
     RlSessionError {
         code: RlSessionErrorCode::StaleEnvironmentBinding,
@@ -4211,6 +4372,80 @@ fn row_cache_enabled_v1() -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "fixture-flat-v4-json")]
+    #[test]
+    fn fixture_flat_v4_uses_the_decoded_rows_for_forward_cache_and_capture() {
+        use crate::agent_bridge_flat_v4_encode::tensor_bits_v1;
+        use crate::inference_cache_v1::InferenceCacheV1;
+        use crate::spellbench_scorer_v1::fixture_transport_v1::{change_next_wire, Run};
+
+        let (mut state, hunter, _, _) =
+            crate::rl_session::avenging_hunter_undercity_arena_choose_targets_state_v1(false);
+        crate::rl_session::shuffle_trigger_source_into_library_v1(
+            &mut state,
+            hunter,
+            crate::ids::PlayerId::P0,
+        );
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let score_bits = |s: &FrozenPlayDecisionScoresV1| {
+            (
+                s.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                s.value.to_bits(),
+            )
+        };
+        let exercise = |mode: Option<&str>, change_second: bool| {
+            let run = mode.map(|m| Run::new(m).unwrap());
+            let mut policy = FrozenPlayPolicyV1::training_fixture_v4();
+            let cache = InferenceCacheV1::shared(8 << 20);
+            policy.attach_inference_cache_v1(&cache).unwrap();
+            policy.reset_sampling_v1([55, 66]);
+            let episode = run.as_ref().map(|r| r.begin().unwrap());
+            let mut rows = Vec::new();
+            for step in 0..2 {
+                if step == 1 && change_second {
+                    change_next_wire();
+                }
+                let (selected, scores, tensor) =
+                    policy.select_with_training_tensor_v4(&session).unwrap();
+                assert_eq!(policy.last_scored_training_tensor_v4().unwrap(), &tensor);
+                let replay = policy.score_training_tensor_v4(&tensor).unwrap();
+                assert_eq!(score_bits(&scores), score_bits(&replay));
+                rows.push((
+                    selected,
+                    score_bits(&scores),
+                    serde_json::to_vec(&tensor_bits_v1(&tensor)).unwrap(),
+                    policy.seat_rng,
+                ));
+            }
+            if let Some(episode) = episode {
+                episode.finish_v1(rows.len()).unwrap();
+                assert_eq!(
+                    run.as_ref().unwrap().receipt().unwrap(),
+                    json!({
+                        "schema": "mtg-kernel-fixture-flat-v4/v1",
+                        "mode": mode.unwrap(), "recorded": 2, "scored": 2,
+                        "round_trips": if mode == Some("json") { 2 } else { 0 }
+                    })
+                );
+            }
+            let stats = cache.lock().unwrap().stats().clone();
+            assert_eq!(stats.requests, 2);
+            assert_eq!(stats.hits, u64::from(!change_second));
+            assert_eq!(stats.forwards, 2 - stats.hits);
+            (rows, stats)
+        };
+        let ordinary = exercise(None, false);
+        assert_eq!(exercise(Some("direct"), false), ordinary);
+        assert_eq!(exercise(Some("json"), false), ordinary);
+        // Repeat the same menu but change only the serialized state. A scorer
+        // that discards the decoded tensor would reuse the first cache entry.
+        let (changed, _) = exercise(Some("json"), true);
+        assert_eq!(changed[0], ordinary.0[0]);
+        assert_ne!(changed[1].1, ordinary.0[1].1);
+        assert_ne!(changed[1].2, ordinary.0[1].2);
+        assert_eq!(changed[1].3, ordinary.0[1].3);
+    }
 
     #[test]
     fn unclamped_collection_sampler_takes_one_seat_stream_draw_per_decision() {
@@ -4637,6 +4872,8 @@ mod tests {
         assert!(validate_card_namespace(&source, &changed).is_err());
     }
 
+    // Fresh transfer requires compiled card IDs to match the embedded Pauper registry.
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[test]
     fn from_fresh_registry_transfer_v1_nests_ancestry_and_installs_transferred_model() {
         use crate::native_flat_tensorizer_v3::{

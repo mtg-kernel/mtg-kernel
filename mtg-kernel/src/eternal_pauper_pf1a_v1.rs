@@ -346,6 +346,8 @@ pub(crate) fn finish_selection(
                     }
                     // The genuine discard path (madness included).
                     crate::engine::commit_discarded_card(state, card.object);
+                    crate::step_bound_v1::crossed_v1(state)
+                        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                     true
                 }
                 Zone::Battlefield => {
@@ -356,11 +358,13 @@ pub(crate) fn finish_selection(
                     }
                     // A permanent that a replacement keeps on the battlefield
                     // has not been sacrificed (Gut's convention).
-                    crate::event::log_sacrifice(state, card.object);
-                    crate::event::propose_and_commit(
+                    crate::event::log_sacrifice_owned(state, card.object, None)
+                        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+                    crate::event::try_propose_and_commit(
                         state,
                         ProposedEvent::zone_change(card.object, Zone::Graveyard),
-                    );
+                    )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                     state
                         .objects
                         .try_get(card.object)

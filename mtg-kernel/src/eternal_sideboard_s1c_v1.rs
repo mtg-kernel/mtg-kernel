@@ -353,19 +353,7 @@ pub(crate) fn execute(op: &S1cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                 })
                 .collect::<Vec<_>>();
-            let destroyed = candidates
-                .into_iter()
-                .filter(|&object| {
-                    !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, object)
-                })
-                .collect::<Vec<_>>();
-            event::propose_and_commit_batch(
-                state,
-                destroyed
-                    .into_iter()
-                    .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-                    .collect(),
-            );
+            crate::effect::destroy_batch_with_regeneration_v1(state, candidates);
         }
         S1cOpV1::FeedTheSwarmV1 => {
             let Some(target) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
@@ -560,6 +548,7 @@ pub(crate) fn finish_selection(
                         state,
                         target.object,
                     )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?
                 {
                     event::propose_and_commit(
                         state,
@@ -601,7 +590,8 @@ pub(crate) mod statics {
     }
 
     /// Urborg, Tomb of Yawgmoth: "Each land is a Swamp in addition to its
-    /// other land types."
+    /// other land types." A permanent that stopped being a land (Oko's Elk)
+    /// is none (205.3d).
     pub(crate) fn is_extra_swamp(state: &GameState, object: ObjectId) -> bool {
         state.objects.try_get(object).is_some_and(|live| {
             live.zone == Zone::Battlefield
@@ -611,6 +601,7 @@ pub(crate) mod statics {
                         .contains(&CardType::Land)
                 })
         }) && any_active(state, URBORG)
+            && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
     }
 
     /// The timestamp of the latest Urborg, Tomb of Yawgmoth whose ability
@@ -648,22 +639,6 @@ pub(crate) mod statics {
                 Vec::new()
             };
         }
-        let live = state.objects.get(object);
-        let def = &CARD_DEFS[live.card_def as usize];
-        let own_black = def
-            .primary_mana_ability_choices(live.v4.chosen_color)
-            .contains(&ManaColor::B)
-            || def
-                .additional_mana_abilities
-                .iter()
-                .any(|ability| ability.colors.contains(&ManaColor::B))
-            || def
-                .restricted_mana_abilities
-                .iter()
-                .any(|ability| ability.colors.contains(&ManaColor::B));
-        if own_black {
-            return Vec::new();
-        }
         vec![ManaColor::B]
     }
 
@@ -692,26 +667,29 @@ pub(crate) mod statics {
 
     /// Hullbreacher: "If an opponent would draw a card except the first one
     /// they draw in each of their draw steps, instead you create a Treasure
-    /// token." The Hullbreacher controller who gets the Treasure when
-    /// `drawer`'s draw is replaced.
+    /// token." Returns the replacing Hullbreacher and its controller.
     pub(crate) fn hullbreacher_replaces_draw(
         state: &GameState,
         drawer: PlayerId,
-    ) -> Option<PlayerId> {
+    ) -> Option<(ObjectId, PlayerId)> {
         if crate::eternal_cards_v1::is_first_draw_in_draw_step(state, drawer) {
             return None;
         }
-        hullbreacher_controller(state, drawer)
+        hullbreacher_source(state, drawer)
     }
 
     pub(crate) fn hullbreacher_controller(state: &GameState, drawer: PlayerId) -> Option<PlayerId> {
+        hullbreacher_source(state, drawer).map(|(_, controller)| controller)
+    }
+
+    fn hullbreacher_source(state: &GameState, drawer: PlayerId) -> Option<(ObjectId, PlayerId)> {
         let hullbreacher = card_id_by_name(HULLBREACHER)?;
         battlefield(state).find_map(|object| {
             let live = state.objects.get(object);
             (live.card_def == hullbreacher
                 && live.controller != drawer
                 && active_named(state, object, HULLBREACHER))
-            .then_some(live.controller)
+            .then_some((object, live.controller))
         })
     }
 

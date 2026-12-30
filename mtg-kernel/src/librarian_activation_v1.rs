@@ -4,6 +4,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::StackItemId;
 use crate::state::{GameState, StackItem, StackItemKind, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,7 +71,8 @@ pub(crate) fn record_paid(state: &mut GameState, id: StackItemId) {
             .event_history
             .push(CommittedEvent::LibrarianActivationCommittedV1 {
                 item: Box::new(item.clone()),
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -121,7 +124,8 @@ pub(crate) fn record_countered(
         .event_history
         .push(CommittedEvent::LibrarianActivationCounterRemovalV1 {
             item: Box::new(owner.item),
-        });
+        })
+        .defer_crossing_v1();
     state
         .engine
         .event_history
@@ -130,7 +134,8 @@ pub(crate) fn record_countered(
             operation: OperationV1::Countered {
                 removal_history_index,
             },
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -196,7 +201,8 @@ pub(crate) fn record_resolved(
                     .map_err(|_| "draw occurrence exceeds u64")?,
                 counter_history_index: counter,
             },
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 
@@ -229,7 +235,8 @@ pub(crate) fn finish(state: &mut GameState, item: &StackItem) {
         .push(CommittedEvent::LibrarianActivationFinishedV1 {
             stack_item_id: item.v4.stack_item_id,
             operation_history_index: u64::try_from(*operation).expect("bounded history"),
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn validate_item(state: &GameState, item: &StackItem) -> Result<(), String> {
@@ -520,7 +527,7 @@ mod tests {
             assert!(matches!(crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::CastSpellOrPass { activatable_abilities, .. }
                 if activatable_abilities.contains(&(source, 0))));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ActivateAbility(source, 0),
             )
@@ -591,7 +598,11 @@ mod tests {
                     item.controller = actor.opponent();
                 }
                 let bytes = serde_json::to_vec(&forged).unwrap();
-                assert!(crate::engine::step(&mut forged, crate::engine::Action::Pass).is_err());
+                assert!(crate::engine::issue_and_step_for_test(
+                    &mut forged,
+                    crate::engine::Action::Pass
+                )
+                .is_err());
                 assert_eq!(serde_json::to_vec(&forged).unwrap(), bytes);
             }
         }

@@ -32,6 +32,8 @@ pub enum KolaghanModeV1 {
     DestroyArtifactV1,
     /// "Kolaghan's Command deals 2 damage to any target."
     DamageV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    DestroyEnchantmentV1,
 }
 
 /// The filters of wave C1c.
@@ -63,6 +65,10 @@ impl KolaghanModeV1 {
 
     /// Whether this mode's target is a permanent.
     fn takes_permanent(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if self == Self::DestroyEnchantmentV1 {
+            return true;
+        }
         matches!(self, Self::DestroyArtifactV1 | Self::DamageV1)
     }
 }
@@ -134,6 +140,8 @@ fn battlefield_matches(state: &GameState, mode: KolaghanModeV1, object: ObjectId
     let has = |card_type| crate::engine::object_has_type(state, object, card_type);
     match mode {
         KolaghanModeV1::DestroyArtifactV1 => has(CardType::Artifact),
+        #[cfg(feature = "popular-202612-fixtures")]
+        KolaghanModeV1::DestroyEnchantmentV1 => has(CardType::Enchantment),
         // 115.4: "any target" is a creature, player, planeswalker or battle.
         KolaghanModeV1::DamageV1 => has(CardType::Creature) || has(CardType::Planeswalker),
         KolaghanModeV1::ReturnCreatureCardV1 | KolaghanModeV1::DiscardV1 => false,

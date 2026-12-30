@@ -181,22 +181,23 @@ pub(crate) fn pyroblast_target_fixture_v1() -> (crate::state::GameState, ObjectI
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
     state.players[1].mana_pool[ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(chrysalis)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(chrysalis)).unwrap();
     engine::advance_until_decision(&mut state);
     assert_eq!(state.stack.len(), 2);
-    engine::step(&mut state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(chrysalis))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(counterspell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(chrysalis)))
+        .unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::Pass).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(pyroblast)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(pyroblast)).unwrap();
     if matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseSpellMode { .. }
     ) {
-        engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
     }
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut state)
     else {
@@ -297,7 +298,7 @@ mod tests {
                     engine::advance_until_decision(&mut applied.state),
                     Decision::CastSpellOrPass { .. }
                 ));
-                engine::step(&mut applied.state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut applied.state, Action::Pass).unwrap();
             }
             assert_eq!(applied.state.objects.get(pyroblast).zone, Zone::Graveyard);
             assert_eq!(

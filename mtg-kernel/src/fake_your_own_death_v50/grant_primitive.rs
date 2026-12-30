@@ -519,12 +519,12 @@ mod tests {
             state.players[actor.index()].mana_pool[crate::mana::ManaColor::U.pool_index()] = 1;
             assert!(matches!(crate::engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == actor));
-            crate::engine::step(&mut state, Action::CastSpell(witness)).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(witness)).unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Object(creature)),
             )
@@ -539,7 +539,7 @@ mod tests {
                         break;
                     }
                     Decision::CastSpellOrPass { .. } => {
-                        crate::engine::step(&mut state, Action::Pass).unwrap()
+                        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     other => panic!("unexpected genuine Witness resolution {other:?}"),
                 }

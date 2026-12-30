@@ -51,7 +51,8 @@ PATH_RULES: list[tuple[tuple[str, ...], str]] = [
     (("tools/w5/*", ".github/workflows/w5-tools.yml"), "w5-tools"),
     ((".github/workflows/*",), "workflow"),
     # The website (viewer.yml builds, tests and publishes it). No crate source, Rust test, Python test or other
-    # workflow reads a file under viewer/ (tools/ci/tests/test_ci_scope.py pins the files that name it);
+    # workflow reads a file under viewer/ (tools/ci/tests/test_ci_scope.py pins the files that name it; the Pages
+    # builder web/engine/assemble_pages.py reads it, and only viewer.yml runs that builder);
     # python/tools/viewer_* and python/tests/test_viewer_* are Python files and keep the Python set. Neutral
     # like docs: with other files, those files decide alone.
     (("viewer/*",), "viewer"),
@@ -80,7 +81,9 @@ PATH_RULES: list[tuple[tuple[str, ...], str]] = [
     (("python/tools/run_rust_workspace_tests.py", "python/tools/rust_workspace_lib_plan.py",
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
-      "python/tools/rust_limited_only_known_failures.json", "python/tools/run_rust_integration_tests.py",
+      "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
+      "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py",
       "python/tools/limited_*_session_v*.py"), "pr"),
@@ -99,7 +102,7 @@ SCOPES: dict[str, dict] = {
     "w5-tools": {"jobs": [],
                  "summary": "nothing in ci.yml: w5-tools.yml runs its Linux (Python 3.11) and Windows unit jobs and "
                             "the cgroup acceptance on these paths"},
-    "python": {"jobs": ["python-env-build", "python-tests"],
+    "python": {"jobs": ["python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"],
                "summary": "the Python test binaries and shards, Linux and Windows"},
     "rules-limited": {"jobs": ["rust-quality", "limited-build", "rust-limited-groups"],
                       "summary": "formatting and Clippy, the shared Limited build and every Limited group, Linux "
@@ -117,6 +120,7 @@ DISPATCH_SCOPES = ["trainer", "tools", "python", "rules-limited"]
 # differential tests, the tensorizers and replay caches, the keep-lean and pass-lean offsets, which live in
 # expanded_deck_training_v1, the checkpoint container and receipt code).
 TRAINER_FILTERS = [
+    "policy_surface_v5::", "xmage_graph_v1::", "ids::",
     "expanded_deck_training_v1::", "native_policy_train_step_v1::", "native_expanded_training_run_v1::",
     "native_policy_value_net_v1::", "training_math_v1::", "native_flat_tensorizer_v", "inference_cache_v1::",
     "native_train_state_payload_v1::", "native_trainer_schedule_v", "native_trainer_v1::", "native_training_",
@@ -130,7 +134,7 @@ TRAINER_FILTERS = [
     # (KL gradient), the training baseline, the CUDA training bridge, the exact GPU learner, the trajectory records
     # the update consumes and the learner's model snapshot.
     "native_policy_anchor_v1::", "native_policy_baseline_state_v4::", "native_full_episode_trajectory_v",
-    "private_physical_trajectory_", "common_model_snapshot_v1::",
+    "private_physical_trajectory_", "common_model_snapshot_v1::", "encoder_checked_uniform_v1::",
     # Compiled only with the CUDA features (third shard, built with them, as the full set's host-safe CUDA step):
     # the CUDA training bridge, the exact GPU learner and the trainer's CUDA-gated tests.
     "experimental_burn_net8_packed_v1::", "gpu_exact_v1::", "expanded_deck_training_v1::public_features::",
@@ -151,8 +155,10 @@ TRAINER_SHARDS = [
      "vector_tanh_v1::"],
 ]
 # Filters added after the timing run go to the first shard (its measured share was the larger only by 26 s).
-TRAINER_SHARDS[0] += ["native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
-                      "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::"]
+TRAINER_SHARDS[0] += ["policy_surface_v5::", "xmage_graph_v1::", "ids::",
+                      "native_policy_anchor_v1::", "native_policy_baseline_state_v4::",
+                      "native_full_episode_trajectory_v", "private_physical_trajectory_", "common_model_snapshot_v1::",
+                      "encoder_checked_uniform_v1::"]
 TRAINER_SHARDS.append(["experimental_burn_net8_packed_v1::", "gpu_exact_v1::",
                        "expanded_deck_training_v1::public_features::", "expanded_deck_training_v1::stack_features::",
                        "expanded_deck_training_v1::tests::ordinary_trainer_v4_update_rejects_fixed_partition_backward_on_cuda"])
@@ -163,6 +169,7 @@ TRAINER_SHARD_FEATURES = ["", "", "experimental-burn-net8-packed-cuda-v1,gpu-exa
 # leave out, each with its reason. The trainer-tests job fails on any referenced module that is neither filtered
 # nor listed here, so a new backend is examined before it can skip its tests.
 TRAINING_REFERENCE_EXCLUSIONS = {
+    "paired_bo1_harness_v1": "physical-seat seed derivation only, covered by the paper collector tests",
     "async_flat_scored_rollout_v1": "self-play rollout collection, not update arithmetic",
     "async_flat_scored_rollout_v2": "self-play rollout collection, not update arithmetic",
     "async_rollout": "self-play rollout collection, not update arithmetic",
@@ -279,14 +286,20 @@ def training_reference_gaps(root=None) -> tuple[list[str], list[str]]:
     return gaps, sorted(set(TRAINING_REFERENCE_EXCLUSIONS) - referenced)
 
 
-# Trainer changes also need these rows, which run on a node, never in CI.
+# Trainer changes also need these rows (TRAINER_RULE has the one exception). They run on a node, never in CI.
 BIT_IDENTITY_ROWS = [
     "the 10-game main-chain recipe", "the 60-game recipe", "the pilot recipe with mulligans",
     "the pilot recipe with mulligans and priority windows",
 ]
 BIT_IDENTITY_BUILDS = "on the znver5 build and on the portable build, and on native arm64 when Mac arms use that build"
 TRAINER_RULE = ("A trainer pull request without those rows linked is not mergeable under the merge rule, "
-                "whatever CI says.")
+                "whatever CI says. One exception: all four recipes build the trainer with default features. If a "
+                "change cannot reach those builds or the way the recipes run them, the rows would compare a program "
+                "with itself. Then the maintainer who runs the rows may link a written finding instead. It names the "
+                "exact head and base and shows, for every build of the rows, that the code with its dependencies, the "
+                "embedded data, the compiler and linker settings, and the recipes' launchers, arguments and inputs "
+                "are the same. The recorded commit, tree and driver-source digests may differ if the finding shows that "
+                "those differences do not affect execution, validation or the results compared by any recipe.")
 RULES_NOTE = ("Engine rules and card changes that alter play are never bit-identical by scope: they run the rules "
               "groups (the whole set, or rules-limited), and, if a running lineage's trainer would pick them up, "
               "need a declaration.")
@@ -317,7 +330,9 @@ RUST_RELEVANT_RULES: list[tuple[tuple[str, ...], bool]] = [
     (("python/tools/run_rust_workspace_tests.py", "python/tools/rust_workspace_lib_plan.py",
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
-      "python/tools/rust_limited_only_known_failures.json", "python/tools/run_rust_integration_tests.py",
+      "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
+      "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py", "python/tools/limited_muldrotha_session_v12.py",
       "python/tools/limited_tinybones_session_v13.py", "python/tools/limited_liliana_session_v14.py",
@@ -384,8 +399,7 @@ def trainer_record() -> str:
     rows = "; ".join(BIT_IDENTITY_ROWS)
     return (f"Trainer scope: CI runs formatting, Clippy and the trainer library tests only (a local run covers "
             f"formatting, workspace Clippy and the library tests; the feature Clippy runs stay in the hosted "
-            f"rust-quality job). The bit-identity rows "
-            f"go with every trainer change and run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
+            f"rust-quality job). The bit-identity rows run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
             f"{TRAINER_RULE}")
 
 

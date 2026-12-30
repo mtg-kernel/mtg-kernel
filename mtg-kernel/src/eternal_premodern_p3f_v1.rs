@@ -181,7 +181,7 @@ fn add_counters(state: &mut GameState, object: ObjectId, count: u16) {
 
 /// The timestamp at which `object`'s battlefield incarnation became Lurking
 /// Skirge's 3/2 Phyrexian Imp, if it has.
-fn skirge_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+pub(crate) fn skirge_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
     let p3f = read_state(state)?;
     if p3f.skirges.is_empty() {
         return None;
@@ -258,7 +258,7 @@ fn note_deaths(state: &mut GameState, events: &[CommittedEvent]) {
 // ---- Statics: Phyrexian Processor and its Minions -----------------------------------
 
 /// The Phyrexian Processor that has just entered and has not paid its life.
-fn processor_needing_payment(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn processor_needing_payment(state: &GameState) -> Option<ObjectId> {
     let p3f = read_state(state);
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
@@ -467,14 +467,20 @@ pub(crate) fn execute(op: &P3fOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let start = state.engine.event_history.len();
-            crate::effect::execute(
+            if crate::effect::try_execute_v1(
                 &EffectOp::CreateToken {
                     token_def,
                     controller: PlayerRef::Controller,
                 },
                 ctx,
                 state,
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Processor token history");
             let created = state
                 .engine
                 .event_history

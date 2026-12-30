@@ -518,6 +518,14 @@ impl ScriptV1 {
     }
 }
 
+/// The refusal Eternal builds deliver where several fixtures export in other
+/// builds. Eternal records the mana paid for each spell until a later spell
+/// is cast, and the record names the spell as it was on the stack. If a card
+/// of that name was revealed in the opponent's hand, the viewer can't tell
+/// whether the record names that card, so the export refuses. The cast was
+/// public, so the hidden cards don't change the refusal.
+pub(crate) const REVEAL_REFUSAL_V1: &str = "R1:same_name_hand_reveal";
+
 /// What V sees and what each producer exports at one V decision.
 #[derive(Clone, Debug)]
 pub(crate) struct AtV1 {
@@ -534,6 +542,18 @@ pub(crate) struct AtV1 {
     /// Mutant L8's canonical export bytes, when it exports (the L8 bytes
     /// evidence of lead ruling 6).
     pub l8_export: Option<Vec<u8>>,
+    /// The detail of P's refusal, when the export refuses.
+    pub refusal: Option<String>,
+    /// Whether the state holds an Eternal record of a card discarded from a
+    /// hand this turn.
+    pub discard_recorded: bool,
+}
+
+impl AtV1 {
+    /// P's delivered refusal, if any.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.p.as_ref().err().map(String::as_str)
+    }
 }
 
 pub(crate) fn observe(
@@ -608,6 +628,14 @@ pub(crate) fn observe(
             })
             .flatten()
             .map(|x| x.bytes),
+        refusal: match &x {
+            Err(ExportErrorV1::Refused { detail, .. }) => Some(detail.clone()),
+            _ => None,
+        },
+        discard_recorded: state
+            .eternal_v1
+            .as_ref()
+            .is_some_and(|e| !e.s1b.resolution_effect_discards.is_empty()),
     }
 }
 
@@ -1242,6 +1270,10 @@ fn pairs(name: &str, runs: Vec<(Vec<AtV1>, ScriptV1)>) -> (Vec<Vec<AtV1>>, Vec<P
     (records, reports)
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn spy_versus_terror_engine_fixture() {
     let v = PlayerId::P0;
@@ -1275,7 +1307,9 @@ fn spy_versus_terror_engine_fixture() {
         "the survivor node ({{Terror, Ponder, Mystic}}, 1) appears"
     );
     for r in &after {
-        assert!(r.p.is_ok(), "exported while the node holds: {:?}", r.p);
+        if !cfg!(feature = "eternal-fixtures") {
+            assert!(r.p.is_ok(), "exported while the node holds: {:?}", r.p);
+        }
         // Amendment 43.8 revision c (lead ruling 15, fallback D): P claims
         // no opponent-hand names; the reducer still keeps the node.
         assert!(r.known.is_empty(), "no known_name occupant: {:?}", r.known);
@@ -1293,8 +1327,27 @@ fn spy_versus_terror_engine_fixture() {
         "the restored node appears after the draw-back"
     );
     for r in &back {
-        assert!(r.p.is_ok(), "exported after the draw-back: {:?}", r.p);
+        if !cfg!(feature = "eternal-fixtures") {
+            assert!(r.p.is_ok(), "exported after the draw-back: {:?}", r.p);
+        }
         assert!(r.known.is_empty(), "no known_name occupant: {:?}", r.known);
+    }
+    // Eternal builds refuse in every world: Terror cast a Brainstorm, a name
+    // Spy's Mesmeric Fiend had revealed.
+    if cfg!(feature = "eternal-fixtures") {
+        for (world, rec) in records.iter().enumerate() {
+            for r in rec
+                .iter()
+                .filter(|r| r.nodes.contains(&node) || r.nodes.contains(&restored))
+            {
+                assert_eq!(
+                    r.refused(),
+                    Some(REVEAL_REFUSAL_V1),
+                    "world {world}, step {}",
+                    r.step
+                );
+            }
+        }
     }
     assert!(
         records[0].iter().all(|r| r.p != Err("R8".to_string())),
@@ -1307,6 +1360,10 @@ fn spy_versus_terror_engine_fixture() {
     assert!(reports.iter().all(|r| r.compared > 0 && !r.truncated));
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn fable_bounce_engine_fixture() {
     let v = PlayerId::P1;
@@ -1344,6 +1401,67 @@ fn fable_bounce_engine_fixture() {
     assert!(reports.iter().all(|r| r.compared > 0));
 }
 
+/// Mutant L8's outcome at a decision.
+fn l8(r: &AtV1) -> Option<Result<Vec<u8>, String>> {
+    r.mutants
+        .iter()
+        .find(|(m, _)| *m == MutantV1::L8)
+        .map(|(_, o)| o.clone())
+}
+
+/// The Lorien fixture in Eternal builds, in one world. `i` is the first
+/// decision with the node. The Hawk's cast refuses by the reveal rule until
+/// the Brainstorm replaces its mana record. Both Loriens are cycled in the
+/// Brainstorm's turn, and Eternal records each discarded card until the next
+/// untap step. The export has no rule for that record and refuses R2, so L8
+/// can't show its R8b. The untap step clears the record: P must then export
+/// while the node still lives, and L8 must refuse R8b, as in other builds.
+fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
+    assert!(
+        rec[..i]
+            .iter()
+            .any(|r| r.refused() == Some(REVEAL_REFUSAL_V1)),
+        "the revealed Hawk's cast refuses before the node"
+    );
+    // The bridge asks for no export at a decision without a real choice.
+    let absent = Ok(b"absent".to_vec());
+    let (mut recorded, mut recovered) = (0, 0);
+    for r in rec[i..].iter().filter(|r| r.nodes.contains(node)) {
+        if r.p == absent {
+            continue;
+        }
+        if !r.discard_recorded {
+            assert!(
+                r.p.is_ok() || r.refused() == Some("R3"),
+                "step {}: exports while the node lives: {:?}",
+                r.step,
+                r.refused()
+            );
+            assert_eq!(l8(r), Some(Err("R8b".to_string())), "step {}", r.step);
+            recovered += usize::from(recorded > 0 && r.p.is_ok());
+        } else {
+            recorded += 1;
+            assert_eq!(r.refused(), Some("R2"), "step {}", r.step);
+            let detail = r.refusal.as_deref().unwrap_or_default();
+            assert!(
+                detail.contains("`resolution_effect_discards`"),
+                "step {}: {detail}",
+                r.step
+            );
+            assert_eq!(l8(r), Some(Err("R2".to_string())), "step {}", r.step);
+        }
+    }
+    assert!(recorded > 0, "a decision follows a cycled Lorien");
+    assert!(
+        recovered > 0,
+        "the next untap step clears the record and P exports with the node"
+    );
+}
+
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn cawgates_lorien_engine_fixture() {
     let v = PlayerId::P1;
@@ -1369,6 +1487,10 @@ fn cawgates_lorien_engine_fixture() {
             .iter()
             .position(|r| r.nodes.contains(&node))
             .expect("the node ({Hawk x3, Island}, 2) appears");
+        if cfg!(feature = "eternal-fixtures") {
+            lorien_node_in_eternal(rec, i, &node);
+            continue;
+        }
         // Amendment 43.8 revision c (lead ruling 15, fallback D): R8b
         // guards the survivor tree's claims, which P no longer makes; P
         // exports (or refuses R3) while the node lives, also after the second
@@ -1382,12 +1504,6 @@ fn cawgates_lorien_engine_fixture() {
         );
         // The search still taints the node: mutant L8 claims the tree's
         // names and refuses R8b from the second Lorien while the node lives.
-        let l8 = |r: &AtV1| {
-            r.mutants
-                .iter()
-                .find(|(m, _)| *m == MutantV1::L8)
-                .map(|(_, o)| o.clone())
-        };
         let first_refusal = rec[i..]
             .iter()
             .position(|r| l8(r) == Some(Err("R8b".to_string())))
@@ -1413,6 +1529,10 @@ fn cawgates_lorien_engine_fixture() {
         .all(|r| r.compared > 0 && r.p_refusals.get("R8b").copied().unwrap_or(0) == 0));
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn w_pin_engine_fixtures() {
     let v = PlayerId::P1;
@@ -1479,6 +1599,10 @@ fn w_pin_engine_fixtures() {
 /// bounced Hawk is a known name, not a `C:` copy), while L8 still binds; the
 /// history L8 links to a bound copy is a tombstone in P, so the mechanism
 /// check masks the epoch stored beside such a reference with the reference.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn l8_bound_copies_engine_fixture() {
     let (mut total, mut equal_copies, mut equal_samples) = (0u64, 0u64, 0u64);
@@ -1530,6 +1654,54 @@ impl ExportSideV1 {
             labels,
             state,
             bound,
+        }
+    }
+
+    /// A stats source has a bare epoch, so generation_partner cannot find
+    /// it by prefix. Pair it only with a change of reference in this row.
+    fn mask_stats_source_epochs(x: &mut Self, y: &mut Self) {
+        fn source<'a>(
+            row: &'a mut Value,
+            labels: &'a [String],
+            bound: &BTreeSet<String>,
+        ) -> Option<(&'a str, &'a mut Value)> {
+            let link = row.get_mut("source")?.as_object_mut()?;
+            if link.len() != 2 {
+                return None;
+            }
+            let id = super::rewrite::parse_tag(link.get("object")?)?;
+            let label = labels.get(id.0 as usize)?;
+            let epoch = link.get_mut("zone_change_count")?;
+            u32::try_from(epoch.as_u64()?).ok()?;
+            // As in the apart pass, all tombstones have one name and
+            // each bound Hawk has its own. Unequal names require a Hawk.
+            let name = if bound.contains(label) {
+                label.as_str()
+            } else {
+                label.starts_with("H:").then_some("tombstone")?
+            };
+            Some((name, epoch))
+        }
+        fn rows(state: &mut Value) -> Option<&mut Vec<Value>> {
+            state.get_mut("creature_stats_lki_v1")?.as_array_mut()
+        }
+        let (Some(xs), Some(ys)) = (rows(&mut x.state), rows(&mut y.state)) else {
+            return;
+        };
+        if xs.len() != ys.len() {
+            return;
+        }
+        for (a, b) in xs.iter_mut().zip(ys) {
+            let (Some((left, ex)), Some((right, ey))) = (
+                source(a, &x.labels, &x.bound),
+                source(b, &y.labels, &y.bound),
+            ) else {
+                continue;
+            };
+            if left != right {
+                *ex = Value::String("epoch of a masked reference".into());
+                ey.clone_from(ex);
+            }
         }
     }
 
@@ -1601,21 +1773,24 @@ fn json_differences(a: &Value, b: &Value, path: String, out: &mut Vec<(String, V
 /// names a bound copy or a tombstone (which history L8's continuity links)
 /// or a bound copy itself. (2) With bound copies kept apart, the states
 /// differ, and every differing leaf names a bound copy on at least one side.
-/// Returns the differing leaves of (2) and a byte window at the first raw
-/// difference.
+/// Returns the differing leaves of (2).
 ///
 /// Amendment 43.7: P never binds a copy in the opponent's hand, so the
 /// history L8's continuity links to a bound copy (the Snap's `Targeted`
 /// event, the search) is a tombstone in the other world, and the epoch the
 /// record stores beside the reference differs with it (a linked epoch
 /// against a tombstone's 0). That epoch is part of the reference: both
-/// checks mask the epoch field paired with a reference that names a bound
-/// copy or a tombstone (the rewrite's own pairing, `generation_partner`).
-fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, String), String> {
-    let (sx, sy) = (ExportSideV1::parse(x, opp), ExportSideV1::parse(y, opp));
+/// checks mask prefixed partners of bound copies and tombstones. A bare
+/// stats source epoch is masked only when its own reference differs in
+/// the apart pass and names a bound copy on at least one side.
+fn l8_differing_leaves(
+    mut sx: ExportSideV1,
+    mut sy: ExportSideV1,
+) -> Result<Vec<(String, Value, Value)>, String> {
     if sx.bound.is_empty() || sy.bound.is_empty() {
         return Err("L8 binds no Hawk".into());
     }
+    ExportSideV1::mask_stats_source_epochs(&mut sx, &mut sy);
     fn mask_epochs(v: &mut Value, masked: &dyn Fn(&Value) -> bool) {
         match v {
             Value::Object(m) => {
@@ -1699,6 +1874,12 @@ fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, Strin
             "a differing leaf names no bound copy at {p}: {l} vs {r}"
         ));
     }
+    Ok(diffs)
+}
+
+/// Show the named differences alongside the first raw byte difference.
+fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, String), String> {
+    let diffs = l8_differing_leaves(ExportSideV1::parse(x, opp), ExportSideV1::parse(y, opp))?;
     let at = x
         .iter()
         .zip(y)
@@ -1721,6 +1902,116 @@ fn l8_mechanism(x: &[u8], y: &[u8], opp: PlayerId) -> Result<(Vec<String>, Strin
             window(y)
         ),
     ))
+}
+
+fn l8_stats_side(rows: &[(u32, u32)]) -> ExportSideV1 {
+    use crate::state::{CreatureStatsLkiV1, ObjectLinkV4};
+    use serde_json::json;
+
+    let stats: Vec<_> = rows
+        .iter()
+        .map(|&(object, zone_change_count)| CreatureStatsLkiV1 {
+            source: ObjectLinkV4 {
+                object: ObjectId(object),
+                zone_change_count,
+            },
+            power: 1,
+            toughness: 1,
+        })
+        .collect();
+    ExportSideV1 {
+        labels: ["C:hawk", "H:history", "C:other", "H:older", "C:second-hawk"]
+            .map(String::from)
+            .into(),
+        state: json!({
+            "objects": {"items": [{}, {}, {}, {}, {}]},
+            "creature_stats_lki_v1": super::rewrite::tagged_value(&stats),
+        }),
+        bound: BTreeSet::from(["C:hawk".into(), "C:second-hawk".into()]),
+    }
+}
+
+#[test]
+fn l8_bound_copies_only_pairs_the_marked_stats_source_epoch() {
+    use serde_json::json;
+
+    let side = |object, epoch| l8_stats_side(&[(object, epoch)]);
+    // The linked Hawk vs its tombstone must still be a real witness.
+    let diffs = l8_differing_leaves(side(0, 1), side(1, 0)).unwrap();
+    assert_eq!(
+        diffs,
+        vec![(
+            "state.creature_stats_lki_v1[0].source.object".to_owned(),
+            json!("bound C:hawk"),
+            json!("tombstone"),
+        )]
+    );
+    assert_eq!(
+        l8_differing_leaves(side(0, 1), side(0, 1)).unwrap_err(),
+        "no difference names a bound copy"
+    );
+    let rejects = |x, y, path: &str| {
+        let error = l8_differing_leaves(x, y).unwrap_err();
+        assert!(error.contains(path), "{path}: {error}");
+    };
+    let epoch = "creature_stats_lki_v1[0].source.zone_change_count";
+    rejects(side(0, 1), side(0, 2), epoch);
+    rejects(side(2, 1), side(2, 0), epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["creature_stats_lki_v1"][0]["source"]["object"] = json!("C:hawk");
+    }
+    rejects(x, y, epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["creature_stats_lki_v1"][0]["source"]["other"] =
+            super::rewrite::tagged_value(&ObjectId(2));
+    }
+    rejects(x, y, epoch);
+    let (mut x, mut y) = (side(0, 1), side(1, 0));
+    for s in [&mut x, &mut y] {
+        s.state["other"] = s.state["creature_stats_lki_v1"][0]["source"].clone();
+    }
+    rejects(x, y, "other.zone_change_count");
+    for stat in ["power", "toughness"] {
+        let mut y = side(1, 0);
+        y.state["creature_stats_lki_v1"][0][stat] = json!(2);
+        rejects(side(0, 1), y, &format!("creature_stats_lki_v1[0].{stat}"));
+    }
+}
+
+#[test]
+fn l8_bound_copies_keep_unrelated_stats_epochs_visible_across_rows() {
+    // A Hawk vs a tombstone and two distinct bound Hawks are both witnesses.
+    let x = [(0, 1), (0, 1)];
+    let y = [(1, 0), (4, 2)];
+    for (a, b) in [(x, y), (y, x)] {
+        let diffs = l8_differing_leaves(l8_stats_side(&a), l8_stats_side(&b)).unwrap();
+        assert_eq!(diffs.len(), 2);
+        for (i, (path, _, _)) in diffs.iter().enumerate() {
+            assert_eq!(
+                path,
+                &format!("state.creature_stats_lki_v1[{i}].source.object")
+            );
+        }
+    }
+
+    // Keep a real witness alongside an epoch change on the same Hawk,
+    // the same tombstone or two different tombstones. Reverse both the
+    // exports and the row order so neither can determine what is masked.
+    for (left, right) in [((0, 1), (0, 2)), ((1, 1), (1, 0)), ((1, 1), (3, 0))] {
+        let x = [(0, 1), left];
+        let y = [(1, 0), right];
+        for (mut a, mut b) in [(x, y), (y, x)] {
+            for i in [1, 0] {
+                a.swap(1, i);
+                b.swap(1, i);
+                let error = l8_differing_leaves(l8_stats_side(&a), l8_stats_side(&b)).unwrap_err();
+                let path = format!("state.creature_stats_lki_v1[{i}].source.zone_change_count");
+                assert!(error.contains(&path), "{path}: {error}");
+            }
+        }
+    }
 }
 
 /// One seed of the L8 fixture: (witnesses, L8 differences on the
@@ -1768,6 +2059,13 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
             }
             differ += 1;
             if check {
+                // Equal successful P outcomes above must be payloads, not
+                // two ineligible decisions for which the bridge sent nothing.
+                assert!(
+                    x.p.as_deref().is_ok_and(|bytes| bytes != b"absent"),
+                    "seed {seed} step {}",
+                    x.step
+                );
                 let (Some(bx), Some(by)) = (&x.l8_export, &y.l8_export) else {
                     panic!(
                         "seed {seed} step {}: an L8 witness without L8 exports",
@@ -1778,7 +2076,7 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
                     Ok((paths, window)) => {
                         if !shown {
                             eprintln!(
-                                "L8 witness bytes, seed {seed} script step {}: differing paths {paths:?}; {window}",
+                                "L8 witness bytes, seed {seed} script step {}: equal P payloads, differing paths {paths:?}; {window}",
                                 x.step
                             );
                             shown = true;
@@ -1806,6 +2104,10 @@ fn l8_bound_copies_witnesses(seed: u64) -> (u64, u64, u64) {
 
 /// Diagnostic (run by name): the first `same_name_hand` refusal on the
 /// fable-bounce and Lorien fixtures, with the references behind it.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 #[ignore = "diagnostic"]
 fn diag_hand_epoch_refs() {

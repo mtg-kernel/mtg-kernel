@@ -144,16 +144,23 @@ pub(crate) struct ActionRowsV3 {
     /// reference and its local index as `number`. FlatV9 owns explicit
     /// columns for these.
     pub(crate) cube_v1: bool,
+    /// A CubeV1 decision encoded in the FlatV9 action-coverage scope
+    /// (`FlatScoringExtensionsV4::cube_flat_action_v9`, design v8 B2): the
+    /// legend keep-one row (B11) and the stack-item target row (B18). Every
+    /// other contract keeps refusing them.
+    pub(crate) cube_v9: bool,
 }
 
 impl ActionRowsV3 {
     pub(crate) const FROZEN_V1: Self = Self {
         chosen_creature_cost: false,
         cube_v1: false,
+        cube_v9: false,
     };
     pub(crate) const SUCCESSOR_V3: Self = Self {
         chosen_creature_cost: true,
         cube_v1: false,
+        cube_v9: false,
     };
 }
 const OPTIONAL_COST_CHOICES_V1: [&str; 3] = ["Decline", "Discard", "SacrificeLand"];
@@ -327,7 +334,6 @@ pub(crate) struct NativeFlatTensorizerV2 {
 #[derive(Default)]
 pub(crate) struct NativeFlatTensorScratchV3 {
     pending: NativeFlatDecisionTensorV2,
-    canonical_base: Vec<u8>,
     slot: DigestSlotV1,
     digests: DigestBatchV1,
 }
@@ -471,10 +477,15 @@ fn state_prefix_cache_entries_v1() -> usize {
 const STATE_HEADER_BYTES_V1: usize = STATE_HASH_NAMESPACE_V2.len() + 4;
 /// JSON bytes inside the first checkpoint span; entries sharing fewer
 /// leading bytes cannot share a checkpoint, so they are not compared.
-const STATE_CACHE_KEY_BYTES_V1: usize = 128 * STATE_CHECKPOINT_EVERY_V1 - STATE_HEADER_BYTES_V1;
+const STATE_CACHE_KEY_BYTES_V1: usize = checkpoint_json_bytes_v1(STATE_CHECKPOINT_EVERY_V1);
+
+const fn checkpoint_json_bytes_v1(blocks: usize) -> usize {
+    128 * blocks - STATE_HEADER_BYTES_V1
+}
 
 struct StatePrefixEntryV1 {
     key: u64,
+    /// Only the JSON covered by the last checkpoint, excluding the job header.
     json: Vec<u8>,
     /// `(blocks, six chaining states)`, ascending by `blocks`.
     checkpoints: Vec<(usize, [[u64; 8]; ACTION_HASH_BLOCK_COUNT_V1])>,
@@ -527,54 +538,9 @@ fn state_prefix_cache_key_v1(json: &[u8]) -> Option<u64> {
     Some(hash)
 }
 
-fn common_prefix_len_v1(left: &[u8], right: &[u8]) -> usize {
-    let limit = left.len().min(right.len());
-    let mut index = 0;
-    while index + 64 <= limit && left[index..index + 64] == right[index..index + 64] {
-        index += 64;
-    }
-    while index < limit && left[index] == right[index] {
-        index += 1;
-    }
-    index
-}
-
 fn state_prefix_cache_lookup_v1(json: &[u8], snapshot_prefix: bool) -> Option<StatePrefixResumeV1> {
     let key = state_prefix_cache_key_v1(json)?;
-    let data_blocks = (STATE_HEADER_BYTES_V1 + json.len()) / 128;
-    STATE_PREFIX_CACHE_V1.with(|cell| {
-        let cache = cell.borrow();
-        let mut best: Option<(usize, usize, usize, [[u64; 8]; ACTION_HASH_BLOCK_COUNT_V1])> = None;
-        for (slot_index, entry) in cache.entries.iter().enumerate() {
-            if entry.key != key {
-                continue;
-            }
-            let shared = common_prefix_len_v1(json, &entry.json);
-            // Blocks whose bytes are identical in both messages and hold no
-            // padding in the new one (the entry only records data-only blocks).
-            let usable = ((STATE_HEADER_BYTES_V1 + shared) / 128).min(data_blocks);
-            let deepest = entry
-                .checkpoints
-                .iter()
-                .rposition(|(blocks, _)| *blocks <= usable);
-            if let Some(position) = deepest {
-                let (blocks, states) = entry.checkpoints[position];
-                if best.is_none_or(|(best_blocks, _, _, _)| blocks > best_blocks) {
-                    best = Some((blocks, slot_index, position, states));
-                }
-            }
-        }
-        best.map(
-            |(blocks, slot_index, position, states)| StatePrefixResumeV1 {
-                blocks,
-                states,
-                slot_index,
-                position,
-                copied_prefix: snapshot_prefix
-                    .then(|| cache.entries[slot_index].checkpoints[..=position].to_vec()),
-            },
-        )
-    })
+    STATE_PREFIX_CACHE_V1.with(|cell| cell.borrow().lookup(key, json, snapshot_prefix))
 }
 
 /// `produced` holds the six state jobs' checkpoint lists (one schedule).
@@ -588,34 +554,87 @@ fn state_prefix_cache_insert_v1(
     };
     let capacity = state_prefix_cache_entries_v1();
     STATE_PREFIX_CACHE_V1.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let target_slot = if cache.entries.len() < capacity {
-            let slot = cache.entries.len();
-            cache.entries.push(StatePrefixEntryV1 {
+        cell.borrow_mut()
+            .insert(capacity, key, json, resume, produced);
+    });
+}
+
+impl StatePrefixCacheV1 {
+    fn lookup(&self, key: u64, json: &[u8], snapshot_prefix: bool) -> Option<StatePrefixResumeV1> {
+        let mut best = None;
+        let mut best_bytes = 0;
+        for (slot_index, entry) in self.entries.iter().enumerate() {
+            // Ties keep the first entry. Even a full match cannot improve
+            // on a prefix at least as long as this entry's last checkpoint.
+            if entry.key != key || entry.json.len() <= best_bytes {
+                continue;
+            }
+            // The key only selects candidates. Compare every byte, stopping
+            // at the first unequal or incomplete checkpoint span.
+            let mut start = 0;
+            for (position, &(blocks, _)) in entry.checkpoints.iter().enumerate() {
+                let end = checkpoint_json_bytes_v1(blocks);
+                if end > json.len() || entry.json[start..end] != json[start..end] {
+                    break;
+                }
+                start = end;
+                if end > best_bytes {
+                    best_bytes = end;
+                    best = Some((slot_index, position));
+                }
+            }
+            // After the first checkpoint the next one always takes a full stride.
+            if best.is_some() && json.len() - best_bytes < 128 * STATE_CHECKPOINT_EVERY_V1 {
+                break;
+            }
+        }
+        let (slot_index, position) = best?;
+        let checkpoints = &self.entries[slot_index].checkpoints;
+        let (blocks, states) = checkpoints[position];
+        Some(StatePrefixResumeV1 {
+            blocks,
+            states,
+            slot_index,
+            position,
+            copied_prefix: snapshot_prefix.then(|| checkpoints[..=position].to_vec()),
+        })
+    }
+
+    fn insert(
+        &mut self,
+        capacity: usize,
+        key: u64,
+        json: &[u8],
+        resume: Option<StatePrefixResumeV1>,
+        produced: &[Vec<(usize, [u64; 8])>],
+    ) {
+        let target_slot = if self.entries.len() < capacity {
+            let slot = self.entries.len();
+            self.entries.push(StatePrefixEntryV1 {
                 key: 0,
                 json: Vec::new(),
                 checkpoints: Vec::new(),
             });
             slot
         } else {
-            let slot = cache.next;
-            cache.next = (slot + 1) % capacity;
+            let slot = self.next;
+            self.next = (slot + 1) % capacity;
             slot
         };
         if let Some(hit) = resume {
             if let Some(prefix) = hit.copied_prefix {
-                cache.entries[target_slot].checkpoints = prefix;
+                self.entries[target_slot].checkpoints = prefix;
             } else if hit.slot_index == target_slot {
-                cache.entries[target_slot]
+                self.entries[target_slot]
                     .checkpoints
                     .truncate(hit.position + 1);
             } else {
                 let prefix_len = hit.position + 1;
                 let (left, right) = if hit.slot_index < target_slot {
-                    let (head, tail) = cache.entries.split_at_mut(target_slot);
+                    let (head, tail) = self.entries.split_at_mut(target_slot);
                     (&head[hit.slot_index], &mut tail[0])
                 } else {
-                    let (head, tail) = cache.entries.split_at_mut(hit.slot_index);
+                    let (head, tail) = self.entries.split_at_mut(hit.slot_index);
                     (&tail[0], &mut head[target_slot])
                 };
                 right.checkpoints.clear();
@@ -624,12 +643,10 @@ fn state_prefix_cache_insert_v1(
                     .extend_from_slice(&left.checkpoints[..prefix_len]);
             }
         } else {
-            cache.entries[target_slot].checkpoints.clear();
+            self.entries[target_slot].checkpoints.clear();
         }
-        let entry = &mut cache.entries[target_slot];
+        let entry = &mut self.entries[target_slot];
         entry.key = key;
-        entry.json.clear();
-        entry.json.extend_from_slice(json);
         let first = &produced[0];
         entry.checkpoints.reserve(first.len());
         for (index, (blocks, _)) in first.iter().enumerate() {
@@ -641,7 +658,15 @@ fn state_prefix_cache_insert_v1(
             }
             entry.checkpoints.push((*blocks, states));
         }
-    });
+        // A fully resumed job may add no checkpoints. Include the inherited
+        // prefix, but never copy the tail that cannot be used to resume.
+        let end = entry
+            .checkpoints
+            .last()
+            .map_or(0, |&(blocks, _)| checkpoint_json_bytes_v1(blocks));
+        entry.json.clear();
+        entry.json.extend_from_slice(&json[..end]);
+    }
 }
 
 // --- Whole-message digest memo -------------------------------------------
@@ -1355,41 +1380,29 @@ fn hash_prepared_slots_memoized_v2(
     budget: usize,
 ) -> Vec<usize> {
     const N: usize = ACTION_HASH_BLOCK_COUNT_V1;
-    // Per message (in output order): its memo hash and either the index of
-    // its copied stored digests, its precomputed empty-state blocks, or the
-    // index of its first job.
-    enum Source {
-        EmptyState,
-        ZeroAction,
-        Stored(usize),
-        Jobs(usize),
-    }
+    // Borrow hits until all output has been assembled. An earlier miss
+    // might otherwise evict a later hit and reuse its memo entry.
+    const ZERO_ACTION: [[u8; 64]; N] = [[0; 64]; N];
     let mut offsets = Vec::with_capacity(slots.len() + 1);
-    let mut messages: Vec<(&'static [u8], &[u8], u64, Source)> = Vec::new();
+    // Each None takes the next group of N jobs, in miss order.
+    let mut sources: Vec<Option<&[[u8; 64]; N]>> = Vec::new();
+    let mut misses = Vec::new();
     let mut state_resumes = Vec::new();
     let mut groups = Vec::new();
     let mut jobs = Vec::new();
-    let mut stored: Vec<[[u8; 64]; N]> = Vec::new();
-    let (mut hits, mut misses) = (0u64, 0u64);
+    let mut hits = 0u64;
     let snapshot_prefix = slots.len() > 1;
     for slot in slots {
-        offsets.push(messages.len() * N);
+        offsets.push(sources.len() * N);
         if slot.state_digest_off {
-            messages.push((STATE_HASH_NAMESPACE_V2, &[], 0, Source::EmptyState));
+            sources.push(Some(empty_state_digest_blocks_v1()));
         } else {
             let state = slot.state_message();
             let hash = digest_memo_hash_v1(STATE_HASH_NAMESPACE_V2, state);
             if let Some(blocks) = memo.get(hash, STATE_HASH_NAMESPACE_V2, state) {
                 hits += 1;
-                stored.push(*blocks);
-                messages.push((
-                    STATE_HASH_NAMESPACE_V2,
-                    state,
-                    hash,
-                    Source::Stored(stored.len() - 1),
-                ));
+                sources.push(Some(blocks));
             } else {
-                misses += 1;
                 let resume = state_prefix_cache_lookup_v1(state, snapshot_prefix);
                 let first = jobs.len();
                 groups.push(first..first + N);
@@ -1401,41 +1414,33 @@ fn hash_prepared_slots_memoized_v2(
                     });
                 }
                 state_resumes.push((state, resume, first));
-                messages.push((STATE_HASH_NAMESPACE_V2, state, hash, Source::Jobs(first)));
+                misses.push((hash, STATE_HASH_NAMESPACE_V2, state));
+                sources.push(None);
             }
         }
         if slot.action_digest_off {
-            for _ in 0..slot.action_ranges.len() {
-                messages.push((ACTION_HASH_NAMESPACE_V1, &[], 0, Source::ZeroAction));
-            }
+            sources.resize(sources.len() + slot.action_ranges.len(), Some(&ZERO_ACTION));
         } else {
             for &(start, end) in slot.action_ranges.iter() {
                 let action = &slot.action_json[start..end];
                 let hash = digest_memo_hash_v1(ACTION_HASH_NAMESPACE_V1, action);
                 if let Some(blocks) = memo.get(hash, ACTION_HASH_NAMESPACE_V1, action) {
                     hits += 1;
-                    stored.push(*blocks);
-                    messages.push((
-                        ACTION_HASH_NAMESPACE_V1,
-                        action,
-                        hash,
-                        Source::Stored(stored.len() - 1),
-                    ));
+                    sources.push(Some(blocks));
                 } else {
-                    misses += 1;
-                    let first = jobs.len();
                     for counter in 0..N as u32 {
                         jobs.push(Sha512JobV1::new(ACTION_HASH_NAMESPACE_V1, counter, action));
                     }
-                    messages.push((ACTION_HASH_NAMESPACE_V1, action, hash, Source::Jobs(first)));
+                    misses.push((hash, ACTION_HASH_NAMESPACE_V1, action));
+                    sources.push(None);
                 }
             }
         }
     }
-    offsets.push(messages.len() * N);
+    offsets.push(sources.len() * N);
     DIGEST_MEMO_COUNTS_V1.with(|counts| {
         let (h, m) = counts.get();
-        counts.set((h + hits, m + misses));
+        counts.set((h + hits, m + misses.len() as u64));
     });
     batch.scratch_blocks.clear();
     batch.scratch_blocks.resize(jobs.len(), [0u8; 64]);
@@ -1458,21 +1463,18 @@ fn hash_prepared_slots_memoized_v2(
         }
     }
     batch.blocks.clear();
-    batch.blocks.reserve(messages.len() * N);
-    let empty_blocks = empty_state_digest_blocks_v1();
-    for (namespace, message, hash, source) in messages {
-        match source {
-            Source::EmptyState => batch.blocks.extend_from_slice(empty_blocks),
-            Source::ZeroAction => batch.blocks.resize(batch.blocks.len() + N, [0u8; 64]),
-            Source::Stored(index) => batch.blocks.extend_from_slice(&stored[index]),
-            Source::Jobs(first) => {
-                let blocks: [[u8; 64]; N] = batch.scratch_blocks[first..first + N]
-                    .try_into()
-                    .expect("six digests per message");
-                batch.blocks.extend_from_slice(&blocks);
-                memo.insert(budget, hash, namespace, message, blocks);
-            }
-        }
+    batch.blocks.reserve(sources.len() * N);
+    let (generated, tail) = batch.scratch_blocks.as_chunks::<N>();
+    debug_assert!(tail.is_empty());
+    debug_assert_eq!(generated.len(), misses.len());
+    let mut pending = generated.iter();
+    for source in sources {
+        let blocks = source.unwrap_or_else(|| pending.next().expect("six digests per miss"));
+        batch.blocks.extend_from_slice(blocks);
+    }
+    // Replay even duplicate misses: intervening insertions can evict them.
+    for ((hash, namespace, message), blocks) in misses.into_iter().zip(generated) {
+        memo.insert(budget, hash, namespace, message, *blocks);
     }
     offsets
 }
@@ -1841,6 +1843,7 @@ pub(crate) fn fill_native_flat_decision_tensors_v4(
         &mut scratch,
         ActionRowsV3 {
             cube_v1: view.extensions().cube_flat_action_v1,
+            cube_v9: view.extensions().cube_flat_action_v9,
             ..ActionRowsV3::SUCCESSOR_V3
         },
         None,
@@ -1891,7 +1894,7 @@ pub(crate) fn fill_native_flat_decision_tensors_v3_with_scratch(
         |projection, edges| append_extension_edges_v3(view, projection, edges),
         |output| streaming_v3::write_extensions_v3(view, output),
         None,
-        false,
+        ActionRowsV3::SUCCESSOR_V3,
     )
 }
 
@@ -1940,6 +1943,18 @@ pub(crate) fn object_node_to_raw_v9(
     view: crate::flat_policy_v4::FlatScoringDecisionViewV4<'_>,
 ) -> Result<Vec<usize>, NativeFlatTensorErrorV2> {
     Ok(build_object_projection_v4(view)?.node_to_raw)
+}
+
+/// FlatV9 (`native_flat_tensorizer_v9.rs`): one edge row in the existing
+/// 41-wide layout (`edge_row_v2`), for the FlatV9 action-coverage edges.
+pub(crate) fn edge_row_v9(
+    role: FlatRelationRoleV2,
+    primary: u32,
+    secondary: u32,
+    associated: u32,
+    extra: &[f32],
+) -> Result<[f32; NATIVE_FLAT_EDGE_FEATURE_DIM_V2], NativeFlatTensorErrorV2> {
+    edge_row_v2(role, primary, secondary, associated, extra)
 }
 
 /// FlatV8 (`native_flat_tensorizer_v8.rs`): the explicit include bit of each
@@ -2088,7 +2103,11 @@ fn fill_native_flat_decision_tensors_v4_or_v7(
             Some(london) => write_extensions_london_v7(view, london, output),
         },
         london,
-        view.extensions().cube_flat_action_v1,
+        ActionRowsV3 {
+            cube_v1: view.extensions().cube_flat_action_v1,
+            cube_v9: view.extensions().cube_flat_action_v9,
+            ..ActionRowsV3::SUCCESSOR_V3
+        },
     )
 }
 
@@ -2340,7 +2359,7 @@ fn fill_successor_reusing_v2(
     ) -> Result<(), NativeFlatTensorErrorV2>,
     extensions: impl FnOnce(&mut Vec<u8>) -> Result<(), NativeFlatTensorErrorV2>,
     london: Option<crate::flat_policy_v4::FlatLondonPregameV7>,
-    cube_v1: bool,
+    rows: ActionRowsV3,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorGraph);
     let mut buffers = std::mem::take(&mut scratch.pending);
@@ -2357,12 +2376,11 @@ fn fill_successor_reusing_v2(
     append_extensions(&objects.projection, &mut edges)?;
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateJson);
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         &objects.projection,
         extensions,
         &mut scratch.slot.state_json,
-        &mut scratch.canonical_base,
     )?;
     drop(span);
     let span = crate::search_profile_v1::span(crate::search_profile_v1::Bucket::TensorStateHead);
@@ -2391,10 +2409,7 @@ fn fill_successor_reusing_v2(
             decision,
             Some(&objects.projection),
             &mut scratch.slot.action_scratch,
-            ActionRowsV3 {
-                cube_v1,
-                ..ActionRowsV3::SUCCESSOR_V3
-            },
+            rows,
             Some(deferred),
             action_half,
         )?,
@@ -3472,7 +3487,11 @@ fn build_object_projection_v4(
                 .historical_public_sources
                 .iter()
                 .any(|s| s.model_object_index == raw);
-        if !(search || historical)
+        // FlatV9 stack-item targets (design v8 B20): a captured-identity row.
+        let stack_target = ext.cube_flat_action_v9
+            && row.group == FlatObjectGroupV2::HistoricalStackTarget
+            && ext.cube_v9_stack_target_rows.contains(&raw);
+        if !(search || historical || stack_target)
             || appended[..index].contains(&raw)
             || !(1..=NATIVE_FLAT_MAX_CARD_TOKEN_V2).contains(&row.card_token)
             || row.zone.is_none()
@@ -4824,12 +4843,11 @@ pub(crate) fn canonical_v3_streamed_and_reference_bytes(
     let decision = view.common();
     let projection = build_object_projection_v3(view).unwrap();
     let mut streamed = Vec::new();
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         &projection,
         |output| streaming_v3::write_extensions_v3(view, output),
         &mut streamed,
-        &mut Vec::new(),
     )
     .unwrap();
     let mut canonical = canonical_observation_v2(decision, &projection).unwrap();
@@ -4840,6 +4858,8 @@ pub(crate) fn canonical_v3_streamed_and_reference_bytes(
     (streamed, serde_json::to_vec(&canonical).unwrap())
 }
 
+const OBSERVATION_HEAD_V2: &[u8] = br#"{"acting_player":"self","#;
+
 /// The bytes of `canonical_observation_v2` with an `"extensions"` member
 /// added, serialized as one sorted object: `"extensions"` sorts directly
 /// after `"acting_player"`, the first member the streamed writer emits.
@@ -4849,52 +4869,33 @@ fn write_canonical_observation_with_extensions_v2(
     extensions: &Value,
     output: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    write_canonical_observation_with_extensions_reusing_v2(
-        decision,
-        projection,
-        extensions,
-        output,
-        &mut Vec::new(),
-    )
-}
-
-fn write_canonical_observation_with_extensions_reusing_v2(
-    decision: FlatScoringDecisionViewV1<'_>,
-    projection: &ObjectProjectionV2,
-    extensions: &Value,
-    output: &mut Vec<u8>,
-    base: &mut Vec<u8>,
-) -> Result<(), NativeFlatTensorErrorV2> {
-    write_canonical_observation_with_streamed_extensions_reusing_v2(
+    write_canonical_observation_with_streamed_extensions_v2(
         decision,
         projection,
         |output| append_json_v2(output, extensions),
         output,
-        base,
     )
 }
 
-fn write_canonical_observation_with_streamed_extensions_reusing_v2(
+fn write_canonical_observation_with_streamed_extensions_v2(
     decision: FlatScoringDecisionViewV1<'_>,
     projection: &ObjectProjectionV2,
     extensions: impl FnOnce(&mut Vec<u8>) -> Result<(), NativeFlatTensorErrorV2>,
     output: &mut Vec<u8>,
-    base: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
-    const HEAD: &[u8] = br#"{"acting_player":"self","#;
-    // Extensions were evaluated before the common observation in the Value
-    // caller. Preserve that error precedence while retaining both buffers.
     output.clear();
-    output.extend_from_slice(HEAD);
+    output.extend_from_slice(OBSERVATION_HEAD_V2);
     output.extend_from_slice(br#""extensions":"#);
     extensions(output)?;
-    write_canonical_observation_v2(decision, projection, base)?;
-    if !base.starts_with(HEAD) {
-        return Err(NativeFlatTensorErrorV2::CanonicalJson);
-    }
-    output.reserve(base.len());
+
+    // The common body used to be copied in only after it succeeded. Keep
+    // the extension prefix intact on failure while writing directly to output.
+    let end = output.len();
     output.push(b',');
-    output.extend_from_slice(&base[HEAD.len()..]);
+    if let Err(error) = append_canonical_observation_body_v2(decision, projection, output) {
+        output.truncate(end);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -4904,8 +4905,17 @@ fn write_canonical_observation_v2(
     output: &mut Vec<u8>,
 ) -> Result<(), NativeFlatTensorErrorV2> {
     output.clear();
+    output.extend_from_slice(OBSERVATION_HEAD_V2);
+    append_canonical_observation_body_v2(decision, projection, output)
+}
+
+fn append_canonical_observation_body_v2(
+    decision: FlatScoringDecisionViewV1<'_>,
+    projection: &ObjectProjectionV2,
+    output: &mut Vec<u8>,
+) -> Result<(), NativeFlatTensorErrorV2> {
     let globals = decision.globals();
-    output.extend_from_slice(br#"{"acting_player":"self","known_hand_cards":"#);
+    output.extend_from_slice(br#""known_hand_cards":"#);
     write_canonical_known_cards_v2(
         decision,
         projection,
@@ -7854,6 +7864,17 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             if action.mana_choice > 6 {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
+            if rows.cube_v1 && action.number == 1 {
+                if !(1..=5).contains(&action.mana_choice) {
+                    return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+                }
+                require_ref_count(resolved, 1)?;
+                expected.number = 1;
+                semantic.insert(
+                    "action_kind".to_owned(),
+                    Value::String("activate_land_type_mana_v1".to_owned()),
+                );
+            }
             expected.mana_choice = action.mana_choice;
             let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
             semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
@@ -7918,6 +7939,133 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                 Value::from(action.ability_index),
             );
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+        }
+        // Cube combat shares the ChooseTarget column with spells and abilities.
+        // Preserve the attacker role and semantic hash of this distinct choice.
+        FlatScorerActionKindV1::ChooseTarget
+            if rows.cube_v1
+                && resolved.first().is_some_and(|reference| {
+                    reference.raw.projection_role_id == ROLE_ATTACKER_V1
+                }) =>
+        {
+            if action.remaining != 1 || (action.target_kind == 1 && action.target_player != 2) {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.target_player = action.target_player;
+            let attacker = require_singular_ref(resolved, 0, ROLE_ATTACKER_V1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_attack_target".to_owned()),
+            );
+            semantic.insert("attacker".to_owned(), canonical_card_ref_v1(attacker)?);
+            projected_refs.push(projected_singular(attacker, ROLE_ATTACKER_V1));
+            let (target, target_ref) = canonical_target_v1(action, resolved, 1)?;
+            semantic.insert("target".to_owned(), target);
+            if let Some(target_ref) = target_ref {
+                projected_refs.push(projected_singular(target_ref, ROLE_TARGET_OBJECT_V1));
+            }
+        }
+        // FlatV9 legend keep-one (design v8 B11): a ChooseTarget whose only
+        // reference is TargetObject (every spell or ability target row starts
+        // with Source, and an attack target with Attacker). Its explicit
+        // columns carry the keep's public rank, the group size and the group
+        // index, and the rank keeps identical copies distinct. The public
+        // rank is the keep's position in its controller's battlefield list
+        // (B10), so it is not bounded by the group size.
+        FlatScorerActionKindV1::ChooseTarget
+            if rows.cube_v9
+                && resolved.len() == 1
+                && resolved[0].raw.projection_role_id == ROLE_TARGET_OBJECT_V1 =>
+        {
+            if action.remaining != 1
+                || action.target_kind != 2
+                || action.target_player != 0
+                || action.option_count < 2
+                || action.number < 0
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.option_index = action.option_index;
+            expected.option_count = action.option_count;
+            expected.number = action.number;
+            let keep = require_singular_ref(resolved, 0, ROLE_TARGET_OBJECT_V1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_legend_permanent".to_owned()),
+            );
+            semantic.insert("keep".to_owned(), canonical_card_ref_v1(keep)?);
+            semantic.insert("keep_ordinal".to_owned(), Value::from(action.option_index));
+            semantic.insert("group_index".to_owned(), Value::from(action.number));
+            semantic.insert("group_size".to_owned(), Value::from(action.option_count));
+            projected_refs.push(projected_singular(keep, ROLE_TARGET_OBJECT_V1));
+        }
+        // FlatV9 stack-item target (design v8 B18): target kind 3, with the
+        // Source reference and the TargetObject reference of the targeted
+        // entry's public source. number is the targeted index and mode_index
+        // its kind of three. The value flag marks a captured card that
+        // differs from the public one, whose id plus one is option_index;
+        // the canonical form carries the captured reference.
+        FlatScorerActionKindV1::ChooseTarget if rows.cube_v9 && action.target_kind == 3 => {
+            let differs = action.flags & FLAT_ACTION_FLAG_VALUE_V1 != 0;
+            if action.remaining == 0
+                || action.target_player != 0
+                || action.mode_count != 3
+                || action.mode_index > 2
+                || action.number < 0
+                || differs != (action.option_index != 0)
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            validate_only_flag(action.flags, FLAT_ACTION_FLAG_VALUE_V1)?;
+            expected.remaining = action.remaining;
+            expected.target_kind = action.target_kind;
+            expected.mode_index = action.mode_index;
+            expected.mode_count = action.mode_count;
+            expected.number = action.number;
+            expected.option_index = action.option_index;
+            expected.flags = action.flags;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let entry = require_singular_ref(resolved, 1, ROLE_TARGET_OBJECT_V1)?;
+            require_ref_count(resolved, 2)?;
+            let mut captured = canonical_card_ref_v1(entry)?;
+            if differs {
+                let captured_card = u32::from(action.option_index) - 1;
+                if captured_card + 1 == entry.raw.card_token {
+                    return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+                }
+                if let Value::Object(fields) = &mut captured {
+                    fields.insert("card_db_id".to_owned(), Value::from(captured_card));
+                }
+            }
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("remaining".to_owned(), Value::from(action.remaining));
+            let mut target = Map::new();
+            target.insert(
+                "controller".to_owned(),
+                Value::String(relative_player_v1(entry.object.controller)?.to_owned()),
+            );
+            target.insert(
+                "kind".to_owned(),
+                Value::String(
+                    ["spell", "activated_ability", "triggered_ability"]
+                        [usize::from(action.mode_index)]
+                    .to_owned(),
+                ),
+            );
+            target.insert("public_source_differs".to_owned(), Value::Bool(differs));
+            target.insert("source".to_owned(), captured);
+            target.insert("stack_index".to_owned(), Value::from(action.number));
+            target.insert(
+                "target_kind".to_owned(),
+                Value::String("stack_item".to_owned()),
+            );
+            semantic.insert("target".to_owned(), Value::Object(target));
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            projected_refs.push(projected_singular(entry, ROLE_TARGET_OBJECT_V1));
         }
         FlatScorerActionKindV1::ChooseTarget => {
             if action.remaining == 0 {
@@ -8006,6 +8154,29 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             semantic.insert("mode_count".to_owned(), Value::from(action.mode_count));
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
         }
+        // FlatV9 copy entry's option step (C/R addendum v3 B39): the Source
+        // reference, then one Card reference to the copied donor, whose
+        // canonical form is `copy_of`, so the option's meaning (Painter's
+        // color or Mox Diamond's discard) reaches the model.
+        FlatScorerActionKindV1::ChooseEffectOption
+            if rows.cube_v9
+                && resolved.len() == 2
+                && resolved[1].raw.projection_role_id == ROLE_CARD_V1 =>
+        {
+            if action.option_count < 1 || action.option_index >= action.option_count {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            expected.option_index = action.option_index;
+            expected.option_count = action.option_count;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let donor = require_singular_ref(resolved, 1, ROLE_CARD_V1)?;
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("option_index".to_owned(), Value::from(action.option_index));
+            semantic.insert("option_count".to_owned(), Value::from(action.option_count));
+            semantic.insert("copy_of".to_owned(), canonical_card_ref_v1(donor)?);
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            projected_refs.push(projected_singular(donor, ROLE_CARD_V1));
+        }
         FlatScorerActionKindV1::ChooseEffectOption => {
             let minimum_options = if rows.cube_v1 { 1 } else { 2 };
             if action.option_count < minimum_options || action.option_index >= action.option_count {
@@ -8068,6 +8239,43 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                 Value::String(one_based_name(action.color, &MANA_COLORS_V1)?.to_owned()),
             );
             projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+        }
+        // Combat damage picks a half of a numeric range. Its recipient
+        // distinguishes it from a spell's binary effect choice. The three
+        // numeric columns carry the split and bounds.
+        FlatScorerActionKindV1::ChooseEffectBoolean if rows.cube_v1 && action.target_kind != 0 => {
+            if action.minimum < 0
+                || action.minimum >= action.maximum
+                || action.number != action.minimum + (action.maximum - action.minimum) / 2
+            {
+                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+            }
+            validate_only_flag(action.flags, FLAT_ACTION_FLAG_VALUE_V1)?;
+            expected.number = action.number;
+            expected.minimum = action.minimum;
+            expected.maximum = action.maximum;
+            expected.flags = action.flags;
+            expected.target_kind = action.target_kind;
+            expected.target_player = action.target_player;
+            let source = require_singular_ref(resolved, 0, ROLE_SOURCE_V1)?;
+            let (recipient, target_ref) = canonical_target_v1(action, resolved, 1)?;
+            semantic.insert(
+                "action_kind".to_owned(),
+                Value::String("choose_combat_damage_range".to_owned()),
+            );
+            semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
+            semantic.insert("recipient".to_owned(), recipient);
+            semantic.insert("minimum".to_owned(), Value::from(action.minimum));
+            semantic.insert("maximum".to_owned(), Value::from(action.maximum));
+            semantic.insert("split_at".to_owned(), Value::from(action.number));
+            semantic.insert(
+                "upper_half".to_owned(),
+                Value::Bool(action.flags & FLAT_ACTION_FLAG_VALUE_V1 != 0),
+            );
+            projected_refs.push(projected_singular(source, ROLE_SOURCE_V1));
+            if let Some(target_ref) = target_ref {
+                projected_refs.push(projected_singular(target_ref, ROLE_TARGET_OBJECT_V1));
+            }
         }
         FlatScorerActionKindV1::ChooseEffectNumber => {
             if action.minimum > action.maximum
@@ -8424,7 +8632,7 @@ fn trigger_order_next_row_v1<'a>(
         || reference.raw.associated_order != prefix
         || index >= count
         || prefix >= count
-        || u16::from(action.remaining) != count - prefix
+        || u16::from(action.remaining) != (count - prefix).min(u16::from(u8::MAX))
     {
         return Err(NativeFlatTensorErrorV1::InvalidTriggerOrder);
     }
@@ -8724,14 +8932,23 @@ fn explicit_action_features_contract_v3(
             out[44] = 1.0;
             out[47] = 1.0;
         }
+        // FlatV9 stack-item target (design v8 B18): the object columns.
+        3 if rows.cube_v9 => {
+            out[44] = 1.0;
+            out[47] = 1.0;
+        }
         _ => return Err(NativeFlatTensorErrorV1::InvalidActionRange),
     }
     out[48] = scaled_number_v1(i64::from(action.ability_index), 8.0);
     out[49] = scaled_number_v1(i64::from(action.remaining), 8.0);
     out[50] = scaled_number_v1(i64::from(action.mode_index), 8.0);
     out[51] = scaled_number_v1(i64::from(action.mode_count), 8.0);
-    out[52] = scaled_number_v1(i64::from(action.option_index), 16.0);
-    out[53] = scaled_number_v1(i64::from(action.option_count), 16.0);
+    // A stack-item target's option_index is a captured card id plus one,
+    // which no numeric column carries (design v8 B18).
+    if action.target_kind != 3 {
+        out[52] = scaled_number_v1(i64::from(action.option_index), 16.0);
+        out[53] = scaled_number_v1(i64::from(action.option_count), 16.0);
+    }
     out[54] = flag_feature(action.flags, FLAT_ACTION_FLAG_PAY_V1);
     out[55] = flag_feature(action.flags, FLAT_ACTION_FLAG_CHANGE_TARGET_V1);
     out[56] = flag_feature(action.flags, FLAT_ACTION_FLAG_USE_COST_V1);
@@ -9618,6 +9835,57 @@ mod tests {
     }
 
     #[test]
+    fn cube_land_tap_has_its_own_semantic_and_frozen_mana_rows_stay_canonical() {
+        let doc = golden();
+        let case = doc
+            .cases
+            .iter()
+            .find(|case| case.name == "primary-activate_mana_ability")
+            .unwrap();
+        let (globals, objects, mut actions, refs) = parts(&case.flat_input);
+        let frozen = ActionRowsV3::SUCCESSOR_V3;
+        let cube = ActionRowsV3 {
+            cube_v1: true,
+            ..frozen
+        };
+        let encode = |actions: &[FlatScorerActionCoreV1], refs: &[FlatScorerActionRefV1], rows| {
+            encode_action_with_scratch_contract_v3(
+                view(&globals, &objects, actions, refs),
+                0,
+                &actions[0],
+                refs,
+                None,
+                &mut Vec::new(),
+                true,
+                rows,
+                None,
+            )
+        };
+        let printed = encode(&actions, &refs, frozen).unwrap();
+        assert_eq!(
+            encode(&actions, &refs, cube).unwrap().canonical_json,
+            printed.canonical_json
+        );
+        actions[0].number = 1;
+        assert!(matches!(
+            encode(&actions, &refs, frozen),
+            Err(NativeFlatTensorErrorV1::NonCanonicalActionCore)
+        ));
+        let grant = encode(&actions, &refs, cube).unwrap();
+        let canonical: Value = serde_json::from_slice(&grant.canonical_json).unwrap();
+        assert_eq!(
+            canonical["semantic"]["action_kind"],
+            "activate_land_type_mana_v1"
+        );
+        assert_eq!(canonical["semantic"]["mana_choice"], "R");
+        let mut extra = refs.clone();
+        extra.push(refs[0]);
+        extra[1].projection_role_id = ROLE_CANDIDATE_V1;
+        actions[0].ref_len = 2;
+        assert!(encode(&actions, &extra, cube).is_err());
+    }
+
+    #[test]
     fn cube_v1_exile_from_hand_cost_has_zero_slots_own_hash_name_and_leaves_frozen_rows_unchanged()
     {
         let cube = ActionRowsV3 {
@@ -9991,6 +10259,44 @@ mod tests {
 
     impl OwnedScoringDecisionV2 {
         pub(super) fn from_session(session: &FastActorSessionV1) -> Self {
+            Self::try_from_session(session).unwrap()
+        }
+
+        // The Burn/Rally fixtures predate the per-turn attack record. The
+        // expanded catalogs write it even for these decks, and production
+        // FlatV2 must refuse that observation. Exercise the refusal first,
+        // then compare the original fixture on a copy of this decision.
+        // The real game (including its attack history) drives every step.
+        fn from_base_deck_replay(session: &FastActorSessionV1) -> Self {
+            #[cfg(feature = "standard-magezero-fixtures")]
+            {
+                let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                    panic!("expected a live decision");
+                };
+                let mut observation = session.flat_policy_observation_v2(expected).unwrap();
+                if let Some(count) = observation.projection.creatures_attacked_this_turn.take() {
+                    assert!(count > 0);
+                    assert!(matches!(
+                        Self::try_from_session(session),
+                        Err(crate::flat_policy_v2::FlatDecisionErrorV2::ObservationContract)
+                    ));
+                    let mut fixture = session.clone();
+                    fixture
+                        .kernel_search_state_mut_for_test_v1()
+                        .creatures_attacked_turn_v1 = None;
+                    assert_eq!(
+                        fixture.flat_policy_observation_v2(expected).unwrap(),
+                        observation
+                    );
+                    return Self::from_session(&fixture);
+                }
+            }
+            Self::from_session(session)
+        }
+
+        fn try_from_session(
+            session: &FastActorSessionV1,
+        ) -> Result<Self, crate::flat_policy_v2::FlatDecisionErrorV2> {
             let FastActorResponseV1::Decision(expected) = session.current_response() else {
                 panic!("expected a live decision");
             };
@@ -10008,26 +10314,24 @@ mod tests {
                 actions: Vec::new(),
                 action_refs: Vec::new(),
             };
-            let encoded = session
-                .encode_current_flat_scoring_decision_owned_v2(
-                    expected,
-                    &mut encoder,
-                    &mut FlatScoringOwnedBuffersV2 {
-                        objects: &mut owned.objects,
-                        relations: &mut owned.relations,
-                        object_subtypes: &mut owned.object_subtypes,
-                        ability_uses: &mut owned.ability_uses,
-                        goads: &mut owned.goads,
-                        completed_dungeons: &mut owned.completed_dungeons,
-                        effect_subtype_changes: &mut owned.effect_subtype_changes,
-                        context_path_elements: &mut owned.context_path_elements,
-                        actions: &mut owned.actions,
-                        action_refs: &mut owned.action_refs,
-                    },
-                )
-                .unwrap();
+            let encoded = session.encode_current_flat_scoring_decision_owned_v2(
+                expected,
+                &mut encoder,
+                &mut FlatScoringOwnedBuffersV2 {
+                    objects: &mut owned.objects,
+                    relations: &mut owned.relations,
+                    object_subtypes: &mut owned.object_subtypes,
+                    ability_uses: &mut owned.ability_uses,
+                    goads: &mut owned.goads,
+                    completed_dungeons: &mut owned.completed_dungeons,
+                    effect_subtype_changes: &mut owned.effect_subtype_changes,
+                    context_path_elements: &mut owned.context_path_elements,
+                    actions: &mut owned.actions,
+                    action_refs: &mut owned.action_refs,
+                },
+            )?;
             owned.globals = encoded.globals;
-            owned
+            Ok(owned)
         }
 
         pub(super) fn view(&self) -> FlatScoringDecisionViewV1<'_> {
@@ -10245,7 +10549,19 @@ mod tests {
                 .step(expected.episode_id, expected.step, selected_index)
                 .unwrap();
         }
-        let mut malformed_blocked_order = OwnedScoringDecisionV2::from_session(&session);
+        #[cfg(feature = "standard-magezero-fixtures")]
+        {
+            let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                panic!("expected a combat decision");
+            };
+            assert!(session
+                .flat_policy_observation_v2(expected)
+                .unwrap()
+                .projection
+                .creatures_attacked_this_turn
+                .is_some());
+        }
+        let mut malformed_blocked_order = OwnedScoringDecisionV2::from_base_deck_replay(&session);
         let attacker = malformed_blocked_order
             .relations
             .iter_mut()
@@ -10301,7 +10617,7 @@ mod tests {
                 let FastActorResponseV1::Decision(expected) = session.current_response() else {
                     break;
                 };
-                let owned = OwnedScoringDecisionV2::from_session(&session);
+                let owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
                 seen_relation_roles.extend(owned.relations.iter().map(|row| row.role as u8));
                 seen_object_groups.extend(owned.objects.iter().map(|row| row.group as u8));
                 seen_engine_stages.insert(owned.globals.engine.current_stage);
@@ -10411,7 +10727,7 @@ mod tests {
                 let FastActorResponseV1::Decision(expected) = session.current_response() else {
                     break;
                 };
-                let owned = OwnedScoringDecisionV2::from_session(&session);
+                let owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
                 let (reference, reference_json) = encode_full_decision_reference_v2(owned.view())
                     .unwrap_or_else(|error| {
                         panic!("reference episode {episode_id} step {step}: {error:?}")
@@ -10652,7 +10968,7 @@ mod tests {
             }
             let transformed_observation: ObservationV5 =
                 serde_json::from_value(fixture.observation.clone()).unwrap();
-            let mut owned = OwnedScoringDecisionV2::from_session(&session);
+            let mut owned = OwnedScoringDecisionV2::from_base_deck_replay(&session);
             apply_owned_fixture_transform_v2(
                 &mut owned,
                 &fixture.fixture_transform,

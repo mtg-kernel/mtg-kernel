@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["mtg-kernel"]
+members = ["mtg-kernel", "mtg-kernel-json"]
 
 [workspace.package]
 edition = "2021"

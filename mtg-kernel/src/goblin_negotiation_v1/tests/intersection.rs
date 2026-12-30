@@ -162,8 +162,9 @@ fn primitive_dual_type_ordered_damage_season_pending_and_after_damage_restore_ta
             loop {
                 let mut replay = restore(&s);
                 let slot = first.take().map_or(0, |kind| choice_slot(&s, kind));
-                engine::step(&mut s, Action::ChooseEffectOption(slot)).unwrap();
-                engine::step(&mut replay, Action::ChooseEffectOption(slot)).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(slot)).unwrap();
+                engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectOption(slot))
+                    .unwrap();
                 assert_eq!(s.state_hash(), replay.state_hash());
                 if s.engine.pending_effect.as_ref().unwrap().choice.is_none() {
                     let amount = if prevent { 0 } else { 4 };

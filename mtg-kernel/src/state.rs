@@ -7,6 +7,8 @@ use crate::card_def::TargetSpec;
 use crate::ids::{Arena, ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::reveal_meaning_v3::{RevealKnowledgeV3, RevealV3};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
@@ -631,6 +633,29 @@ impl Hash for GameObject {
 }
 
 impl GameObject {
+    /// Copying changes the active definition, never whether this object is
+    /// a card. A physical permanent can use a token blueprint and a token
+    /// can use an ordinary card definition. Spell copies are neither.
+    pub(crate) fn is_physical_card(&self) -> bool {
+        !self.v4.is_token
+            && self.spell_copy_origin.is_none()
+            && crate::card_def::CARD_DEFS
+                .get(usize::from(self.card_def))
+                .is_some()
+    }
+
+    /// Resolve a Pathway's printed mana from the live face, including copies.
+    /// Color-choice sources retain their existing incarnation-local selector.
+    pub(crate) fn mana_choice_color(&self) -> Option<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(&crate::card_def::CARD_DEFS[self.card_def as usize]) {
+            return crate::popular_w05_v1::PATHWAY_COLORS
+                .get(usize::from(self.v4.face_index))
+                .copied();
+        }
+        self.v4.chosen_color
+    }
+
     fn new_in_library(card_def: u16, name: String, owner: PlayerId) -> GameObject {
         GameObject {
             card_def,
@@ -802,6 +827,50 @@ pub struct PlayerState {
         skip_serializing_if = "crate::standard_legends_v1::PoisonPreventionV1::is_false"
     )]
     pub poison_prevention_v1: crate::standard_legends_v1::PoisonPreventionV1,
+    /// Exact life gained, life lost and tokens created this turn (XMage's
+    /// `PlayerGainedLifeWatcher`, `PlayerLostLifeWatcher` and
+    /// `CreatedTokenWatcher`), read only by the XMage graph encoder
+    /// (`xmage_graph_v1`). Reset with `draws_this_turn`; absent on the wire and in hashes
+    /// outside a paper session.
+    #[serde(default, skip_serializing_if = "TurnTalliesV1::disabled")]
+    pub turn_tallies_v1: TurnTalliesV1,
+}
+
+/// A player's per-turn life and token tallies. Changes no rule; hashes
+/// nothing unless tracking was enabled in the paper collector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTalliesV1 {
+    pub(crate) enabled: bool,
+    pub life_gained: u32,
+    pub life_lost: u32,
+    pub tokens_created: u32,
+}
+
+impl TurnTalliesV1 {
+    pub fn disabled(&self) -> bool {
+        !self.enabled
+    }
+
+    /// Adds a life change; a nonpositive amount adds nothing.
+    pub(crate) fn note_life(&mut self, gained: i64, lost: i64) {
+        if !self.enabled {
+            return;
+        }
+        let add = |tally: &mut u32, amount: i64| {
+            *tally = tally.saturating_add(u32::try_from(amount.max(0)).unwrap_or(u32::MAX));
+        };
+        add(&mut self.life_gained, gained);
+        add(&mut self.life_lost, lost);
+    }
+}
+
+impl Hash for TurnTalliesV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if !self.disabled() {
+            "turn_tallies/v1".hash(state);
+            (self.life_gained, self.life_lost, self.tokens_created).hash(state);
+        }
+    }
 }
 
 /// A player's poison counter count. Hashes nothing while zero.
@@ -842,6 +911,7 @@ impl PlayerState {
             dungeon: DungeonStateV4::default(),
             poison_counters: PoisonCountersV1::default(),
             poison_prevention_v1: Default::default(),
+            turn_tallies_v1: TurnTalliesV1::default(),
         }
     }
 }
@@ -1177,6 +1247,33 @@ pub struct PaidCostRefV4 {
     /// Other costs leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_lki: Option<i32>,
+    /// Set if this permanent was face down as this cost exiled it from the
+    /// battlefield, or sacrificed it for a spell or ability that reads a paid
+    /// mana value. It had no name and mana value 0 (708.2a), which the card it
+    /// became doesn't show. A sacrifice for anything else leaves this unset.
+    #[serde(default, skip_serializing_if = "FaceDownPaidV1::is_empty")]
+    pub face_down_v1: FaceDownPaidV1,
+}
+
+/// Whether a permanent that a cost exiled, or sacrificed for a reader of its
+/// mana value, was face down as it left the battlefield. `false` writes neither
+/// serialized bytes nor a hash domain, so every other payment keeps both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FaceDownPaidV1(pub(crate) bool);
+
+impl FaceDownPaidV1 {
+    pub fn is_empty(&self) -> bool {
+        !self.0
+    }
+}
+
+impl Hash for FaceDownPaidV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.0 {
+            b"face-down-paid/v1".hash(state);
+        }
+    }
 }
 
 /// Dynamic cast choices whose exact values must remain independently bound
@@ -1259,59 +1356,76 @@ pub enum StackTargetContractV4 {
 }
 
 impl StackTargetContractV4 {
+    /// The contract of `target`, for tests: a stack target with no row, or
+    /// whose row records no source, stops the test. Engine code uses
+    /// [`Self::try_capture`] and refuses instead.
+    #[cfg(test)]
     pub fn capture(state: &GameState, target: Target) -> StackTargetContractV4 {
+        Self::try_capture(state, target)
+            .expect("captured stack target exists and records its source")
+    }
+
+    /// The contract of `target`, or `None` for a stack target with no row,
+    /// or whose row records neither its ability source nor its spell source.
+    /// A saved game can name such a row; callers refuse rather than stop.
+    pub fn try_capture(state: &GameState, target: Target) -> Option<StackTargetContractV4> {
         match target {
-            Target::StackItem(stack_item_id) => {
-                let item = state
-                    .stack
-                    .iter()
-                    .find(|item| item.v4.stack_item_id == stack_item_id)
-                    .expect("captured stack target exists");
-                let (card_def, owner, source_zone, source_zone_change_count) =
-                    if let Some(source) = item.v4.ability_source_contract {
-                        (
-                            source.card_def,
-                            source.owner,
-                            source.zone,
-                            source.zone_change_count,
-                        )
-                    } else {
-                        let source = item
-                            .v4
-                            .source_contract
-                            .expect("spell stack target has provenance");
-                        (
-                            source.card_def,
-                            source.owner,
-                            Zone::Stack,
-                            source.zone_change_count,
-                        )
-                    };
-                StackTargetContractV4::StackItem {
-                    stack_item_id,
-                    source: item.source,
-                    card_def,
-                    owner,
-                    controller: item.controller,
-                    source_zone,
-                    source_zone_change_count,
-                    kind: item.kind,
-                }
-            }
-            Target::Player(player) => StackTargetContractV4::Player(player),
-            Target::Object(object) => {
-                let live = state.objects.get(object);
-                StackTargetContractV4::Object {
-                    object,
-                    card_def: live.card_def,
-                    owner: live.owner,
-                    controller: live.controller,
-                    zone: live.zone,
-                    zone_change_count: live.zone_change_count,
-                    spell_copy_origin: live.spell_copy_origin,
-                }
-            }
+            Target::StackItem(stack_item_id) => Self::capture_stack_item(state, stack_item_id),
+            Target::Player(player) => Some(StackTargetContractV4::Player(player)),
+            Target::Object(object) => Some(Self::of_object(state, object)),
         }
+    }
+
+    /// The contract of an object target. It names no stack row, so it
+    /// cannot fail; object ids in a restored game are bounded at restore.
+    pub fn of_object(state: &GameState, object: ObjectId) -> StackTargetContractV4 {
+        let live = state.objects.get(object);
+        StackTargetContractV4::Object {
+            object,
+            card_def: live.card_def,
+            owner: live.owner,
+            controller: live.controller,
+            zone: live.zone,
+            zone_change_count: live.zone_change_count,
+            spell_copy_origin: live.spell_copy_origin,
+        }
+    }
+
+    fn capture_stack_item(
+        state: &GameState,
+        stack_item_id: StackItemId,
+    ) -> Option<StackTargetContractV4> {
+        let item = state
+            .stack
+            .iter()
+            .find(|item| item.v4.stack_item_id == stack_item_id)?;
+        let (card_def, owner, source_zone, source_zone_change_count) =
+            if let Some(source) = item.v4.ability_source_contract {
+                (
+                    source.card_def,
+                    source.owner,
+                    source.zone,
+                    source.zone_change_count,
+                )
+            } else {
+                let source = item.v4.source_contract?;
+                (
+                    source.card_def,
+                    source.owner,
+                    Zone::Stack,
+                    source.zone_change_count,
+                )
+            };
+        Some(StackTargetContractV4::StackItem {
+            stack_item_id,
+            source: item.source,
+            card_def,
+            owner,
+            controller: item.controller,
+            source_zone,
+            source_zone_change_count,
+            kind: item.kind,
+        })
     }
 
     pub const fn target(self) -> Target {
@@ -1401,6 +1515,19 @@ pub(crate) fn stack_target_contract_for_storm_snapshot(
         && stack_target_contract_shape(state, spec, target_index, target, contract, true)
 }
 
+/// A Storm cast record's target (`e3.storm_casts`, round 8 of PR #1165):
+/// the structural checks with historical targets, as a full native Storm
+/// snapshot keeps them, since the cast's targets may have moved on since.
+pub(crate) fn stack_target_contract_for_storm_cast_record(
+    state: &GameState,
+    spec: TargetSpec,
+    target_index: usize,
+    target: Target,
+    contract: StackTargetContractV4,
+) -> bool {
+    stack_target_contract_shape(state, spec, target_index, target, contract, true)
+}
+
 pub(crate) fn stack_target_contract_for_sampled_snapshot(
     state: &GameState,
     item: &StackItem,
@@ -1446,6 +1573,10 @@ fn stack_target_contract_shape(
                 || (spec == TargetSpec::StandardV1(
                     crate::standard_cards_v1::StandardTargetV1::TriggeredAbilityOrColorlessSpellV1,
                 ) && kind == StackItemKind::TriggeredAbility);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let allowed = allowed
+            || (spec == crate::popular_w07_v1::SPIDER_TARGET
+                && kind == StackItemKind::TriggeredAbility);
         return allowed
             && target_index == 0
             && stack_item_id.0 > 0
@@ -1466,7 +1597,9 @@ fn stack_target_contract_shape(
                 .stack
                 .iter()
                 .find(|item| item.v4.stack_item_id == stack_item_id)
-                .is_none_or(|_| StackTargetContractV4::capture(state, target) == contract);
+                .is_none_or(|_| {
+                    StackTargetContractV4::try_capture(state, target) == Some(contract)
+                });
     }
     if let TargetSpec::StandardV1(filter) = spec {
         if target_index >= usize::from(filter.counts().0) {
@@ -1676,7 +1809,9 @@ fn stack_target_contract_shape(
         ..
     } = contract
     else {
-        return true;
+        // A player target names a seat of this game (round 8 of PR #1165).
+        return !matches!(contract, StackTargetContractV4::Player(player)
+            if player.index() >= state.players.len());
     };
     state.objects.try_get(object).is_some_and(|live| {
         (live.card_def == card_def
@@ -2581,6 +2716,24 @@ impl PartialEq for ObservationJournalV1 {
 
 impl Eq for ObservationJournalV1 {}
 
+/// Runtime-only marker for the first engine boundary after deserialization.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RestoredCastReceiptValidationV1(pub(crate) bool);
+
+impl RestoredCastReceiptValidationV1 {
+    fn pending() -> Self {
+        Self(true)
+    }
+}
+
+// Whether the read-only restore check ran is bookkeeping, not game state.
+impl PartialEq for RestoredCastReceiptValidationV1 {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for RestoredCastReceiptValidationV1 {}
+
 /// `Hash` is manual (see the `impl Hash for GameState` block below this
 /// struct): it must reproduce the exact pre-existing field-hash sequence for
 /// a legacy P0-first state, the same discipline `starting_player`'s serde
@@ -2590,7 +2743,7 @@ impl Eq for ObservationJournalV1 {}
 /// `legacy_randomization_bytes_are_sealed` below (a sealed golden byte/hash
 /// artifact predating this field) catches immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "GameState")]
 pub struct GameState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_turn_v1: Option<crate::extra_turn_v1::ExtraTurnStateV1>,
@@ -2661,6 +2814,10 @@ pub struct GameState {
     /// Opt-in pregame state. Absent in every historical reset mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub london_mulligans_v1: Option<crate::london_mulligan_v1::LondonMulligansV1>,
+    /// Limited schema 7 resets pregame draws on completing London. Older
+    /// snapshots and sessions retain their original bytes and hashes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) london_handoff_v1: bool,
     /// Last-known counters of permanents whose leave-the-battlefield
     /// abilities read them (Quirion Beastcaller, Unstoppable Slasher). Selected
     /// Standard abilities and soul-reading source incarnations
@@ -2675,6 +2832,11 @@ pub struct GameState {
     /// Limited opts in only through an actual selected life-loss definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life_loss_turn_v1: Option<LifeLossTurnV1>,
+    /// Land entries by controller this turn (CR 305.4). Store the two
+    /// answers only when the land-play counters cannot represent them.
+    /// Ordinary plays keep their existing save bytes and state hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) land_entries_this_turn_v1: Option<[bool; 2]>,
     /// Creatures that can't attack or block while a source stays under
     /// someone's control. Only `standard-magezero-fixtures` builds record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2765,6 +2927,8 @@ pub struct GameState {
     /// [`ObservationJournalV1`]. Not serialized, hashed or compared.
     #[serde(skip)]
     pub observation_journal: ObservationJournalV1,
+    #[serde(skip, default = "RestoredCastReceiptValidationV1::pending")]
+    pub(crate) restored_cast_receipts_v1: RestoredCastReceiptValidationV1,
     #[serde(skip)]
     pub(crate) reveal_meaning_v3: crate::reveal_meaning_v3::RevealJournalV3,
     /// Compact public name ledger carried only in reveal-v4 search worlds.
@@ -2797,6 +2961,22 @@ pub struct GameState {
     /// `Decision::GameOver { winner: None }` for this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandatory_loop_draw_v1: Option<crate::mandatory_loop_v1::MandatoryLoopDrawV1>,
+}
+
+// Keep one generated wire layout. The Deserialize trait implementation also
+// hydrates the engine's transient decision sources from the decoded records.
+impl Serialize for GameState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        GameState::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GameState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut state = GameState::deserialize(deserializer)?;
+        crate::engine::rebuild_pending_decision_owners_v1(&mut state);
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3029,6 +3209,9 @@ impl Hash for GameState {
             "london-mulligans-v1".hash(state);
             pregame.hash(state);
         }
+        if self.london_handoff_v1 {
+            "london-handoff/v1".hash(state);
+        }
         if let Some(lki) = &self.counter_lki_v1 {
             "counter-lki-v1".hash(state);
             lki.hash(state);
@@ -3040,6 +3223,10 @@ impl Hash for GameState {
         if let Some(loss) = &self.life_loss_turn_v1 {
             "life-loss-turn-v1".hash(state);
             loss.hash(state);
+        }
+        if let Some(entries) = &self.land_entries_this_turn_v1 {
+            "land-entries-this-turn-v1".hash(state);
+            entries.hash(state);
         }
         if let Some(restrictions) = &self.attack_block_restrictions_v1 {
             "attack-block-restrictions-v1".hash(state);
@@ -3201,11 +3388,24 @@ impl PaidCostRefV4 {
             zone_change_count: object.zone_change_count,
             visible_to_mask,
             power_lki: None,
+            face_down_v1: FaceDownPaidV1::default(),
         }
     }
 
     pub fn visible_to(self, observer: PlayerId) -> bool {
         self.visible_to_mask & (1 << observer.index()) != 0
+    }
+
+    /// The mana value this object had as it paid the cost: 0 for a face-down
+    /// permanent (708.2a), otherwise the recorded card's. `None` if the
+    /// catalog doesn't have that card.
+    pub(crate) fn mana_value(self) -> Option<u16> {
+        let def = crate::card_def::CARD_DEFS.get(usize::from(self.card_def))?;
+        Some(if self.face_down_v1.is_empty() {
+            def.mana_value
+        } else {
+            0
+        })
     }
 }
 
@@ -3218,6 +3418,29 @@ impl GameState {
                 && history.active_player == self.active_player
                 && history.active_player == player
         })
+    }
+
+    fn land_play_flags_v1(&self) -> [bool; 2] {
+        self.players
+            .each_ref()
+            .map(|p| p.lands_played_this_turn > 0)
+    }
+
+    pub(crate) fn land_entries_this_turn_v1(&self) -> [bool; 2] {
+        self.land_entries_this_turn_v1
+            .unwrap_or_else(|| self.land_play_flags_v1())
+    }
+
+    pub(crate) fn set_land_entries_this_turn_v1(&mut self, entries: [bool; 2]) {
+        self.land_entries_this_turn_v1 = (entries != self.land_play_flags_v1()).then_some(entries);
+    }
+
+    /// A land play is charged after the move, and its count resets at
+    /// cleanup expiration. Neither operation changes which lands entered.
+    pub(crate) fn set_lands_played_this_turn_v1(&mut self, player: PlayerId, count: u8) {
+        let entries = self.land_entries_this_turn_v1();
+        self.players[player.index()].lands_played_this_turn = count;
+        self.set_land_entries_this_turn_v1(entries);
     }
 
     pub fn player_lost_life_this_turn_v1(&self, player: PlayerId) -> bool {
@@ -3375,9 +3598,11 @@ impl GameState {
             creature_death_turn_v1: None,
             creatures_attacked_turn_v1: None,
             london_mulligans_v1: None,
+            london_handoff_v1: false,
             counter_lki_v1: None,
             creature_stats_lki_v1: None,
             life_loss_turn_v1: None,
+            land_entries_this_turn_v1: None,
             attack_block_restrictions_v1: None,
             speed_v1: None,
             day_night_v1: None,
@@ -3402,6 +3627,7 @@ impl GameState {
             public_shroud_v1: false,
             flat_v9_history_v1: None,
             observation_journal: ObservationJournalV1::default(),
+            restored_cast_receipts_v1: RestoredCastReceiptValidationV1::default(),
             reveal_meaning_v3: Default::default(),
             reveal_knowledge_v4: None,
             sampled_history_v1: Default::default(),
@@ -3913,6 +4139,8 @@ impl GameState {
     /// Checks the exact two-way attachment graph. Restored state must never
     /// accept a self-link or a dangling, stale, duplicate, or asymmetric relation.
     pub fn validate_attachment_relations(&self) -> Result<(), ObjectId> {
+        #[cfg(feature = "eternal-fixtures")]
+        crate::eternal_e5a_v1::phasing::validate_attachment_bindings(self)?;
         // An attachment and the permanent it is attached to are both on the
         // battlefield, or both phased out: a permanent's attachments phase
         // out with it and stay attached (702.26g), and an attachment that
@@ -3999,6 +4227,11 @@ impl GameState {
         target: ObjectId,
         target_zone_change_count: u32,
     ) -> Result<(), ObjectId> {
+        // Attachment callers check the latched crossing separately from
+        // invalid attachment relations.
+        if crate::step_bound_v1::work_exceeded_v1(self) {
+            return Ok(());
+        }
         self.validate_attachment_relations()?;
         if source == target {
             return Err(source);
@@ -4058,6 +4291,9 @@ impl GameState {
             host_link,
         )
         .map_err(|_| source)?;
+        if crate::step_bound_v1::crossed_v1(self).is_err() {
+            return Ok(());
+        }
         if crate::doubling_season_v48::requires_successor(self) {
             crate::season_token_attachment_v48::record(
                 self,
@@ -4997,6 +5233,36 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     state
 }
 
+/// The state and surface goldens predate the Limited turn ledger.
+/// Only remove the exact initial receipt and ledger on these test copies.
+#[cfg(test)]
+pub(crate) fn prepare_initial_hash_fixture(state: &mut GameState) {
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        assert_eq!((state.turn, state.active_player), (1, PlayerId::P0));
+        assert_eq!(
+            state.life_loss_turn_v1,
+            Some(LifeLossTurnV1 {
+                turn: 1,
+                active_player: PlayerId::P0,
+                players: [false; 2],
+            })
+        );
+        assert_eq!(state.engine.event_history.len(), 1);
+        assert!(matches!(
+            state.engine.event_history.first(),
+            Some(crate::event::CommittedEvent::LifeLossTurnBeganV1 {
+                turn: 1,
+                active_player: PlayerId::P0,
+            })
+        ));
+        state.life_loss_turn_v1 = None;
+        state.engine.event_history.pop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5371,7 +5637,8 @@ mod tests {
             .event_history
             .push(crate::event::CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
         let anchor = state.engine.event_history.len();
         state.reveal_library_top(PlayerId::P1, PlayerId::P0, 1);
         state.clear_library_knowledge(PlayerId::P0);
@@ -5455,8 +5722,13 @@ mod tests {
             "mtg-kernel-legacy-randomization-bytes/v1"
         );
         let historical_state_json = artifact["state_json"].as_str().expect("state_json");
-        let restored: GameState =
+        let mut restored: GameState =
             serde_json::from_str(historical_state_json).expect("historical state remains readable");
+        // The sealed state predates the Limited turn ledger. Check its defaults
+        // before applying the same catalog initialization as a fresh game.
+        assert!(restored.life_loss_turn_v1.is_none());
+        assert!(restored.engine.event_history.is_empty());
+        crate::life_loss_turn_v1::initialize_for_catalog(&mut restored);
         assert_eq!(
             restored,
             legacy_capture_state(),
@@ -6202,10 +6474,8 @@ mod tests {
 
     #[test]
     fn diagnostic_state_hash_contract_and_golden_value_are_frozen() {
-        let (lib0, lib1) = two_card_libraries();
-        let mut state = GameState::new_from_libraries(&lib0, &lib1, debug_names, 99);
-        state.draw_card(PlayerId::P0);
-        state.draw_card(PlayerId::P1);
+        let mut state = legacy_capture_state();
+        prepare_initial_hash_fixture(&mut state);
 
         assert_eq!(
             DIAGNOSTIC_STATE_HASH_ALGORITHM,

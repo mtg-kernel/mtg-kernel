@@ -18,7 +18,7 @@ fn resolve(state: &mut GameState, source: ObjectId) {
         {
             return;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("genuine cast did not finish");
 }
@@ -50,22 +50,23 @@ fn announced_with_static_operand(
     if memorial {
         let m = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-        engine::step(&mut state, Action::CastSpell(m)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(m)).unwrap();
         resolve(&mut state, m);
     }
     let fishing_objects = fishing.then(|| {
         let host = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
         let pole = put(&mut state, actor, "Fishing Pole", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(pole)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(pole)).unwrap();
         resolve(&mut state, pole);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-        engine::step(&mut state, Action::ActivateAbility(pole, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(pole, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(host)))
+            .unwrap();
         resolve(&mut state, pole);
         assert_eq!(state.objects.get(pole).v4.attached_to.unwrap().object, host);
         (host, pole)
@@ -76,14 +77,14 @@ fn announced_with_static_operand(
         let source = put(&mut state, actor, "Twinflame Tyrant", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         resolve(&mut state, source);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     }
     let donor = put(&mut state, actor, "Heartfire Immolator", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(donor)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(donor)).unwrap();
     resolve(&mut state, donor);
     assert_eq!(state.objects.get(donor).zone, Zone::Battlefield);
     event::propose_and_commit(&mut state, ProposedEvent::zone_change(donor, Zone::Exile));
@@ -128,12 +129,13 @@ fn announced_with_static_operand(
         Zone::Battlefield,
     );
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -248,7 +250,7 @@ fn check(memorial: bool) {
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(state.stack.is_empty());
         assert_eq!(state.objects.get(target).damage, 2);
@@ -284,7 +286,7 @@ fn menu_check(memorial: bool) {
                 break;
             }
             assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let pending = state.engine.pending_effect.as_ref().unwrap();
         assert_eq!(pending.ctx.controller, actor);
@@ -461,13 +463,13 @@ fn real_fishing_and_copied_heartfire_rows_keep_independent_original_sources_and_
         )
         .unwrap();
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(host, native)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(host, native)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseCostTargets { player, candidates, .. }
                 if player == actor && candidates.contains(&pole)
         ));
-        engine::step(&mut state, Action::ChooseCostTarget(pole)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(pole)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -599,7 +601,7 @@ fn real_fishing_and_copied_heartfire_rows_keep_independent_original_sources_and_
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(state.stack.is_empty());
         assert_eq!(state.objects.get(pole).counters.bait, 1);
@@ -660,7 +662,7 @@ fn actual_twinflame_copied_heartfire_order_history_private_binding_and_restore_b
                 break;
             }
             assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(crate::effect::crystal_prevention_v1::is_choice(&state));
         let chooser = actor.opponent();
@@ -836,7 +838,7 @@ fn actual_twinflame_incinerating_discard_parts_and_owning_decline_pay_restore_bo
         let tyrant = put(&mut state, actor, "Twinflame Tyrant", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(tyrant)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(tyrant)).unwrap();
         resolve(&mut state, tyrant);
         let target = put(
             &mut state,
@@ -847,19 +849,20 @@ fn actual_twinflame_incinerating_discard_parts_and_owning_decline_pay_restore_bo
         let spell = put(&mut state, actor, "Incinerating Blast", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 4;
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         for _ in 0..24 {
             let next = engine::advance_until_decision(&mut state);
             if crate::effect::crystal_prevention_v1::is_discard_choice(&state) {
                 break;
             }
             assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert!(crate::effect::crystal_prevention_v1::is_discard_choice(
             &state

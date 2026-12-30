@@ -43,12 +43,12 @@ fn real_ordinary_bolt_keeps_absent_ownership_bytes_hash_and_pass_replay_both_sea
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -77,7 +77,7 @@ fn real_ordinary_bolt_keeps_absent_ownership_bytes_hash_and_pass_replay_both_sea
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(current, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(current, Action::Pass).unwrap();
             }
             assert!(current.stack.is_empty());
             assert_eq!(current.players[actor.opponent().index()].life, life - 3);

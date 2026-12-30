@@ -180,6 +180,10 @@ pub(crate) fn self_counter_boost(state: &GameState, id: ObjectId) -> (i32, i32) 
 /// Definitions whose leave-the-battlefield abilities read the counters the
 /// permanent had (`GameState::counter_lki_v1`).
 pub(crate) fn reads_counter_lki(card_def: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::reads_counter_lki(card_def) {
+        return true;
+    }
     matches!(
         CARD_DEFS.get(card_def as usize).map(|def| def.name),
         Some(
@@ -199,7 +203,7 @@ pub(crate) fn reads_counter_lki(card_def: u16) -> bool {
 
 /// Generic ward costs other permanents grant `id`, one entry per granting
 /// permanent: "Each other Human you control ... has ward {1}" (Coppercoat
-/// Vanguard).
+/// Vanguard). A later effect that removed the abilities of `id` takes it.
 pub(crate) fn granted_ward_generics(state: &GameState, id: ObjectId) -> Vec<u8> {
     let Some(object) = state.objects.try_get(id) else {
         return Vec::new();
@@ -217,6 +221,7 @@ pub(crate) fn granted_ward_generics(state: &GameState, id: ObjectId) -> Vec<u8> 
         .filter(|&source| {
             source != id
                 && battlefield_definition_name(state, source) == Some("Coppercoat Vanguard")
+                && crate::continuous_characteristics_v1::granted_ward_survives(state, id, source)
         })
         .map(|_| 1)
         .collect()
@@ -454,6 +459,10 @@ pub(crate) use crate::creature_stats_lki_v1::record_creature_stats_lki;
 
 /// Whether a recorded restriction stops `id` from attacking or blocking.
 pub(crate) fn cant_attack_or_block(state: &GameState, id: ObjectId) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::cant_attack_or_block(state, id) {
+        return true;
+    }
     state
         .attack_block_restrictions_v1
         .as_ref()

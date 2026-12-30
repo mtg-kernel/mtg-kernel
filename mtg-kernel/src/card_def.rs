@@ -559,6 +559,18 @@ pub enum Subtype {
     /// Appended for Pauper field wave Pf2b (Pegasus Guardian and its Pegasus
     /// token), stable id 780. A creature type.
     Pegasus = 780,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Beaver = 795,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Nixilis = 793,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Kree = 794,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Dellian = 792,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Ashiok = 791,
+    #[cfg(feature = "popular-202612-fixtures")]
+    Officer = 790,
 }
 
 impl Subtype {
@@ -990,6 +1002,12 @@ impl Subtype {
         Subtype::Mole,
         #[cfg(feature = "eternal-fixtures")]
         Subtype::Pegasus,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Beaver,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Kree,
+        #[cfg(feature = "popular-202612-fixtures")]
+        Subtype::Officer,
     ];
 
     /// Outlaw creature types (Assassin, Mercenary, Pirate, Rogue, Warlock)
@@ -1265,6 +1283,18 @@ impl Subtype {
             773 => Subtype::Grist,
             774 => Subtype::Nissa,
             780 => Subtype::Pegasus,
+            #[cfg(feature = "popular-202612-fixtures")]
+            795 => Subtype::Beaver,
+            #[cfg(feature = "popular-202612-fixtures")]
+            793 => Subtype::Nixilis,
+            #[cfg(feature = "popular-202612-fixtures")]
+            794 => Subtype::Kree,
+            #[cfg(feature = "popular-202612-fixtures")]
+            792 => Subtype::Dellian,
+            #[cfg(feature = "popular-202612-fixtures")]
+            791 => Subtype::Ashiok,
+            #[cfg(feature = "popular-202612-fixtures")]
+            790 => Subtype::Officer,
             _ => return None,
         })
     }
@@ -1519,6 +1549,18 @@ impl Subtype {
             Subtype::Grist => false,
             Subtype::Nissa => false,
             Subtype::Pegasus => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Beaver => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Nixilis => false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Kree => true,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Dellian => false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Ashiok => false,
+            #[cfg(feature = "popular-202612-fixtures")]
+            Subtype::Officer => true,
         }
     }
 
@@ -1565,6 +1607,18 @@ impl Subtype {
     /// materializes every true entry into an object's effective subtype set;
     /// card, artifact, enchantment, and land subtypes remain excluded.
     pub const fn is_creature_type(self) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Beaver) {
+            return true;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Kree) {
+            return true;
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if matches!(self, Subtype::Officer) {
+            return true;
+        }
         // Extend the Standard choice surface without changing the frozen
         // Pauper/FDN changeling projections or their subtype hashes.
         if cfg!(feature = "standard-magezero-fixtures")
@@ -2279,6 +2333,11 @@ pub enum PermanentFilter {
     /// A controlled artifact that is not a token (Thopter Foundry's
     /// "Sacrifice a nontoken artifact"). Appended for Vintage Cube wave C3c.
     NontokenArtifactV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    NontokenBlackCreatureV1,
+    /// Any permanent controlled by the payer, including the source.
+    #[cfg(feature = "popular-202612-fixtures")]
+    AnyV1,
 }
 
 /// One component of a composite cost. Composable (a real cost is `&'static
@@ -2516,6 +2575,9 @@ pub enum OptionalAdditionalCostDef {
     /// greater; when the spell is cast this way it is copied
     /// (MageZero Standard, Make Disappear).
     Casualty(u8),
+    /// Put a -1/-1 counter on one creature you control.
+    #[cfg(feature = "popular-202612-fixtures")]
+    BlightOneV1,
 }
 
 /// Static rules carried by a permanent while it is attached. The host link
@@ -2958,6 +3020,9 @@ pub enum EntersTappedUnlessControllerDef {
     /// Abandoned Air Temple: "unless you control a basic land". Appended for
     /// the eternal catalog (wave C2b).
     ControlsBasicLandV1,
+    /// Conditional entry on either of two land types.
+    #[cfg(feature = "popular-202612-fixtures")]
+    ControlsEitherSubtypeV1(Subtype, Subtype),
 }
 
 /// An activation restriction on one additional printed mana ability
@@ -2980,6 +3045,8 @@ pub enum ManaAbilityConditionDef {
     /// Fanatic of Rhonas's ferocious ability: "Activate only if you control a
     /// creature with power N or greater." Appended for Vintage Cube wave C5a.
     ControllerControlsCreatureWithPowerAtLeastV1(u8),
+    #[cfg(feature = "popular-202612-fixtures")]
+    SourceEnteredThisTurnOrControlsBasicLandV1,
 }
 
 /// What a restricted mana ability's mana may pay for.
@@ -3016,6 +3083,9 @@ pub enum ManaSpendRestrictionDef {
     /// and every other payment (`mana::plan_noncast_payment_v1`) accept it.
     /// Appended for Vintage Cube wave C3c.
     PowerstoneV1,
+    /// Mana from Great Hall or Tablet that can only pay for an instant or sorcery spell.
+    #[cfg(feature = "popular-202612-fixtures")]
+    InstantOrSorcerySpellV1,
 }
 
 /// A `{T}: Add one mana of a listed color` ability whose mana carries a
@@ -3552,9 +3622,7 @@ pub struct CardDef {
     /// `engine::legal_blockers_for`. Appended so every earlier generated
     /// field identity remains stable.
     pub cant_be_blocked_by_monarchs_creatures: bool,
-    /// How many mana one activation of this card's *primary* printed mana
-    /// ability adds, when that amount is board dependent. `None` (every card
-    /// but the three Urza lands) means the legacy one-per-tap contract.
+    /// Amount added by the primary simple tap. `None` means one mana.
     ///
     /// Deliberately distinct from `mana_ability_def`: a card with a rich
     /// `ManaAbilityDef` is excluded from `is_automatic_payment_mana_source`
@@ -3602,6 +3670,17 @@ pub enum OtherControlledNontokenDeathDefV1 {
 }
 
 impl CardDef {
+    /// The reserved C key distinguishes a two-face land choice from the Gates'
+    /// four-color prompts. It is never an option or an ability of a Pathway.
+    pub(crate) fn land_play_choice_key(&self) -> Option<ManaColor> {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(self) {
+            return Some(ManaColor::C);
+        }
+        self.as_enters_choose_color_other_than
+            .filter(|&color| color != ManaColor::C)
+    }
+
     /// Printed alternative spell form selected by the shared Omen/Adventure
     /// cast method. Other alternative costs (including Bestow) retain the
     /// ordinary printed mana value and must not use this definition.
@@ -3719,7 +3798,31 @@ impl CardDef {
             && (!self.mana_ability_choices.is_empty()
                 || self.mana_ability_includes_chosen_color
                 || !self.additional_mana_abilities.is_empty()
-                || !self.restricted_mana_abilities.is_empty())
+                || !self.restricted_mana_abilities.is_empty()
+                || self.missing_mana_color_v1().is_some())
+    }
+
+    /// {C} for the Eldrazi Scion token, whose row names no color for "Sacrifice
+    /// this token: Add {C}" (#1651). Its fields identify it. Every other row
+    /// without a color still makes nothing. This goes when the row is
+    /// corrected.
+    pub(crate) fn missing_mana_color_v1(&self) -> Option<ManaColor> {
+        let ability = self.mana_ability_def?;
+        (self.mana_ability_choices.is_empty()
+            && !self.mana_ability_includes_chosen_color
+            && self.produces_mana.is_empty()
+            && matches!(
+                ability,
+                ManaAbilityDef {
+                    cost: ManaAbilityCostDef::SacrificeSelf,
+                    amount: ManaAbilityAmountDef::Fixed(1),
+                    controller_damage: 0,
+                    max_activations_per_turn: None,
+                }
+            )
+            && self.is_token
+            && self.subtypes.contains(&Subtype::Scion))
+        .then_some(ManaColor::C)
     }
 
     /// Automatic spell-cost payment may only tap sources whose entire printed
@@ -3742,7 +3845,21 @@ impl CardDef {
         chosen_color: Option<ManaColor>,
         out: &mut ManaColorSetV1,
     ) {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if crate::popular_w05_v1::is_pathway(self) {
+            // Definition-only consumers see both faces. A live source always
+            // supplies the selector for its actual battlefield face.
+            if let Some(color) = chosen_color {
+                if self.mana_ability_choices.contains(&color) {
+                    out.push(color);
+                }
+                return;
+            }
+        }
         for &color in self.mana_ability_choices {
+            out.push(color);
+        }
+        if let Some(color) = self.missing_mana_color_v1() {
             out.push(color);
         }
         if self.mana_ability_includes_chosen_color {
@@ -3826,11 +3943,8 @@ impl CardDef {
                 .primary_mana_ability_choices(chosen_color)
                 .contains(&choice))
         .then(|| {
-            // A conditional yield adds the same 1-or-more the automatic
-            // payment planner would have taken from this source, sampled at
-            // activation resolution by the same `DynamicValueDef` the
-            // planner samples at solve time, so a hand-activated Urza's
-            // Tower and an automatically tapped one can never disagree.
+            // Sample the planner's yield at resolution. A chosen tap can
+            // add zero even though the planner skips that ability.
             let add = match self.conditional_tap_yield {
                 Some(amount) => EffectOp::AddManaDynamic {
                     player: PlayerRef::Controller,
@@ -3994,6 +4108,10 @@ pub fn no_effect() -> Option<EffectOp> {
 }
 
 include!(concat!(env!("OUT_DIR"), "/card_defs.rs"));
+
+// All earlier catalogs keep their exact canonical lookup for deck rows.
+#[cfg(not(feature = "popular-202612-fixtures"))]
+pub(crate) use self::card_id_by_name as imported_deck_card_id;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "kindred_v1_tests.rs"]
@@ -4300,6 +4418,7 @@ mod tests {
     /// re-pins this value; a Standard append would also move it.
     #[test]
     #[cfg(feature = "eternal-fixtures")]
+    #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
     fn card_db_hash_eternal_v1_is_frozen() {
         const EXPECTED_ETERNAL: u64 = 0x3629_1805_5ae2_4c1d;
         assert_eq!(
@@ -4391,6 +4510,23 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), before, "duplicate card names in CARD_DEFS");
+    }
+
+    #[test]
+    fn catalog_check_name_lookup_matches_first_definition() {
+        let check = |name: &str| {
+            let first = CARD_DEFS.iter().position(|def| def.name == name);
+            assert_eq!(card_id_by_name(name), first.map(|id| id as u16), "{name:?}");
+        };
+        check("");
+        for def in &CARD_DEFS {
+            check(def.name);
+            check(&format!("{} ", def.name));
+            if let Some((last, _)) = def.name.char_indices().next_back() {
+                check(&def.name[..last]);
+                check(&format!("{}!", &def.name[..last]));
+            }
+        }
     }
 
     #[test]
@@ -4960,6 +5096,38 @@ mod tests {
         let def = &CARD_DEFS[id as usize];
         assert!(def.is_castable(), "{name}");
         assert_eq!(def.activated_abilities.len(), 2, "{name}");
+    }
+
+    /// The Eldrazi Scion token's row names no color for its mana ability, so
+    /// its {C} comes from the shared definition (#1651). It has to stay the
+    /// only such card. A new row that forgets its color fails here instead of
+    /// making mana. Once the Scion's row is corrected, this goes.
+    #[test]
+    fn issue1651_only_the_scion_gets_a_color_that_its_row_lacks() {
+        let expected = if cfg!(feature = "eternal-fixtures") {
+            vec!["Eldrazi Scion Token"]
+        } else {
+            Vec::new()
+        };
+        let mut no_color = Vec::new();
+        let mut supplied = Vec::new();
+        for def in CARD_DEFS.iter() {
+            if def.mana_ability_def.is_some()
+                && def.mana_ability_choices.is_empty()
+                && !def.mana_ability_includes_chosen_color
+            {
+                no_color.push(def.name);
+            }
+            let colors = def.primary_mana_ability_choices(None);
+            if colors != def.mana_ability_choices {
+                assert_eq!(colors, [ManaColor::C], "{}", def.name);
+                assert!(def.has_mana_ability(), "{}", def.name);
+                assert!(!def.is_automatic_payment_mana_source(), "{}", def.name);
+                supplied.push(def.name);
+            }
+        }
+        assert_eq!(no_color, expected);
+        assert_eq!(supplied, expected);
     }
 
     #[test]

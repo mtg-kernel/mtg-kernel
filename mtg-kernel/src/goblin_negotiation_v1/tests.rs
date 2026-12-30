@@ -29,7 +29,7 @@ fn quiet(s: &mut GameState, d: Decision) {
         }
         other => panic!("unexpected real resolution choice: {other:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 fn settle(s: &mut GameState) {
     for _ in 0..80 {
@@ -91,17 +91,17 @@ fn announce_source(s: &mut GameState, actor: PlayerId, spell: ObjectId, target: 
         if player == actor && castable_spells.contains(&spell))
     );
     let before = tapped(s, actor);
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     assert!(
         matches!(next(s), Decision::ChooseTargets { legal_targets, .. }
         if legal_targets.contains(&Target::Object(target))
             && !legal_targets.contains(&Target::Player(actor.opponent())))
     );
-    engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(
         matches!(next(s), Decision::ChooseEffectOption { option_count, .. } if option_count > x)
     );
-    engine::step(s, Action::ChooseEffectOption(x)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseEffectOption(x)).unwrap();
     assert!(matches!(next(s), Decision::CastSpellOrPass { player, .. } if player == actor));
     assert!(s.engine.pending_cast.is_none());
     assert_eq!(s.objects.get(spell).zone, Zone::Stack);
@@ -172,7 +172,7 @@ fn genuine_damage_already_marked_reduces_lethal_threshold() {
         );
         let first = put(&mut s, actor, "End the Festivities", Zone::Hand);
         next(&mut s);
-        engine::step(&mut s, Action::CastSpell(first)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(first)).unwrap();
         settle(&mut s);
         assert_eq!(s.objects.get(target).damage, 1);
         let spell = announce(&mut s, actor, target, 4);
@@ -285,14 +285,14 @@ fn insufficient_red_and_unpayable_x_refuse_without_mutation() {
             matches!(next(&mut s), Decision::CastSpellOrPass { castable_spells, .. } if !castable_spells.contains(&spell))
         );
         let before = s.state_hash();
-        assert!(engine::step(&mut s, Action::CastSpell(spell)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).is_err());
         assert_eq!(s.state_hash(), before);
         put(&mut s, actor, "Mountain", Zone::Battlefield);
-        engine::step(&mut s, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).unwrap();
         let Decision::ChooseTargets { legal_targets, .. } = next(&mut s) else {
             panic!("creature target");
         };
-        engine::step(&mut s, Action::ChooseTarget(legal_targets[0])).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(legal_targets[0])).unwrap();
         assert!(matches!(
             next(&mut s),
             Decision::ChooseEffectOption {
@@ -301,7 +301,7 @@ fn insufficient_red_and_unpayable_x_refuse_without_mutation() {
             }
         ));
         let before = s.state_hash();
-        assert!(engine::step(&mut s, Action::ChooseEffectOption(9)).is_err());
+        assert!(engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(9)).is_err());
         assert_eq!(s.state_hash(), before);
     }
 }
@@ -317,13 +317,14 @@ fn native_pending_x_and_finalized_stack_round_trip_and_resolve_identically() {
         );
         let spell = put(&mut s, actor, "Goblin Negotiation", Zone::Hand);
         next(&mut s);
-        engine::step(&mut s, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseTargets { .. }));
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseEffectOption { .. }));
         let mut pending = restore(&s);
         for branch in [&mut s, &mut pending] {
-            engine::step(branch, Action::ChooseEffectOption(5)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(5)).unwrap();
             next(branch);
             assert_eq!(tapped(branch, actor), 7);
         }
@@ -351,9 +352,10 @@ fn paid_toughness_increase_changes_excess_at_resolution() {
         );
         let growth = put(&mut s, actor, "Giant Growth", Zone::Hand);
         next(&mut s);
-        engine::step(&mut s, Action::CastSpell(growth)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(growth)).unwrap();
         assert!(matches!(next(&mut s), Decision::ChooseTargets { .. }));
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         settle(&mut s);
         assert_eq!(tapped(&s, actor), 1);
         assert_eq!(engine::effective_toughness(&s, target), 5);
@@ -381,11 +383,11 @@ fn paid_stack_season_count_overflow_refuses_before_damage_or_removal_both_seats_
         );
         let spell = announce(&mut s, actor, target, 3);
         assert_eq!(tapped(&s, actor), 5);
-        engine::step(&mut s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
         assert!(
             matches!(next(&mut s), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
-        engine::step(&mut s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
         assert_eq!(s.engine.priority_passes, [true, true]);
         let mut restored = restore(&s);
         let before = serde_json::to_value(&s).unwrap();
@@ -474,7 +476,7 @@ fn ordered_finish_with_restores(s: &mut GameState, first: &str) {
             let facts = super::public_ordering_stage(branch).unwrap().unwrap();
             assert_eq!(facts.original_x, 3);
             assert_eq!(facts.lethal_damage, 2);
-            engine::step(branch, Action::ChooseEffectOption(slot)).unwrap();
+            engine::issue_and_step_for_test(branch, Action::ChooseEffectOption(slot)).unwrap();
         }
         assert_eq!(s.state_hash(), restored.state_hash());
         if s.engine.pending_effect.as_ref().unwrap().choice.is_none() {
@@ -692,7 +694,9 @@ fn native_pending_ordering_refuses_stale_source_target_reentry_and_changed_actor
                 choice.chooser = actor;
             }
             let before = serde_json::to_vec(&stale).unwrap();
-            assert!(engine::step(&mut stale, Action::ChooseEffectOption(0)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut stale, Action::ChooseEffectOption(0)).is_err()
+            );
             assert_eq!(serde_json::to_vec(&stale).unwrap(), before);
             assert!(goblins(&stale, actor).is_empty());
             assert_eq!(damage(&stale, spell, target), 0);
@@ -721,12 +725,13 @@ fn paid_flash_control_response_preserves_creature_target_and_excess_both_seats_r
             matches!(next(&mut s), Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == actor && castable_spells.contains(&response))
         );
-        engine::step(&mut s, Action::CastSpell(response)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(response)).unwrap();
         assert!(
             matches!(next(&mut s), Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(
             matches!(next(&mut s), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -798,14 +803,15 @@ fn paid_native_wide_x_preserves_legacy254_pool_headroom_auto300_copy_counter_and
                 .map(|&n| usize::from(n))
                 .sum();
             let history = s.engine.event_history.len();
-            engine::step(&mut s, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).unwrap();
             assert!(matches!(next(&mut s), Decision::ChooseTargets { .. }));
-            engine::step(&mut s, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
             assert!(
                 matches!(next(&mut s), Decision::ChooseEffectOption { option_count, .. } if option_count > x)
             );
             let saved = restore(&s);
-            engine::step(&mut s, Action::ChooseEffectOption(x)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(x)).unwrap();
             let pending = s.engine.pending_cast.as_ref().unwrap();
             assert_eq!(pending.selected_x_v59(), Some(x));
             if x > 255 {
@@ -857,7 +863,7 @@ fn paid_native_wide_x_preserves_legacy254_pool_headroom_auto300_copy_counter_and
             assert_eq!(adds, taps);
             let paid = restore(&s);
             let mut replay = saved;
-            engine::step(&mut replay, Action::ChooseEffectOption(x)).unwrap();
+            engine::issue_and_step_for_test(&mut replay, Action::ChooseEffectOption(x)).unwrap();
             next(&mut replay);
             assert_eq!(replay, paid);
             assert_eq!(replay.state_hash(), paid.state_hash());

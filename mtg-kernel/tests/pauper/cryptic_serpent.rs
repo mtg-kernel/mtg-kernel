@@ -103,7 +103,7 @@ fn cast_action_id(state: &GameState, serpent: ObjectId) -> String {
 
 fn cast_and_pay(state: &mut GameState, serpent: ObjectId) {
     assert!(is_offered(state, serpent));
-    engine::step(state, Action::CastSpell(serpent)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(serpent)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
@@ -117,7 +117,7 @@ fn cast_and_pay(state: &mut GameState, serpent: ObjectId) {
 }
 
 fn resolve_top_spell(state: &mut GameState) {
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass {
@@ -125,7 +125,7 @@ fn resolve_top_spell(state: &mut GameState) {
             ..
         }
     ));
-    engine::step(state, Action::Pass).unwrap();
+    crate::issue_v1::step(state, Action::Pass).unwrap();
     let _ = engine::advance_until_decision(state);
 }
 

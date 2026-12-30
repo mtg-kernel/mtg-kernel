@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{card_id_by_name, CARD_DEFS},
     current_mixed_policy_v1::{KaitoDecision, KaitoSession},
@@ -63,7 +65,9 @@ fn give_priority(state: &mut GameState, viewer: PlayerId) {
     for _ in 0..4 {
         match engine::advance_until_decision(state) {
             Decision::CastSpellOrPass { player, .. } if player == viewer => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("no native priority while Thrill was pending: {other:?}"),
         }
     }
@@ -314,7 +318,11 @@ fn paid_shuffle_archive_custody_requires_the_exact_old_native_occurrence() {
         let mut appended = sampled.clone();
         let copied = appended.engine.event_history[at].clone();
         let new_at = appended.engine.event_history.len();
-        appended.engine.event_history.push(copied);
+        appended
+            .engine
+            .event_history
+            .push(copied)
+            .defer_crossing_v1();
         assert!(!crate::sampled_history_v1::allows_rebound_source(
             &appended, new_at, source
         ));

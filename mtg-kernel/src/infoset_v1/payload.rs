@@ -197,8 +197,10 @@ impl PayloadV1 {
         if self.viewer > 1 {
             return Err("payload viewer".into());
         }
-        let state: crate::state::GameState = serde_json::from_value(self.state.clone())
+        let mut state: crate::state::GameState = serde_json::from_value(self.state.clone())
             .map_err(|e| format!("payload state: {e}"))?;
+        crate::engine::restore_preflight_v1(&state)
+            .map_err(|(_, error)| format!("payload state: {error}"))?;
         if self.schema == super::INFOSET_SCHEMA_REVEAL_V4 {
             let viewer = PlayerId(self.viewer);
             validate_reveal_knowledge_v4(&state, viewer)?;
@@ -249,6 +251,13 @@ impl PayloadV1 {
         }
         if self.envelope_digest() != self.sha256 {
             return Err("payload digest differs from its envelope".into());
+        }
+        crate::engine::validate_storm_cast_receipts_v1(&state)?;
+        crate::engine::validate_restored_cast_receipts_v1(&mut state)
+            .map_err(|(_, error)| format!("payload stack spell: {error}"))?;
+        if let Some(pending) = &state.engine.pending_spell_copy {
+            crate::engine::validate_pending_spell_copy(&state, pending)
+                .map_err(|error| format!("payload spell copy: {error}"))?;
         }
         let template = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
             0,

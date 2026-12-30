@@ -38,7 +38,7 @@ pub(crate) fn quiet(s: &mut GameState, d: Decision) {
         Decision::ChooseEntryColorV36 { .. } => Action::ChooseEffectOption(0),
         other => panic!("unexpected native fixture prompt {other:?}"),
     };
-    engine::step(s, a).unwrap();
+    engine::issue_and_step_for_test(s, a).unwrap();
 }
 pub(crate) fn settle(s: &mut GameState) {
     for _ in 0..150 {
@@ -72,16 +72,16 @@ pub(crate) fn cast(
         .iter()
         .filter(|id| s.objects.get(**id).tapped)
         .count();
-    engine::step(s, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(source)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(next(s),Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target))).unwrap();
     }
     if let Some(x) = x {
         assert!(matches!(next(s),Decision::ChooseEffectOption{option_count,..}if option_count>x));
-        engine::step(s, Action::ChooseEffectOption(x)).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseEffectOption(x)).unwrap();
     }
     assert!(matches!(next(s),Decision::CastSpellOrPass{player,..}if player==actor));
     assert!(s.engine.pending_cast.is_none());
@@ -147,7 +147,7 @@ fn genuine_goblin_pending_target_and_x_are_staged_before_finalized_quote() {
         assert!(
             matches!(next(&mut s),Decision::CastSpellOrPass{player,castable_spells,..}if player==actor&&castable_spells.contains(&spell))
         );
-        engine::step(&mut s, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(spell)).unwrap();
         assert!(
             matches!(next(&mut s),Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(recipient)))
         );
@@ -155,7 +155,8 @@ fn genuine_goblin_pending_target_and_x_are_staged_before_finalized_quote() {
         let cast = f.casts.iter().find(|c| c.source.object == spell.0).unwrap();
         assert!(cast.payment_pending && cast.targets.is_empty() && cast.x.is_none());
         assert!(f.goblin_quotes.is_empty());
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(recipient)))
+            .unwrap();
         assert!(
             matches!(next(&mut s),Decision::ChooseEffectOption{option_count,..}if option_count>3)
         );
@@ -164,7 +165,7 @@ fn genuine_goblin_pending_target_and_x_are_staged_before_finalized_quote() {
         assert!(cast.payment_pending && cast.x.is_none());
         assert!(matches!(cast.targets.as_slice(),[TargetV59::Object(r)]if r.object==recipient.0));
         assert!(f.goblin_quotes.is_empty());
-        engine::step(&mut s, Action::ChooseEffectOption(3)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectOption(3)).unwrap();
         let f = roundtrip(&s, actor);
         assert_eq!(
             f.casts
@@ -331,7 +332,7 @@ fn genuine_paid_goblin_ordering_projects_exact_options_and_completed_excess() {
                         assert!(validate(&s, actor, &forged).is_err());
                     }
                     for branch in [&mut s, &mut replay] {
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             branch,
                             Action::ChooseEffectOption(u16::try_from(selected).unwrap()),
                         )
@@ -481,7 +482,7 @@ fn paid_giada_actual_angel_entry_and_floating_restriction_survive_restore() {
         assert!(
             matches!(next(&mut s),Decision::CastSpellOrPass{mana_abilities,..}if mana_abilities.contains(&giada))
         );
-        engine::step(&mut s, Action::ActivateManaAbility(giada)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateManaAbility(giada)).unwrap();
         let f = roundtrip(&s, actor);
         assert_eq!(f.angel_mana[actor.index()].len(), 1);
         assert!(f.angel_mana[actor.index()][0].only_cast_angel_spell);
@@ -554,7 +555,11 @@ fn actual_paid_replication_target_and_multi_host_aura_progress_restore() {
             {
                 if *source == replica {
                     assert!(legal_targets.contains(&Target::Object(aura)));
-                    engine::step(&mut s, Action::ChooseTarget(Target::Object(aura))).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut s,
+                        Action::ChooseTarget(Target::Object(aura)),
+                    )
+                    .unwrap();
                     next(&mut s);
                     break;
                 }
@@ -581,7 +586,11 @@ fn actual_paid_replication_target_and_multi_host_aura_progress_restore() {
                 let mut wrong = f.clone();
                 wrong.aura_copy.as_mut().unwrap().expanded_count += 1;
                 assert!(validate(&s, actor, &wrong).is_err());
-                engine::step(&mut s, Action::ChooseEffectTarget(Target::Object(elf2))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut s,
+                    Action::ChooseEffectTarget(Target::Object(elf2)),
+                )
+                .unwrap();
                 host_answers += 1;
                 let accepted = roundtrip(&s, actor);
                 assert_eq!(
@@ -677,7 +686,7 @@ pub(crate) fn wide_x_scene_v59(
         _ => 0,
     };
     for &land in &lands[..activate] {
-        engine::step(&mut s, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateManaAbility(land)).unwrap();
     }
     let x = if matches!(scene, WideXSceneV59::Low1) {
         1

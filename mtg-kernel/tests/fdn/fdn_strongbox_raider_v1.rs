@@ -271,7 +271,7 @@ fn erased_permission_and_coherent_early_expiry_refuse_before_action_both_seats()
             let mut bad = replay(&state);
             bad.engine.exile_play_permissions.clear();
             if mode == 1 {
-                bad.engine.event_history.push(
+                let _ = bad.engine.event_history.push(
                     mtg_kernel::event::CommittedEvent::StrongboxPermissionExpiredV1 {
                         installation: installation.index,
                         cleanup: installation.index,

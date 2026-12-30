@@ -159,6 +159,40 @@ fn rules_only_closed_list_game(decks: [Vec<u16>; 2], starting: PlayerId) -> Fast
     session
 }
 
+// Standard and Eternal replace the Foundations catalog. Even decks of
+// fully supported basic lands must fail the rules-only catalog check.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn closed_list_v2_rejects_rules_only_reset_outside_foundations() {
+    let plains = card_id_by_name("Plains").unwrap();
+    let basic = &CARD_DEFS[usize::from(plains)];
+    assert!(!basic.is_token && basic.has_full_support());
+    for starting in [PlayerId::P0, PlayerId::P1] {
+        let Err(error) = FastActorSessionV1::reset_rules_only_v1(
+            31,
+            31,
+            (4_000, 1 << 20),
+            ["first".into(), "second".into()],
+            [vec![plains; 40], vec![plains; 40]],
+            starting,
+            |id| id == plains,
+        ) else {
+            panic!("rules-only reset accepted a non-Foundations catalog");
+        };
+        assert_eq!(
+            error.code,
+            crate::rl_session::RlSessionErrorCode::UnsupportedDeck
+        );
+        assert_eq!(
+            error.message,
+            "the rules-only session requires the Foundations catalog"
+        );
+    }
+}
+
+// ClosedListV2 samples only rules-only sessions. Keep the full search
+// and hand-knowledge checks on their owning Foundations catalog.
+#[cfg(not(feature = "standard-magezero-fixtures"))]
 #[test]
 fn closed_list_v2_ignores_hidden_definitions_reveal_copy_and_future_rng() {
     let forest = card_id_by_name("Forest").unwrap();
@@ -244,6 +278,10 @@ fn closed_list_v2_ignores_hidden_definitions_reveal_copy_and_future_rng() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v3_uses_present_minima_instead_of_distinct_physical_rows() {
     let forest = card_id_by_name("Forest").unwrap();
     let plains = card_id_by_name("Plains").unwrap();
@@ -314,6 +352,10 @@ fn closed_list_v3_uses_present_minima_instead_of_distinct_physical_rows() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v2_searches_opening_decisions_for_the_frozen_fdn_pool() {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
         "../../../data/limited/fdn_v1/booster_pool_v1.json"
@@ -345,6 +387,10 @@ fn closed_list_v2_searches_opening_decisions_for_the_frozen_fdn_pool() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v2_counts_unmodeled_face_down_roots_as_fallbacks() {
     let forest = card_id_by_name("Forest").unwrap();
     let deck = vec![forest; 40];
@@ -375,6 +421,10 @@ fn closed_list_v2_counts_unmodeled_face_down_roots_as_fallbacks() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v2_refuses_invalid_belief_printings() {
     let forest = card_id_by_name("Forest").unwrap();
     let deck = vec![forest; 40];
@@ -393,16 +443,28 @@ fn closed_list_v2_refuses_invalid_belief_printings() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v2_searches_legal_partial_cast_and_land_actions() {
     check_partial_cast_and_land_actions(WorldModeV1::ClosedListV2);
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v3_rebuilds_legal_partial_cast_and_land_actions() {
     check_partial_cast_and_land_actions(WorldModeV1::ClosedListV3);
 }
 
 #[test]
+#[cfg_attr(
+    feature = "standard-magezero-fixtures",
+    ignore = "rules-only sessions need the Foundations catalog (#1171)"
+)]
 fn closed_list_v3_courtyard_answers_in_sampled_world_without_restoring_hidden_cards() {
     use crate::creature_types_v60::CreatureTypeV60;
     use crate::rl::ActionSemanticV1;

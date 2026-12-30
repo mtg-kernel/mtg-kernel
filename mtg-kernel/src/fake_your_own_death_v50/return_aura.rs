@@ -166,7 +166,8 @@ pub(crate) fn resolve_return(state: &mut GameState, resolution: u64) -> Result<b
                 choice.aura.object,
             )],
             vec![(choice.aura, host)],
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         crate::linked_aura_operation_v1::clear_fake_aura_entry_v50(state);
         if state.engine.halted.is_some() {
             return Err("Fake attached Aura return halted".into());

@@ -3,6 +3,8 @@ use super::*;
 use crate::card_def::card_id_by_name;
 use crate::engine::{Action, Decision};
 use crate::ids::PlayerId;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 
 #[test]
@@ -23,7 +25,8 @@ fn registered_ordinary_activation_keeps_legacy_receipt_absence_and_pass_replay()
         );
         state.step = crate::state::Step::Main1;
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 2;
-        crate::engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+            .unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -39,8 +42,8 @@ fn registered_ordinary_activation_keeps_legacy_receipt_absence_and_pass_replay()
         assert_eq!(before.finish(), after.finish());
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
         let mut replay: GameState = serde_json::from_slice(&bytes).unwrap();
-        crate::engine::step(&mut state, Action::Pass).unwrap();
-        crate::engine::step(&mut replay, Action::Pass).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        crate::engine::issue_and_step_for_test(&mut replay, Action::Pass).unwrap();
         assert_eq!(
             serde_json::to_vec(&state).unwrap(),
             serde_json::to_vec(&replay).unwrap()
@@ -75,12 +78,17 @@ fn closed_source_power_proof_rejects_live_state_tamper_after_cached_cursor() {
         crate::engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    crate::engine::step(&mut state, Action::ActivateAbility(immolator, 0)).unwrap();
+    crate::engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(immolator, 0))
+        .unwrap();
     assert!(matches!(
         crate::engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    crate::engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::engine::issue_and_step_for_test(
+        &mut state,
+        Action::ChooseTarget(Target::Object(target)),
+    )
+    .unwrap();
     let _ = crate::engine::advance_until_decision(&mut state);
     let item = state
         .stack
@@ -88,8 +96,8 @@ fn closed_source_power_proof_rejects_live_state_tamper_after_cached_cursor() {
         .find(|row| row.source == immolator)
         .unwrap()
         .clone();
-    crate::engine::step(&mut state, Action::Pass).unwrap();
-    crate::engine::step(&mut state, Action::Pass).unwrap();
+    crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     let _ = crate::engine::advance_until_decision(&mut state);
     assert!(state.stack.is_empty());
 
@@ -110,7 +118,8 @@ fn closed_source_power_proof_rejects_live_state_tamper_after_cached_cursor() {
             .event_history
             .push(CommittedEvent::UpkeepBegan {
                 player: PlayerId::P0,
-            });
+            })
+            .defer_crossing_v1();
     }
     let uses_before = proof_tests_v1::uses();
     validate_state(&state).unwrap();

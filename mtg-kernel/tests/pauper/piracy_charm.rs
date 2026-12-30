@@ -56,7 +56,7 @@ fn put_object(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -
 }
 
 fn begin_mode(state: &mut GameState, charm: ObjectId, mode: u8) -> Decision {
-    engine::step(state, Action::CastSpell(charm)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(charm)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
@@ -67,7 +67,7 @@ fn begin_mode(state: &mut GameState, charm: ObjectId, mode: u8) -> Decision {
             ..
         } if spell == charm
     ));
-    engine::step(state, Action::ChooseSpellMode(mode)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseSpellMode(mode)).unwrap();
     engine::advance_until_decision(state)
 }
 
@@ -76,7 +76,7 @@ fn choose_target(state: &mut GameState, decision: &Decision, target: Target) {
         decision,
         Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&target)
     ));
-    engine::step(state, Action::ChooseTarget(target)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
 }
 
 fn advance_resolution(state: &mut GameState, spell: ObjectId) -> Decision {
@@ -88,7 +88,7 @@ fn advance_resolution(state: &mut GameState, spell: ObjectId) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving Piracy Charm: {other:?}"),
         }
     }
@@ -156,7 +156,7 @@ fn mode_two_has_the_target_player_choose_and_discard_one_card() {
             ..
         }
     ));
-    engine::step(&mut state, Action::Discard(vec![discarded])).unwrap();
+    crate::issue_v1::step(&mut state, Action::Discard(vec![discarded])).unwrap();
     engine::advance_until_decision(&mut state);
     assert_eq!(state.objects.get(discarded).zone, Zone::Graveyard);
     assert_eq!(state.objects.get(charm).zone, Zone::Graveyard);

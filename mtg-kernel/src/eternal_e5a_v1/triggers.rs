@@ -4,8 +4,8 @@
 //! another player (Oath of Druids).
 
 use super::{
-    active_named, active_permanents, controls_three_artifacts, definition, e5a, e5a_state,
-    is_colorless, noncreature_spells_cast_this_turn, token, E5aOpV1, E5aTriggerV1, QueuedTriggerV1,
+    active_named, active_permanents, controls_three_artifacts, e5a, e5a_state, is_colorless,
+    noncreature_spells_cast_this_turn, token, E5aOpV1, E5aTriggerV1, QueuedTriggerV1,
     CHALICE_OF_THE_VOID, COUNCIL_OF_REEDS, ELDRAZI_SPAWN_TOKEN, FORBIDDEN_ORCHARD,
     GLARING_FLESHRAKER, INVENTORS_FAIR, OATH_OF_DRUIDS, SCRAWLING_CRAWLER, TALON_GATES,
     THE_ENDSTONE, THE_FANTASTICAR, UGIN,
@@ -312,10 +312,8 @@ pub(crate) fn trigger_matches(
                 return false;
             };
             caster == controller
-                && definition(state, spell).is_some_and(|def| {
-                    !crate::eternal_cube_c9c_v1::is_nonbattlefield_creature_def(def)
-                })
-                && noncreature_spells_cast_this_turn(state, controller) == 4
+                && !crate::trigger::selected_spell_types(state, spell).contains(&CardType::Creature)
+                && super::is_fourth_noncreature_cast(state, caster)
         }
     }
 }

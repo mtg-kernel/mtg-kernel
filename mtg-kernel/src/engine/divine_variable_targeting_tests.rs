@@ -106,8 +106,11 @@ fn restored_ordered_trigger_refuses_spell_only_cardinality_without_panicking() {
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         let before = serde_json::to_vec(&replay).unwrap();
         assert!(exact_targeting_producer(&replay).is_err());
-        assert!(step(&mut replay, Action::ChooseTarget(Target::Object(target))).is_err());
-        assert!(step(&mut replay, Action::Pass).is_err());
+        assert!(
+            issue_and_step_for_test(&mut replay, Action::ChooseTarget(Target::Object(target)))
+                .is_err()
+        );
+        assert!(issue_and_step_for_test(&mut replay, Action::Pass).is_err());
         assert_eq!(before, serde_json::to_vec(&replay).unwrap());
     }
 }
@@ -147,7 +150,10 @@ fn restored_ordered_trigger_refuses_an_overflowing_slot_spec_without_panicking()
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         for action in [Action::ChooseTarget(Target::Object(target)), Action::Pass] {
             let mut stepped = replay.clone();
-            assert!(step(&mut stepped, action.clone()).is_err(), "{action:?}");
+            assert!(
+                issue_and_step_for_test(&mut stepped, action.clone()).is_err(),
+                "{action:?}"
+            );
             assert_eq!(stepped, replay, "{action:?}");
         }
         let mut advanced = replay.clone();

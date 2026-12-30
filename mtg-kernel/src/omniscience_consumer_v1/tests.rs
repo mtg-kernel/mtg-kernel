@@ -247,7 +247,7 @@ fn actual_route_indices_hidden_pair_restore_and_additional_discard_both_seats() 
             .iter()
             .any(|offer| [grave.0, hidden.0].contains(&offer.card.object)));
         let before = tapped(&state, actor);
-        engine::step(&mut state, engine::Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             engine::Decision::ChooseEffectOption {

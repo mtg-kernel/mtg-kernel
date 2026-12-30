@@ -318,6 +318,21 @@ fn flat_v7_in_game_tensors_and_logits_equal_v4() {
             let new = v7.score_fast_session_v1(&session).unwrap();
             let new_tensor = v7.last_scored_training_tensor_v4().unwrap().common.clone();
             assert_eq!(old_tensor, new_tensor);
+            for (old_rows, new_rows) in [
+                (&old_tensor.state, &new_tensor.state),
+                (&old_tensor.object_features, &new_tensor.object_features),
+                (&old_tensor.edge_features, &new_tensor.edge_features),
+                (&old_tensor.action_features, &new_tensor.action_features),
+                (
+                    &old_tensor.action_ref_features,
+                    &new_tensor.action_ref_features,
+                ),
+            ] {
+                assert!(old_rows
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(new_rows.iter().map(|value| value.to_bits())));
+            }
             assert_eq!(
                 old.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 new.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -364,6 +379,10 @@ fn flat_v7_in_game_tensors_and_logits_equal_v4() {
 #[cfg(not(feature = "limited-fdn-fixtures"))]
 #[test]
 fn flat_v7_pregame_parity_fixture_matches_rust_tensors() {
+    assert_eq!(
+        crate::native_flat_tensorizer_v7::FEATURE_CONTRACT_DIGEST_V7,
+        "1f894f0dcaaeb4e5ac0233e3f39d866c0dddca494f1afc8152107bded0551a4d",
+    );
     let mut cases = Vec::new();
     for starting in [PlayerId::P0, PlayerId::P1] {
         let mut session = london(starting);

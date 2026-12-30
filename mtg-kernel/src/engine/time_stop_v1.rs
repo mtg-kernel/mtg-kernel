@@ -1,6 +1,8 @@
 //! Native end-turn disposal and cleanup. A journal is a replayable outcome,
 //! never an instruction or a substitute for a live source contract.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +80,11 @@ impl WorldV1 {
             .ok_or("end-turn original history is absent")?
             .to_vec()
             .into();
+        // A saved world is read like a restored game: its seats, printings
+        // and object references must lie inside its own tables before any
+        // replay reads them (#1152). A world the engine captured always does.
+        super::restore_value_ranges::validate(&original)
+            .map_err(|(_, error)| format!("end-turn saved world: {error}"))?;
         Ok(original)
     }
 }
@@ -127,10 +134,30 @@ fn set_phase(state: &mut GameState, next: PhaseV1) -> Result<(), String> {
 }
 
 fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
-    validate(state)?;
+    // An earlier append may already be past the bound. Settle it before the
+    // retained-journal validation, the world capture or the staged copy.
+    if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+        crossed.settle(state);
+        return Ok(());
+    }
+    // The journal's replays are work of this interval: a crossing there
+    // settles before the capture or the staged copy.
+    match crate::step_bound_v1::validate_metered_v1(state, validate) {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            crossed.settle(state);
+            return Ok(());
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(refusal)) => return Err(refusal),
+    }
     let original = WorldV1::capture(state)?;
-    let mut prepared = state.clone();
-    apply(&mut prepared, &operation)?;
+    let mut prepared_world = state.clone();
+    let mut prepared = crate::step_bound_v1::mark_driver_copy_v1(state, &mut prepared_world);
+    let applied = apply(&mut prepared, &operation);
+    if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
+        return Ok(());
+    }
+    applied?;
     if prepared.engine.halted.is_some() {
         return Err("end-turn native operation halted".into());
     }
@@ -144,13 +171,19 @@ fn run(state: &mut GameState, operation: OperationV1) -> Result<(), String> {
                 operation,
                 output,
             }),
-        });
-    *state = prepared;
+        })
+        .defer_crossing_v1();
+    // Disposal's source scope still names the spell when the journal crosses.
+    if crate::step_bound_v1::carry_staged_work_v1(state, &mut prepared) {
+        return Ok(());
+    }
+    prepared.adopt_into(state);
     Ok(())
 }
 
 /// Validate all retained operations before their outcomes can close an older
 /// printing's exact publication. Replays see only strictly earlier history.
+#[cfg_attr(test, track_caller)]
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     if state
         .engine
@@ -197,12 +230,34 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
             }
             _ => crate::linked_aura_operation_v1::OperationV1::Advance,
         };
-        crate::linked_aura_operation_v1::with_end_turn_replay_borrow_v1(
+        // The replay is work of the validated world's interval when a frame
+        // meters it (`step_bound_v1::validate_metered_v1`): it starts from
+        // that meter and reports back on every outcome. A crossing inside it
+        // ends it before any comparison or capture.
+        let rebuild = crate::step_bound_v1::reconstruction_v1(state, &mut replay)?;
+        let replayed = crate::linked_aura_operation_v1::with_end_turn_replay_borrow_v1(
             &mut replay,
             &saved.original.enclosing,
             &expected_operation,
             |replay| {
-                apply(replay, &saved.operation)?;
+                match &saved.operation {
+                    // As `begin` ran it live: under the spell's resolution
+                    // mark and in no processing scope. The owners it
+                    // validates replay their own resolutions inside it.
+                    OperationV1::Dispose { item } => {
+                        #[cfg(test)]
+                        let _replaying = JournalReplayV1::enter();
+                        crate::step_bound_v1::as_live_resolution_v1(
+                            replay,
+                            item.source,
+                            |replay| apply(replay, &saved.operation),
+                        )?;
+                    }
+                    _ => apply(replay, &saved.operation)?,
+                }
+                if crossed(replay) {
+                    return Err(crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.into());
+                }
                 if replay.engine.halted.is_some()
                     || replay.engine.event_history.get(start..)
                         != state.engine.event_history.get(start..at)
@@ -212,7 +267,12 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
                 }
                 Ok(())
             },
-        )?;
+        );
+        match &saved.operation {
+            OperationV1::Dispose { item } => rebuild.finish_for(state, &replay, item.source)?,
+            _ => rebuild.finish(state, &replay)?,
+        }
+        replayed?;
         expected = replay.engine.time_stop_v1;
     }
     if state.engine.time_stop_v1 != expected {
@@ -259,8 +319,48 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+/// The history position of the end-turn disposal whose original stack held
+/// the virtual spell copy `copy` with stack identity `stack_item_id`, if
+/// any: that resolution exiled the copy with the rest of the stack, and the
+/// copy then ceased (724.1b, 704) without a departure record. One copy row
+/// is disposed at most once.
+pub(crate) fn disposal_of_copy(
+    state: &GameState,
+    copy: ObjectId,
+    stack_item_id: StackItemId,
+) -> Result<Option<usize>, String> {
+    validate(state)?;
+    let mut found = None;
+    for (at, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::TimeStopJournalV1])
+    {
+        let Some(saved) = journal(event) else {
+            continue;
+        };
+        if !matches!(saved.operation, OperationV1::Dispose { .. }) {
+            continue;
+        }
+        let input = saved.original.restore(state, at)?;
+        if input.stack.iter().any(|row| {
+            row.kind == StackItemKind::Spell
+                && row.is_copy
+                && row.source == copy
+                && row.v4.stack_item_id == stack_item_id
+        }) {
+            if found.is_some() {
+                return Err("end-turn disposal of a spell copy was duplicated".into());
+            }
+            found = Some(at);
+        }
+    }
+    Ok(found)
+}
+
 /// A truthful terminal disposition for an exact old publication. It grants no
 /// right to execute the removed program and cannot close a reintroduced row.
+#[cfg_attr(test, track_caller)]
 pub(crate) fn disposed(state: &GameState, item: &StackItem) -> Result<bool, String> {
     if !state
         .engine
@@ -338,13 +438,45 @@ pub(crate) fn validate_enclosing_input(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_REPLAY_V1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks a journal replay of a disposal for its duration (tests only).
+#[cfg(test)]
+struct JournalReplayV1(bool);
+
+#[cfg(test)]
+impl JournalReplayV1 {
+    fn enter() -> Self {
+        Self(JOURNAL_REPLAY_V1.with(|active| active.replace(true)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for JournalReplayV1 {
+    fn drop(&mut self) {
+        JOURNAL_REPLAY_V1.with(|active| active.set(self.0));
+    }
+}
+
+/// Whether Time Stop's journal validation is replaying a disposal (tests
+/// only): a nested replay's probe tells the live disposal from its replay.
+#[cfg(test)]
+pub(crate) fn journal_replay_active_v1() -> bool {
+    JOURNAL_REPLAY_V1.with(std::cell::Cell::get)
+}
+
 pub(crate) fn begin(state: &mut GameState, item: &StackItem) -> Result<(), String> {
-    run(
-        state,
-        OperationV1::Dispose {
-            item: Box::new(item.clone()),
-        },
-    )
+    crate::step_bound_v1::with_resolving_source_v1(state, item.source, |state| {
+        run(
+            state,
+            OperationV1::Dispose {
+                item: Box::new(item.clone()),
+            },
+        )
+    })
 }
 
 /// Called before ordinary pending-trigger placement. Pre-cleanup SBA choices
@@ -424,6 +556,7 @@ fn boundary_before(state: &GameState, before: usize) -> Result<Option<CleanupBou
     Ok(None)
 }
 
+#[cfg_attr(test, track_caller)]
 pub(crate) fn cleanup_boundary(state: &GameState) -> Result<Option<CleanupBoundaryV1>, String> {
     if state
         .engine
@@ -466,6 +599,13 @@ pub(crate) fn leave_cleanup(state: &mut GameState) -> Result<(), String> {
     run(state, OperationV1::Repeat)
 }
 
+/// Inside `apply`, on the staged copy: once a charge crossed, the operation
+/// does no further work and returns; `run` settles the crossing on the live
+/// world with the staged meter and discards the staged copy.
+fn crossed(state: &GameState) -> bool {
+    crate::step_bound_v1::work_exceeded_v1(state)
+}
+
 fn apply(state: &mut GameState, operation: &OperationV1) -> Result<(), String> {
     match operation {
         OperationV1::Dispose { item } => dispose_stack(state, item),
@@ -498,7 +638,14 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
     {
         return Err("end-turn resolution lost its exact native ready spell/window".into());
     }
-    validate_original_owners(state)?;
+    // The retained owners' validations replay saved operations: work of this
+    // world's interval. A crossing there ends the operation, which `run`
+    // settles with the staged meter.
+    match crate::step_bound_v1::validate_metered_v1(state, validate_original_owners) {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(_crossed)) => return Ok(()),
+        Err(crate::step_bound_v1::StopV1::Refused(refusal)) => return Err(refusal),
+    }
     let rows = state.stack.clone();
     let mut ids = std::collections::BTreeSet::new();
     for row in &rows {
@@ -506,6 +653,13 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
             return Err("end-turn stack identity is absent or duplicated".into());
         }
         validated_stack_item_target_spec(row, state)?;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_ultima(state.objects.get(item.source).card_def) {
+        crate::popular_w04_v1::ultima_destroy(state);
+        if crossed(state) {
+            return Ok(());
+        }
     }
     // Physical spell cards enter exile together. Ability rows are exiled as
     // stack objects, not as their unrelated battlefield/source cards. Copies
@@ -516,15 +670,23 @@ fn dispose_stack(state: &mut GameState, item: &StackItem) -> Result<(), String> 
         .map(|row| ProposedEvent::zone_change(row.source, Zone::Exile))
         .collect();
     event::propose_and_commit_batch(state, proposals);
+    if crossed(state) {
+        return Ok(());
+    }
     if state.engine.halted.is_some() {
         return Err("end-turn stack exile failed".into());
     }
     state.stack.clear();
     for row in &rows {
+        #[cfg(feature = "eternal-fixtures")]
+        retire_storm_targets_v1(state, row);
         crate::text_color_change_v1::remove_capture(state, row.v4.stack_item_id);
     }
     // A real end-turn resolution replaces any ordinary cleanup priority window.
     ordinary_cleanup_v1::replaced_by_time_stop(state)?;
+    if crossed(state) {
+        return Ok(());
+    }
     let disposal = u64::try_from(state.engine.event_history.len())
         .map_err(|_| "end-turn disposal index exceeds u64")?;
     state.engine.time_stop_v1 = StateV1(Some(CleanupV1 {
@@ -592,11 +754,23 @@ fn before_cleanup(state: &mut GameState) -> Result<(), String> {
         .iter()
         .filter(|row| row.kind == StackItemKind::Spell && row.is_copy)
     {
+        if crossed(state) {
+            return Ok(());
+        }
         event::cease_to_exist(state, row.source);
+    }
+    if crossed(state) {
+        return Ok(());
     }
     // No priority or placement, but retain newly created trigger captures.
     trigger::sba_fixed_point(state);
+    if crossed(state) {
+        return Ok(());
+    }
     let new = trigger::capture_triggers_without_sba(state);
+    if crossed(state) {
+        return Ok(());
+    }
     state.engine.pending_triggers.extend(new);
     if check_game_over(state).is_some() {
         return set_phase(state, PhaseV1::GameOver);
@@ -657,12 +831,19 @@ fn discard(state: &mut GameState, chosen: &[ObjectId]) -> Result<(), String> {
         commit_discarded_cards(state, chosen);
     } else {
         for &id in chosen {
+            if crossed(state) {
+                return Ok(());
+            }
             commit_discarded_card(state, id);
         }
+    }
+    if crossed(state) {
+        return Ok(());
     }
     set_phase(state, PhaseV1::Expiration)
 }
 
+#[cfg_attr(test, track_caller)]
 pub(crate) fn validate_discard(state: &GameState, pending: &PendingDiscard) -> Result<(), String> {
     validate(state)?;
     validate_discard_shape(state, pending)
@@ -692,9 +873,15 @@ fn expire(state: &mut GameState) -> Result<(), String> {
         return Err("end-turn expiration preceded its discard".into());
     }
     expire_cleanup_effects_v1(state).map_err(|_| "end-turn cleanup expiration failed")?;
+    if crossed(state) {
+        return Ok(());
+    }
     let waiting = state.engine.pending_triggers.clone();
     let (waiting, sba_changed, triggered) =
         trigger::collect_and_process_with_sba_result_v1(state, waiting);
+    if crossed(state) {
+        return Ok(());
+    }
     state.engine.pending_triggers = waiting;
     if check_game_over(state).is_some() {
         return set_phase(state, PhaseV1::GameOver);
@@ -739,9 +926,15 @@ fn empty_mana(state: &mut GameState) {
         player.mana_pool = [0; 6];
         player.restricted_mana_pool.0.clear();
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, Step::Cleanup);
 }
 
 pub(crate) fn definition(id: u16) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::is_ultima(id) {
+        return true;
+    }
     cfg!(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
@@ -1344,6 +1537,10 @@ pub(crate) fn source_sha256_v1() -> &'static str {
                     include_str!("ordinary_cleanup_v1.rs"),
                 ),
                 ("mtg-kernel/Cargo.toml", include_str!("../../Cargo.toml")),
+                (
+                    "mtg-kernel-json/src/lib.rs",
+                    include_str!("../../../mtg-kernel-json/src/lib.rs"),
+                ),
                 (
                     "mtg-kernel/src/akroma_family_public_v40.rs",
                     include_str!("../akroma_family_public_v40.rs"),

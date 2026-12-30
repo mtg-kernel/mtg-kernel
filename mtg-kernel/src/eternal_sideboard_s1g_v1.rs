@@ -35,7 +35,10 @@ use crate::eternal_legacy_e9a_v1::TurnV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
-use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::state::{
+    battlefield_incarnation_holds, AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone,
+};
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -394,18 +397,19 @@ fn any_creature(state: &GameState) -> bool {
 
 /// Destroys `creature`, which can't be regenerated (wave P1a's record, for
 /// this destruction only).
-fn destroy_unregenerable(ctx: &ExecCtx, state: &mut GameState, creature: ObjectId) {
+fn destroy_unregenerable(ctx: &ExecCtx, state: &mut GameState, creature: ObjectId) -> ChargeV1 {
     let record = (link(state, creature), TurnV1::now(state));
     let added = !crate::eternal_premodern_p1a_v1::statics::cant_be_regenerated(state, creature);
     if added {
         crate::eternal_premodern_p1a_v1::forbid_regeneration(state, creature);
     }
-    crate::eternal_premodern_p1a_v1::destroy(ctx, state, creature);
+    crate::eternal_premodern_p1a_v1::destroy(ctx, state, creature)?;
     if added {
         crate::eternal_premodern_p1a_v1::p1a_state(state)
             .no_regeneration
             .retain(|entry| *entry != record);
     }
+    Ok(())
 }
 
 /// Drop of Honey's upkeep trigger on resolution: the creatures with the
@@ -548,7 +552,7 @@ pub fn alpine_option_name(option: u16) -> Option<&'static str> {
 }
 
 /// The Alpine Moon that entered without a chosen name.
-fn moon_needing_name(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn moon_needing_name(state: &GameState) -> Option<ObjectId> {
     let id = static_ids().alpine_moon?;
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
@@ -729,7 +733,9 @@ pub(crate) fn delayed_triggers(
 /// As each turn begins the stack is empty, so the records of incarnations
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
-/// left the stack.
+/// left the stack. A phased-out Alpine Moon hasn't left and keeps its name
+/// (702.26d). A permanent that only became a copy of one loses it: a copy until
+/// end of turn no longer is one then, and Absorbing Man can be a new copy next.
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -737,11 +743,22 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     if s1g.is_empty() {
         return;
     }
+    let is_absorbing_man = |moon: ObjectLinkV4| {
+        state.eternal_v1.as_ref().is_some_and(|eternal| {
+            let mut copies = eternal.c8c.absorbing_copies.iter();
+            copies.any(|copy| copy.host == moon)
+        })
+    };
     let alpine_names = s1g
         .alpine_names
         .iter()
         .copied()
-        .filter(|&(moon, _)| link_live_in(state, moon, Zone::Battlefield))
+        .filter(|&(moon, _)| {
+            link_live_in(state, moon, Zone::Battlefield)
+                || (battlefield_incarnation_holds(state, moon)
+                    && Some(state.objects.get(moon.object).card_def) == static_ids().alpine_moon
+                    && !is_absorbing_man(moon))
+        })
         .collect::<Vec<_>>();
     let vacuum_exiles = s1g
         .vacuum_exiles
@@ -791,7 +808,8 @@ pub(crate) fn drive(
                 [] => Ok(false),
                 [creature] => {
                     let ctx = continuation.ctx.clone();
-                    destroy_unregenerable(&ctx, state, *creature);
+                    destroy_unregenerable(&ctx, state, *creature)
+                        .map_err(BoundCrossedV1::into_native_v1)?;
                     Ok(false)
                 }
                 _ => {
@@ -845,7 +863,8 @@ pub(crate) fn finish_selection(
             if let Some(creature) = bindings.first() {
                 if binding_live(state, creature) {
                     let ctx = continuation.ctx.clone();
-                    destroy_unregenerable(&ctx, state, creature.object);
+                    destroy_unregenerable(&ctx, state, creature.object)
+                        .map_err(BoundCrossedV1::into_native_v1)?;
                 }
             }
             Ok(false)
@@ -881,7 +900,13 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 halt(state, ctx.source);
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            // A crossing at the exile ends the ability before the card is
+            // recorded with this Vacuum.
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             let exiled = state
                 .objects
                 .try_get(card)
@@ -936,7 +961,7 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 })
                 .collect::<Vec<_>>();
             s1g_state(state).spirits.extend(entering.iter().copied());
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 cards
                     .iter()
@@ -947,8 +972,17 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                     })
                     .collect(),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             // A card that went elsewhere instead keeps no record.
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Ghost Vacuum arrival roster",
+            );
             let missed = entering
                 .into_iter()
                 .filter(|&(entry, _)| !link_live_in(state, entry, Zone::Battlefield))

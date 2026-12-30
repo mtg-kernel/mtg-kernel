@@ -1,0 +1,36 @@
+name: Add compressed swap
+description: Give a hosted Linux runner 24 GB of compressed swap (zram) for the heavy Rust builds
+runs:
+  using: composite
+  steps:
+    # This is compressed memory (zram), not a swap file. GitHub's hosted Linux
+    # runners come from two clouds, and on the AWS ones a swap file that takes
+    # in more than a few GB stops every write to the disk: the runner never
+    # answers again and the job is failed 45 minutes later as "lost
+    # communication", with no log. With zram the same builds finished on both
+    # clouds (measured 2026-11-16, PR #736). 24G bounds the pages the device
+    # takes in. What it costs in memory depends on how well they compress:
+    # rustc's went in at about 4 to 1 (14.6 GB of pages in 3.5 GB). An AWS
+    # runner starts with a small zram swap on the same device, so the step
+    # turns that off and sets the device up again. An Azure runner keeps its
+    # own 3 GB boot swap file behind the device.
+    - name: Set up the zram device
+      if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo modprobe zram
+        if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+        # Right after swapoff, udev can still have the device open. The reset
+        # then fails with "Device or resource busy" (run 51052980285).
+        for try in 1 2 3 4 5 6 7 8 9 10; do
+          sudo udevadm settle --timeout=10 || true
+          if echo 1 | sudo tee /sys/block/zram0/reset > /dev/null; then break; fi
+          if [ "$try" = 10 ]; then exit 1; fi
+          sleep 1
+        done
+        echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+        echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+        sudo mkswap /dev/zram0
+        sudo swapon -p 100 /dev/zram0
+        cat /proc/swaps
+        free -m

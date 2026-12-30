@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, StackItemId};
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +81,8 @@ fn append(state: &mut GameState, journal: JournalV39) -> u64 {
         .event_history
         .push(CommittedEvent::FishingPoleJournalV39 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn source(state: &GameState, original: AbilitySourceContractV4) -> Result<(), String> {
@@ -165,6 +168,9 @@ pub(crate) fn validate_source(
 /// untaps, SBA or collection. Host ability suppression cannot erase the Pole's
 /// own printed trigger; suppression of the Pole itself can.
 pub(crate) fn record_untap(state: &mut GameState, host: AbilitySourceContractV4) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     let poles = state
         .objects
         .iter()
@@ -191,18 +197,26 @@ pub(crate) fn record_untap(state: &mut GameState, host: AbilitySourceContractV4)
             poles: poles.clone(),
         },
     );
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     for pole in poles {
         let event = CommittedEvent::FishingPoleJournalV39 {
             journal: Box::new(JournalV39::Captured { untap, pole }),
         };
-        state.engine.event_history.push(event.clone());
-        state.engine.event_log.push(event);
+        state.engine.event_log.push(event.clone());
+        if state.engine.event_history.push(event).is_err() {
+            return;
+        }
     }
 }
 pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut pending = Vec::new();
     for event in events {
         let CommittedEvent::FishingPoleJournalV39 { journal } = event else {
@@ -244,6 +258,9 @@ pub(crate) fn collect(
             paid_cost_refs: Vec::new(),
         });
         append(state, JournalV39::Collected { capture: *index });
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(Vec::new());
+        }
     }
     Ok(pending)
 }
@@ -782,7 +799,8 @@ pub(crate) fn complete(
                     crate::event::batch_without_linked_aura_v1(
                         state,
                         vec![ProposedEvent::create_token(fish, owner.item.controller)],
-                    );
+                    )
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
                     token=state.engine.event_history.range_v2(start..).iter().enumerate().find_map(|(i,e)|
                         matches!(e,CommittedEvent::CreateToken {token_def,controller,..} if *token_def==fish && *controller==owner.item.controller).then_some((start+i) as u64));
                     if token.is_none() {

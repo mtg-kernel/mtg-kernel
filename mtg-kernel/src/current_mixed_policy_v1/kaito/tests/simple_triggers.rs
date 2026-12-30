@@ -224,7 +224,8 @@ fn eight_entry_death_printings_paid_native_numeric_choices_and_restore_both_seat
             if name == "Resolute Reinforcements" {
                 assert!(matches!(crate::engine::advance_until_decision(&mut s),
                     crate::engine::Decision::CastSpellOrPass { player, .. } if player == p.opponent()));
-                crate::engine::step(&mut s, crate::engine::Action::Pass).unwrap();
+                crate::engine::issue_and_step_for_test(&mut s, crate::engine::Action::Pass)
+                    .unwrap();
             }
             let mut native = FastActorSessionV1::from_kaito_v75_fixture_state(s.clone());
             let mut own =

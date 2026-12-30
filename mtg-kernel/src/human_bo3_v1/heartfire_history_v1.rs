@@ -442,6 +442,10 @@ fn project_state(
                     .extensions
                     .pending_cast_object_cost
                     .project(handles)?,
+                pending_staged_escape_v1: observation
+                    .extensions
+                    .pending_staged_escape_v1
+                    .project(handles)?,
                 decision_local_library: observation
                     .extensions
                     .decision_local_library
@@ -540,6 +544,7 @@ fn project_state(
         restricted_mana: common.restricted_mana,
         extensions: HumanExtensionsV8 {
             pending_cast_object_cost: old.pending_cast_object_cost,
+            pending_staged_escape_v1: old.pending_staged_escape_v1,
             decision_local_library: old.decision_local_library,
             historical_public_sources,
             pending_chosen_creature_cost: old.pending_chosen_creature_cost,

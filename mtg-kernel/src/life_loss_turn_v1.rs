@@ -6,6 +6,8 @@ use crate::card_def::CARD_DEFS;
 use crate::event::CommittedEvent;
 use crate::ids::PlayerId;
 use crate::state::{GameState, LifeLossTurnV1};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -20,18 +22,23 @@ pub(crate) fn enabled() -> bool {
     })
 }
 fn begin_turn(state: &mut GameState) {
+    // The ledger first and its receipt last, as one commit: a receipt that
+    // is the crossing charge has nothing written after it.
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "life loss turn ledger");
+    state.life_loss_turn_v1 = Some(LifeLossTurnV1 {
+        turn: state.turn_key_v1(),
+        active_player: state.active_player,
+        players: [false; 2],
+    });
     state
         .engine
         .event_history
         .push(CommittedEvent::LifeLossTurnBeganV1 {
             turn: state.turn_key_v1(),
             active_player: state.active_player,
-        });
-    state.life_loss_turn_v1 = Some(LifeLossTurnV1 {
-        turn: state.turn_key_v1(),
-        active_player: state.active_player,
-        players: [false; 2],
-    });
+        })
+        .defer_crossing_v1();
 }
 pub(crate) fn initialize_for_catalog(state: &mut GameState) {
     if enabled() {

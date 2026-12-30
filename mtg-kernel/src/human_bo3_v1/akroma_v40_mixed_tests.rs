@@ -26,19 +26,19 @@ fn held(actor: PlayerId, memorial: bool) -> (GameState, ObjectId, ObjectId) {
     if memorial {
         let source = put(&mut state, actor, "Akroma's Memorial", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 7;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         resolve(&mut state, source);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     }
     let spell = put(&mut state, actor, "Involuntary Employment", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(crate::state::Target::Object(target)),
     )
@@ -63,7 +63,7 @@ fn resolve(state: &mut GameState, source: ObjectId) {
         {
             return;
         }
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual resolution did not finish");
 }

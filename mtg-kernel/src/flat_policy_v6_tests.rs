@@ -97,10 +97,200 @@ fn v8_tensors_v1(
     Ok((tensor, pairs))
 }
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn assert_staged_escape_refusal(game: &FastActorSessionV1) {
+    use crate::rl_session::{FlatActionDecisionSliceErrorV1, V4SearchStateErrorV1};
+    let mut buffers = OwnedV1::default();
+    let d = decision_v1(game);
+    let error = game
+        .encode_current_flat_scoring_decision_owned_v9(
+            d,
+            &mut FlatDecisionEncoderV4::default(),
+            &mut buffers.buffers(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        FlatDecisionErrorV2::Action(FlatActionDecisionSliceErrorV1::UnsupportedStagedEscape)
+    );
+    assert_eq!(
+        crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(&error),
+        "Action(UnsupportedStagedEscape)"
+    );
+    assert!(!crate::encoder_refusal_kind_v1::is_retry_eligible_encoder_refusal_v1(&error));
+    assert!(
+        buffers.objects.is_empty()
+            && buffers.relations.is_empty()
+            && buffers.object_subtypes.is_empty()
+            && buffers.ability_uses.is_empty()
+            && buffers.goads.is_empty()
+            && buffers.completed_dungeons.is_empty()
+            && buffers.effect_subtype_changes.is_empty()
+            && buffers.context_path_elements.is_empty()
+            && buffers.actions.is_empty()
+            && buffers.action_refs.is_empty()
+    );
+    assert!(matches!(
+        game.actor_graph_v1(d),
+        Err(crate::actor_graph_v1::GraphErrorV1::UnsupportedStagedEscape)
+    ));
+    use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1;
+    assert!(matches!(
+        game.kernel_search_v4_root_clone_v3(d),
+        Err(KernelNativeSearchErrorV1::UnsupportedStagedEscape)
+    ));
+    assert_eq!(
+        game.kernel_search_visible_key_v4(0),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    );
+    assert!(matches!(
+        game.kernel_search_action_token_v4(d),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    ));
+    assert!(matches!(
+        game.kernel_search_redeterminized_clone_v4(42),
+        Err(V4SearchStateErrorV1::UnsupportedStagedEscape)
+    ));
+}
+
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn assert_phasing_refusal(game: &FastActorSessionV1) {
+    use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1 as Native;
+    use crate::rl_session::{
+        FlatActionDecisionSliceErrorV1 as Slice, V4SearchStateErrorV1 as Search,
+    };
+    let d = decision_v1(game);
+    let before = game.diagnostic_state_hash();
+    let mut owned = OwnedV1::default();
+    owned.objects.push(Default::default());
+    owned.actions.push(Default::default());
+    let err = game
+        .encode_current_flat_scoring_decision_owned_v9(
+            d,
+            &mut FlatDecisionEncoderV4::default(),
+            &mut owned.buffers(),
+        )
+        .unwrap_err();
+    assert_eq!(err, FlatDecisionErrorV2::Action(Slice::UnsupportedPhasing));
+    assert_eq!(
+        crate::encoder_refusal_kind_v1::encoder_refusal_kind_v1(&err),
+        "Action(UnsupportedPhasing)"
+    );
+    assert!(!crate::encoder_refusal_kind_v1::is_retry_eligible_encoder_refusal_v1(&err));
+    assert_eq!(owned.actions, [Default::default()]);
+    assert_eq!(owned.objects, [Default::default()]);
+    assert!(
+        owned.relations.is_empty()
+            && owned.object_subtypes.is_empty()
+            && owned.ability_uses.is_empty()
+            && owned.goads.is_empty()
+            && owned.completed_dungeons.is_empty()
+            && owned.effect_subtype_changes.is_empty()
+            && owned.context_path_elements.is_empty()
+            && owned.action_refs.is_empty()
+    );
+    assert!(matches!(
+        game.actor_graph_v1(d),
+        Err(crate::actor_graph_v1::GraphErrorV1::UnsupportedPhasing)
+    ));
+    assert!(matches!(
+        game.kernel_search_v4_root_clone_v3(d),
+        Err(Native::UnsupportedPhasing)
+    ));
+    assert_eq!(
+        game.kernel_search_visible_key_v4(0),
+        Err(Search::UnsupportedPhasing)
+    );
+    assert!(matches!(
+        game.kernel_search_action_token_v4(d),
+        Err(Search::UnsupportedPhasing)
+    ));
+    assert!(matches!(
+        game.kernel_search_redeterminized_clone_v4(42),
+        Err(Search::UnsupportedPhasing)
+    ));
+    assert_eq!(game.diagnostic_state_hash(), before);
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn cube_phasing_is_raw_only_and_search_rejects_a_phased_sample() {
+    use crate::eternal_e5a_v1::phasing::phase_out;
+    use crate::rl_session::{V4SearchSampleMode, V4SearchStateErrorV1};
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_with_turn_authority(actor);
+        let creature = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 2;
+        for owner in [actor, actor.opponent()] {
+            for card in ["Forest", "Island", "Mountain"] {
+                put(&mut state, owner, card, Zone::Library);
+            }
+        }
+        let game = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        let mut failure = None;
+        let sampled = game.kernel_search_redeterminized_clone_hooked_v4(
+            42,
+            V4SearchSampleMode::Legacy,
+            |copy, _| {
+                phase_out(copy, creature);
+                Ok(())
+            },
+            &mut failure,
+        );
+        assert!(matches!(
+            sampled,
+            Err(V4SearchStateErrorV1::UnsupportedPhasing)
+        ));
+        assert!(failure.is_none());
+        assert_eq!(
+            game.game_state().objects.get(creature).zone,
+            Zone::Battlefield
+        );
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+        let clean = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
+        assert!(clean
+            .flat_v9_observation_json_v1(decision_v1(&clean))
+            .unwrap()["projection"]
+            .get("phased_out")
+            .is_none());
+        v9_tensors_v1(&clean).unwrap();
+        phase_out(&mut state, creature);
+        let phased = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
+        let raw = phased
+            .flat_v9_observation_json_v1(decision_v1(&phased))
+            .unwrap();
+        assert_eq!(
+            raw["projection"]["phased_out"][0]["card"]["stable"]["arena_id"],
+            creature.0
+        );
+        assert_phasing_refusal(&phased);
+    }
+}
+
+/// In a Cube session the V4 pass of a V9 encode reads a copy of the encoder's
+/// own observation. It must be exactly the one that pass would build itself.
+pub(crate) fn assert_shared_observation_v1(session: &FastActorSessionV1) {
+    if !session.is_cube_v1() {
+        return;
+    }
+    let expected = decision_v1(session);
+    let _scope = v9_scope_v1();
+    let shared = session
+        .flat_policy_observation_raw_v4(expected)
+        .and_then(|raw| crate::rl_session::check_flat_scoring_v1(&raw).map(|()| raw));
+    let _relaxed = relaxed_scope_v1();
+    assert_eq!(
+        shared.map(|raw| sanitized_observation_for_encode_v1(session.game_state(), &raw)),
+        session.flat_policy_observation_v4(expected)
+    );
+}
+
 /// The FlatV9 decision, tensors and pairing of the session's decision.
-fn v9_tensors_v1(
+pub(crate) fn v9_tensors_v1(
     session: &FastActorSessionV1,
 ) -> Result<(FlatDecisionV9, NativeFlatDecisionTensorV2, Vec<i64>), FlatDecisionErrorV2> {
+    assert_shared_observation_v1(session);
     let mut owned = OwnedV1::default();
     let decision = session.encode_current_flat_scoring_decision_owned_v9(
         decision_v1(session),
@@ -216,6 +406,50 @@ fn flat_v9_relaxes_charge_counters_and_keeps_the_relaxed_v8_tensors() {
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_cube_score_builds_its_observation_once() {
+    use crate::flat_policy_v4::take_observations_built_v1 as built;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_with_turn_authority(actor);
+        put(&mut state, actor, "Mountain", Zone::Battlefield);
+        put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        for owner in [actor, actor.opponent()] {
+            put(&mut state, owner, "Forest", Zone::Library);
+        }
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+        let cube = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
+        let plain = FastActorSessionV1::from_v3_fixture_state(state);
+        built();
+        // Not counted: the V9 encoder's own observation and its search probe's.
+        v9_tensors_v1(&cube).unwrap();
+        assert_eq!(built(), 0);
+        v8_tensors_v1(&cube).unwrap();
+        assert_eq!(built(), 1);
+        // Outside Cube the V4 pass may score another board, so it builds one.
+        v9_tensors_v1(&plain).unwrap();
+        assert_eq!(built(), 1);
+        v8_tensors_v1(&plain).unwrap();
+        assert_eq!(built(), 1);
+        // The given observation is the one that is read.
+        for session in [&cube, &plain] {
+            let expected = decision_v1(session);
+            let mut later = session.flat_policy_observation_v4(expected).unwrap();
+            later.step_index += 1;
+            assert_eq!(
+                session.encode_observed_flat_scoring_decision_owned_v4(
+                    expected,
+                    Some(later),
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut OwnedV1::default().buffers(),
+                ),
+                Err(FlatDecisionErrorV2::ObservationContract)
+            );
+        }
+        assert_eq!(built(), 0);
+    }
+}
+
 #[test]
 fn relaxed_scope_nests_and_restores() {
     assert!(!relaxed_v1());
@@ -252,6 +486,7 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     let projection = &mut value["projection"];
     projection["creatures_attacked_this_turn"] = serde_json::json!(2);
     projection["poison_counters"] = serde_json::json!([1, 0]);
+    projection["ninja_emblems"] = serde_json::json!([1, 2]);
     projection["restricted_mana"] = serde_json::json!([[], []]);
     projection["public_shroud"] = serde_json::json!({"permanents": [], "players": [true, false]});
     let card = &mut projection["battlefield"][1][0];
@@ -262,6 +497,43 @@ fn sanitize_clears_exactly_the_flat_v9_fields() {
     let mut dirty: ObservationV6 = serde_json::from_value(value).unwrap();
     sanitize_observation_v1(&mut dirty);
     assert_eq!(serde_json::to_value(&dirty).unwrap(), before);
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn popular_restricted_mana_preserves_flat_v9_classes_and_refuses_unlisted_units() {
+    use crate::card_def::ManaSpendRestrictionDef as R;
+    use crate::mana::ManaColor;
+    use crate::rl::PublicRestrictedManaV1;
+
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (session, mut observation) = observation_fixture_v1(actor);
+        let extension = extension_v1(session.game_state(), &observation).unwrap();
+        let unit = |restriction| PublicRestrictedManaV1 {
+            color: ManaColor::R,
+            restriction,
+            source_card_def: 1,
+            source: None,
+        };
+        let mut pools = [Vec::new(), Vec::new()];
+        pools[actor.index()] = vec![unit(R::CreatureSpell), unit(R::PowerstoneV1)];
+        pools[actor.opponent().index()] =
+            vec![unit(R::NoncreatureSpellV1), unit(R::LegendarySpell)];
+        observation.projection.restricted_mana = Some(pools);
+        assert_eq!(
+            columns_v1(&observation, &extension).unwrap().state[12..20],
+            [0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.1, 0.1]
+        );
+        for seat in [PlayerId::P0, PlayerId::P1] {
+            let mut unsupported = observation.clone();
+            unsupported.projection.restricted_mana.as_mut().unwrap()[seat.index()]
+                .push(unit(R::InstantOrSorcerySpellV1));
+            assert_eq!(
+                columns_v1(&unsupported, &extension).unwrap_err(),
+                FlatDecisionErrorV2::UnsupportedVisibleObservation
+            );
+        }
+    }
 }
 
 #[test]
@@ -590,6 +862,41 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
     }
 }
 
+/// One Cube parity case: the live decision's unsanitized observation with
+/// its FlatV9 extension, its legal actions, and its FlatV9 tensors and
+/// pairing.
+#[cfg(feature = "eternal-fixtures")]
+fn cube_parity_case_v1(
+    session: &FastActorSessionV1,
+    label: &str,
+) -> (NativeFlatDecisionTensorV2, serde_json::Value) {
+    let d = decision_v1(session);
+    let (_, t, pairs) = v9_tensors_v1(session).unwrap();
+    let observation = session.flat_v9_observation_json_v1(d).unwrap();
+    let (_, semantics) = session.diagnostic_current_decision_input_v4(d).unwrap();
+    let actions: Vec<_> = semantics
+        .iter()
+        .enumerate()
+        .map(|(index, semantic)| {
+            crate::rl::make_legal_action_v5(index as u32, semantic.clone(), None).unwrap()
+        })
+        .collect();
+    let value = serde_json::json!({
+        "label": label, "observation": observation, "legal_actions": actions,
+        "tensor": {"state": t.state, "object_features": t.object_features,
+            "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
+            "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
+            "edge_source_indices": t.edge_source_indices,
+            "edge_target_indices": t.edge_target_indices,
+            "action_features": t.action_features,
+            "action_ref_features": t.action_ref_features,
+            "action_ref_card_ids": t.action_ref_card_ids,
+            "action_ref_action_indices": t.action_ref_action_indices,
+            "action_ref_node_indices": t.action_ref_node_indices,
+            "pairing_node_indices": pairs}});
+    (t, value)
+}
+
 /// FlatV9 on the Cube flat observation (M2 T3b: public shroud and the
 /// extra-turn schedule), on real states. Writes the Rust cases for the
 /// Python parity check to `MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT` when set.
@@ -598,35 +905,7 @@ fn flat_v9_policy_scores_and_replays_relaxed_states() {
 fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     use crate::engine::{self, Action, Decision};
     use crate::policy_observation_v6::tests::{advance_to_next_main_for, ready_state_for};
-    let case = |session: &FastActorSessionV1, label: &str| {
-        let d = decision_v1(session);
-        let (_, t, pairs) = v9_tensors_v1(session).unwrap();
-        let observation = session.flat_v9_observation_json_v1(d).unwrap();
-        let (_, semantics) = session.diagnostic_current_decision_input_v4(d).unwrap();
-        let actions: Vec<_> = semantics
-            .iter()
-            .enumerate()
-            .map(|(index, semantic)| {
-                serde_json::json!({"schema_version": 5, "selected_index": index,
-                    "stable_id": format!("legal-action-v5:v9-cube-{index}"),
-                    "display_text": null, "semantic": semantic})
-            })
-            .collect();
-        let value = serde_json::json!({
-            "label": label, "observation": observation, "legal_actions": actions,
-            "tensor": {"state": t.state, "object_features": t.object_features,
-                "object_card_ids": t.object_card_ids, "object_groups": t.object_groups,
-                "object_node_ids": t.object_node_ids, "edge_features": t.edge_features,
-                "edge_source_indices": t.edge_source_indices,
-                "edge_target_indices": t.edge_target_indices,
-                "action_features": t.action_features,
-                "action_ref_features": t.action_ref_features,
-                "action_ref_card_ids": t.action_ref_card_ids,
-                "action_ref_action_indices": t.action_ref_action_indices,
-                "action_ref_node_indices": t.action_ref_node_indices,
-                "pairing_node_indices": pairs}});
-        (t, value)
-    };
+    let case = cube_parity_case_v1;
     let mut cases = Vec::new();
     let s = crate::native_flat_tensorizer_v2::NATIVE_FLAT_STATE_FEATURE_DIM_V2;
 
@@ -679,10 +958,10 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     }
     crate::flat_v9_history_v1::enable_v1(&mut state);
     let land = put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
-    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::PlayLand(land)).unwrap();
     let walk = put(&mut state, PlayerId::P0, "Time Walk", Zone::Hand);
     state.players[0].mana_pool[crate::mana::ManaColor::U.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(walk)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(walk)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -695,7 +974,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         }
         match engine::advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("expected Time Walk to resolve, got {other:?}"),
         }
     }
@@ -737,6 +1018,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     assert_eq!(t.state[s + 31], 0.0);
     cases.push(value);
 
+    live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
+    live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
+
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
             path,
@@ -750,3 +1034,11 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_live_guard_tests.rs"]
+mod live_guards;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_action_coverage_tests.rs"]
+pub(crate) mod action_coverage;

@@ -155,6 +155,7 @@ pub(super) fn finish(
                 card_def,
             },
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     record(
         state,
@@ -164,6 +165,9 @@ pub(super) fn finish(
             draws_end,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Mad Wizard cast menu");
     let drawn = drawn.into_iter().map(|(_, card)| card).collect();
     if let Some(choice) = dungeons::mad_wizard_choice(state, pending, drawn, Vec::new()) {
         crate::eternal_cards_v1::e3::offer(pending, choice);
@@ -388,7 +392,7 @@ pub(crate) fn record_answer(
             selected: card,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 
 pub(crate) fn validate_child(

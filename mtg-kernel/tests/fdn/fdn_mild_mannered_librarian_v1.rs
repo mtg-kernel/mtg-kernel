@@ -576,7 +576,7 @@ fn actual_unresolved_paid_activation_cannot_manufacture_completion_without_an_op
         forged
             .stack
             .retain(|item| item.v4.stack_item_id != original.v4.stack_item_id);
-        forged.engine.event_history.push(
+        let _ = forged.engine.event_history.push(
             mtg_kernel::event::CommittedEvent::LibrarianActivationFinishedV1 {
                 stack_item_id: original.v4.stack_item_id,
                 operation_history_index: 0,
@@ -592,7 +592,7 @@ fn actual_unresolved_paid_activation_cannot_manufacture_completion_without_an_op
             .stack
             .retain(|item| item.v4.stack_item_id != original.v4.stack_item_id);
         let operation_history_index = u64::try_from(forged.engine.event_history.len()).unwrap();
-        forged.engine.event_history.push(
+        let _ = forged.engine.event_history.push(
             mtg_kernel::event::CommittedEvent::LibrarianActivationOperationV1 {
                 item: Box::new(original.clone()),
                 // Forge the serialized restore input without exposing the
@@ -603,7 +603,7 @@ fn actual_unresolved_paid_activation_cannot_manufacture_completion_without_an_op
                 .unwrap(),
             },
         );
-        forged.engine.event_history.push(
+        let _ = forged.engine.event_history.push(
             mtg_kernel::event::CommittedEvent::LibrarianActivationFinishedV1 {
                 stack_item_id: original.v4.stack_item_id,
                 operation_history_index,
@@ -634,7 +634,7 @@ fn actual_unresolved_paid_activation_cannot_manufacture_completion_without_an_op
                             })
                             .unwrap()
                             .clone();
-                    forged.engine.event_history.push(completion);
+                    let _ = forged.engine.event_history.push(completion);
                 }
                 _ => {
                     let operation =

@@ -19,7 +19,7 @@ use crate::card_def::{CardType, CombatStaticRulesDef, Keywords, Subtype, Superty
 use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::state::{GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
+use crate::state::{GameObject, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
 
 /// The five colors in WUBRG order.
 pub(crate) const COLORS: [ManaColor; 5] = [
@@ -34,6 +34,25 @@ pub(crate) const COLORS: [ManaColor; 5] = [
 pub(crate) const WUBRG: u8 = 0x1f;
 
 // ---- Painter's Servant ----------------------------------------------------------------
+
+/// Painter's color and Lattice's type and color effects precede layer 6
+/// ability loss. Keep the earlier loss of printed text from a basic land
+/// type setter (305.7).
+/// The E8a check also covers Alpine Moon, which requires a printed land.
+pub(crate) fn painter_or_lattice_sources(
+    state: &GameState,
+    id: u16,
+) -> impl Iterator<Item = &GameObject> {
+    battlefield(state).filter_map(move |object| {
+        let live = state.objects.get(object);
+        (live.card_def == id
+            && live.v4.face_index == 0
+            && live.v4.face_down_v1.is_none()
+            && definition(state, object).is_some_and(|def| def.is_executable())
+            && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, object).is_none())
+        .then_some(live)
+    })
+}
 
 /// Painter's Servant: "All cards that aren't on the battlefield, spells, and
 /// permanents are the chosen color in addition to their other colors." The
@@ -53,18 +72,12 @@ pub(crate) fn painter_mask_after(state: &GameState, after: Option<u64>) -> u8 {
         return 0;
     };
     let mut mask = 0;
-    for player in [PlayerId::P0, PlayerId::P1] {
-        for &object in &state.players[player.index()].battlefield {
-            let live = state.objects.get(object);
-            if live.card_def != id || !active_named(state, object, PAINTERS_SERVANT) {
-                continue;
-            }
-            if after.is_some_and(|setter| live.v4.layer_timestamp.unwrap_or(0) < setter) {
-                continue;
-            }
-            if let Some(color) = live.v4.chosen_color {
-                mask |= crate::card_def::mana_color_mask(color);
-            }
+    for live in painter_or_lattice_sources(state, id) {
+        if after.is_some_and(|setter| live.v4.layer_timestamp.unwrap_or(0) < setter) {
+            continue;
+        }
+        if let Some(color) = live.v4.chosen_color {
+            mask |= crate::card_def::mana_color_mask(color);
         }
     }
     mask
@@ -86,8 +99,15 @@ pub(crate) fn card_has_color(state: &GameState, object: ObjectId, color: ManaCol
     color_mask(state, object) & crate::card_def::mana_color_mask(color) != 0
 }
 
+/// Whether this module's pending as-enters choice is Painter's Servant's
+/// color (FlatV9 interposed authority, design v8 B25): the module asks Echoing
+/// Deeps first, then Painter.
+pub(crate) fn painter_needs_color_v1(state: &GameState) -> bool {
+    deeps_needing_choice(state).is_none() && painter_needing_color(state).is_some()
+}
+
 /// The Painter's Servant that entered without a chosen color.
-fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = painter_id()?;
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
@@ -262,30 +282,6 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
         || split_second_active(state)
 }
 
-/// Whether activating `source`'s ability `index` is a special action or a
-/// mana ability the engine performs without the stack, which split second
-/// allows.
-fn performed_without_stack(state: &GameState, source: ObjectId, index: u8) -> bool {
-    index == 255
-        || crate::eternal_lurrus_v1::is_companion_source(state, source)
-        || crate::eternal_pauper_e6a_v1::is_foretell_action(state, source, index)
-        || crate::eternal_legacy_e8a_v1::statics::is_special_activation(state, source, index)
-        || crate::eternal_legacy_e7a_v1::is_special_activation(state, source, index)
-}
-
-/// Split second, and Abeyance (Premodern wave P3d): whether they keep
-/// `player` from activating `source`'s ability `index` now. Both allow mana
-/// abilities and special actions.
-pub(crate) fn activation_blocked(
-    state: &GameState,
-    player: PlayerId,
-    source: ObjectId,
-    index: u8,
-) -> bool {
-    (split_second_active(state) || crate::eternal_premodern_p3d_v1::abeyance_active(state, player))
-        && !performed_without_stack(state, source, index)
-}
-
 /// Activation restrictions: Cephalid Coliseum's threshold ("Activate only if
 /// there are seven or more cards in your graveyard."), Tolaria's "Activate
 /// only during any upkeep step." and Broadside Bombardiers' boast
@@ -353,7 +349,11 @@ pub(crate) fn special_activation(
     {
         return Err("not a special activation".to_string());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+    {
+        return Ok(());
+    }
     if state.objects.get(source).zone != Zone::Exile {
         return Err("Simian Spirit Guide stayed in its owner's hand".to_string());
     }
@@ -366,10 +366,17 @@ pub(crate) fn special_activation(
 /// Eumidian Hatchery: "Put a hatchling counter on this land." Called after
 /// `land` was tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     // Undiscovered Paradise's return (Premodern wave P2c).
     crate::eternal_premodern_p2c_v1::statics::after_tapped_for_mana(state, land);
     // Gemstone Mine's mining counters (wave P1a).
     crate::eternal_premodern_p1a_v1::statics::after_tapped_for_mana(state, land);
+    // Its sacrifice may be the crossing: no counter is written after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
     if definition_name(state, land) != Some(EUMIDIAN_HATCHERY)
         || state.objects.get(land).zone != Zone::Battlefield
         || !active_named(state, land, EUMIDIAN_HATCHERY)
@@ -464,6 +471,8 @@ pub(crate) fn protection_mask(state: &GameState, host: ObjectId) -> u8 {
         | crate::eternal_premodern_p3a_v1::statics::protection_mask(state, host)
         | crate::eternal_premodern_p3c_v1::statics::protection_mask(state, host)
         | crate::eternal_pauper_pf2a_v1::protection_mask(state, host);
+    #[cfg(feature = "popular-202612-fixtures")]
+    let printed = printed | crate::popular_w03_v1::protection_mask(state, host);
     // Absolute Law's protection for all creatures (Premodern wave P3e).
     let law = crate::eternal_premodern_p3e_v1::protection_mask(state, host);
     printed
@@ -507,24 +516,27 @@ pub(crate) fn prevents_damage(state: &GameState, damage: &DamageProposed) -> boo
 /// this turn is dealt to target creature you control instead." Applies the
 /// oldest shield of the damaged creature whose target is still on the
 /// battlefield: one point goes to that creature, the rest stays.
-pub(crate) fn redirect_damage(state: &mut GameState, damage: &mut DamageProposed) {
+pub(crate) fn redirect_damage(
+    state: &mut GameState,
+    damage: &mut DamageProposed,
+) -> crate::step_bound_v1::ChargeV1 {
     let Some((position, record)) = applicable_redirects(state, damage).next() else {
-        return;
+        return Ok(());
     };
     e9a_state(state).redirects.remove(position);
     let damaged = record.from.object;
     if record.to.object == damaged {
-        return;
+        return Ok(());
     }
     if damage.amount == 1 {
         damage.target = Target::Object(record.to.object);
-        return;
+        return Ok(());
     }
     damage.amount -= 1;
     let mut redirected = damage.clone();
     redirected.target = Target::Object(record.to.object);
     redirected.amount = 1;
-    event::propose_and_commit(state, ProposedEvent::Damage(redirected));
+    event::try_propose_and_commit(state, ProposedEvent::Damage(redirected))
 }
 
 /// Each established redirect can be ordered against prevention on this recipient.
@@ -585,7 +597,7 @@ fn deeps_options(state: &GameState) -> Vec<u16> {
 /// The Echoing Deeps that just entered and still owes its entry choice: it
 /// entered since the last trigger collection, and a graveyard holds a land
 /// card it may copy.
-fn deeps_needing_choice(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn deeps_needing_choice(state: &GameState) -> Option<ObjectId> {
     static DEEPS_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     let id = (*DEEPS_ID.get_or_init(|| crate::card_def::card_id_by_name(ECHOING_DEEPS)))?;
     let answered = read_state(state).map(|e9a| e9a.deeps_answered.as_slice());
@@ -671,7 +683,8 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
 /// Wave E7a's copy swaps the definition until it leaves; the copy enters
 /// tapped and with the copied land's "enters with" counters.
 fn enter_as_copy(state: &mut GameState, deeps: ObjectId, copied: u16) {
-    crate::eternal_legacy_e7a_v1::become_copy(state, deeps, copied, 0);
+    let kind = crate::copy_order_v1::CopyKindV1::EchoingDeeps;
+    crate::eternal_legacy_e7a_v1::become_copy(state, deeps, kind, copied, 0);
     let cave = Subtype::Cave.stable_id();
     let live = state.objects.get_mut(deeps);
     if !live.v4.effective_subtype_ids.contains(&cave) {

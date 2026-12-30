@@ -124,11 +124,8 @@ const ATTACK_RECORD_CARD_CODE_READERS_V1: [&str; 2] =
 mod tests {
     use super::*;
     use crate::card_def::{DynamicCountDef, GenericCostReductionDef, CARD_DEFS};
-    use crate::engine::{advance_until_decision, step, Action, Decision};
-    use crate::flat_policy_v2::{
-        encode_observation_owned_tables_for_fixture_v3, FlatDecisionErrorV2,
-        FlatScoringOwnedBuffersV2,
-    };
+    use crate::engine::{advance_until_decision, Action, Decision};
+    use crate::flat_policy_v2::{FlatDecisionErrorV2, FlatScoringOwnedBuffersV2};
     use crate::ids::{ObjectId, PlayerId};
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::rl::PlayerSeatV1;
@@ -152,7 +149,11 @@ mod tests {
             advance_until_decision(&mut state),
             Decision::DeclareAttackers { player, .. } if player == attacker
         ));
-        step(&mut state, Action::DeclareAttackers(vec![creature])).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::DeclareAttackers(vec![creature]),
+        )
+        .unwrap();
         let recorded = u32::from(cfg!(feature = "standard-magezero-fixtures"));
         assert_eq!(state.creatures_attacked_this_turn_v1(), recorded);
         (state, creature)
@@ -196,7 +197,7 @@ mod tests {
     }
 
     fn encode_error(observation: &ObservationV6) -> Option<FlatDecisionErrorV2> {
-        encode_observation_owned_tables_for_fixture_v3(observation).err()
+        crate::flat_policy_v3::checked_fixture_v3(observation).err()
     }
 
     /// The V4 scorer on the session's own current decision.
@@ -638,6 +639,8 @@ mod tests {
             // count directly; neither is a card reader.
             ("src/flat_policy_v6.rs", 1),
             ("src/flat_v9_history_v1.rs", 1),
+            // Test-only Burn/Rally replay clone for the base V2 fixtures.
+            ("src/native_flat_tensorizer_v2.rs", 1),
             ("src/rl_session/flat_action_v4/attack_count_v1.rs", 12),
             ("src/infoset_v1/export.rs", 1),
             ("src/regret_census_v1/stage4a.rs", 1),

@@ -2,6 +2,8 @@
 pub use super::strongbox_permission_v1::PermissionInstallationV1;
 use super::*;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use sha2::{Digest, Sha256};
 
 fn digest(binding: &ExileTopChoiceBindingV1) -> Result<[u8; 32], String> {
@@ -148,7 +150,8 @@ pub(crate) fn capture_exiled_top(
             .push(event::CommittedEvent::ExilePlaySelectionCapturedV1 {
                 resolving_stack_item,
                 binding: Box::new(binding.clone()),
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(binding)
 }
@@ -205,7 +208,8 @@ fn consume_capture_record(
             .push(event::CommittedEvent::ExilePlaySelectionConsumedV1 {
                 resolving_stack_item,
                 selected,
-            });
+            })
+            .defer_crossing_v1();
     }
 }
 
@@ -598,7 +602,8 @@ pub(crate) fn grant_selected(
                     permission,
                     granted_turn: state.turn_key_v1(),
                 }),
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(())
 }

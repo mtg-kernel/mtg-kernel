@@ -179,6 +179,9 @@ compile_error!(
 pub mod eaten_observation_v46;
 pub mod eaten_public_v46;
 
+/// Opt-in direct entity records for an acting player. No trainer selects this implicitly.
+pub mod actor_graph_v1;
+
 // Spellbench `spellbench/v1` environment-role bridge (spec authority:
 // SPELLBENCH_PROTOCOL_V1.md; adapter contract: docs/contracts/AGENT_BRIDGE_V1.md).
 // In-process server over RlEpisodeSessionV1 plus the strict NDJSON stdio
@@ -235,6 +238,8 @@ pub mod cube_read_plan_v1;
 pub mod cube_seat_package_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_seat_v1;
+#[cfg(any(test, feature = "eternal-fixtures"))]
+pub mod cube_seed_guard_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_training_driver_v1;
 #[cfg(feature = "eternal-fixtures")]
@@ -271,6 +276,28 @@ pub mod panda_observation_v47;
 pub mod panda_public_v47;
 pub mod phoenix_public_v56;
 pub mod planeswalker_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_counters_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w01_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w02_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w03_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w04_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w05_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w06_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w07_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w08_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w09_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+pub mod popular_w10_v1;
 pub(crate) mod progenitus_v1;
 pub(crate) mod retained_world_parse_v1;
 pub mod reveal_meaning_v3;
@@ -311,6 +338,8 @@ pub mod authority_public_v1;
 #[allow(dead_code)]
 pub(crate) mod common_model_snapshot_v1;
 mod copy_entry_v1;
+/// The saved order of a permanent's copy effects.
+pub mod copy_order_v1;
 pub mod crystal_public_v1;
 mod divine_actions_v44;
 pub mod divine_observation_v44;
@@ -318,6 +347,8 @@ pub mod divine_public_v44;
 mod drakuseth_damage_source_v76;
 pub mod effect;
 pub mod employment_public_v1;
+/// Cube M2 encoder-checked uniform selection (T9 `bytes-v1`, T13 uniform arm).
+pub mod encoder_checked_uniform_v1;
 /// T15 typed V4 encoder-refusal kinds and M3 retry eligibility.
 pub mod encoder_refusal_kind_v1;
 pub mod engine;
@@ -685,6 +716,7 @@ pub(crate) mod native_policy_value_net_v1;
 // Native S, the W5 XS arm's object transformer (forward, backward, Adam,
 // checkpoint) and its receipt tools. Opt-in: nothing else calls it yet.
 pub mod s_transformer_v1;
+pub use s_transformer_v1::entity_net_v1;
 #[cfg(feature = "saved-input-scalar-diagnostic")]
 pub mod saved_input_scalar_diagnostic;
 // Shared cfg(test) helper: gates tests that read machine-local sealed
@@ -1078,6 +1110,7 @@ pub mod w5_xact_v1;
 mod wildwood_capture_v1;
 mod wildwood_scourge_v1;
 pub mod win_search_v1;
+mod xmage_graph_v1;
 pub mod xmage_observed_inference_v1;
 pub mod zimone_consumer_v1;
 mod zimone_paradox_sculptor_v1;

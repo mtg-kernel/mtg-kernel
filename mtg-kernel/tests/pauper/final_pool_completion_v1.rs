@@ -76,7 +76,7 @@ fn pass_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected halt {mechanic:?} from {source}")
             }
@@ -93,7 +93,7 @@ fn assert_invalid_continuation(state: &mut GameState) {
                 mechanic: UnsupportedMechanic::InvalidEffectContinuation,
                 ..
             } => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("tampered state remained actionable: {other:?}"),
         }
     }
@@ -105,35 +105,35 @@ fn cast_monstrous_through_target(
     spell: ObjectId,
     target: ObjectId,
 ) -> Decision {
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     engine::advance_until_decision(state)
 }
 
 fn cast_hydra(state: &mut GameState, hydra: ObjectId, form: u8, target: Option<ObjectId>, x: u16) {
-    engine::step(state, Action::CastSpell(hydra)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(hydra)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::ChooseSpellMode { mode_count: 2, .. }
     ));
-    engine::step(state, Action::ChooseSpellMode(form)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseSpellMode(form)).unwrap();
     if let Some(target) = target {
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     }
     let choice = engine::advance_until_decision(state);
     assert!(matches!(
         choice,
         Decision::ChooseEffectOption { option_count, .. } if option_count > x
     ));
-    engine::step(state, Action::ChooseEffectOption(x)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectOption(x)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -221,7 +221,7 @@ fn monstrous_battlefield_branch_samples_live_power_then_exact_lki_after_departur
         other => panic!("expected battlefield creature cost, got {other:?}"),
     };
     assert_eq!(candidates, vec![chosen, other]);
-    engine::step(&mut live, Action::ChooseCostTarget(chosen)).unwrap();
+    crate::issue_v1::step(&mut live, Action::ChooseCostTarget(chosen)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut live),
         Decision::CastSpellOrPass { .. }
@@ -246,7 +246,7 @@ fn monstrous_battlefield_branch_samples_live_power_then_exact_lki_after_departur
         cast_monstrous_through_target(&mut lki, spell, target),
         Decision::ChooseCostTargets { .. }
     ));
-    engine::step(&mut lki, Action::ChooseCostTarget(chosen)).unwrap();
+    crate::issue_v1::step(&mut lki, Action::ChooseCostTarget(chosen)).unwrap();
     engine::advance_until_decision(&mut lki);
     lki.objects.get_mut(chosen).counters.plus1_plus1 = 3;
     event::propose_and_commit(
@@ -324,7 +324,7 @@ fn monstrous_hand_reveal_is_identity_scoped_and_both_cost_branches_keep_flat_ide
     ));
 
     let mut battlefield = base.clone();
-    engine::step(&mut battlefield, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut battlefield, Action::ChooseEffectOption(0)).unwrap();
     let battlefield_decision = engine::advance_until_decision(&mut battlefield);
     let battlefield_actions = legal_action_candidates_v1(
         &SurfaceDecision::Decision(battlefield_decision),
@@ -347,7 +347,7 @@ fn monstrous_hand_reveal_is_identity_scoped_and_both_cost_branches_keep_flat_ide
     }
 
     let mut hand = base;
-    engine::step(&mut hand, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut hand, Action::ChooseEffectOption(1)).unwrap();
     let hand_decision = engine::advance_until_decision(&mut hand);
     let hand_actions =
         legal_action_candidates_v1(&SurfaceDecision::Decision(hand_decision), &hand).unwrap();
@@ -370,7 +370,7 @@ fn monstrous_hand_reveal_is_identity_scoped_and_both_cost_branches_keep_flat_ide
         hand_actions[0].record.stable_id
     );
 
-    engine::step(&mut hand, Action::ChooseCostTarget(hand_a)).unwrap();
+    crate::issue_v1::step(&mut hand, Action::ChooseCostTarget(hand_a)).unwrap();
     engine::advance_until_decision(&mut hand);
     let known = hand.known_hand_cards(PlayerId::P1, PlayerId::P0);
     assert_eq!(known.len(), 1);
@@ -483,7 +483,7 @@ fn nyxborn_bestow_is_a_noncreature_aura_spell_for_stack_targeting() {
     normal.players[PlayerId::P1.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     add_mana(&mut normal, 2, 2);
     cast_hydra(&mut normal, hydra, 0, None, 2);
-    engine::step(&mut normal, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut normal, Action::Pass).unwrap();
     let Decision::CastSpellOrPass {
         player,
         castable_spells,
@@ -507,7 +507,7 @@ fn nyxborn_bestow_is_a_noncreature_aura_spell_for_stack_targeting() {
     bestow.players[PlayerId::P1.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     add_mana(&mut bestow, 2, 2);
     cast_hydra(&mut bestow, hydra, 1, Some(host), 2);
-    engine::step(&mut bestow, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut bestow, Action::Pass).unwrap();
     let Decision::CastSpellOrPass {
         player,
         castable_spells,
@@ -518,7 +518,7 @@ fn nyxborn_bestow_is_a_noncreature_aura_spell_for_stack_targeting() {
     };
     assert_eq!(player, PlayerId::P1);
     assert!(castable_spells.contains(&pierce));
-    engine::step(&mut bestow, Action::CastSpell(pierce)).unwrap();
+    crate::issue_v1::step(&mut bestow, Action::CastSpell(pierce)).unwrap();
     let Decision::ChooseTargets { legal_targets, .. } = engine::advance_until_decision(&mut bestow)
     else {
         panic!("Spell Pierce should target the Bestow Aura spell")

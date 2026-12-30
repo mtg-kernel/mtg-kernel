@@ -154,7 +154,8 @@ pub(crate) fn record_input(
                 option,
                 lifelink_player,
             }),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(index)
 }
 pub(crate) fn validate(state: &crate::state::GameState) -> Result<(), String> {

@@ -189,8 +189,9 @@ fn ward_state(changed_controller: bool) -> GameState {
     put(&mut state, PlayerId::P1, "Lotus Petal", Zone::Hand);
     put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 8;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }

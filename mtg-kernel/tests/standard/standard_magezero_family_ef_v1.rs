@@ -253,7 +253,7 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
-    engine::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
+    crate::issue_v1::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
 }
 
 /// Passes priority until the stack is empty and the active player has
@@ -3250,8 +3250,7 @@ fn chandra_variable_loyalty_includes_zero_and_values_above_twenty() {
     }
 }
 
-#[test]
-fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
+fn crew_bankbuster() -> (GameState, ObjectId) {
     let mut state = game();
     let vehicle = put(&mut state, P0, "Reckoner Bankbuster", Zone::Battlefield);
     let pilot = put(&mut state, P0, "Pilot Token", Zone::Battlefield);
@@ -3287,6 +3286,66 @@ fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
     assert!(state.objects.get(pilot).tapped);
     assert!(engine::object_has_type(&state, vehicle, CardType::Creature));
     assert_eq!(engine::effective_power(&state, vehicle), 4);
+    (state, vehicle)
+}
+
+#[test]
+fn cleanup_discard_precedes_bankbuster_crew_and_damage_expiration() {
+    let (mut state, vehicle) = crew_bankbuster();
+    let hand: Vec<_> = (0..8)
+        .map(|_| put(&mut state, P0, "Island", Zone::Hand))
+        .collect();
+    state.objects.get_mut(vehicle).damage = 1;
+    for _ in 0..100 {
+        match next(&mut state) {
+            Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+            Decision::DeclareAttackers { .. } => act(&mut state, Action::DeclareAttackers(vec![])),
+            Decision::Discard {
+                player: P0,
+                count: 1,
+                choices,
+            } => {
+                assert_eq!(choices, hand);
+                break;
+            }
+            other => panic!("unexpected decision before hand-size discard: {other:?}"),
+        }
+    }
+    assert_eq!(state.step, Step::Cleanup);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for current in [&mut state, &mut restored] {
+        assert!(
+            matches!(next(current), Decision::Discard { player: P0, count: 1, choices } if choices == hand)
+        );
+        assert!(engine::object_has_type(
+            current,
+            vehicle,
+            CardType::Creature
+        ));
+        assert_eq!(engine::effective_power(current, vehicle), 4);
+        assert_eq!(current.objects.get(vehicle).damage, 1);
+        act(current, Action::Discard(vec![hand[0]]));
+        assert!(matches!(
+            next(current),
+            Decision::CastSpellOrPass { player: P1, .. }
+        ));
+        assert_eq!(current.active_player, P1);
+        assert_eq!(current.players[0].hand.len(), 7);
+        assert_eq!(current.objects.get(hand[0]).zone, Zone::Graveyard);
+        assert!(!engine::object_has_type(
+            current,
+            vehicle,
+            CardType::Creature
+        ));
+        assert_eq!(current.objects.get(vehicle).damage, 0);
+    }
+    assert_eq!(state, restored);
+}
+
+#[test]
+fn bankbuster_crew_accepts_summoning_sick_pilot_and_ends_at_cleanup() {
+    let (mut state, vehicle) = crew_bankbuster();
     for _ in 0..100 {
         if state.step == Step::Untap || state.active_player == P1 {
             break;
@@ -3516,7 +3575,7 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     }
     let marker = mtg_kernel::event::CommittedEvent::BeginningPrecombatMainV1 { active_player: P0 };
     state.engine.event_log.push(marker.clone());
-    state.engine.event_history.push(marker);
+    let _ = state.engine.event_history.push(marker);
     loop {
         match next(&mut state) {
             Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
@@ -3561,6 +3620,43 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     resolve_stack(&mut state);
     assert_eq!(battlefield_named(&state, P0, "Gnome Soldier").len(), 2);
     assert!(state.players[0].restricted_mana_pool.0.is_empty());
+}
+
+/// "At the beginning of your precombat main phase" is printed on Smithy's
+/// front face only, so Barracks, its back face, does not trigger.
+#[test]
+fn smithy_precombat_main_trigger_is_on_the_front_face_only() {
+    for transformed in [false, true] {
+        let mut state = game();
+        let smithy = put(&mut state, P0, "Thousand Moons Smithy", Zone::Battlefield);
+        resolve_stack(&mut state);
+        if transformed {
+            let mut ctx = mtg_kernel::effect::ExecCtx::no_targets(smithy, P0);
+            ctx.ability_source_contract = Some(
+                mtg_kernel::state::AbilitySourceContractV4::capture(&state, smithy),
+            );
+            mtg_kernel::effect::execute(
+                &mtg_kernel::effect::EffectOp::TransformSourceInPlace,
+                &ctx,
+                &mut state,
+            );
+        }
+        assert_eq!(
+            state.objects.get(smithy).v4.face_index,
+            u8::from(transformed)
+        );
+        let marker =
+            mtg_kernel::event::CommittedEvent::BeginningPrecombatMainV1 { active_player: P0 };
+        state.engine.event_log.push(marker.clone());
+        let _ = state.engine.event_history.push(marker);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        let triggered: Vec<ObjectId> = state.stack.iter().map(|item| item.source).collect();
+        if transformed {
+            assert!(triggered.is_empty(), "{triggered:?}");
+        } else {
+            assert_eq!(triggered, [smithy]);
+        }
+    }
 }
 
 #[test]
@@ -3879,10 +3975,11 @@ fn aegis_controller_chooses_among_exiled_cards_at_resolution() {
         &state, aegis,
     ));
     ctx.targets = vec![Target::Object(channeler)];
-    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::capture(
+    ctx.target_contracts = vec![mtg_kernel::state::StackTargetContractV4::try_capture(
         &state,
         Target::Object(channeler),
-    )];
+    )
+    .unwrap()];
     mtg_kernel::effect::execute(
         &mtg_kernel::effect::EffectOp::ExileTargetLinkedToSource {
             object: mtg_kernel::effect::ObjectRef::Target(0),

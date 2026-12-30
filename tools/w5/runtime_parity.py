@@ -61,6 +61,12 @@ its pins and with the dealer's own replay instead of a board. `--cube-pins` sele
 (`--board-run`, `--repo`, `--allow-london-training`, `--postboard-exception`) are refused in it, and without it
 nothing above changes.
 
+For Cube hand v2, add --cube-id-export IDS.json and --cube-pins-sha256 SHA256. The callable
+cube_hand_configs_v2 accepts the pinned input bytes and writes no files. Split a complete prefix at update
+boundaries in config_segments. Each interval carries an absolute output_directory and a starting checkpoint
+pin. The raw check reconstructs the pool, re-deals every episode and compares canonical config bytes in order.
+Only runtime_receipt checks the native validator and the predecessor chain. Neither tool authorizes a run.
+
   runtime_parity.py --training-config SEGMENT.json [...] --cube-pins PINS.json --cube-pool POOL.json
                     --cube-constants CONSTANTS.json --cube-base BASE.json [--out RECEIPT.json]
 
@@ -91,6 +97,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -457,6 +464,36 @@ CUBE_RUNTIME_FIELDS = (
 STAMPED_EPISODE_KEYS = frozenset(CUBE_OPT_INS) | {"max_stack_objects", "priority_windows"}  # seat-independent fields the pins may stamp
 
 
+# The engineering writer and its receipts have disjoint identities from v1.
+HAND_RUN = "mtg-kernel-native-expanded-training-run/cube-hand-v2"
+HAND_PINS = "w5-cube-segment-pins/cube-hand-v2"
+HAND_PARITY = "w5-runtime-parity-cube/cube-hand-v2"
+HAND_ITERATION = "mtg-kernel-native-expanded-iteration/cube-hand-v2"
+HAND_VALIDATION = "phase1-native-expanded-config-validation/cube-hand-v2"
+HAND = "hand_knowledge_by_name_v2"
+HAND_PROFILE = {"cube_hand_profile": "cube-hand/v2", HAND: True}
+HAND_EPISODE = {**CUBE_OPT_INS, "max_stack_objects": 128, "priority_windows": ["engine-windows-v1"] * 2, HAND: True}
+HAND_TEMPLATE = {"opening": "london-v1", "mulligan_modes": ["learned"] * 2,
+                 "max_physical_decisions": 16384, "max_policy_steps": 32768}
+CONFIG_LIMIT = 16 * 1024 * 1024
+CUBE_INPUT_PATHS = {
+    "cube_list": "data/cube_v1/mtgo_vintage_cube_20261007.json",
+    "gaps": "data/cube_v1/mtgo_vintage_cube_20261007_gaps.json",
+}
+# The frozen pool keeps the full ordered list of fence names and reasons,
+# but only the digest of the signed file with its provenance wrapper.
+FENCE_V3_INPUT = "8d02e845f1be12d636d4e6b3f1347b4d42f002e6c7ce67ce339114bcf6775e5c"
+FENCE_V3_ROWS = "69695320c69667bfe682fdc3d36fe1bee44e02b1f6c9cafc466e308c35dd7562"
+
+
+M3_DEALER_SHA256 = "0e60d49f40eb9509210f4e2f71e8d2cd7dac65e393696427043978556e5af497"  # M3.3 item 1.1
+M3_POOL_INPUTS = {  # M3.4 item 1: the frozen cube list and gaps (A1.2) and the active fence_v3
+    "cube_list": "e647de154da68a25caf5c97f022a9466311b2bf9d604143f35ceef9ac6aaf02d",
+    "gaps": "efad86376670270180b2ada893958b0065a57e8a0905565af1aae4e72a188cdd",
+    "fence": FENCE_V3_INPUT,
+}
+
+
 def load_dealer():
     """The T11 dealer (`tools/cube_v1/deal.py`) of this checkout, imported by path."""
     spec = importlib.util.spec_from_file_location("cube_v1_deal_for_parity", CUBE_DEALER)
@@ -481,13 +518,16 @@ def read_cube_json(raw: bytes):
     def reject_constant(value):
         raise ParityError(f"non-finite JSON number {value!r}")
 
-    return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            reject_constant(token)
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique_pairs, parse_constant=reject_constant, parse_float=finite)
 
 
-def check_cube_pins(pins) -> dict:
-    """The pins as `w5-cube-segment-pins/v1` declares them; refuses anything else."""
-    if not isinstance(pins, dict) or pins.get("schema") != CUBE_PINS_SCHEMA:
-        raise ParityError(f"the cube pins are not {CUBE_PINS_SCHEMA}")
+def _check_cube_inputs(pins):
     for key in ("dealer", "pool", "constants", "base"):
         if not isinstance(pins.get(key), dict) or not is_sha256(pins[key].get("sha256")):
             raise ParityError(f"the cube pins lack a {key}.sha256")
@@ -503,6 +543,14 @@ def check_cube_pins(pins) -> dict:
             or not all(type(segment[k]) is int for k in ("update_start", "update_end")) \
             or not 0 <= segment["update_start"] < segment["update_end"]:
         raise ParityError(f"the cube pins' segment must hold {list(CUBE_SEGMENT_KEYS)} with 0 <= start < end")
+
+
+def check_cube_pins(pins) -> dict:
+    """The pins as `w5-cube-segment-pins/v1` declares them; refuses anything else."""
+    if not isinstance(pins, dict) or pins.get("schema") != CUBE_PINS_SCHEMA:
+        raise ParityError(f"the cube pins are not {CUBE_PINS_SCHEMA}")
+    check_legacy_cube(pins)
+    _check_cube_inputs(pins)
     episode = pins.get("episode")
     if not isinstance(episode, dict) or not all(k in episode and same_json(episode[k], v) for k, v in CUBE_OPT_INS.items()):
         raise ParityError(f"the cube pins' episode must declare {CUBE_OPT_INS}")
@@ -518,6 +566,7 @@ def check_cube_pins(pins) -> dict:
 def cube_segment_config(dealer, pool_doc: dict, constants_doc: dict, base_doc: dict, pins: dict) -> dict:
     """The segment the pins declare: the dealer's schedule for the pinned segment on the base, every episode
     stamped with the pinned episode fields. The chain sets `output_directory` and `initial_source` afterwards."""
+    check_legacy_cube([pins, base_doc])
     segment = pins["segment"]
     config = dealer.build_schedule(pool_doc, constants_doc, segment["namespace"], segment["run"],
                                    segment["update_start"], segment["update_end"], base_config=base_doc)
@@ -663,11 +712,11 @@ def cube_segment_structure_matches(configs: list[dict], base: dict, start: int) 
     return True
 
 
-def cube_runtime_profiles(configs: list[dict]) -> list[dict]:
+def cube_runtime_profiles(configs: list[dict], fields=CUBE_RUNTIME_FIELDS) -> list[dict]:
     profiles = {}
     for config in configs:
         for episode in episodes(config):
-            profile = {key: episode.get(key) for key in CUBE_RUNTIME_FIELDS}
+            profile = {key: episode.get(key) for key in fields}
             profiles[json.dumps(profile, sort_keys=True)] = profile
     return list(profiles.values())
 
@@ -680,6 +729,7 @@ def cube_compare(configs: list[dict], pins: dict, pool_doc: dict, constants_doc:
                  hashes: dict, dealer) -> dict:
     """The cube segment checks (module docstring); `hashes` holds the SHA-256 of the dealer, pool, constants and
     base bytes as supplied."""
+    check_legacy_cube([pins, configs, base_doc, pool_doc, constants_doc])
     try:
         constants = dealer.validate_constants(constants_doc)
         dealer.validate_pool(pool_doc)
@@ -732,6 +782,254 @@ def cube_compare(configs: list[dict], pins: dict, pool_doc: dict, constants_doc:
             "pins": pins}
 
 
+def require_cube(holds, reason):
+    if not holds:
+        raise ParityError(reason)
+
+
+def check_legacy_cube(doc):
+    """A v1 reader must not discard a successor marker before comparing projections."""
+    if isinstance(doc, dict):
+        if doc.get("schema") in (HAND_RUN, HAND_PINS, HAND_PARITY, HAND_ITERATION, HAND_VALIDATION) \
+                or doc.keys() & (HAND_PROFILE.keys() | {"cube_hand"}):
+            raise ParityError("Cube hand markers require the successor reader")
+        for value in doc.values():
+            if isinstance(value, (list, dict)):
+                check_legacy_cube(value)
+    elif isinstance(doc, list):
+        for value in doc:
+            if isinstance(value, (list, dict)):
+                check_legacy_cube(value)
+
+
+def hand_json_bytes(config: dict) -> bytes:
+    """Keep segment boundaries between updates. Never truncate or silently repartition a config."""
+    raw = (json.dumps(config, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
+    require_cube(0 < len(config["iterations"]) <= 4096 and len(raw) <= CONFIG_LIMIT,
+                 "split this config at an update boundary before validating it")
+    return raw
+
+
+def gate1_observed(raw: dict, pool: dict, constants: dict, base: dict) -> dict:
+    source = base.get("initial_source")
+    play_import = source.get("play_import") if isinstance(source, dict) else None
+    return {"kernel_carddb_hash": pool.get("kernel_carddb_hash"),
+            "id_export_sha256": (pool.get("input_sha256") or {}).get("id_export"),
+            "pool_sha256": raw["inputs"]["pool_sha256"],
+            "pairs_per_update": constants.get("pairs_per_update"),
+            "constants_sha256": raw["inputs"]["constants_sha256"],
+            "flatv9_play_import_sha256": play_import.get("sha256") if isinstance(play_import, dict) else None,
+            "flatv9_feature_transfer": source.get("feature_transfer") if isinstance(source, dict) else None,
+            "card_semantics": base.get("card_semantics")}
+
+
+def flat_feature_identity(version):
+    path = CUBE_DEALER.parents[2] / f"data/flat_policy_v{version}/feature_contract_v{version}.json"
+    data = path.read_bytes()
+    descriptor = read_cube_json(data)
+    pair = {key: descriptor[key] for key in ("feature_contract_digest", "feature_encoding_digest")}
+    runtime = {key: descriptor[key] for key in ("feature_schema_version", "feature_registry_version",
+                                                "features_source_sha256")}
+    return pair, {**runtime, "feature_descriptor_sha256": sha256(data)}
+
+
+def _hand_base(pins, base, constants):
+    require_cube(same_json(pins["profile"], HAND_PROFILE) and same_json(pins["episode"], HAND_EPISODE),
+                 "different Cube hand profile or episode stamps")
+    required = {"schema", *HAND_PROFILE, "initial_source", "opponents", "iterations", "output_directory",
+                "learning_rate", "value_coefficient", "loss_selection", "encoder_refusal_voids",
+                "record_envelope", "training_math", "trajectory_format", "max_trajectory_batch_mebibytes",
+                "max_prepared_tensor_mebibytes", "collection_workers", "preparation_workers",
+                "max_non_natural_episode_fraction"}
+    optional = {"card_semantics", "record_format", "collection_sampler", "update_backward_execution"}
+    require_cube(required <= base.keys() <= required | optional and base["schema"] == HAND_RUN
+                 and all(same_json(base[k], v) for k, v in HAND_PROFILE.items()) and base["opponents"] == [],
+                 "expected the Cube by-name self-play run schema and profile")
+    require_cube(same_json(base["iterations"], [{"episodes": [{"episode": HAND_TEMPLATE}]}]),
+                 "the Cube hand base must have exactly one canonical London template")
+    require_cube(all(type(base[k]) is int and 1 < base[k] <= cap
+                     for k, cap in (("preparation_workers", 32), ("collection_workers", 1024)))
+                 and base.get("collection_sampler", "legacy") == "legacy"
+                 and base.get("update_backward_execution", "sequential") == "sequential"
+                 and base.get("record_format", "auto") in ("auto", "v2")
+                 and ("card_semantics" not in base or isinstance(base["card_semantics"], dict)),
+                 "wrong Cube collection, update or record mode")
+    if "card_semantics" in base:
+        table = base["card_semantics"]
+        require_cube(set(table) == {"table_path", "table_sha256"}
+                     and file_pin({"path": table["table_path"], "sha256": table["table_sha256"]}),
+                     "expected a pinned Arm E table")
+    pairs = constants["pairs_per_update"]
+    require_cube(set(constants) == {"pairs_per_update", "deck_size", "colours_per_seat", "nonland_spells",
+                                     "nonbasic_lands", "basic_split"}
+                 and type(pairs) is int and 4 <= pairs <= 60 and pairs % 2 == 0, "invalid Cube deal constants")
+    n = 2 * pairs
+    policy = {"eligible_kinds": ["Action(UnsupportedLegalAction)", "UnsupportedVisibleObservation"],
+              "max_voided_slots_per_update": int(n >= 16), "max_retry_affected_slots_per_update": max(1, n // 8),
+              "max_run_void_fraction": 0.005, "min_run_slots_for_fraction": 2000}
+    require_cube(same_json(base["encoder_refusal_voids"], policy), "different Cube refusal policy")
+    require_cube(is_sha256(pins["trainer_sha256"]) and pins["trainer_sha256"] != "0" * 64,
+                 "missing Cube trainer pin")
+
+
+def _hand_inputs(raw: dict[str, bytes], expected_sha256: str) -> dict:
+    """Authenticate source documents before using the pinned dealer or interpreting a training config."""
+    require_cube(set(raw) == {"pins", "pool", "constants", "base", "id_export"}
+                 and sha256(raw["pins"]) == expected_sha256, "wrong Cube input set or pins digest")
+    docs = {k: read_cube_json(data) for k, data in raw.items()}
+    pins = docs["pins"]
+    require_cube(pins["schema"] == HAND_PINS and set(pins) == {
+        "schema", "dealer", "pool", "constants", "base", "profile", "episode", "segment", "gate1",
+        "trainer_sha256", "config_segments", "previous_update_receipts"
+    }, "unknown or incomplete Cube hand pins")
+    require_cube(set(pins["pool"]) == {"sha256", "kernel_carddb_hash", "input_sha256"}
+                 and all(set(pins[key]) == {"sha256"} for key in ("dealer", "constants", "base")),
+                 "unknown Cube hand input pin")
+    _check_cube_inputs(pins)
+    _hand_base(pins, docs["base"], docs["constants"])
+    for key in ("pool", "constants", "base"):
+        require_cube(sha256(raw[key]) == pins[key]["sha256"], f"wrong {key} bytes")
+    require_cube(pins["dealer"]["sha256"] == sha256(CUBE_DEALER.read_bytes()) == M3_DEALER_SHA256,
+                 "different Cube dealer")
+    actual = gate1_observed({"inputs": {k + "_sha256": pins[k]["sha256"] for k in ("pool", "constants")}},
+                            docs["pool"], docs["constants"], docs["base"])
+    entries = pins["gate1"]
+    require_cube(isinstance(entries, dict) and entries.keys() == actual.keys(), "incomplete Cube gate1 block")
+    for name, expected in actual.items():
+        item = entries[name]
+        require_cube(isinstance(item, dict) and set(item) == {"value", "fixture", "section", "owner"}
+                     and type(item["fixture"]) is bool and same_json(item["value"], expected)
+                     and all(isinstance(item[k], str) and item[k].strip() for k in ("owner", "section")),
+                     f"different Cube gate1.{name}")
+    features, _ = flat_feature_identity(9)
+    require_cube(same_json(actual["flatv9_feature_transfer"], {f"expected_{k}": v for k, v in features.items()}),
+                 "different FlatV9 transfer")
+
+    # validate_pool alone cannot demonstrate that a card ID belongs to a particular name.
+    root = CUBE_DEALER.parents[2]
+    sources = {key: (root / rel).read_bytes() for key, rel in CUBE_INPUT_PATHS.items()}
+    sources["id_export"] = raw["id_export"]
+    inputs = {key: sha256(value) for key, value in sources.items()}
+    inputs["fence"] = FENCE_V3_INPUT
+    sources["fence"] = json.dumps(docs["pool"]["fenced"], sort_keys=True, separators=(",", ":")).encode()
+    require_cube(sha256(sources["fence"]) == FENCE_V3_ROWS and same_json(inputs, pins["pool"]["input_sha256"])
+                 and all(inputs[k] == v for k, v in M3_POOL_INPUTS.items()),
+                 "different inputs for Cube pool reconstruction")
+    spec = importlib.util.spec_from_file_location("cube_pool_for_parity", CUBE_DEALER.with_name("pool.py"))
+    pool = importlib.util.module_from_spec(spec)
+    # pool.py and its sibling imports add their directory for script usage.
+    prior = sys.path[:]
+    try:
+        spec.loader.exec_module(pool)
+    finally:
+        sys.path[:] = prior
+    rebuilt = pool.build_pool(*(read_cube_json(sources[k]) for k in POOL_INPUTS), inputs)
+    require_cube(same_json(rebuilt, docs["pool"]) and rebuilt["kernel_carddb_hash"] == pins["pool"]["kernel_carddb_hash"],
+                 "different ordered Cube pool or card registry")
+    return docs
+
+
+def file_pin(pin):
+    return (isinstance(pin, dict) and set(pin) == {"path", "sha256"}
+            and valid_pin_path(pin) and Path(pin["path"]).is_absolute()
+            and is_sha256(pin["sha256"]) and pin["sha256"] != "0" * 64)
+
+
+def _hand_configs(docs):
+    """Reconstruct each file from its interval, never from the episodes submitted for validation."""
+    pins, base = docs["pins"], docs["base"]
+    segment = pins["segment"]
+    previous = pins["previous_update_receipts"]
+    spans = pins["config_segments"]
+    require_cube(isinstance(spans, list) and spans and segment["update_start"] == 0,
+                 "supply the complete Cube prefix starting at genesis")
+    require_cube(isinstance(previous, dict) and set(previous) == {str(s["update_start"]) for s in spans[1:]},
+                 "need exactly one predecessor per continuation")
+    source = base["initial_source"]
+    require_cube(set(source) == {"play_import", "feature_transfer", "checkpoint"}
+                 and file_pin(source["play_import"]) and file_pin(source["checkpoint"]),
+                 "expected a pinned ordinary learner and genesis")
+    dealer = load_dealer()
+    cursor = 0
+    directories = set()
+    for span in spans:
+        require_cube(set(span) == {"update_start", "update_end", "checkpoint", "output_directory"}
+                     and same_json(span["update_start"], cursor) and type(span["update_end"]) is int
+                     and cursor < span["update_end"] <= min(cursor + 4096, segment["update_end"])
+                     and file_pin(span["checkpoint"]), "invalid Cube configuration interval or checkpoint")
+        output = Path(span["output_directory"])
+        require_cube(output.is_absolute() and output.resolve() not in directories, "expected distinct absolute output roots")
+        directories.add(output.resolve())
+        config = dealer.build_schedule(docs["pool"], docs["constants"], segment["namespace"], segment["run"],
+                                       cursor, span["update_end"], base_config=base)
+        if cursor == 0:
+            require_cube(same_json(span["checkpoint"], source["checkpoint"])
+                         and span["output_directory"] == base["output_directory"], "different Cube genesis")
+        else:
+            proof = previous[str(cursor)]
+            require_cube(file_pin(proof), "expected the previous iteration pin")
+            config["encoder_refusal_previous_iteration"] = dict(proof)
+            config["initial_source"]["checkpoint"] = dict(span["checkpoint"])
+        config["output_directory"] = str(span["output_directory"])
+        for episode in episodes(config):
+            require_cube(all(same_json(episode[k], v) for k, v in HAND_TEMPLATE.items())
+                         and not episode.keys() & HAND_EPISODE.keys(), "unexpected dealer template or pre-stamp")
+            episode.update(HAND_EPISODE, priority_windows=list(HAND_EPISODE["priority_windows"]))
+        yield config
+        cursor = span["update_end"]
+    require_cube(cursor == segment["update_end"], "incomplete Cube prefix")
+
+
+def cube_hand_configs_v2(raw: dict[str, bytes], expected_sha256: str) -> list[bytes]:
+    """Return canonical, validation-sized bytes. Do not create output paths or start the trainer."""
+    docs = _hand_inputs(raw, expected_sha256)
+    return [hand_json_bytes(c) for c in _hand_configs(docs)]
+
+
+def hand_parity_v2(raw, expected_sha256, paths):
+    docs = _hand_inputs(raw, expected_sha256)
+    pins = docs["pins"]
+    require_cube(len(paths) == len(pins["config_segments"]), "missing or extra Cube configs")
+    supplied = []
+    configs = []
+    for path, expected in zip(paths, _hand_configs(docs), strict=True):
+        require_cube(path.is_file() and path.stat().st_size <= CONFIG_LIMIT, "not a validation-sized Cube config")
+        data = path.read_bytes()
+        config = read_cube_json(data)
+        require_cube(same_json(config, expected), f"different Cube schedule, profile or source at {path}")
+        require_cube(data == hand_json_bytes(expected), f"different Cube config bytes at {path}")
+        supplied.append({"path": str(path), "sha256": sha256(data)})
+        configs.append(config)
+    decks = cube_decks(configs, docs["pool"], 40)
+    require_cube(decks["episodes"] > 0 and decks["violating_episodes"] == 0, "invalid Cube deck")
+    hashes = {f"{k}_sha256": sha256(v) for k, v in raw.items()}
+    result = {"schema": HAND_PARITY, "pass": True, "production": False, "signed": False,
+              "inputs": {**hashes, "dealer_sha256": pins["dealer"]["sha256"], "training_configs": supplied},
+              "pins": pins, "decks": decks, "schedule": {"segment": pins["segment"],
+              "config_segments": config_segments(configs, 0), "episodes": decks["episodes"]},
+              "per_segment_fields": [{k: c.get(k) for k in CUBE_PER_SEGMENT_KEYS} for c in configs],
+              "episode_runtime_profiles": cube_runtime_profiles(configs, (*CUBE_RUNTIME_FIELDS, HAND))}
+    return result, docs, configs
+
+
+def hand_inputs_from_cli(args):
+    require_cube(args.cube_id_export is not None and is_sha256(args.cube_pins_sha256),
+                 "need --cube-id-export and --cube-pins-sha256 for Cube hand validation")
+    paths = {"pool": args.cube_pool, "constants": args.cube_constants, "base": args.cube_base,
+             "pins": args.cube_pins, "id_export": args.cube_id_export}
+    return hand_parity_v2({k: path.read_bytes() for k, path in paths.items()},
+                          args.cube_pins_sha256, args.training_config)
+
+
+def emit_hand(receipt, output):
+    text = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
+    if output:
+        with output.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+    print(text, end="")
+    return 0 if receipt["pass"] else 1
+
+
 def cube_main(args, parser) -> int:
     pauper = [flag for flag, value in (("--board-run", args.board_run), ("--repo", args.repo),
                                        ("--allow-london-training", args.allow_london_training),
@@ -745,6 +1043,9 @@ def cube_main(args, parser) -> int:
     if missing:
         parser.error(f"--cube-pins requires {', '.join(missing)}")
     try:
+        if args.cube_id_export is not None or args.cube_pins_sha256 is not None:
+            receipt, _, _ = hand_inputs_from_cli(args)
+            return emit_hand(receipt, args.out)
         raw_configs = [p.read_bytes() for p in args.training_config]
         configs = [read_cube_json(raw) for raw in raw_configs]
         raw = {name: path.read_bytes() for name, path in (("pins", args.cube_pins), ("pool", args.cube_pool),
@@ -791,9 +1092,13 @@ def main(argv=None) -> int:
     parser.add_argument("--cube-pool", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cube-constants", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cube-base", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--cube-id-export", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--cube-pins-sha256", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.cube_pins is not None:
         return cube_main(args, parser)
+    if args.cube_id_export is not None or args.cube_pins_sha256 is not None:
+        parser.error("Cube hand arguments require --cube-pins")
     if any(value is not None for value in (args.cube_pool, args.cube_constants, args.cube_base)):
         parser.error("--cube-pool, --cube-constants and --cube-base need --cube-pins")
     try:

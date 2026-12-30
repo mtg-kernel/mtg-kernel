@@ -90,7 +90,7 @@ mod future_printed {
             matches!(next(state),Decision::CastSpellOrPass {player,castable_spells,..}
             if player==actor && castable_spells.contains(&source))
         );
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         let priority = next(state);
         assert!(
             matches!(priority, Decision::CastSpellOrPass { player, .. } if player == actor),
@@ -118,7 +118,7 @@ mod future_printed {
                 matches!(decision, Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("actual spell did not create tokens")
     }
@@ -130,12 +130,13 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("actual reflexive did not complete")
     }
     fn finalize_reflexive_target(state: &mut GameState, target: crate::ids::ObjectId) {
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let decision = next(state);
         assert!(
             matches!(decision, Decision::CastSpellOrPass { .. }),
@@ -152,7 +153,7 @@ mod future_printed {
     fn refused(state: &GameState) {
         let wire = serde_json::to_vec(state).unwrap();
         let mut restored: GameState = serde_json::from_slice(&wire).unwrap();
-        assert!(engine::step(&mut restored, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&restored).unwrap(), wire);
         assert!(matches!(
             engine::advance_until_decision(&mut restored),
@@ -350,7 +351,9 @@ mod future_printed {
             state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
             let before = serde_json::to_vec(&state).unwrap();
-            assert!(engine::step(&mut state, Action::CastSpell(source)).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).is_err()
+            );
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             let mut state = ready(actor);
             let target = put(
@@ -388,6 +391,67 @@ mod future_printed {
             assert_eq!(state.step, Step::Main1);
         }
     }
+    #[test]
+    fn copy_publication_crossing_stops_before_fake_creation_lookup() {
+        use crate::event_history_v1::StepBudgetV1;
+        use crate::step_bound_v1::{
+            late_charges_v1, late_reads_v1, late_writes_v1, steps_since_decision_v1,
+            with_resolving_source_v1, STEP_BOUND_V1,
+        };
+
+        let actor = PlayerId::P0;
+        let mut paid = ready(actor);
+        let original = cast(&mut paid, actor);
+        let before = paid.engine.event_history.len();
+        // A paid targetless Faebloom, then the kernel copy producer. The fixture
+        // supplies the resolution scope without claiming a printed copy effect.
+        for crossing in [false, true] {
+            let mut state = paid.clone();
+            let over = u64::from(crossing);
+            state.engine.event_history.set_step_budget_v1(StepBudgetV1 {
+                steps: STEP_BOUND_V1 - 2 + over,
+                ..StepBudgetV1::default()
+            });
+            late_charges_v1::take();
+            late_reads_v1::take();
+            late_writes_v1::take();
+            let result = with_resolving_source_v1(&mut state, original.source, |state| {
+                engine::copy_spell_for(state, original.source, actor.opponent())
+            });
+            assert!(late_reads_v1::take().is_empty());
+            assert!(late_writes_v1::take().is_empty());
+            assert!(late_charges_v1::take().is_empty());
+            assert_eq!(steps_since_decision_v1(&state), STEP_BOUND_V1 + over);
+
+            let copy = state.stack.last().unwrap();
+            assert!(copy.is_copy);
+            assert_ne!(copy.source, original.source);
+            let history = &state.engine.event_history;
+            assert_eq!(history.len(), before + 2);
+            assert!(matches!(
+                history.get(before),
+                Some(CommittedEvent::SpellCopyCreatedV1 { copy: source, stack_item_id, origin })
+                    if *source == copy.source && *stack_item_id == copy.v4.stack_item_id
+                        && origin.parent == original.source
+            ));
+            assert!(matches!(
+                history.last().and_then(journal),
+                Some(JournalV43::Published { item }) if item.as_ref() == copy
+            ));
+            assert_eq!(
+                result,
+                (!crossing).then_some((copy.source, copy.v4.stack_item_id))
+            );
+            assert_eq!(
+                state.engine.halted,
+                crossing.then_some((
+                    engine::UnsupportedMechanic::StepBoundExceeded,
+                    original.source
+                ))
+            );
+        }
+    }
+
     #[test]
     fn actual_paid_spell_and_accepted_copy_have_distinct_creation_and_reflexive_controllers() {
         for actor in [PlayerId::P0, PlayerId::P1] {
@@ -445,7 +509,7 @@ mod future_printed {
                     matches!(decision, Decision::CastSpellOrPass { .. }),
                     "{decision:?}"
                 );
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             finalize_reflexive_target(&mut state, opposing);
             let original_reflexive = state.stack.last().unwrap().clone();
@@ -505,7 +569,7 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             let offer = put(
                 &mut state,
                 actor.opponent(),
@@ -517,11 +581,11 @@ mod future_printed {
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. } if player == actor.opponent() && castable_spells.contains(&offer))
             );
-            engine::step(&mut state, Action::CastSpell(offer)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(offer)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets == vec![Target::Object(spell.source)])
             );
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::Object(spell.source)),
             )

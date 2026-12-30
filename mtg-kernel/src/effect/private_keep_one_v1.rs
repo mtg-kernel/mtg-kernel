@@ -1,6 +1,8 @@
 //! Authenticated terminal Raid look: keep zero or one, graveyard the rest.
 use super::*;
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrivateKeepOneBindingV1 {
     pub player: PlayerId,
@@ -127,7 +129,8 @@ pub(super) fn capture(
             .event_history
             .push(event::CommittedEvent::PrivateKeepOneLibraryCapturedV1 {
                 binding: Box::new(binding.clone()),
-            });
+            })
+            .defer_crossing_v1();
     }
     validate_live(state, &binding)?;
     Ok(binding)
@@ -198,7 +201,8 @@ pub(super) fn commit(
                 resolving_stack_item,
                 graveyard: graveyard.to_vec(),
                 move_history_indices,
-            });
+            })
+            .defer_crossing_v1();
     }
     Ok(())
 }

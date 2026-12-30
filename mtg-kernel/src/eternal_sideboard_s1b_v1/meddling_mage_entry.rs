@@ -6,6 +6,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::linked_aura_operation_v1::{GeneralAnswerV36, GeneralChoiceV36, OperationV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -14,9 +16,20 @@ pub(crate) mod show_and_tell;
 pub(crate) mod vial;
 
 pub(crate) fn owns_definition(id: u16) -> bool {
+    static ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     cfg!(feature = "eternal-fixtures")
-        && card_id_by_name(MEDDLING_MAGE) == Some(id)
+        && *ID.get_or_init(|| card_id_by_name(MEDDLING_MAGE)) == Some(id)
         && CARD_DEFS[usize::from(id)].is_executable()
+}
+
+#[test]
+fn catalog_check_mage_matches_uncached_predicate() {
+    for id in 0..=u16::MAX {
+        let expected = cfg!(feature = "eternal-fixtures")
+            && card_id_by_name(MEDDLING_MAGE) == Some(id)
+            && CARD_DEFS[usize::from(id)].is_executable();
+        assert_eq!(owns_definition(id), expected, "id={id}");
+    }
 }
 
 pub(crate) fn potentially_enters(state: &GameState) -> bool {
@@ -40,6 +53,9 @@ pub struct ChoiceV1 {
     pub(crate) names_v2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metamorph_copy: Option<MetamorphCopyV1>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) creature_donor_v1: Option<ObjectLinkV4>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -327,6 +343,13 @@ fn cast_receipt_matches(
             if *spell == source.source && *controller == source.controller)
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A staged search can discard the receipt along with its preview.
+    pub(crate) static FIRST_PREPARED_CHARGE: std::cell::Cell<Option<(ObjectId, u64, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl MetamorphCopyV1 {
     pub(crate) fn refresh_show_origin(&mut self, state: &GameState) {
         if let Some(origin) = &mut self.show_and_tell {
@@ -408,11 +431,26 @@ impl MetamorphCopyV1 {
                 || self.vial.is_some() && matches!(name, Some("Standstill" | "Aether Vial")))
     }
 
-    pub(crate) fn record_prepared(&mut self, state: &mut GameState) {
+    pub(crate) fn record_prepared(
+        &mut self,
+        state: &mut GameState,
+    ) -> crate::step_bound_v1::ChargeV1 {
+        crate::step_bound_v1::crossed_v1(state)?;
         if self.needs_prepared_receipt() {
             self.prepared_at = Some(state.engine.event_history.len());
-            record(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            let charge =
+                record_metered(state, JournalV1::NoncastCopyPrepared { copy: self.clone() });
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if FIRST_PREPARED_CHARGE.get().is_none() {
+                FIRST_PREPARED_CHARGE.set(Some((
+                    self.physical.source,
+                    crate::step_bound_v1::steps_since_decision_v1(state),
+                    charge.is_err(),
+                )));
+            }
+            charge?;
         }
+        Ok(())
     }
 
     fn ability_origin_valid(
@@ -626,10 +664,13 @@ impl MetamorphCopyV1 {
                 _ => None,
             }
         });
-        let is_exhume = self.reanimated_by.is_some_and(|src| {
-            CARD_DEFS
-                .get(usize::from(src.card_def))
-                .is_some_and(|def| def.name == "Exhume")
+        // The zone that the other player's card leaves in the same batch.
+        let sibling_from = self.reanimated_by.and_then(|src| {
+            match CARD_DEFS.get(usize::from(src.card_def))?.name {
+                "Exhume" => Some(Zone::Graveyard),
+                "Stronghold Gambit" => Some(Zone::Hand),
+                _ => None,
+            }
         });
         // CR 614.12: positively bind the Mox Diamond land discard to this exact
         // producer's resolution rather than an earlier unrelated discard while
@@ -698,8 +739,8 @@ impl MetamorphCopyV1 {
         // discard between the land move and `paid_at`. For non-batch routes and
         // Show and Tell, `paid_at` appears immediately before `receipt_at`. For
         // simultaneous multi-event batches (Goblin Welder's sacrificed artifact
-        // or Exhume's other-player simultaneous return), the sibling member may
-        // commit between `paid_at` and `receipt_at`.
+        // or the other player's card with Exhume or Stronghold Gambit), the
+        // sibling member may commit between `paid_at` and `receipt_at`.
         let is_matching_paid = |ev: &CommittedEvent| {
             matches!(
                 ev,
@@ -718,7 +759,7 @@ impl MetamorphCopyV1 {
                     )
             )
         };
-        let paid_at = if welder_sacrificed.is_some() || is_exhume {
+        let paid_at = if welder_sacrificed.is_some() || sibling_from.is_some() {
             let Some(offset) = history[at + 1..receipt_at]
                 .iter()
                 .position(is_matching_paid)
@@ -742,27 +783,45 @@ impl MetamorphCopyV1 {
                 to: Zone::Graveyard | Zone::Exile,
                 ..
             } if welder_sacrificed == Some(*object) => true,
+            // The other player's card, which Containment Priest may exile instead (CR 614.6).
             CommittedEvent::ZoneChange {
-                from: Zone::Graveyard,
-                to: Zone::Battlefield,
+                from,
+                to: Zone::Battlefield | Zone::Exile,
                 controller_before,
                 ..
-            }
-            | CommittedEvent::ZoneChange {
+            } if sibling_from == Some(*from) && *controller_before != controller => true,
+            CommittedEvent::ZoneChange {
                 from: Zone::Hand,
                 to: Zone::Graveyard | Zone::Exile,
                 controller_before,
                 ..
-            } if is_exhume && *controller_before != controller => true,
-            CommittedEvent::MeddlingMageEntryV1 { .. } if is_exhume => true,
-            CommittedEvent::CopyEntryProvenanceV1 { journal } if is_exhume => matches!(
-                journal.as_ref(),
-                crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
-                    stack_item,
-                    land: sibling_land,
-                    ..
-                } if *stack_item == self.stack_item && sibling_land.controller != controller
-            ),
+            } if sibling_from.is_some() && *controller_before != controller => true,
+            CommittedEvent::MeddlingMageEntryV1 { .. } if sibling_from.is_some() => true,
+            // The other player's Mockingbird, which chose what it copies before the cards moved.
+            #[cfg(feature = "popular-202612-fixtures")]
+            CommittedEvent::CopyEntryProvenanceV1 { journal }
+                if sibling_from.is_some()
+                    && matches!(
+                        journal.as_ref(),
+                        crate::copy_entry_v1::ProvenanceV1::EntryCopyApplied { host, .. }
+                            if state
+                                .objects
+                                .try_get(host.object)
+                                .is_some_and(|live| live.owner != controller)
+                    ) =>
+            {
+                true
+            }
+            CommittedEvent::CopyEntryProvenanceV1 { journal } if sibling_from.is_some() => {
+                matches!(
+                    journal.as_ref(),
+                    crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
+                        stack_item,
+                        land: sibling_land,
+                        ..
+                    } if *stack_item == self.stack_item && sibling_land.controller != controller
+                )
+            }
             CommittedEvent::ZoneChange { .. }
             | CommittedEvent::SpellCast { .. }
             | CommittedEvent::Tap { .. }
@@ -849,6 +908,8 @@ pub(crate) fn choice(
     names_v2: bool,
 ) -> Option<ChoiceV1> {
     let mut metamorph_copy = None;
+    #[cfg(feature = "popular-202612-fixtures")]
+    let mut creature_donor_v1 = None;
     let (controller, card_def, original) = match proposal {
         ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield => {
             let object = state.objects.try_get(change.object)?;
@@ -857,6 +918,16 @@ pub(crate) fn choice(
             let card_def = metamorph_copy
                 .as_ref()
                 .map_or(object.card_def, |copy| copy.copied.card_def);
+            #[cfg(feature = "popular-202612-fixtures")]
+            let card_def = if let Some((donor, values)) =
+                crate::copy_entry_v1::CreatureEntryPlanV1::for_entrant(state, change.object)
+                    .and_then(|plan| plan.chosen.as_ref())
+            {
+                creature_donor_v1 = Some(*donor);
+                values.card_def
+            } else {
+                card_def
+            };
             if object.zone == Zone::Battlefield
                 || !owns_definition(card_def)
                 || change.battlefield_manifested_v1
@@ -900,6 +971,8 @@ pub(crate) fn choice(
         original,
         names_v2,
         metamorph_copy,
+        #[cfg(feature = "popular-202612-fixtures")]
+        creature_donor_v1,
         suppressed: crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(
             state,
             original.map(|source| source.source),
@@ -1006,7 +1079,7 @@ enum FaceV1 {
     Back,
 }
 
-pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
+pub(crate) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)> {
     def.name.split_once(" // ").filter(|_| {
         crate::eternal_premodern_p1a_v1::statics::split_card(def.name)
             || crate::standard_cards_v1::room_cast_mana_value(
@@ -1017,7 +1090,7 @@ pub(super) fn split_names(def: &CardDef) -> Option<(&'static str, &'static str)>
     })
 }
 
-pub(super) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
+pub(crate) fn alternate_spell_name(def: &CardDef) -> Option<&'static str> {
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return None;
     }
@@ -1118,7 +1191,22 @@ pub(crate) fn record(state: &mut GameState, journal: JournalV1) {
         .event_history
         .push(CommittedEvent::MeddlingMageEntryV1 {
             journal: Box::new(journal),
-        });
+        })
+        .defer_crossing_v1();
+}
+
+/// [`record`] on a step-bound settlement path: the crossing, if this append
+/// is it (or follows it), returns to the caller (`step_bound_v1`).
+pub(crate) fn record_metered(
+    state: &mut GameState,
+    journal: JournalV1,
+) -> Result<(), crate::step_bound_v1::BoundCrossedV1> {
+    crate::step_bound_v1::append_v1(
+        state,
+        CommittedEvent::MeddlingMageEntryV1 {
+            journal: Box::new(journal),
+        },
+    )
 }
 
 /// The paid producer must still be resolving during the noncast entry.
@@ -1280,6 +1368,12 @@ fn named_copy_matches(
     entrant: AbilitySourceContractV4,
     entry: usize,
 ) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(donor) = choice.creature_donor_v1 {
+        return crate::copy_entry_v1::named_creature_entry_matches(
+            state, choice, entrant, donor, entry,
+        );
+    }
     let Some(copy) = &choice.metamorph_copy else {
         return true;
     };
@@ -1403,20 +1497,23 @@ fn entry_matches(
                 controller_before,
             }),
         ) => {
+            let same_printing = original.card_def == source.card_def;
+            #[cfg(feature = "popular-202612-fixtures")]
+            let same_printing = same_printing || choice.creature_donor_v1.is_some();
             *object == source.source
                 && proposed.object == source.source
                 && proposed.to_zone == Zone::Battlefield
                 && !proposed.battlefield_manifested_v1
                 && original.source == source.source
                 && original.zone == *from
-                && choice.metamorph_copy.as_ref().map_or(
-                    original.card_def == source.card_def,
-                    |copy| {
+                && choice
+                    .metamorph_copy
+                    .as_ref()
+                    .map_or(same_printing, |copy| {
                         copy.physical == original
                             && !choice.suppressed
                             && copy.entrant_matches(source)
-                    },
-                )
+                    })
                 && original.owner == source.owner
                 && original.controller == *controller_before
                 && original.zone_change_count.checked_add(1) == Some(source.zone_change_count)
@@ -1439,6 +1536,32 @@ fn entry_matches(
                 && proposed.token_def == *token_def
                 && proposed.controller == *controller
         }
+        _ => false,
+    }
+}
+
+/// Whether the spell or ability `row` can still ask `choice` after a copy of Mox Diamond discarded
+/// its land and before the cards move. Exhume and Stronghold Gambit can ask for a name for the
+/// other player's Meddling Mage. The December cards add what the other player's Mockingbird
+/// copies and, for every batch, how a card is exiled (CR 616.1).
+fn asked_beside_a_paid_copy(row: &crate::state::StackItem, choice: &GeneralChoiceV36) -> bool {
+    let two_players = row.v4.source_contract.is_some_and(|src| {
+        CARD_DEFS
+            .get(usize::from(src.card_def))
+            .is_some_and(|def| matches!(def.name, "Exhume" | "Stronghold Gambit"))
+    });
+    match choice {
+        GeneralChoiceV36::MeddlingMageV1 { .. } => two_players,
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => {
+            two_players
+                && matches!(
+                    choice.options.first(),
+                    Some(crate::copy_entry_v1::EntryAnswer::CreatureCopy(_))
+                )
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { .. } => true,
         _ => false,
     }
 }
@@ -1715,16 +1838,13 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     .last()
                     .is_some_and(|row| show_and_tell::printed(row) && row.v4.stack_item_id == item)
             });
-        let pending_exhume =
-            matches!(
-                state
-                    .engine
-                    .linked_aura_operation_v1
-                    .pending_meddling_mage_v1
-                    .as_ref()
-                    .map(|p| &p.choice),
-                Some(GeneralChoiceV36::MeddlingMageV1 { .. })
-            ) && owner::pending_original_operation(state).is_some_and(|(original, _)| {
+        let pending_sibling = state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_ref()
+            .is_some_and(|pending| {
+                let original = &pending.original;
                 original
                     .stack
                     .last()
@@ -1737,14 +1857,10 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     })
                     .is_some_and(|row| {
                         row.v4.stack_item_id == item
-                            && row.v4.source_contract.is_some_and(|src| {
-                                CARD_DEFS
-                                    .get(usize::from(src.card_def))
-                                    .is_some_and(|def| def.name == "Exhume")
-                            })
+                            && asked_beside_a_paid_copy(row, &pending.choice)
                     })
             });
-        if !pending_show && !pending_exhume {
+        if !pending_show && !pending_sibling {
             return Err("copy-entry discard receipt has no matching copy entry".into());
         }
     }
@@ -2027,7 +2143,7 @@ pub(crate) fn note_departing_animate_uses(state: &mut GameState, id: ObjectId, f
 
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn note_resolution_effect_discards(state: &mut GameState, history_before: usize) {
-    if state.step == crate::state::Step::Untap {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.step == crate::state::Step::Untap {
         return;
     }
     let new_entries: Vec<(PlayerId, usize, ObjectId)> = state
@@ -2708,6 +2824,7 @@ fn validate_same_turn_discard_conservation(state: &GameState) -> Result<(), Stri
                         crate::engine::DiscardResume::None
                             | crate::engine::DiscardResume::FinishAbilityResolution { .. }
                             | crate::engine::DiscardResume::FinishEffectContinuation { .. }
+                            | crate::engine::DiscardResume::FinishResumedSpellDiscard { .. }
                     )
             })
             .map_or(0usize, |p| p.count as usize);
@@ -2762,7 +2879,7 @@ pub(crate) fn commit(
         zone_change_count: source.zone_change_count,
     };
     s1b_state(state).mage_names.push((link, named));
-    record(
+    record_metered(
         state,
         JournalV1::Named {
             operation,
@@ -2772,6 +2889,6 @@ pub(crate) fn commit(
             source,
             named,
         },
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::defer_to_replay)
 }

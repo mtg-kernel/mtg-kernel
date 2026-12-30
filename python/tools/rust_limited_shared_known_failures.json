@@ -1,0 +1,13 @@
+{
+ "issue": "https://github.com/mtg-kernel/mtg-kernel/issues/1168",
+ "excluded_prefixes": {
+  "expanded_deck_training_v1::": "Pauper self-play training: its actor encoders and goldens bind the default (Pauper) registry; under Limited the encoders refuse actions (CorruptCurrentBinding).",
+  "native_expanded_training_run_v1::": "Pauper training runs: collection goes through the same default-registry encoders (CorruptCurrentBinding under Limited).",
+  "native_checkpoint_": "Checkpoints of Pauper models and their frozen serializer goldens, bound to the default registry.",
+  "native_trainer_": "The Pauper trainer and its schedules: deck-pair goldens bound to the default registry.",
+  "native_training_store_": "Training Store records, hashes and goldens bound to the default registry and its baselines.",
+  "phase1_registry_transfer_v1::": "Transfers the compiled default registry; a Limited build refuses it (compiled card IDs differ from embedded registry).",
+  "regret_census_v1::": "Pauper self-play census over the default-registry encoders and hidden-state samplers (CorruptCurrentBinding, HiddenReferenceConflict under Limited)."
+ },
+ "cases": []
+}

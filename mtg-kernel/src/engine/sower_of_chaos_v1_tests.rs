@@ -29,7 +29,7 @@ fn exact_rule_restriction_blocks_real_declaration_and_replays_without_becoming_a
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (mut state, _, attacker, target, ctx) = physical(actor);
         state.step = Step::DeclareAttackers;
-        step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
         state.step = Step::DeclareBlockers;
         assert!(legal_blockers_for(&state, attacker).contains(&target));
         let bytes = serde_json::to_vec(&state).unwrap();
@@ -45,7 +45,7 @@ fn exact_rule_restriction_blocks_real_declaration_and_replays_without_becoming_a
         assert_eq!(effective_power(&state, target), 2);
         assert!(!legal_blockers_for(&state, attacker).contains(&target));
         let before = serde_json::to_vec(&state).unwrap();
-        assert!(step(
+        assert!(issue_and_step_for_test(
             &mut state,
             Action::DeclareBlockers(vec![(target, attacker)])
         )

@@ -12,7 +12,8 @@ fn future_searslicer_end_step_uses_existing_safe_pass_actions_and_exact_restore(
         state.step = Step::DeclareAttackers;
         put(&mut state, actor, "Searslicer Goblin", Zone::Battlefield);
         let attacker = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
-        engine::step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker]))
+            .unwrap();
         // Typed postcombat setup. The integration fixtures traverse real combat.
         state.step = Step::Main2;
         state.engine.combat = Default::default();

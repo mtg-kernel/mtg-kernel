@@ -2,6 +2,8 @@
 //! setup; every Edict, response and observer described as paid is really cast.
 use super::*;
 use crate::card_def::TargetSpec;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, card_id_by_name, CardCapability, Keywords},
     engine::{self, Action, CastMode, Decision},
@@ -48,8 +50,8 @@ fn restore(s: &GameState) -> GameState {
     serde_json::from_slice(&serde_json::to_vec(s).unwrap()).unwrap()
 }
 fn act_pair(s: &mut GameState, replay: &mut GameState, action: Action) {
-    engine::step(s, action.clone()).unwrap();
-    engine::step(replay, action).unwrap();
+    engine::issue_and_step_for_test(s, action.clone()).unwrap();
+    engine::issue_and_step_for_test(replay, action).unwrap();
     assert_eq!(s, replay);
 }
 fn advance_pair(s: &mut GameState, replay: &mut GameState) -> Decision {
@@ -72,7 +74,7 @@ fn cast(
     );
     let spell = put(s, player, name, Zone::Hand);
     let before = taps(s, player);
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     for _ in 0..12 {
         match engine::advance_until_decision(s) {
             Decision::ChooseCastMode {
@@ -82,7 +84,7 @@ fn cast(
             } => {
                 assert_eq!((p, card), (player, spell));
                 assert!(options.contains(&mode));
-                engine::step(s, Action::ChooseCastMode(mode)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseCastMode(mode)).unwrap();
             }
             Decision::ChooseTargets {
                 player: p,
@@ -93,7 +95,7 @@ fn cast(
                 assert_eq!((p, card), (player, spell));
                 let t = target.unwrap();
                 assert!(legal_targets.contains(&t));
-                engine::step(s, Action::ChooseTarget(t)).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(t)).unwrap();
             }
             Decision::CastSpellOrPass { player: p, .. } => {
                 assert_eq!(p, player);
@@ -169,14 +171,16 @@ pub(crate) fn finish(s: &mut GameState) {
             } => Action::ChooseEffectTarget(*legal_targets.first().unwrap()),
             other => panic!("unexpected native resolution: {other:?}"),
         };
-        engine::step(s, action).unwrap();
+        engine::issue_and_step_for_test(s, action).unwrap();
     }
     panic!("native resolution did not terminate")
 }
 pub(crate) fn to_choice(s: &mut GameState) -> PlayerId {
     for _ in 0..8 {
         match engine::advance_until_decision(s) {
-            Decision::CastSpellOrPass { .. } => engine::step(s, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(s, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectTargets {
                 player,
                 min_targets,
@@ -431,7 +435,7 @@ fn genuine_paid_countered_edict_keeps_both_rosters_and_real_cast_payments_both_s
             1,
         );
         let row = s.stack.last().unwrap().v4.stack_item_id;
-        engine::step(&mut s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
         cast(
             &mut s,
             actor.opponent(),
@@ -472,7 +476,7 @@ fn genuine_paid_response_removes_thirteenth_creature_without_refunding_alternati
             None,
             1,
         );
-        engine::step(&mut s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap();
         cast(
             &mut s,
             actor.opponent(),
@@ -547,7 +551,9 @@ fn genuine_paid_edict_orders_stolen_creatures_by_physical_owner_after_all_choice
         let mut saw_owner = false;
         for _ in 0..8 {
             match engine::advance_until_decision(&mut s) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut s, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut s, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectTargets {
                     player,
                     min_targets,
@@ -704,7 +710,9 @@ fn assert_death_captures_bind_their_edict_move_receipts(s: &GameState) {
         let mut forged = s.clone();
         let history = &mut forged.engine.event_history;
         match mutation {
-            0 => history.insert(receipt, history[receipt].clone()),
+            0 => history
+                .insert(receipt, history[receipt].clone())
+                .defer_crossing_v1(),
             1 => history.swap(receipt - 1, receipt),
             _ => {
                 let CommittedEvent::BlasphemousEdictReceiptV1 { journal } = &mut history[receipt]

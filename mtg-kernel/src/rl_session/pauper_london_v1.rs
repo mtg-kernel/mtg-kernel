@@ -18,8 +18,11 @@ use super::*;
 use crate::engine::Action;
 use crate::london_mulligan_v1;
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod counted_step_v1;
 #[cfg(test)]
 mod flat_v7_tests;
+pub(crate) mod hand_cast_v1;
 // Binds the Pauper registry (its parity fixture), so the appended-registry
 // builds leave it out.
 #[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
@@ -248,6 +251,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::V3,
+            false,
         )
     }
 
@@ -263,6 +267,7 @@ impl FastActorSessionV1 {
         modes: [PauperMulliganModeV1; 2],
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         Self::reset_pauper_london_with_contract_v1(
             episode_id,
@@ -276,6 +281,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            hand_knowledge_by_name_v2,
         )
     }
 
@@ -292,8 +298,14 @@ impl FastActorSessionV1 {
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
+        check_cube_hand_reset_v2(
+            flat_action_contract_mode,
+            deck_format,
+            hand_knowledge_by_name_v2,
+        )?;
         let engine_windows = windows.contains(&EngineWindowsV1);
         let (deck_hashes, mut state, mut surface) = if engine_windows {
             if windows != [EngineWindowsV1; 2]
@@ -343,6 +355,9 @@ impl FastActorSessionV1 {
                 .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
             (deck_hashes, state, surface)
         };
+        if hand_knowledge_by_name_v2 {
+            state.enable_hand_knowledge_by_name_v2();
+        }
         london_mulligan_v1::enable_london_mulligans_v1(&mut state)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
         // Both branches (engine windows or not) are limited40-v1 when the
@@ -377,8 +392,23 @@ impl FastActorSessionV1 {
             })),
             terminal: None,
         };
+        #[cfg(test)]
+        assert_eq!(
+            session.state.hand_knowledge_by_name_v2,
+            hand_knowledge_by_name_v2
+        );
         session.advance_to_decision_or_terminal();
         Ok(session)
+    }
+
+    /// In both openings, count only priority decisions added by the native
+    /// Pauper rule. A different seat's action-window rule can add its own.
+    pub(crate) fn added_pauper_priority_seat_v1(&self) -> Option<PlayerId> {
+        use crate::priority_action_windows_v1::SeatPriorityWindowsV1::PauperFullV1;
+        self.surface.engine_window_v1()?;
+        let actor = self.current.as_ref()?.actor;
+        let rules = self.surface.harness_surface().action_window_seats_v1();
+        matches!(rules[actor.index()], PauperFullV1(_)).then_some(actor)
     }
 
     /// Per-seat modes of a London session; None for every other session.
@@ -411,12 +441,22 @@ impl FastActorSessionV1 {
             return Ok(());
         }
         loop {
-            match london_mulligan_v1::drain_or_decide(&mut self.state)? {
+            let pregame = london_mulligan_v1::drain_or_decide(&mut self.state)?;
+            match pregame.clone() {
                 Some(Decision::ChooseLondonMulligan { player, .. }) => {
                     match london.modes[player.index()] {
                         PauperMulliganModeV1::KeepSeven => {
                             // Automatic progression: no counter, revision or
-                            // random draw, applied through the engine.
+                            // random draw, applied through the engine. This
+                            // boundary is the driver here: the decision it
+                            // just drew is the offer the keep answers.
+                            if let Some(issued) = pregame {
+                                crate::step_bound_v1::record_issued_v1(
+                                    &mut self.state,
+                                    issued,
+                                    crate::step_bound_v1::IssuerV1::Engine,
+                                );
+                            }
                             crate::engine::step(
                                 &mut self.state,
                                 Action::ChooseLondonMulligan { mulligan: false },

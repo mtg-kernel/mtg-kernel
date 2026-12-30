@@ -72,7 +72,7 @@ const DUNGEON_PROTECTION_INDEX: u8 = 7;
 pub(crate) const PROTECTION_CHOICE_COUNT: u16 = 8;
 
 /// The Serra's Emissary that just entered and has not chosen a card type.
-fn emissary_needing_type(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn emissary_needing_type(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(SERRAS_EMISSARY)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()

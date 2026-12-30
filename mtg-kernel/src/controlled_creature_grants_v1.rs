@@ -4,6 +4,8 @@ use crate::card_def::{CardType, ControlledCreatureGrantDef, Keywords, CARD_DEFS}
 use crate::event_history_v1::{EventKindV1, ProvedV1};
 use crate::ids::ObjectId;
 use crate::state::{GameState, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub const MEMORIAL: ControlledCreatureGrantDef = ControlledCreatureGrantDef {
     keywords: Keywords(
@@ -302,7 +304,13 @@ pub(crate) fn capture_departure_color(
         ),
     })
 }
-pub(crate) fn log_departure_color(state: &mut GameState, snapshot: DepartureColorV1) {
+/// Records the departing source's colors directly before its departure
+/// event. Returns the receipt's crossing signal: a crossing there ends the
+/// commit, and no departure event follows it (`step_bound_v1`).
+pub(crate) fn log_departure_color(
+    state: &mut GameState,
+    snapshot: DepartureColorV1,
+) -> crate::step_bound_v1::ChargeV1 {
     let event = crate::event::CommittedEvent::ProtectionSourceColorDepartureV1 {
         snapshot,
         departure_history_index: u64::try_from(state.engine.event_history.len())
@@ -310,7 +318,7 @@ pub(crate) fn log_departure_color(state: &mut GameState, snapshot: DepartureColo
             + 1,
     };
     state.engine.event_log.push(event.clone());
-    state.engine.event_history.push(event);
+    state.engine.event_history.push(event)
 }
 pub(crate) fn validate_color_history(state: &GameState) -> Result<(), String> {
     use crate::event::CommittedEvent;

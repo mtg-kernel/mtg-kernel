@@ -63,6 +63,7 @@ impl LocalCardText {
             .flatten()
             .chain(public.graveyards.iter().flatten())
             .chain(&public.exile)
+            .chain(public.phased_out.iter().flatten().map(|row| &row.card))
             .map(|card| &card.stable);
         let zone_cards = view
             .own_hand

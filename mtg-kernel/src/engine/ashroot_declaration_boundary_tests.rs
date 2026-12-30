@@ -64,13 +64,13 @@ fn actual_pre_collection_attack_marker_erasure_refuses_and_public_checkpoint_mat
             let bytes = serde_json::to_vec(&bad).unwrap();
             for _ in 0..2 {
                 let mut restored: GameState = serde_json::from_slice(&bytes).unwrap();
-                assert!(step(&mut restored, Action::Pass).is_err());
+                assert!(issue_and_step_for_test(&mut restored, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
             }
         }
         collect_and_queue_triggers(&mut state);
         reset_priority(&mut state);
-        step(&mut public_path, Action::DeclareAttackers(vec![source])).unwrap();
+        issue_and_step_for_test(&mut public_path, Action::DeclareAttackers(vec![source])).unwrap();
         assert_eq!(
             serde_json::to_vec(&state).unwrap(),
             serde_json::to_vec(&public_path).unwrap()

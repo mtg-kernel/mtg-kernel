@@ -90,7 +90,7 @@ fn pass_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving to idle: {other:?}"),
         }
     }
@@ -116,7 +116,7 @@ fn choose_sacrifice(state: &mut GameState, spell: ObjectId, wanted: ObjectId) ->
         other => panic!("expected permanent-sacrifice choice, got {other:?}"),
     };
     assert!(candidates.contains(&wanted));
-    engine::step(state, Action::ChooseCostTarget(wanted)).unwrap();
+    crate::issue_v1::step(state, Action::ChooseCostTarget(wanted)).unwrap();
     let after = engine::advance_until_decision(state);
     assert!(matches!(after, Decision::CastSpellOrPass { .. }));
     candidates
@@ -216,7 +216,7 @@ fn fanatical_offering_filters_payment_and_creates_a_map_after_drawing_two() {
     );
     add_black(&mut state, 2);
 
-    engine::step(&mut state, Action::CastSpell(offering)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(offering)).unwrap();
     let candidates = choose_sacrifice(&mut state, offering, artifact_land);
     assert_eq!(candidates, vec![creature, artifact_land]);
     assert!(!candidates.contains(&plain_land));
@@ -258,7 +258,7 @@ fn reckoners_bargain_uses_printed_mana_value_and_not_mana_paid() {
     state.players[0].life = 11;
     add_black(&mut state, 2);
 
-    engine::step(&mut state, Action::CastSpell(bargain)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(bargain)).unwrap();
     choose_sacrifice(&mut state, bargain, enforcer);
     let paid = state.stack.last().unwrap().v4.paid_cost_refs[0];
     assert_eq!(paid.card_def, card_id("Myr Enforcer"));
@@ -280,7 +280,7 @@ fn eviscerators_insight_casts_normally_then_flashbacks_with_the_same_cost_filter
     put_owned(&mut state, "Voldaren Epicure", Zone::Battlefield);
     add_black(&mut state, 2);
 
-    engine::step(&mut state, Action::CastSpell(insight)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(insight)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -295,7 +295,7 @@ fn eviscerators_insight_casts_normally_then_flashbacks_with_the_same_cost_filter
 
     put_owned(&mut state, "Great Furnace", Zone::Battlefield);
     add_black(&mut state, 5);
-    engine::step(&mut state, Action::CastSpell(insight)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(insight)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -317,7 +317,7 @@ fn blood_fountain_optional_targets_are_rl_and_snapshot_stable() {
     let mut state = ready_main(0x424c_4f4f_4446_4f55);
     let fountain = put_owned(&mut state, "Blood Fountain", Zone::Hand);
     add_black(&mut state, 1);
-    engine::step(&mut state, Action::CastSpell(fountain)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(fountain)).unwrap();
     pass_until_idle(&mut state);
     assert_eq!(state.objects.get(fountain).zone, Zone::Battlefield);
     assert_eq!(
@@ -341,7 +341,7 @@ fn blood_fountain_optional_targets_are_rl_and_snapshot_stable() {
         Zone::Graveyard,
     );
     add_black(&mut state, 4);
-    engine::step(&mut state, Action::ActivateAbility(fountain, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(fountain, 0)).unwrap();
 
     let decision = engine::advance_until_decision(&mut state);
     let legal_targets = match &decision {
@@ -405,7 +405,7 @@ fn blood_fountain_optional_targets_are_rl_and_snapshot_stable() {
     );
 
     let mut zero_targets = state.clone();
-    engine::step(&mut zero_targets, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut zero_targets, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut zero_targets),
         Decision::CastSpellOrPass { .. }
@@ -415,7 +415,7 @@ fn blood_fountain_optional_targets_are_rl_and_snapshot_stable() {
     assert_eq!(zero_targets.objects.get(fountain).zone, Zone::Graveyard);
     assert_eq!(zero_targets.objects.get(first).zone, Zone::Graveyard);
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(first)),
     )
@@ -429,7 +429,7 @@ fn blood_fountain_optional_targets_are_rl_and_snapshot_stable() {
             ..
         }
     ));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(second)),
     )
@@ -463,7 +463,7 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
     let creature = put_owned(&mut nonland, "Voldaren Epicure", Zone::Battlefield);
     let revealed = put_owned(&mut nonland, "Fanatical Offering", Zone::Library);
     add_black(&mut nonland, 1);
-    engine::step(&mut nonland, Action::ActivateAbility(map, 0)).unwrap();
+    crate::issue_v1::step(&mut nonland, Action::ActivateAbility(map, 0)).unwrap();
     let target_decision = engine::advance_until_decision(&mut nonland);
     assert!(matches!(
         target_decision,
@@ -472,11 +472,13 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
             ..
         } if legal_targets == vec![Target::Object(creature)]
     ));
-    engine::step(&mut nonland, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut nonland, Action::ChooseTarget(Target::Object(creature))).unwrap();
     let choice = loop {
         let decision = engine::advance_until_decision(&mut nonland);
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut nonland, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut nonland, Action::Pass).unwrap()
+            }
             Decision::ChooseEffectOption {
                 option_count: 2, ..
             } => break decision,
@@ -485,7 +487,7 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
     };
     assert!(matches!(choice, Decision::ChooseEffectOption { .. }));
     assert_eq!(nonland.objects.get(creature).counters.plus1_plus1, 1);
-    engine::step(&mut nonland, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut nonland, Action::ChooseEffectOption(1)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut nonland),
         Decision::CastSpellOrPass { .. }
@@ -497,9 +499,9 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
     let creature = put_owned(&mut land, "Voldaren Epicure", Zone::Battlefield);
     let revealed = put_owned(&mut land, "Forest", Zone::Library);
     add_black(&mut land, 1);
-    engine::step(&mut land, Action::ActivateAbility(map, 0)).unwrap();
+    crate::issue_v1::step(&mut land, Action::ActivateAbility(map, 0)).unwrap();
     engine::advance_until_decision(&mut land);
-    engine::step(&mut land, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut land, Action::ChooseTarget(Target::Object(creature))).unwrap();
     pass_until_idle(&mut land);
     assert_eq!(land.objects.get(revealed).zone, Zone::Hand);
     assert_eq!(land.objects.get(creature).counters.plus1_plus1, 0);
@@ -508,9 +510,9 @@ fn map_explore_handles_land_nonland_and_empty_libraries() {
     let map = put_owned(&mut empty, "Map Token", Zone::Battlefield);
     let creature = put_owned(&mut empty, "Voldaren Epicure", Zone::Battlefield);
     add_black(&mut empty, 1);
-    engine::step(&mut empty, Action::ActivateAbility(map, 0)).unwrap();
+    crate::issue_v1::step(&mut empty, Action::ActivateAbility(map, 0)).unwrap();
     engine::advance_until_decision(&mut empty);
-    engine::step(&mut empty, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut empty, Action::ChooseTarget(Target::Object(creature))).unwrap();
     pass_until_idle(&mut empty);
     assert_eq!(empty.objects.get(creature).counters.plus1_plus1, 0);
 }

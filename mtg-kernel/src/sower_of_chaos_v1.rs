@@ -58,7 +58,7 @@ pub(crate) fn install(state: &mut GameState, ctx: &ExecCtx, target_index: u8) {
             ctx.source,
         ));
     }
-    if state.engine.halted.is_some() {
+    if crate::step_bound_v1::crossed_v1(state).is_err() || state.engine.halted.is_some() {
         return;
     }
     state

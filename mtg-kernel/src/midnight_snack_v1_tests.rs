@@ -14,7 +14,7 @@ pub(crate) fn priority(s: &mut GameState, actor: PlayerId) {
             return;
         }
         assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-        engine::step(s, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(s, Action::Pass).unwrap();
     }
     panic!("no priority");
 }
@@ -22,15 +22,19 @@ pub(crate) fn drain(s: &mut GameState) {
     for _ in 0..40 {
         let d = engine::advance_until_decision(s);
         match d {
-            Decision::OrderTriggers { pending, .. } => {
-                engine::step(s, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-            }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                s,
+                Action::OrderTriggers((0..pending.len()).collect()),
+            )
+            .unwrap(),
             Decision::CastSpellOrPass { .. }
                 if s.stack.is_empty() && s.engine.pending_triggers.is_empty() =>
             {
                 return
             }
-            Decision::CastSpellOrPass { .. } => engine::step(s, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(s, Action::Pass).unwrap()
+            }
             other => panic!("Snack stack {other:?}"),
         }
     }
@@ -40,7 +44,7 @@ pub(crate) fn mana(s: &mut GameState, actor: PlayerId, name: &str, n: usize) {
     for _ in 0..n {
         let land = put(s, actor, name, Zone::Battlefield);
         priority(s, actor);
-        engine::step(s, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(s, Action::ActivateManaAbility(land)).unwrap();
         assert!(s.objects.get(land).tapped);
     }
 }
@@ -51,7 +55,7 @@ pub(crate) fn paid(actor: PlayerId) -> (GameState, ObjectId) {
     assert!(definition(452));
     crate::card_def::preflight_fully_supported_deck(&[452]).unwrap();
     mana(&mut s, actor, "Swamp", 3);
-    engine::step(&mut s, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut s, Action::CastSpell(source)).unwrap();
     engine::advance_until_decision(&mut s);
     assert!(s
         .stack
@@ -71,12 +75,13 @@ pub(crate) fn paid(actor: PlayerId) -> (GameState, ObjectId) {
 }
 pub(crate) fn activate_paid(s: &mut GameState, actor: PlayerId, source: ObjectId) {
     mana(s, actor, "Swamp", 3);
-    engine::step(s, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(s, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(s),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(s, Action::ChooseTarget(Target::Player(actor.opponent()))).unwrap();
+    engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Player(actor.opponent())))
+        .unwrap();
     engine::advance_until_decision(s);
     assert_ne!(s.objects.get(source).zone, Zone::Battlefield);
     assert!(s
@@ -116,7 +121,7 @@ pub(crate) fn walk(s: &mut GameState, actor: PlayerId, step: Step, attacker: Opt
             }
             other => panic!("turn walker {other:?}"),
         };
-        engine::step(s, a).unwrap();
+        engine::issue_and_step_for_test(s, a).unwrap();
     }
     panic!("turn walker exhausted");
 }
@@ -145,7 +150,7 @@ fn paid_raid_food_and_response_gain_use_final_resolution_total_with_restore_both
         activate_paid(&mut s, actor, source);
         // Pay a genuine Food activation above the pending paid Snack ability.
         mana(&mut s, actor, "Swamp", 2);
-        engine::step(&mut s, Action::ActivateAbility(food[0], 0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(food[0], 0)).unwrap();
         engine::advance_until_decision(&mut s);
         assert_ne!(s.objects.get(food[0]).zone, Zone::Battlefield);
         let mut restored: GameState =
@@ -191,8 +196,8 @@ fn paid_zero_and_multiple_positive_gains_ignore_losses_opponent_and_stale_turn_b
             altered.life_loss_turn_v1.as_mut().unwrap().turn += 1;
             assert!(gained_this_turn(&altered, actor).is_err());
             let before = altered.players[actor.opponent().index()].life;
-            engine::step(&mut altered, Action::Pass).ok();
-            engine::step(&mut altered, Action::Pass).ok();
+            engine::issue_and_step_for_test(&mut altered, Action::Pass).ok();
+            engine::issue_and_step_for_test(&mut altered, Action::Pass).ok();
             assert_eq!(altered.players[actor.opponent().index()].life, before);
             drain(&mut s);
             assert_eq!(
@@ -380,15 +385,21 @@ fn genuine_activation_requires_payment_and_original_opponent_target_without_muta
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (mut s, source) = paid(actor);
         let before = serde_json::to_vec(&s).unwrap();
-        assert!(engine::step(&mut s, Action::ActivateAbility(source, 0)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).is_err()
+        );
         assert_eq!(serde_json::to_vec(&s).unwrap(), before);
         mana(&mut s, actor, "Swamp", 3);
-        engine::step(&mut s, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).unwrap();
         engine::advance_until_decision(&mut s);
         let before = serde_json::to_vec(&s).unwrap();
-        assert!(engine::step(&mut s, Action::ChooseTarget(Target::Player(actor))).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut s,
+            Action::ChooseTarget(Target::Player(actor))
+        )
+        .is_err());
         assert_eq!(serde_json::to_vec(&s).unwrap(), before);
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut s,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -400,8 +411,8 @@ fn genuine_activation_requires_payment_and_original_opponent_target_without_muta
         s.stack.last_mut().unwrap().controller = actor.opponent();
         assert!(engine::validated_stack_item_target_spec(s.stack.last().unwrap(), &s).is_err());
         let source_life = s.players[actor.index()].life;
-        engine::step(&mut s, Action::Pass).ok();
-        engine::step(&mut s, Action::Pass).ok();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).ok();
+        engine::issue_and_step_for_test(&mut s, Action::Pass).ok();
         assert_eq!(s.players[actor.index()].life, source_life);
         let mut authentic = original;
         drain(&mut authentic);
@@ -442,7 +453,7 @@ fn committed_gain_sum_overflow_refuses_before_resolved_loss_with_original_histor
                     matches!(decision, Decision::CastSpellOrPass { .. }),
                     "{decision:?}"
                 );
-                engine::step(game, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(game, Action::Pass).unwrap();
             }
             assert!(game.engine.halted.is_some());
             assert_eq!(game.stack.last(), Some(&original));
@@ -461,7 +472,7 @@ fn paid_crystal_response_fizzles_without_evaluating_overflowed_turn_total_both_s
         // permission needed to cast Crystal in response to the Snack ability.
         let trickster = put(&mut s, opponent, "High Fae Trickster", Zone::Hand);
         mana(&mut s, opponent, "Island", 4);
-        engine::step(&mut s, Action::CastSpell(trickster)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(trickster)).unwrap();
         engine::advance_until_decision(&mut s);
         drain(&mut s);
         assert_eq!(s.objects.get(trickster).zone, Zone::Battlefield);
@@ -492,7 +503,7 @@ fn paid_crystal_response_fizzles_without_evaluating_overflowed_turn_total_both_s
         assert_eq!(countered.state_hash(), countered_restore.state_hash());
         let crystal = put(&mut s, opponent, "Crystal Barricade", Zone::Hand);
         mana(&mut s, opponent, "Plains", 2);
-        engine::step(&mut s, Action::CastSpell(crystal)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(crystal)).unwrap();
         engine::advance_until_decision(&mut s);
         assert_eq!(s.objects.get(crystal).zone, Zone::Stack);
         assert!(s
@@ -533,7 +544,7 @@ fn paid_herald_negative_life_boundary_preflights_before_snack_removal_both_seats
             let herald = put(&mut s, target, "Herald of Eternal Dawn", Zone::Hand);
             assert_eq!(s.objects.get(herald).card_def, 432);
             mana(&mut s, target, "Plains", 7);
-            engine::step(&mut s, Action::CastSpell(herald)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::CastSpell(herald)).unwrap();
             engine::advance_until_decision(&mut s);
             drain(&mut s);
             assert_eq!(s.objects.get(herald).zone, Zone::Battlefield);
@@ -566,7 +577,7 @@ fn paid_herald_negative_life_boundary_preflights_before_snack_removal_both_seats
                             matches!(decision, Decision::CastSpellOrPass { .. }),
                             "{decision:?}"
                         );
-                        engine::step(game, Action::Pass).unwrap();
+                        engine::issue_and_step_for_test(game, Action::Pass).unwrap();
                     }
                     assert!(game.engine.halted.is_some());
                     assert_eq!(game.stack, stack);
@@ -645,20 +656,25 @@ fn face_down_and_paid_witness_suppression_remove_both_printed_branches() {
         });
         mana(&mut s, actor, "Swamp", 3);
         let before = serde_json::to_vec(&s).unwrap();
-        assert!(engine::step(&mut s, Action::ActivateAbility(source, 0)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).is_err()
+        );
         assert_eq!(serde_json::to_vec(&s).unwrap(), before);
         let witness = put(&mut s, actor, "Witness Protection", Zone::Hand);
         mana(&mut s, actor, "Island", 1);
-        engine::step(&mut s, Action::CastSpell(witness)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::CastSpell(witness)).unwrap();
         engine::advance_until_decision(&mut s);
-        engine::step(&mut s, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         drain(&mut s);
         // Clear only the primitive concealed form; the paid Aura now remains
         // the actual effective ability-removal authority on the printed source.
         s.objects.get_mut(source).v4.face_down_v1 = None;
         assert!(!crate::continuous_characteristics_v1::printed_abilities_active(&s, source));
         priority(&mut s, actor);
-        assert!(engine::step(&mut s, Action::ActivateAbility(source, 0)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut s, Action::ActivateAbility(source, 0)).is_err()
+        );
         walk(&mut s, actor.opponent(), Step::Main1, None);
         walk(&mut s, actor, Step::Main1, None);
         walk(&mut s, actor, Step::End, Some(source));

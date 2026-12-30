@@ -5,6 +5,8 @@ use crate::event_history_v1::EventKindV1;
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -168,7 +170,8 @@ fn append(state: &mut GameState, j: JournalV45) -> Result<u64, String> {
         .event_history
         .push(CommittedEvent::HighSocietyHunterJournalV45 {
             journal: Box::new(j),
-        });
+        })
+        .defer_crossing_v1();
     Ok(at)
 }
 pub(crate) fn captures(state: &GameState) -> Vec<u64> {
@@ -1580,6 +1583,7 @@ pub(crate) fn begin_owned(
     )?;
     let removal = record_removed(state, owner)?;
     if !attack {
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let original_library = state.players[ctx.controller.index()]
             .library
             .iter()
@@ -1596,11 +1600,21 @@ pub(crate) fn begin_owned(
                 original_library,
             },
         )?;
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let start = state.engine.event_history.len();
         // Borrow the acquired genuine item only during synchronous event callbacks.
         state.stack.push(owner.expected.clone());
-        crate::effect::execute(&recipe(false), ctx, state);
+        // A crossed draw freezes the world with the borrowed row still present.
+        crate::effect::try_execute_v1(&recipe(false), ctx, state)
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Hunter borrowed item removal",
+        );
         remove_borrowed(state, owner)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Hunter draw history scan");
         let draws = state
             .engine
             .event_history
@@ -1616,6 +1630,7 @@ pub(crate) fn begin_owned(
             return Err("Hunter death did not commit exactly one actual draw attempt".into());
         };
         let operation = append(state, JournalV45::DrawOperation { input, draw: *draw })?;
+        crate::step_bound_v1::crossed_native_v1(state)?;
         validate_operation(state, operation, false, removal)?;
         append(
             state,
@@ -1624,6 +1639,7 @@ pub(crate) fn begin_owned(
                 operation: Some(operation),
             },
         )?;
+        crate::step_bound_v1::crossed_native_v1(state)?;
         return Ok(crate::effect::ResumableProgress::Complete(Box::new(
             owner.expected.clone(),
         )));

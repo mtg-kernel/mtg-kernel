@@ -178,8 +178,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -593,7 +594,9 @@ mod printed {
         for _ in 0..50 {
             match engine::advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("actual fixture resolution {other:?}"),
             }
         }
@@ -611,7 +614,7 @@ mod printed {
             engine::advance_until_decision(state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         settle_raw(state);
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
         source
@@ -620,7 +623,7 @@ mod printed {
         let spell = put(state, actor, "Think Twice", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
         settle_raw(state);
         assert_eq!(engine::effective_power(state, source), 3);
     }
@@ -830,12 +833,17 @@ mod printed {
             assert_eq!(state.active_player, actor);
             assert_eq!(state.priority_player, actor);
             state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+                .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }

@@ -9,12 +9,12 @@ fn lathril_unpaid_elf_prefix_is_chooser_only_in_shared_activation_context() {
         let (mut state, source) = native::paid(actor);
         advance_to_next_main_for(&mut state, actor);
         let elves = native::create_elves(&mut state, actor);
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseCostTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseCostTarget(elves[0])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(elves[0])).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseCostTargets { .. }

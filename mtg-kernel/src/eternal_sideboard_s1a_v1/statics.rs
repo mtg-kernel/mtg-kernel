@@ -161,7 +161,17 @@ pub(crate) fn replace_zone_change(state: &GameState, change: &mut event::ZoneCha
     let is_token = live.v4.is_token;
     match change.to_zone {
         Zone::Graveyard => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w08_v1::vren_replaces_death(state, change.object) {
+                change.to_zone = Zone::Exile;
+                return;
+            }
             let owner = live.owner;
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w03_v1::replaces_graveyard_entry(state, change.object) {
+                change.to_zone = Zone::Exile;
+                return;
+            }
             if any_active_controlled_by(state, REST_IN_PEACE, |_| true)
                 || (!is_token
                     && any_active_controlled_by(state, LEYLINE_OF_THE_VOID, |controller| {
@@ -262,15 +272,16 @@ pub(crate) fn islands_controlled_by(state: &GameState, player: PlayerId) -> u8 {
     u8::try_from(count).unwrap_or(u8::MAX)
 }
 
-/// Shared quote and payment restriction for Lavinia, Meddling Mage and
-/// Abeyance. Lavinia checks the selected form and announced X. Alternative
-/// costs and additional payments do not change mana value.
+/// Shared quote and payment restrictions use the selected spell's name,
+/// types and mana value. Alternative costs and additional payments do not
+/// change those characteristics.
 pub(crate) fn cast_prohibited(
     state: &GameState,
     player: PlayerId,
     card: ObjectId,
     method: CastMethodV4,
     x: u16,
+    mode: u8,
 ) -> bool {
     let Some(def) = state
         .objects
@@ -279,21 +290,68 @@ pub(crate) fn cast_prohibited(
     else {
         return false;
     };
+    // Breach quotes its second form as Escape with mode 1. Read the same
+    // spell as the finalized cast for every restriction, keeping Escape
+    // as the payment method in the caller.
+    let method = if method == CastMethodV4::Escape
+        && mode == 1
+        && crate::engine::escape_supports_second_form_v1(def)
+    {
+        CastMethodV4::Omen
+    } else {
+        method
+    };
     if crate::eternal_sideboard_s1b_v1::mage_prohibits(state, def, method) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w01_v1::cast_prohibited(state, player, def, method) {
         return true;
     }
     // Abeyance (Premodern wave P3d) bars instant and sorcery forms.
     if crate::eternal_premodern_p3d_v1::abeyance_prohibits_cast(state, player, def, method) {
         return true;
     }
-    if active_controlled_by(state, LAVINIA, player.opponent()).is_empty() {
-        return false;
-    }
     let Ok(types) = crate::source_type_hexproof_v1::spell_types(def, method) else {
         return true;
     };
-    if types.contains(CardType::Creature) {
+    if types.contains(CardType::Creature) || crate::eternal_cube_c9c_v1::is_grist_card(def.name) {
         return false;
+    }
+    let Some((base, x_count)) = spell_mana_value_parts(def, method, mode) else {
+        return true;
+    };
+    let mana_value = base + usize::from(x) * usize::from(x_count);
+    crate::eternal_sideboard_s1b_v1::noncreature_cast_prohibited(
+        state,
+        player,
+        mana_value,
+        x_count != 0,
+    ) || (!active_controlled_by(state, LAVINIA, player.opponent()).is_empty()
+        && mana_value > lands_controlled_by(state, player))
+}
+
+/// Mana value before substituting X, and the number of X symbols in the
+/// chosen spell's mana cost. Cost reductions and prohibitions both need
+/// these characteristics before the stack item is finalized.
+pub(crate) fn spell_mana_value_parts(
+    def: &crate::card_def::CardDef,
+    method: CastMethodV4,
+    _mode: u8,
+) -> Option<(usize, u8)> {
+    if method == CastMethodV4::Alternative {
+        if def
+            .alt_cost
+            .is_some_and(|alt| alt.condition == crate::card_def::AltCostCondition::DisguiseFromHand)
+        {
+            return Some((0, 0));
+        }
+        if let Some(value) =
+            crate::eternal_pauper_pf2c_v1::prototype_stack_mana_value(def, Some(method))
+                .or_else(|| crate::eternal_cube_c8a_v1::back_face_mana_value(def.name))
+        {
+            return Some((usize::from(value), 0));
+        }
     }
     // Overload uses the second-form machinery, but its printed mana cost
     // stays unchanged. Genuine split halves and Omen/Adventure use their own.
@@ -302,9 +360,7 @@ pub(crate) fn cast_prohibited(
     } else if let Some(value) = crate::standard_cards_v1::room_cast_mana_value(def, method) {
         (usize::from(value), 0)
     } else if method == CastMethodV4::Omen {
-        let Some((cost, _)) = def.omen_spell_form() else {
-            return true;
-        };
+        let (cost, _) = def.omen_spell_form()?;
         (usize::from(cost.generic) + cost.pips.len(), cost.x_count)
     } else if crate::eternal_premodern_p1a_v1::statics::split_card(def.name) {
         (
@@ -314,8 +370,10 @@ pub(crate) fn cast_prohibited(
     } else {
         (usize::from(def.mana_value), def.cost.x_count)
     };
-    let mana_value = base + usize::from(x) * usize::from(x_count);
-    mana_value > lands_controlled_by(state, player)
+    #[cfg(feature = "popular-202612-fixtures")]
+    let base = crate::popular_w04_v1::split_cost(def, _mode)
+        .map_or(base, |cost| usize::from(cost.generic) + cost.pips.len());
+    Some((base, x_count))
 }
 
 /// Lavinia, Azorius Renegade: records that `spell` was cast with no mana

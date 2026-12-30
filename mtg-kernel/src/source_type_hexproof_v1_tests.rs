@@ -117,11 +117,11 @@ fn paid_form(state: &mut GameState, name: &str, form: u8) -> (ObjectId, StackIte
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(state), Decision::ChooseSpellMode { spell, .. } if spell == source)
     );
-    engine::step(state, Action::ChooseSpellMode(form)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseSpellMode(form)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -369,12 +369,12 @@ fn paid_instant_type_only_rewrites_refuse_with_original_cast_and_input_unchanged
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(crate::state::Target::Player(PlayerId::P1)),
     )
@@ -443,12 +443,12 @@ fn paid_aura_animation_retains_original_prebatch_dependencies_after_aura_departu
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(aura)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(crate::state::Target::Object(source)),
     )
@@ -456,7 +456,9 @@ fn paid_aura_animation_retains_original_prebatch_dependencies_after_aura_departu
     for _ in 0..30 {
         match engine::advance_until_decision(&mut state) {
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Glyph decision: {other:?}"),
         }
     }

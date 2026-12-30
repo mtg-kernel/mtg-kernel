@@ -209,7 +209,7 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("missing priority");
     }
@@ -223,7 +223,7 @@ mod future_printed {
                 return;
             }
             assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-            engine::step(state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         }
         panic!("resolution did not complete");
     }
@@ -239,7 +239,7 @@ mod future_printed {
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 3;
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 1;
         priority(state, actor);
-        engine::step(state, Action::CastSpell(id)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(id)).unwrap();
         finish(state);
         assert_eq!(state.objects.get(id).zone, Zone::Battlefield);
         assert!(state.objects.get(id).summoning_sick);
@@ -255,11 +255,13 @@ mod future_printed {
                     assert!(eligible.contains(&source));
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 _ => panic!("{d:?}"),
             }
         }
-        engine::step(state, Action::DeclareAttackers(vec![source])).unwrap();
+        engine::issue_and_step_for_test(state, Action::DeclareAttackers(vec![source])).unwrap();
     }
 
     #[test]
@@ -334,8 +336,9 @@ fn ward_state(actor: PlayerId) -> crate::state::GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }

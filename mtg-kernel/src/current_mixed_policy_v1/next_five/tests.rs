@@ -754,7 +754,11 @@ fn genuine_paid_goblin_prowess_combat_hatcher_remove_three_and_token_restore_bot
             {
                 if player == actor && !attacked {
                     assert!(eligible.contains(&hatcher));
-                    engine::step(&mut raw, Action::DeclareAttackers(vec![hatcher])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut raw,
+                        Action::DeclareAttackers(vec![hatcher]),
+                    )
+                    .unwrap();
                     attacked = true;
                     continue;
                 }

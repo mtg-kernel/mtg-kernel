@@ -77,12 +77,16 @@ pub(super) fn redeterminize_end_turn_v68(
 
 #[cfg(test)]
 mod sampler_tests;
-#[cfg(test)]
+// This captured Throne root belongs to the original default Pauper catalog.
+// Limited, Standard and Eternal all enable limited-fdn-fixtures.
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
 mod throne_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum V4SearchStateErrorV1 {
     UnsupportedActionContract,
+    UnsupportedPhasing,
+    UnsupportedStagedEscape,
     NoLiveDecision,
     DecisionLocalLibrary,
     InvalidVisibleBinding,
@@ -243,6 +247,11 @@ fn encode_boundary_scratch(
     ),
     BoundaryFailure,
 > {
+    if crate::eternal_e5a_v1::phasing::any(&s.state) {
+        return Err(BoundaryFailure::at("scoring", Error::UnsupportedPhasing)(
+            "UnsupportedPhasing".into(),
+        ));
+    }
     let invalid = |stage| BoundaryFailure::at(stage, Error::InvalidVisibleBinding);
     let (observation, raw_semantics) = s.diagnostic_current_decision_input_v4(d).map_err(|e| {
         invalid("decision_input")(if diagnose {
@@ -254,6 +263,12 @@ fn encode_boundary_scratch(
             format!("{e:?}")
         })
     })?;
+    if observation.extensions.pending_staged_escape_v1.is_some() {
+        return Err(BoundaryFailure::at(
+            "scoring",
+            Error::UnsupportedStagedEscape,
+        )("UnsupportedStagedEscape".into()));
+    }
     if mode == V4SearchSampleMode::Legacy && observation.extensions.decision_local_library.is_some()
     {
         return Err(BoundaryFailure {
@@ -469,11 +484,22 @@ impl FastActorSessionV1 {
             None,
         )
     }
+    pub(crate) fn check_search_position_v4(&self) -> Result<(), Error> {
+        if crate::eternal_e5a_v1::phasing::any(&self.state) {
+            return Err(Error::UnsupportedPhasing);
+        }
+        if crate::rl::has_staged_escape_v1(&self.state) {
+            return Err(Error::UnsupportedStagedEscape);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_v4_search_root_v1(
         &self,
         mode: V4SearchSampleMode,
     ) -> PreparedV4SearchRootV1 {
         let inner = (|| -> Result<PreparedV4RootOkV1, Error> {
+            self.check_search_position_v4()?;
             if self.flat_action_contract_mode != FlatActionContractModeV1::V3 {
                 return Err(Error::UnsupportedActionContract);
             }
@@ -587,6 +613,7 @@ impl FastActorSessionV1 {
         if let Err(error) = sample {
             // Opt-in local correctness diagnostics only. Never overwrite a prior
             // root, expose this private state in a policy input, or resume play.
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = std::env::var_os("MTG_V4_SEARCH_FAILURE_STATE") {
                 use std::io::Write;
                 if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -610,6 +637,9 @@ impl FastActorSessionV1 {
                 .resample_future_randomness_for_search_v3(future_chance_seed_v3(seed));
         }
         after_sample(&mut copy.state, actor)?;
+        if crate::eternal_e5a_v1::phasing::any(&copy.state) {
+            return Err(Error::UnsupportedPhasing);
+        }
         let mut current = copy.current.take().ok_or(Error::NoLiveDecision)?;
         if let Some(plan) = plan {
             plan.rebuild(&mut copy.state)
@@ -648,10 +678,21 @@ impl FastActorSessionV1 {
         let (after_scoring, after_slice) =
             match encode_boundary_scratch(&copy, d, mode, encoding_failure.is_some(), scratch) {
                 Ok(after) => after,
+                Err(failure)
+                    if matches!(
+                        failure.error,
+                        Error::UnsupportedPhasing | Error::UnsupportedStagedEscape
+                    ) =>
+                {
+                    return Err(failure.error)
+                }
                 Err(failure) => {
                     // Recording only (mtg-kernel#380): keep the inner error that
                     // the sampler's rejection kind does not carry.
+                    #[cfg(not(target_arch = "wasm32"))]
                     let dump = std::env::var_os("MTG_V4_SEARCH_BOUNDARY_FAILURE_STATE");
+                    #[cfg(target_arch = "wasm32")]
+                    let dump = None::<std::ffi::OsString>;
                     if encoding_failure.is_some() || dump.is_some() {
                         let candidates =
                             &copy.current.as_ref().expect("installed above").candidates;
@@ -661,6 +702,7 @@ impl FastActorSessionV1 {
                             original_candidates,
                             candidates,
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = dump {
                             write_boundary_failure_state_v1(
                                 path, actor, seed, &failure, self, &copy,
@@ -721,6 +763,7 @@ fn boundary_encoding_failure_v1(
 /// Opt-in local correctness diagnostics only (like
 /// `MTG_V4_SEARCH_FAILURE_STATE`): the first boundary encoding failure's
 /// root and sampled states. Never overwrites a file or resumes play.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_boundary_failure_state_v1(
     path: std::ffi::OsString,
     actor: PlayerId,
@@ -813,6 +856,58 @@ mod tests {
         values.sort_unstable();
         values
     }
+    #[test]
+    fn v4_search_prediction_cache_follows_the_observers_library_knowledge() {
+        use crate::inference_cache_v1::{CallOutcomeV1, InferenceCacheV1};
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let owner = actor.opponent();
+            let mut a = state(actor);
+            let mut b = a.clone();
+            b.players[owner.index()].library.swap(0, 1);
+
+            let cache = InferenceCacheV1::shared(8 << 20);
+            let mut cached = FrozenPlayPolicyV1::training_fixture_v4();
+            cached.attach_inference_cache_v1(&cache).unwrap();
+            cached.set_inference_probe_v1(true).unwrap();
+            let mut plain = FrozenPlayPolicyV1::training_fixture_v4();
+            let mut score = |world: &GameState, expected: CallOutcomeV1| {
+                let s = FastActorSessionV1::from_v3_fixture_state(world.clone());
+                let actual = cached.score_fast_session_v1(&s).unwrap();
+                let event = cached.take_inference_call_v1().unwrap().unwrap();
+                assert_eq!(event.outcome, expected);
+                let reference = plain.score_fast_session_v1(&s).unwrap();
+                assert_eq!(actual.value.to_bits(), reference.value.to_bits());
+                assert!(actual
+                    .logits
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference.logits.iter().map(|x| x.to_bits())));
+                event.input
+            };
+
+            let hidden = score(&a, CallOutcomeV1::Miss);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), hidden);
+            b.reveal_library_top(owner, owner, 1);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), hidden);
+
+            a.reveal_library_top(actor, owner, 1);
+            b.reveal_library_top(actor, owner, 1);
+            let revealed = score(&a, CallOutcomeV1::Miss);
+            let other = score(&b, CallOutcomeV1::Miss);
+            assert_ne!(revealed, other);
+            assert_eq!(score(&a, CallOutcomeV1::Hit), revealed);
+            assert_eq!(score(&b, CallOutcomeV1::Hit), other);
+            for world in [&mut a, &mut b] {
+                world.shuffle_library(owner).unwrap();
+                assert!(world.known_library_cards(actor, owner).is_empty());
+                assert_eq!(score(world, CallOutcomeV1::Hit), hidden);
+            }
+            let stats = cache.lock().unwrap().stats().clone();
+            assert_eq!((stats.requests, stats.hits, stats.forwards), (9, 6, 3));
+        }
+    }
+
     #[test]
     fn v4_search_clone_preserves_information_both_seats_and_known_cards() {
         for actor in [PlayerId::P0, PlayerId::P1] {

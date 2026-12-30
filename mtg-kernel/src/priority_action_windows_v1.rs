@@ -25,21 +25,41 @@
 //! worth casting.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::engine::{self, Action, Decision};
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Step};
 
+/// Session and replay configuration for ordinary Pauper episodes with
+/// explicit per-seat access to all engine priority windows.
+pub mod pauper_full_v1;
+
+/// Only the checked Pauper session builder can issue this rule. The shared
+/// episode and search configuration readers retain their existing vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PauperFullSeatV1(());
+
 /// One seat's priority-window rule. The episode field is absent for today's
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SeatPriorityWindowsV1 {
-    /// Today's surface exactly.
+    /// Today's surface exactly. It passes a window whose only choice is to plot
+    /// a card (#1708).
     #[default]
     #[serde(rename = "harness-v2")]
     HarnessV2,
     /// A window wherever the seat has a real action, in every step and while
-    /// holding priority, plus mana-only windows that pass the mana test.
+    /// holding priority, plus mana-only windows that pass the mana test. That
+    /// test looks for a castable spell or a usable ability after tapping. It
+    /// doesn't look for a plot or a land to play after tapping, for a payment
+    /// that a resolving spell or ability will ask for, or at what a tap does by
+    /// itself, such as a sacrifice. It can also miss what only a second source
+    /// with the same card, color and cost target opens, if the first one's mana
+    /// leaves no room for it. In builds without the Eternal cards it can miss
+    /// what only an ordinary mana source tapped by hand opens, because
+    /// automatic payment would spend another source on a paid mana ability
+    /// (#1708).
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
@@ -50,6 +70,10 @@ pub enum SeatPriorityWindowsV1 {
     /// The shared engine-window mode requires this selection in both seats.
     #[serde(rename = "engine-windows-v1")]
     EngineWindowsV1,
+    /// In memory only. Persist the episode and seat mask through
+    /// [`pauper_full_v1::PauperPriorityEpisodeV1`].
+    #[serde(skip)]
+    PauperFullV1(PauperFullSeatV1),
 }
 
 impl SeatPriorityWindowsV1 {
@@ -70,10 +94,14 @@ pub struct PriorityOptionsV1<'a> {
 }
 
 impl PriorityOptionsV1<'_> {
-    /// A spell, a non-mana activated ability, a land drop or a plot.
+    /// Raw decision buckets. At a live window, check the host as well:
+    /// chapter I can share the activated-ability list with non-mana actions.
     pub fn has_real_action(&self) -> bool {
+        self.has_non_activation() || !self.activatable_abilities.is_empty()
+    }
+
+    fn has_non_activation(&self) -> bool {
         !self.castable_spells.is_empty()
-            || !self.activatable_abilities.is_empty()
             || !self.land_drops.is_empty()
             || !self.plot_actions.is_empty()
     }
@@ -106,6 +134,7 @@ pub fn offer_v1(
 ) -> bool {
     match rule {
         SeatPriorityWindowsV1::HarnessV2 | SeatPriorityWindowsV1::EngineWindowsV1 => false,
+        SeatPriorityWindowsV1::PauperFullV1(_) => true,
         SeatPriorityWindowsV1::ActionWindowsV1 => has_action_or_enabling_mana_v1(state, options),
         SeatPriorityWindowsV1::ActionWindowsEndStepV1 => {
             end_step_scope_v1(state, options.player)
@@ -122,8 +151,8 @@ pub fn withhold_v1(
     options: &PriorityOptionsV1,
 ) -> bool {
     rule == SeatPriorityWindowsV1::ActionWindowsV1
-        && options.is_mana_only()
-        && !mana_enables_action_v1(state, options.player, options.mana_abilities, false).enables
+        && (!options.mana_abilities.is_empty() || !options.activatable_abilities.is_empty())
+        && !has_action_or_enabling_mana_v1(state, options)
 }
 
 /// [`SeatPriorityWindowsV1::ActionWindowsEndStepV1`]'s scope.
@@ -131,15 +160,73 @@ pub fn end_step_scope_v1(state: &GameState, player: PlayerId) -> bool {
     state.step == Step::End && (player != state.active_player || !state.stack.is_empty())
 }
 
+// None means a non-mana activation is available. An overlapping Saga
+// tap can be the only usable ability of the land (e.g. one open C slot).
+// Include that source once, even when its printed tap is listed too.
+fn mana_sources_if_only_taps<'a>(
+    state: &GameState,
+    player: PlayerId,
+    mana: &'a [ObjectId],
+    abilities: &[(ObjectId, u8)],
+) -> Option<Cow<'a, [ObjectId]>> {
+    if abilities.is_empty() {
+        return Some(Cow::Borrowed(mana));
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let mut sources = Cow::Borrowed(mana);
+        for &(id, index) in abilities {
+            if index != crate::eternal_vintage_v1::SAGA_MANA_INDEX
+                || !engine::separate_saga_tap(state, player, id)
+            {
+                return None;
+            }
+            if !sources.contains(&id) {
+                sources.to_mut().push(id);
+            }
+        }
+        Some(sources)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (state, player);
+        None
+    }
+}
+
+// Window decisions need the same search and activation budget, but never
+// the diagnostic pass over the root sources.
 fn has_action_or_enabling_mana_v1(state: &GameState, options: &PriorityOptionsV1) -> bool {
-    options.has_real_action()
-        || (!options.mana_abilities.is_empty()
-            && mana_enables_action_v1(state, options.player, options.mana_abilities, false).enables)
+    if options.has_non_activation() {
+        return true;
+    }
+    let Some(sources) = mana_sources_if_only_taps(
+        state,
+        options.player,
+        options.mana_abilities,
+        options.activatable_abilities,
+    ) else {
+        return true;
+    };
+    !sources.is_empty()
+        && search_from_sources_v1(
+            state,
+            options.player,
+            &sources,
+            false,
+            &mut ManaTestV1::default(),
+        )
 }
 
 /// One mana activation the player could make now.
 struct ManaActivationV1 {
     action: Action,
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUTOPAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HAND_ONLY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The (source, color) pairs autopay can pay with for `player` right now,
@@ -160,6 +247,8 @@ fn autopay_pairs_v1(
     state: &GameState,
     player: PlayerId,
 ) -> Vec<(ObjectId, crate::mana::ManaColor)> {
+    #[cfg(test)]
+    AUTOPAY_CALLS.set(AUTOPAY_CALLS.get() + 1);
     if cfg!(feature = "eternal-fixtures") {
         return Vec::new();
     }
@@ -183,9 +272,12 @@ fn hand_only_source_v1(
     id: ObjectId,
     autopay: &[(ObjectId, crate::mana::ManaColor)],
 ) -> bool {
-    engine::available_mana_ability_choices(player, id, state)
-        .into_iter()
-        .any(|choice| {
+    #[cfg(test)]
+    HAND_ONLY_CALLS.set(HAND_ONLY_CALLS.get() + 1);
+    let (choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
+    !replaced.is_empty()
+        || !engine::separate_mana_choices_v1(player, id, state).is_empty()
+        || choices.into_iter().any(|choice| {
             !engine::mana_ability_cost_targets_for_choice(player, id, choice, state).is_empty()
                 || !autopay.contains(&(id, choice))
         })
@@ -199,6 +291,8 @@ fn activations_v1(
 ) -> Vec<ManaActivationV1> {
     let mut out = Vec::new();
     let mut seen_keys = Vec::new();
+    let mut seen_grants = Vec::new();
+    let mut seen_replaced = Vec::new();
     let autopay = if all_sources {
         Vec::new()
     } else {
@@ -215,9 +309,9 @@ fn activations_v1(
                 .iter()
                 .any(|(_, blockers)| blockers.contains(&id));
         let source = (state.objects.get(id).card_def, in_combat.then_some(id));
-        let mut choices = engine::available_mana_ability_choices(player, id, state);
-        // The engine reads the one-choice action only from a source that
-        // lists exactly one color, whichever of its abilities adds it.
+        let (mut choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
+        // Usually one color means one bare tap. Tablet also has a
+        // restricted double tap in that same color.
         let single_choice = choices.len() == 1;
         // A printed cost of tapping two permanents (`ManaAbilityCostDef::
         // TapTwoControlledPermanentsWithSubtypeV1`, Birchlore Rangers): each
@@ -231,7 +325,7 @@ fn activations_v1(
             for &choice in pair_choices.as_slice() {
                 for (index, &first) in candidates.iter().enumerate() {
                     for &second in &candidates[index + 1..] {
-                        let key = (source, choice, [Some(first), Some(second)]);
+                        let key = (source, choice, [Some(first), Some(second)], false);
                         if !seen_keys.contains(&key) {
                             seen_keys.push(key);
                             out.push(ManaActivationV1 {
@@ -248,15 +342,32 @@ fn activations_v1(
             let granted = engine::granted_tap_mana_choices(state, id);
             choices.retain(|color| granted.contains(color));
         }
+        // A copy that still has a granted tap must not stand in for one that
+        // is sacrificed, or the other way round (#1651).
+        let granted = engine::granted_taps_beside_printed_v1(state, id);
         for &choice in &choices {
             let targets = engine::mana_ability_cost_targets_for_choice(player, id, choice, state);
             if !all_sources && targets.is_empty() && autopay.contains(&(id, choice)) {
                 continue;
             }
             if targets.is_empty() {
-                let key = (source, choice, [None, None]);
+                let key = (source, choice, [None, None], granted.contains(&choice));
                 if !seen_keys.contains(&key) {
                     seen_keys.push(key);
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    if choice == crate::mana::ManaColor::R
+                        && crate::popular_w07_v1::tablet(state, id)
+                    {
+                        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+                            out.push(ManaActivationV1 {
+                                action: Action::ActivateManaAbility(id),
+                            });
+                        }
+                        out.push(ManaActivationV1 {
+                            action: Action::ActivateManaAbilityChoice(id, choice),
+                        });
+                        continue;
+                    }
                     let action = if single_choice {
                         Action::ActivateManaAbility(id)
                     } else {
@@ -266,7 +377,7 @@ fn activations_v1(
                 }
             } else {
                 for &target in &targets {
-                    let key = (source, choice, [Some(target), None]);
+                    let key = (source, choice, [Some(target), None], false);
                     if !seen_keys.contains(&key) {
                         seen_keys.push(key);
                         out.push(ManaActivationV1 {
@@ -274,6 +385,38 @@ fn activations_v1(
                         });
                     }
                 }
+            }
+        }
+        // A paid or restricted activation of the same color cannot stand
+        // in for the plain tap when exploring responses.
+        for &color in engine::separate_mana_choices_v1(player, id, state).as_slice() {
+            let key = (source, color);
+            if !seen_grants.contains(&key) {
+                seen_grants.push(key);
+                #[cfg(feature = "eternal-fixtures")]
+                if color == crate::mana::ManaColor::C
+                    && crate::eternal_vintage_v1::has_saga_mana(state, id)
+                {
+                    out.push(ManaActivationV1 {
+                        action: Action::ActivateAbility(
+                            id,
+                            crate::eternal_vintage_v1::SAGA_MANA_INDEX,
+                        ),
+                    });
+                    continue;
+                }
+                out.push(ManaActivationV1 {
+                    action: Action::ActivateLandTypeManaV1(id, color),
+                });
+            }
+        }
+        for (ability, target) in replaced {
+            let key = (source, ability, target);
+            if !seen_replaced.contains(&key) {
+                seen_replaced.push(key);
+                out.push(ManaActivationV1 {
+                    action: Action::ActivateReplacedManaAbilityV1(id, ability, target),
+                });
             }
         }
     }
@@ -287,7 +430,8 @@ fn activations_v1(
 /// applied with `engine::step` to a clone of the state and the next decision
 /// is computed with `engine::advance_until_decision`. Sources of the same card
 /// that are neither attacking nor blocking are grouped by color and cost-target object
-/// (for a two-object cost, by color and the pair of objects tapped).
+/// (for a two-object cost, by color and the pair of objects tapped), and by
+/// whether a granted tap makes the mana instead of the card's own ability.
 /// Attackers and blockers are tried individually. States already seen are
 /// skipped. Past [`MANA_TEST_ACTIVATION_CAP_V1`]
 /// activations the answer is "enables" (the window is offered).
@@ -297,7 +441,6 @@ pub fn mana_enables_action_v1(
     mana_abilities: &[ObjectId],
     all_sources: bool,
 ) -> ManaTestV1 {
-    let root = activations_v1(state, player, mana_abilities, all_sources);
     let autopay = autopay_pairs_v1(state, player);
     let mut test = ManaTestV1 {
         hand_only_sources: mana_abilities
@@ -306,12 +449,23 @@ pub fn mana_enables_action_v1(
             .count() as u32,
         ..ManaTestV1::default()
     };
+    test.enables = search_from_sources_v1(state, player, mana_abilities, all_sources, &mut test);
+    test
+}
+
+fn search_from_sources_v1(
+    state: &GameState,
+    player: PlayerId,
+    mana_abilities: &[ObjectId],
+    all_sources: bool,
+    test: &mut ManaTestV1,
+) -> bool {
+    let root = activations_v1(state, player, mana_abilities, all_sources);
     if root.is_empty() {
-        return test;
+        return false;
     }
     let mut seen = vec![state.state_hash()];
-    test.enables = search_v1(state, player, root, all_sources, &mut seen, &mut test);
-    test
+    search_v1(state, player, root, all_sources, &mut seen, test)
 }
 
 fn search_v1(
@@ -340,15 +494,23 @@ fn search_v1(
                 activatable_abilities,
                 ..
             } if asked == player => {
-                if !castable_spells.is_empty() || !activatable_abilities.is_empty() {
+                if !castable_spells.is_empty() {
                     return true;
                 }
+                let Some(sources) = mana_sources_if_only_taps(
+                    &next,
+                    player,
+                    &mana_abilities,
+                    &activatable_abilities,
+                ) else {
+                    return true;
+                };
                 let hash = next.state_hash();
                 if seen.contains(&hash) {
                     continue;
                 }
                 seen.push(hash);
-                let deeper = activations_v1(&next, player, &mana_abilities, all_sources);
+                let deeper = activations_v1(&next, player, &sources, all_sources);
                 if !deeper.is_empty() && search_v1(&next, player, deeper, all_sources, seen, test) {
                     return true;
                 }
@@ -372,6 +534,38 @@ mod tests {
 
     fn game() -> GameState {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
+    }
+
+    fn mana_only_options(player: PlayerId, sources: &[ObjectId]) -> PriorityOptionsV1<'_> {
+        PriorityOptionsV1 {
+            player,
+            castable_spells: &[],
+            mana_abilities: sources,
+            land_drops: &[],
+            activatable_abilities: &[],
+            plot_actions: &[],
+        }
+    }
+
+    /// The mana test answers the decision its world stands at, as the
+    /// harness calls it right after its driver exposed that decision: a
+    /// world a test set up by hand has that decision issued on a copy.
+    fn mana_test(
+        state: &GameState,
+        player: PlayerId,
+        sources: &[ObjectId],
+        all_sources: bool,
+    ) -> ManaTestV1 {
+        let mut issued = state.clone();
+        crate::engine::issue_standing_decision_v1(&mut issued).unwrap();
+        let result = mana_enables_action_v1(&issued, player, sources, all_sources);
+        if !all_sources && !sources.is_empty() {
+            let options = mana_only_options(player, sources);
+            let rule = SeatPriorityWindowsV1::ActionWindowsV1;
+            assert_eq!(offer_v1(rule, &issued, &options), result.enables);
+            assert_eq!(withhold_v1(rule, &issued, &options), !result.enables);
+        }
+        result
     }
 
     fn put(
@@ -468,7 +662,7 @@ mod tests {
         let mut state = game();
         let mountain = put(&mut state, PlayerId::P0, "Mountain", Zone::Battlefield);
         at(&mut state, Step::Upkeep, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[mountain], false);
+        let test = mana_test(&state, PlayerId::P0, &[mountain], false);
         if !cfg!(feature = "eternal-fixtures") {
             assert_eq!(test.hand_only_sources, 0);
         }
@@ -477,6 +671,75 @@ mod tests {
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Upkeep, &state), None);
         assert_eq!(ruled.suppressions()[0].reason, SuppressionReason::StepGated);
+    }
+
+    #[test]
+    fn window_checks_skip_the_diagnostic_source_scan() {
+        let player = PlayerId::P0;
+        let mut state = game();
+        let first = put(&mut state, player, "Tinder Wall", Zone::Battlefield);
+        let second = put(&mut state, player, "Tinder Wall", Zone::Battlefield);
+        put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        at(&mut state, Step::Main1, player, player);
+        engine::issue_standing_decision_v1(&mut state).unwrap();
+        let before = state.clone();
+        let sources = [second, first];
+        let options = mana_only_options(player, &sources);
+        let rule = SeatPriorityWindowsV1::ActionWindowsV1;
+
+        // Either Wall pays for Bolt immediately. The search groups them,
+        // while the diagnostic must count both physical sources.
+        AUTOPAY_CALLS.set(0);
+        HAND_ONLY_CALLS.set(0);
+        assert!(offer_v1(rule, &state, &options));
+        assert_eq!((AUTOPAY_CALLS.get(), HAND_ONLY_CALLS.get()), (1, 0));
+        assert!(!withhold_v1(rule, &state, &options));
+        assert_eq!((AUTOPAY_CALLS.get(), HAND_ONLY_CALLS.get()), (2, 0));
+        let expected = ManaTestV1 {
+            enables: true,
+            cap_reached: false,
+            activations: 1,
+            hand_only_sources: 2,
+        };
+        let diagnostic = mana_enables_action_v1(&state, player, &sources, false);
+        assert_eq!(diagnostic, expected);
+        assert_eq!(HAND_ONLY_CALLS.get(), 2);
+        let all = mana_enables_action_v1(&state, player, &sources, true);
+        assert_eq!(all, expected);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn exhausting_exactly_64_activations_does_not_offer_the_window() {
+        let player = PlayerId::P0;
+        let mut state = game();
+        at(&mut state, Step::Main1, player, player);
+        let mut sources = Vec::new();
+        for name in ["Forest", "Island", "Mountain", "Swamp", "Llanowar Elves"] {
+            sources.push(put(&mut state, player, name, Zone::Battlefield));
+            if sources.len() < 4 {
+                continue;
+            }
+            // Order is in the event history. Four distinct taps exhaust
+            // 4 + 12 + 24 + 24 paths. Only a fifth source needs a 65th try.
+            let capped = sources.len() == 5;
+            let all = mana_test(&state, player, &sources, true);
+            assert_eq!(
+                all,
+                ManaTestV1 {
+                    enables: capped,
+                    cap_reached: capped,
+                    activations: 64,
+                    hand_only_sources: sources.len() as u32,
+                }
+            );
+            let ordinary = mana_test(&state, player, &sources, false);
+            if cfg!(feature = "eternal-fixtures") {
+                assert_eq!(ordinary, all);
+            } else {
+                assert_eq!(ordinary, ManaTestV1::default());
+            }
+        }
     }
 
     #[test]
@@ -514,7 +777,7 @@ mod tests {
         put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
         let petal = put(&mut state, PlayerId::P0, "Lotus Petal", Zone::Battlefield);
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[petal], false);
+        let test = mana_test(&state, PlayerId::P0, &[petal], false);
         assert_eq!(test.hand_only_sources, 1, "Lotus Petal pays only by hand");
         assert!(test.enables);
         assert!(!test.cap_reached);
@@ -549,7 +812,7 @@ mod tests {
         };
         let mut state = fixture();
         let petal = state.players[0].battlefield[0];
-        assert!(!mana_enables_action_v1(&state, PlayerId::P0, &[petal], false).enables);
+        assert!(!mana_test(&state, PlayerId::P0, &[petal], false).enables);
         let mut ruled = surface(P0_ACTS);
         ruled.next_decision(&mut state);
         let first = &ruled.suppressions()[0];
@@ -595,6 +858,17 @@ mod tests {
     }
 
     #[test]
+    fn full_priority_is_not_a_shared_rule_name() {
+        let full = SeatPriorityWindowsV1::PauperFullV1(PauperFullSeatV1(()));
+        assert!(serde_json::to_string(&full).is_err());
+        for name in ["PauperFullV1", "pauper-full-v1", "full-priority-v1"] {
+            assert!(
+                serde_json::from_value::<SeatPriorityWindowsV1>(serde_json::json!(name)).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn rule_names_are_the_config_strings() {
         for (rule, name) in [
             (SeatPriorityWindowsV1::HarnessV2, "\"harness-v2\""),
@@ -625,12 +899,209 @@ mod tests {
         let gate = put(&mut state, PlayerId::P0, "Heap Gate", Zone::Battlefield);
         let island = put(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[gate, island], false);
+        let test = mana_test(&state, PlayerId::P0, &[gate, island], false);
         assert!(test.enables, "{test:?}");
         let mut ruled = surface(P0_ACTS);
         let decision = ruled.next_decision(&mut state);
         assert_eq!(asked(&decision, Step::Main1, &state), Some(PlayerId::P0));
         assert!(ruled.suppressions().is_empty());
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn empty_autopay_pairs_still_search_a_blue_sprawl_on_a_forest() {
+        use crate::mana::ManaColor;
+
+        let player = PlayerId::P0;
+        let mut state = game();
+        let forest = put(&mut state, player, "Forest", Zone::Battlefield);
+        let sprawl = put(&mut state, player, "Utopia Sprawl", Zone::Battlefield);
+        state.objects.get_mut(sprawl).v4.chosen_color = Some(ManaColor::U);
+        state.attach_object_exact(sprawl, 0, forest, 0).unwrap();
+        let ponder = put(&mut state, player, "Ponder", Zone::Hand);
+        at(&mut state, Step::Main1, player, player);
+        let Decision::CastSpellOrPass {
+            player: asked,
+            castable_spells,
+            mana_abilities,
+            land_drops,
+            activatable_abilities,
+            plot_actions,
+        } = engine::advance_until_decision(&mut state)
+        else {
+            panic!("expected main phase priority");
+        };
+        assert_eq!(asked, player);
+        assert_eq!(state.step, Step::Main1);
+        assert!(castable_spells.is_empty() && activatable_abilities.is_empty());
+        assert!(land_drops.is_empty() && plot_actions.is_empty());
+        assert_eq!(mana_abilities, [forest]);
+        assert_eq!(state.players[0].mana_pool, [0; 6]);
+        assert!(state.players[0].restricted_mana_pool.0.is_empty());
+        assert!(autopay_pairs_v1(&state, player).is_empty());
+        assert_eq!(
+            mana_test(&state, player, &mana_abilities, false),
+            ManaTestV1 {
+                enables: true,
+                cap_reached: false,
+                activations: 1,
+                hand_only_sources: 1,
+            }
+        );
+
+        engine::step(&mut state, Action::ActivateManaAbility(forest)).unwrap();
+        assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 1);
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: next, castable_spells, .. }
+                if next == player && castable_spells == [ponder]
+        ));
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate() {
+        use crate::engine::ReplacedManaAbilityV1::Printed;
+        use crate::mana::ManaColor;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for replacement in ["Contamination", "Damping Sphere"] {
+                let mut state = game();
+                let tower = put(&mut state, actor, "Phyrexian Tower", Zone::Battlefield);
+                let victim = put(&mut state, actor, "Faerie Miscreant", Zone::Battlefield);
+                put(&mut state, actor.opponent(), replacement, Zone::Battlefield);
+                let spell = put(&mut state, actor, "Reanimate", Zone::Hand);
+                at(&mut state, Step::Main1, actor, actor);
+                // Sphere gives C on either tap. Supply the black pip so only
+                // the availability of a target distinguishes the two branches.
+                if replacement == "Damping Sphere" {
+                    state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+                }
+                let sacrifice = Action::ActivateReplacedManaAbilityV1(
+                    tower,
+                    Printed(ManaColor::B),
+                    Some(victim),
+                );
+                // Eternal searches even the ordinary tap that autopay can use.
+                // Only the sacrifice puts a target for Reanimate in a graveyard.
+                let search: Vec<_> = activations_v1(&state, actor, &[tower], false)
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                assert_eq!(search, [Action::ActivateManaAbility(tower), sacrifice]);
+                for (action, can_cast) in search.into_iter().zip([false, true]) {
+                    let mut game = state.clone();
+                    engine::issue_and_step_for_test(&mut game, action).unwrap();
+                    let Decision::CastSpellOrPass {
+                        castable_spells, ..
+                    } = engine::advance_until_decision(&mut game)
+                    else {
+                        panic!("expected priority after tapping Tower");
+                    };
+                    assert_eq!(castable_spells.contains(&spell), can_cast);
+                }
+                let result = mana_test(&state, actor, &[tower], false);
+                assert!(result.enables && !result.cap_reached);
+                assert_eq!(result.hand_only_sources, 1);
+                let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
+                rules[actor.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
+                let decision = surface(rules).next_decision(&mut state);
+                assert_eq!(asked(&decision, Step::Main1, &state), Some(actor));
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_free_forest_tap_keeps_the_response_window_without_filter_mana() {
+        use crate::mana::ManaColor;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = game();
+            let land = put(
+                &mut state,
+                actor,
+                "Talon Gates of Madara",
+                Zone::Battlefield,
+            );
+            put(&mut state, actor, "Veil of Summer", Zone::Hand);
+            at(&mut state, Step::Upkeep, actor.opponent(), actor);
+            assert!(!mana_test(&state, actor, &[land], false).enables);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            let mut offered = Vec::new();
+            crate::rl::for_each_mana_action(&state, actor, actor.into(), land, |_, action| {
+                offered.push(action);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                offered,
+                [
+                    Action::ActivateManaAbility(land),
+                    Action::ActivateLandTypeManaV1(land, ManaColor::G),
+                ]
+            );
+            for all in [false, true] {
+                let search: Vec<_> = activations_v1(&state, actor, &[land], all)
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                assert_eq!(search, offered);
+                assert!(mana_test(&state, actor, &[land], all).enables);
+            }
+            let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
+            rules[actor.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
+            let decision = surface(rules).next_decision(&mut state);
+            assert_eq!(asked(&decision, Step::Upkeep, &state), Some(actor));
+        }
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn tablet_search_matches_the_legal_taps_at_the_red_pool_limit() {
+        use crate::mana::ManaColor;
+
+        let player = PlayerId::P0;
+        let mut state = game();
+        let tablet = put(&mut state, player, "Tablet of Discovery", Zone::Battlefield);
+        at(&mut state, Step::Main1, player, player);
+        for red in [254, 255] {
+            state.players[0].mana_pool[ManaColor::R.pool_index()] = red;
+            let mut menu = Vec::new();
+            crate::rl::for_each_mana_action(&state, player, player.into(), tablet, |_, action| {
+                menu.push(action);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(menu.len(), if red == 254 { 2 } else { 1 });
+            assert_eq!(
+                menu.last(),
+                Some(&Action::ActivateManaAbilityChoice(tablet, ManaColor::R))
+            );
+            let result = mana_test(&state, player, &[tablet], false);
+            assert!(!result.enables && !result.cap_reached);
+            assert_eq!(result.activations as usize, menu.len());
+            for all in [false, true] {
+                let search: Vec<_> = activations_v1(&state, player, &[tablet], all)
+                    .into_iter()
+                    .map(|entry| entry.action)
+                    .collect();
+                assert_eq!(search, menu);
+            }
+        }
+        let mut full = state;
+        assert!(
+            engine::issue_and_step_for_test(&mut full, Action::ActivateManaAbility(tablet))
+                .is_err()
+        );
+        assert!(!full.objects.get(tablet).tapped);
+        assert_eq!(
+            full.players[0].mana_pool[ManaColor::R.pool_index()],
+            u8::MAX
+        );
     }
 
     #[test]
@@ -681,7 +1152,7 @@ mod tests {
                 assert_eq!(mana_abilities.len(), 2);
                 assert!(mana_abilities.contains(&first) && mana_abilities.contains(&second));
 
-                let mana = mana_enables_action_v1(&state, defender, &mana_abilities, false);
+                let mana = mana_test(&state, defender, &mana_abilities, false);
                 let mut ruled_state = state.clone();
                 let mut rules = [SeatPriorityWindowsV1::HarnessV2; 2];
                 rules[defender.index()] = SeatPriorityWindowsV1::ActionWindowsV1;
@@ -692,27 +1163,34 @@ mod tests {
                 // The source identity is decisive: only sacrificing the spare
                 // leaves the blocking Wall in play to pay R and deal damage.
                 let mut wrong = state.clone();
-                engine::step(&mut wrong, Action::ActivateManaAbility(blocker)).unwrap();
+                engine::issue_and_step_for_test(&mut wrong, Action::ActivateManaAbility(blocker))
+                    .unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut wrong),
                     Decision::CastSpellOrPass { player, activatable_abilities, .. }
                     if player == defender && activatable_abilities.is_empty()
                 ));
                 let red = ManaColor::R.pool_index();
-                engine::step(&mut state, Action::ActivateManaAbility(spare)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(spare))
+                    .unwrap();
                 assert_eq!(state.players[defender.index()].mana_pool[red], 2);
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::CastSpellOrPass { player, activatable_abilities, .. }
                     if player == defender && activatable_abilities.contains(&(blocker, 0))
                 ));
-                engine::step(&mut state, Action::ActivateAbility(blocker, 0)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(blocker, 0))
+                    .unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::ChooseTargets { player, legal_targets, .. }
                     if player == defender && legal_targets == vec![Target::Object(attacker)]
                 ));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(attacker))).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Object(attacker)),
+                )
+                .unwrap();
                 let _ = engine::advance_until_decision(&mut state);
                 assert_eq!(state.objects.get(blocker).zone, Zone::Graveyard);
                 assert_eq!(state.players[defender.index()].mana_pool[red], 1);
@@ -723,7 +1201,7 @@ mod tests {
                     }
                     match engine::advance_until_decision(&mut state) {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(&mut state, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                         }
                         other => panic!("unexpected decision resolving Tinder Wall {other:?}"),
                     }
@@ -781,8 +1259,7 @@ mod tests {
                 .get_mut(if sick_first { first } else { second })
                 .summoning_sick = true;
             at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-            let test =
-                mana_enables_action_v1(&state, PlayerId::P0, &[caretaker, first, second], false);
+            let test = mana_test(&state, PlayerId::P0, &[caretaker, first, second], false);
             assert!(test.enables, "sick first {sick_first}: {test:?}");
         }
     }
@@ -804,7 +1281,7 @@ mod tests {
             sources.push(put(&mut state, PlayerId::P0, name, Zone::Battlefield));
         }
         at(&mut state, Step::Main1, PlayerId::P0, PlayerId::P0);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &sources, false);
+        let test = mana_test(&state, PlayerId::P0, &sources, false);
         if cfg!(feature = "eternal-fixtures") {
             // Every activation is searched there and orders are not merged
             // (the state hash covers the event history), so five sources can
@@ -878,7 +1355,7 @@ mod tests {
         assert_eq!(mana_abilities, vec![ranger]);
 
         // One pair, each printed color once: red pays the Bolt.
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &mana_abilities, false);
+        let test = mana_test(&state, PlayerId::P0, &mana_abilities, false);
         assert!(test.enables, "{test:?}");
         assert!(!test.cap_reached, "{test:?}");
         assert!((1..=5).contains(&test.activations), "{test:?}");
@@ -890,7 +1367,7 @@ mod tests {
             Action::ActivateManaAbility(ranger),
             Action::ActivateManaAbilityChoice(ranger, ManaColor::R),
         ] {
-            assert!(engine::step(&mut state.clone(), action).is_err());
+            assert!(engine::issue_and_step_for_test(&mut state.clone(), action).is_err());
         }
 
         // The action seat is handed the upkeep window HarnessV2 passes.
@@ -936,7 +1413,7 @@ mod tests {
     #[test]
     fn a_two_object_mana_cost_that_enables_nothing_is_not_offered() {
         let (mut state, ranger, _) = rangers_in_upkeep(&[]);
-        let test = mana_enables_action_v1(&state, PlayerId::P0, &[ranger], false);
+        let test = mana_test(&state, PlayerId::P0, &[ranger], false);
         assert!(!test.enables, "{test:?}");
         assert!(!test.cap_reached, "{test:?}");
         assert!((1..=5).contains(&test.activations), "{test:?}");

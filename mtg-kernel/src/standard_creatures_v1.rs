@@ -370,6 +370,59 @@ pub(crate) fn removal_timestamp(state: &GameState, target: ObjectId) -> Option<u
         .max()
 }
 
+/// Retires the links that name `source`, the exact incarnation of a
+/// permanent that is phasing out, directly or indirectly. It keeps that
+/// incarnation (702.26d), so those links would apply again once it phases
+/// in, but their duration, "for as long as Tishana's Tidebinder remains on
+/// the battlefield", ended for good when it phased out (702.26f, 611.2b).
+/// Every host is reached, one that is itself phased out included, and its
+/// links from other sources keep their order and timestamps. A source that
+/// leaves the battlefield needs no call: its links stop matching.
+///
+/// Returns what ended: each permanent that had lost its abilities to
+/// `source`, and that effect's timestamp.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn retire_suppression_by(
+    state: &mut GameState,
+    source: crate::state::ObjectLinkV4,
+) -> Vec<(crate::state::ObjectLinkV4, u64)> {
+    // The search only reads: a host is written only if it names `source`.
+    let hosts = state
+        .objects
+        .iter()
+        .filter(|(_, object)| {
+            object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade
+                    .suppressed_by
+                    .iter()
+                    .any(|effect| effect.source == source)
+            })
+        })
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    let mut ended = Vec::new();
+    for host in hosts {
+        let object = state.objects.get_mut(host);
+        let link = crate::state::ObjectLinkV4 {
+            object: host,
+            zone_change_count: object.zone_change_count,
+        };
+        if let Some(upgrade) = &mut object.v4.creature_upgrade {
+            upgrade.suppressed_by.retain(|effect| {
+                if effect.source == source {
+                    ended.push((link, effect.timestamp));
+                }
+                effect.source != source
+            });
+            // As at cleanup: an upgrade with nothing left is no upgrade.
+            if *upgrade == CreatureUpgradeV1::default() {
+                object.v4.creature_upgrade = None;
+            }
+        }
+    }
+    ended
+}
+
 fn upgrade(state: &GameState, id: ObjectId) -> Option<&CreatureUpgradeV1> {
     let object = state.objects.try_get(id)?;
     (object.zone == Zone::Battlefield)
@@ -514,6 +567,10 @@ pub(crate) fn combat_impulse_grant(
 }
 
 pub(crate) fn activation_allowed(state: &GameState, id: ObjectId, index: usize) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if !crate::popular_w08_v1::power_up_allowed(state, id, index) {
+        return false;
+    }
     if !crate::mild_mannered_librarian_v1::activation_allowed(state, id, index) {
         return false;
     }
@@ -532,6 +589,8 @@ pub(crate) fn activation_allowed(state: &GameState, id: ObjectId, index: usize) 
 }
 
 pub(crate) fn activation_paid(state: &mut GameState, id: ObjectId, index: usize) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w08_v1::power_up_paid(state, id, index);
     crate::mild_mannered_librarian_v1::activation_paid(state, id, index);
     if crate::card_def::CARD_DEFS[state.objects.get(id).card_def as usize].name == "Surge Engine"
         && index == 2
@@ -664,13 +723,19 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let permanent = ability.v4.ability_source_contract;
-        if crate::engine::counter_stack_item_by_id(state, target).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
+        match crate::engine::counter_stack_item_by_id(state, target) {
+            Err(crate::step_bound_v1::StopV1::Crossed(_)) => return,
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return;
+            }
+            Ok(_) => {}
         }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Tidebinder stack scan");
         if state
             .stack
             .iter()
@@ -732,15 +797,23 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         let snapshot = counter_transfer_snapshot(state, source);
-        let mut staged = state.clone();
-        if apply_counter_transfer(&mut staged, target, ctx.controller, snapshot).is_none() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
-            return;
-        }
-        *state = staged;
+        // Round 21 (A1): every exit carries the staged work back.
+        let transferred = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_counters_v1::transfer_counters(
+                staged,
+                crate::state::ObjectLinkV4 {
+                    object: source.source,
+                    zone_change_count: source.zone_change_count,
+                },
+                target,
+                ctx.controller,
+            )?;
+            apply_counter_transfer(staged, target, ctx.controller, snapshot)
+                .map(|_| ())
+                .ok_or_else(|| "counter transfer refused".into())
+        });
+        halt_unless_transferred_v1(state, ctx, transferred);
         return;
     }
     if matches!(
@@ -771,7 +844,18 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         if effect == CreatureEffectV1::FloodpitsTapStun {
-            crate::event::propose_and_commit(state, crate::event::ProposedEvent::tap(target));
+            // A tapped creature can't become tapped again (Eternal builds).
+            let already_tapped =
+                cfg!(feature = "eternal-fixtures") && state.objects.get(target).tapped;
+            if !already_tapped
+                && crate::event::try_propose_and_commit(
+                    state,
+                    crate::event::ProposedEvent::tap(target),
+                )
+                .is_err()
+            {
+                return;
+            }
             let count = match crate::doubling_season_v48::counter_amount(
                 state,
                 target,
@@ -810,35 +894,34 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
         {
             objects.push(ctx.source);
         }
-        let mut staged = state.clone();
         let mut owners: Vec<_> = objects
             .iter()
-            .map(|id| staged.objects.get(*id).owner)
+            .map(|id| state.objects.get(*id).owner)
             .collect();
         owners.sort_by_key(|owner| owner.index());
         owners.dedup();
-        crate::event::propose_and_commit_batch(
-            &mut staged,
-            objects
-                .iter()
-                .map(|&id| {
-                    crate::event::ProposedEvent::public_library_insert(
-                        id,
-                        crate::event::LibraryPlacement::Top,
-                    )
-                })
-                .collect(),
-        );
-        for owner in owners {
-            if staged.shuffle_library(owner).is_err() {
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    ctx.source,
-                ));
-                return;
+        // Round 21 (A1): every exit carries the staged work back.
+        let shuffled = crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+            crate::event::try_propose_and_commit_batch(
+                staged,
+                objects
+                    .iter()
+                    .map(|&id| {
+                        crate::event::ProposedEvent::public_library_insert(
+                            id,
+                            crate::event::LibraryPlacement::Top,
+                        )
+                    })
+                    .collect(),
+            )?;
+            for owner in owners {
+                if staged.shuffle_library(owner).is_err() {
+                    return Err("library shuffle refused".into());
+                }
             }
-        }
-        *state = staged;
+            Ok(())
+        });
+        halt_unless_transferred_v1(state, ctx, shuffled);
         return;
     }
     if effect == CreatureEffectV1::MosswoodGraveyardAdventure {
@@ -1083,6 +1166,29 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
     }
 }
 
+/// Round 21 (A1): the end of a unit-returning effect's staged transaction.
+/// A crossing was carried to `state` with the staged work and stays latched
+/// for the enclosing boundary; a refusal fails closed at the effect's source.
+fn halt_unless_transferred_v1(
+    state: &mut GameState,
+    ctx: &crate::effect::ExecCtx,
+    result: Result<(), crate::step_bound_v1::StopV1>,
+) {
+    match result {
+        Ok(()) => {}
+        Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+            let charge: crate::step_bound_v1::ChargeV1 = Err(crossed);
+            crate::step_bound_v1::DeferCrossingV1::defer_crossing_v1(charge);
+        }
+        Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod fdn_kellan_subtype_boundary_tests {
     use super::*;
@@ -1245,7 +1351,11 @@ mod doubling_season_transfer_tests_v48 {
             let mut zeroed = state.clone();
             zeroed.objects.get_mut(other).counters.bait = 0;
             let before = zeroed.clone();
-            assert!(crate::engine::step(&mut zeroed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut zeroed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(zeroed, before);
             crate::doubling_season_v48::validate_token_journals(&state).unwrap();
             crate::fishing_pole_v39::lifecycle::validate_state(&state).unwrap();
@@ -1263,12 +1373,20 @@ mod doubling_season_transfer_tests_v48 {
                 .unwrap();
             changed.engine.event_history[at] = event::CommittedEvent::Tap { object: recipient };
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             changed.objects.get_mut(recipient).counters.bait = 0;
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
             let mut changed = state.clone();
             for event in &mut changed.engine.event_history {
@@ -1278,7 +1396,11 @@ mod doubling_season_transfer_tests_v48 {
                 }
             }
             let before = changed.clone();
-            assert!(crate::engine::step(&mut changed, crate::engine::Action::Pass).is_err());
+            assert!(crate::engine::issue_and_step_for_test(
+                &mut changed,
+                crate::engine::Action::Pass
+            )
+            .is_err());
             assert_eq!(changed, before);
         }
     }

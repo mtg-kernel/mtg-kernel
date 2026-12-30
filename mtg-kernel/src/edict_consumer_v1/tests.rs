@@ -194,7 +194,7 @@ fn quote_state(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, [Vec<Obje
     let spell = put(&mut state, actor, public::NAME, Zone::Hand);
     assert!(matches!(engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player, .. } if player == actor));
-    engine::step(&mut state, engine::Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(spell)).unwrap();
     assert!(matches!(engine::advance_until_decision(&mut state),
         Decision::ChooseCastMode { player, spell: actual, options }
             if player == actor && actual == spell && options == [CastMode::Normal, CastMode::Alternative]));
@@ -468,12 +468,12 @@ fn physical_owner_order_uses_original_native_targets_for_stolen_cards() {
         let spell = put(&mut state, actor, public::NAME, Zone::Hand);
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == actor));
-        engine::step(&mut state, engine::Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseCastMode { .. }
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             engine::Action::ChooseCastMode(CastMode::Alternative),
         )
@@ -483,7 +483,7 @@ fn physical_owner_order_uses_original_native_targets_for_stolen_cards() {
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
             ));
-            engine::step(&mut state, engine::Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, engine::Action::Pass).unwrap();
         }
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::ChooseEffectTargets { player, min_targets: 12, .. } if player == actor));

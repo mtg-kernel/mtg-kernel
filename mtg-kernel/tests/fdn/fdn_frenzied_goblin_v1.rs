@@ -802,7 +802,7 @@ fn published_payment_and_installed_authority_forgeries_refuse_readonly_after_res
                         })
                         .unwrap()
                         .clone();
-                    corrupt.engine.event_history.push(duplicate);
+                    let _ = corrupt.engine.event_history.push(duplicate);
                 }
                 3 => corrupt.engine.event_history.retain(|event| {
                     !matches!(event, CommittedEvent::FrenziedGoblinCompletedV1 { .. })
@@ -838,13 +838,14 @@ fn published_payment_and_installed_authority_forgeries_refuse_readonly_after_res
                 corrupt.engine.until_end_of_turn.retain(|effect| {
                     !matches!(effect, UntilEndOfTurnEffect::ResolvedObjectCantBlock { .. })
                 });
-                corrupt
-                    .engine
-                    .event_history
-                    .push(CommittedEvent::FrenziedGoblinExpiredV1 {
-                        capture,
-                        cleanup_history_index: u32::MAX,
-                    });
+                let _ =
+                    corrupt
+                        .engine
+                        .event_history
+                        .push(CommittedEvent::FrenziedGoblinExpiredV1 {
+                            capture,
+                            cleanup_history_index: u32::MAX,
+                        });
                 corrupt = restore(&corrupt);
             }
             let before = serde_json::to_vec(&corrupt).unwrap();

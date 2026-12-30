@@ -47,12 +47,13 @@ pub(super) fn validate(
     {
         return Err("spell copy continuation changed".into());
     }
-    if !crate::engine::copy_snapshot_prefix_can_complete(
+    if !crate::engine::copy_prefix_can_complete_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &choice.targets,
         &choice.contracts,
+        crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
     )? {
         return Err("copy retarget prefix has no legal final assignment".into());
     }
@@ -64,24 +65,30 @@ pub(super) fn candidates(
     pending: &EffectContinuation,
     choice: &CopyTargetChoice,
 ) -> Result<Vec<EffectTargetCandidate>, String> {
-    Ok(crate::engine::copy_snapshot_replacement_targets(
+    let scope = crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell);
+    Ok(crate::engine::copy_replacement_targets_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &choice.targets,
+        scope,
     )?
     .into_iter()
     .map(|target| {
         let mut targets = choice.targets.clone();
         let mut contracts = choice.contracts.clone();
         targets.push(target);
-        contracts.push(StackTargetContractV4::capture(state, target));
-        crate::engine::copy_snapshot_prefix_can_complete(
+        contracts.push(
+            StackTargetContractV4::try_capture(state, target)
+                .ok_or("a copy target records no source")?,
+        );
+        crate::engine::copy_prefix_can_complete_in_scope(
             state,
             &choice.spell,
             pending.ctx.controller,
             &targets,
             &contracts,
+            scope,
         )
         .map(|possible| possible.then_some(target))
     })
@@ -101,6 +108,21 @@ pub(super) fn candidates(
     })
     .collect())
 }
+/// Whether a saved menu holds exactly the `expected` candidates, each as
+/// often as expected, in any order.
+pub(super) fn same_candidates(
+    menu: &[EffectTargetCandidate],
+    expected: &[EffectTargetCandidate],
+) -> bool {
+    let count = |list: &[EffectTargetCandidate], candidate: &EffectTargetCandidate| {
+        list.iter().filter(|other| *other == candidate).count()
+    };
+    menu == expected
+        || (menu.len() == expected.len()
+            && menu
+                .iter()
+                .all(|candidate| count(menu, candidate) == count(expected, candidate)))
+}
 pub(super) fn stage(
     state: &mut GameState,
     pending: &mut EffectContinuation,
@@ -110,38 +132,46 @@ pub(super) fn stage(
     if choice.targets.len() == choice.spell.targets.len() {
         if thousand_year_storm_v1::selected(state, &pending.resolving_item) {
             // New progress validation and child publication commit together.
-            let mut staged = state.clone();
-            let before = staged.stack.len();
-            if staged.thousand_year_storm_consumer_v1 {
-                let owner =
-                    thousand_year_storm_v1::targets::copy_owner(&staged, pending, &choice.path)?;
-                crate::engine::materialize_storm_copy_snapshot(
-                    &mut staged,
-                    &choice.spell,
-                    pending.ctx.controller,
-                    choice.targets,
-                    choice.contracts,
-                    owner,
-                )?;
-            } else {
-                crate::engine::materialize_copy_snapshot(
-                    &mut staged,
-                    &choice.spell,
-                    pending.ctx.controller,
-                    choice.targets,
-                    choice.contracts,
-                )?;
-                thousand_year_storm_v1::note_copy(&mut staged, pending, &choice.path, before)?;
-            }
-            *state = staged;
+            // Every exit carries the staged work back, and a crossing is then
+            // latched in `state` (round 21, A1).
+            crate::step_bound_v1::staged_transaction_v1(state, |staged| {
+                let before = staged.stack.len();
+                if staged.thousand_year_storm_consumer_v1 {
+                    let owner =
+                        thousand_year_storm_v1::targets::copy_owner(staged, pending, &choice.path)?;
+                    crate::engine::materialize_storm_copy_snapshot(
+                        staged,
+                        &choice.spell,
+                        pending.ctx.controller,
+                        choice.targets,
+                        choice.contracts,
+                        owner,
+                    )?;
+                } else {
+                    crate::engine::materialize_copy_snapshot(
+                        staged,
+                        &choice.spell,
+                        pending.ctx.controller,
+                        choice.targets,
+                        choice.contracts,
+                    )?;
+                    thousand_year_storm_v1::note_copy(staged, pending, &choice.path, before)?;
+                }
+                Ok(())
+            })
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         } else {
-            crate::engine::materialize_copy_snapshot(
+            crate::engine::materialize_copy_in_scope(
                 state,
                 &choice.spell,
                 pending.ctx.controller,
                 choice.targets,
                 choice.contracts,
-            )?;
+                crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
+            )
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
+            #[cfg(feature = "popular-202612-fixtures")]
+            crate::popular_w04_v1::note_casualty_copy(state, pending, &choice.spell);
         }
         return Ok(false);
     }
@@ -179,7 +209,8 @@ pub(super) fn finish(
         }
         (
             selected.target,
-            StackTargetContractV4::capture(state, selected.target),
+            StackTargetContractV4::try_capture(state, selected.target)
+                .ok_or("the chosen copy target records no source")?,
         )
     } else {
         if !can_keep(state, pending, &choice)? {
@@ -208,11 +239,12 @@ pub(super) fn can_keep(
     let mut contracts = choice.contracts.clone();
     targets.push(choice.spell.targets[i]);
     contracts.push(choice.spell.v4.target_contracts[i]);
-    crate::engine::copy_snapshot_prefix_can_complete(
+    crate::engine::copy_prefix_can_complete_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &targets,
         &contracts,
+        crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
     )
 }

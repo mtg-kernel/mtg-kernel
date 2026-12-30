@@ -2,10 +2,8 @@
 
 The full suite is discovered exactly like ``python -m unittest discover -s
 python/tests``, flattened to individual test cases, and ordered by stable test
-id. Shard ``i`` of ``n`` runs exactly the tests whose sorted index is
-congruent to ``i`` modulo ``n``; the shards therefore partition the complete
-suite with no omission or overlap by construction, and per-test interleaving
-keeps long modules balanced across shards. Any discovery error or empty shard
+id. By default shards interleave cases by index. Windows CI also accounts
+for the tools suites and two long tests. Any discovery error or empty shard
 fails closed.
 """
 
@@ -26,10 +24,45 @@ def flatten(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     return cases
 
 
+# Windows job logs from run 51028518101. The other tests averaged 0.73 s.
+SLOW_SECONDS = {
+    "test_trainer.TrainerTest.test_os_exit_crash_boundaries_recover_to_old_or_new_complete_head": 386,
+    "test_trainer.TrainerTest.test_fresh_update_zero_hard_death_matrix_recovers_and_continues": 298,
+}
+
+
+def shard_indices(ids: list[str], count: int, windows_tools: bool) -> list[int]:
+    """One owner per sorted case. Keep execution in ID order even when placing long tests first."""
+    if not windows_tools:
+        return [i % count for i in range(len(ids))]
+    if count < 3:
+        raise ValueError("The Windows tools steps require shards 0 and 2")
+    # W5 runs on shard 0, G(i) and top-level tools on shard 2. Use integer
+    # centiseconds so ties always break the same way on every runner.
+    loads = [0] * count
+    loads[0], loads[2] = 58600, 30800
+    owners = [0] * len(ids)
+    order = sorted(range(len(ids)), key=lambda i: -SLOW_SECONDS.get(ids[i], 0))
+    # Tool costs alone can leave a shard empty. Reserve one ordinary case per
+    # shard from the end so the remaining cases keep their placement order.
+    ordinary = 73
+    for target in range(count):
+        if not order or ids[order[-1]] in SLOW_SECONDS:
+            break
+        owners[order.pop()] = target
+        loads[target] += ordinary
+    for i in order:
+        target = loads.index(min(loads))
+        owners[i] = target
+        loads[target] += 100 * SLOW_SECONDS[ids[i]] if ids[i] in SLOW_SECONDS else ordinary
+    return owners
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard-index", type=int, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
+    parser.add_argument("--windows-tools", action="store_true", help="Balance with the Windows CI tools steps")
     parser.add_argument("--tests-dir", default="python/tests")
     arguments = parser.parse_args()
 
@@ -53,11 +86,8 @@ def main() -> int:
             raise SystemExit(f"discovery produced a loader failure: {case.id()}")
 
     cases.sort(key=lambda case: case.id())
-    selected = [
-        case
-        for index, case in enumerate(cases)
-        if index % arguments.shard_count == arguments.shard_index
-    ]
+    owners = shard_indices([case.id() for case in cases], arguments.shard_count, arguments.windows_tools)
+    selected = [case for case, owner in zip(cases, owners, strict=True) if owner == arguments.shard_index]
     if not selected:
         raise SystemExit(
             f"shard {arguments.shard_index}/{arguments.shard_count} selected no tests"

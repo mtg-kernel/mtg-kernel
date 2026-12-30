@@ -22,6 +22,8 @@ import time
 import urllib.error
 import urllib.request
 
+import job_pages
+
 ADMISSION_MARKER = "MTG_CI_ADMISSION_TIMEOUT"
 HOSTED_WINDOWS = '"windows-2025"'
 # Every job that can run on a self-hosted Windows runner carries its matrix system in its name. The rerun
@@ -69,13 +71,7 @@ def _request(method: str, path: str, body: dict | None = None) -> bytes:
 
 
 def run_jobs(repo: str, run_id: str) -> list[dict]:
-    jobs, page = [], 1
-    while True:
-        rows = json.loads(_request("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}"))["jobs"]
-        jobs += rows
-        if len(rows) < 100:
-            return jobs
-        page += 1
+    return list(job_pages.jobs(lambda path: json.loads(_request("GET", path)), repo, run_id))
 
 
 def job_log(repo: str, job_id: int, *, attempts: int = 4, delay: float = 2.0, sleep=time.sleep) -> str | None:

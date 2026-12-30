@@ -466,7 +466,9 @@ pub(super) fn authorize_restart(
     manifest: &SetManifest,
     pin: &ShakedownManifestPin,
 ) -> Result<RestartKind, PodRunnerError> {
-    let raw = fs::read(&pin.path)
+    // PR4 round B4 (Neon class A 3): the one read path, as read_sets.py's
+    // _read_regular reads it.
+    let raw = read_regular(&pin.path)
         .map_err(|error| plan_err(format!("cannot read shakedown manifest: {error}")))?;
     if sha256_hex(&raw) != pin.sha256 {
         return Err(plan_err("shakedown manifest differs from its D0.3b pin"));
@@ -519,7 +521,7 @@ pub(super) fn authorize_restart(
             .parent()
             .ok_or_else(|| plan_err("shakedown manifest has no parent directory"))?
             .join(&restart.note_path);
-        let note = fs::read(&note_path)
+        let note = read_regular(&note_path)
             .map_err(|error| plan_err(format!("cannot read restart note: {error}")))?;
         let note_text =
             std::str::from_utf8(&note).map_err(|_| plan_err("restart note is not UTF-8"))?;

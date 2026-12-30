@@ -604,6 +604,7 @@ pub(crate) fn episode_v1(
         max_physical_decisions: c.max_physical_decisions,
         max_policy_steps: c.max_policy_steps,
         cube_flat_action_contract: false,
+        hand_knowledge_by_name_v2: false,
         flat_v9: false,
         max_stack_objects: None,
         runtime_rules: Some(c.runtime_rules),
@@ -909,7 +910,7 @@ pub(crate) fn load_parent_v1(
     )?;
     let c = &config.collection;
     bind_training_math_v1(source, None, c.training_math, &mut policy, &mut state)?;
-    c.collection_sampler.apply_to_learner_v1(&mut policy);
+    c.collection_sampler.apply_to_learner_v1(&mut policy)?;
     let identity = policy.feature_identity_v1();
     ensure(
         identity.generation == config.generation_v1()

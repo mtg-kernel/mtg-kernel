@@ -1,6 +1,9 @@
 //! Paid activation and operation ownership for the Partial Ravenous candidate.
 //! Registration enables real printing checks; Full admission remains unqualified.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
+use crate::step_bound_v1::StopV1;
 use crate::{
     card_def::{
         ActivationTargetFilter, CardType, CostComponent, PermanentFilter, TargetSpec, CARD_DEFS,
@@ -445,7 +448,7 @@ fn remove_owned(
     state: &mut GameState,
     owner: &OwnerV1,
     kind: RemovalKindV1,
-) -> Result<u64, String> {
+) -> Result<u64, StopV1> {
     validate_item(state, &owner.item)?;
     if state.engine.event_history.len() as u64 != owner.history_index
         || operation_world(state)? != after_removal(&owner.world, &owner.item, kind)?
@@ -469,7 +472,7 @@ fn remove_owned(
         live.zone == source.zone && live.zone_change_count == source.zone_change_count
     });
     let index = state.engine.event_history.len() as u64;
-    state
+    if let Err(crossed) = state
         .engine
         .event_history
         .push(CommittedEvent::RavenousRemovedV1 {
@@ -483,10 +486,16 @@ fn remove_owned(
                 replay_borrow: (kind == RemovalKindV1::Resolving)
                     .then(|| owner.replay_borrow.clone()),
             }),
-        });
+        })
+    {
+        // A counter can have a different source from the removed ability.
+        // Preserve the ability's halt source and propagate the same error.
+        crate::engine::stop_crossed_at_v1(state, owner.item.source);
+        return Err(crossed.into());
+    }
     Ok(index)
 }
-fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), String> {
+fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Result<(), StopV1> {
     let index = state.engine.event_history.len() as u64;
     let output_world = Box::new(operation_world(state)?);
     state
@@ -499,10 +508,13 @@ fn complete(state: &mut GameState, removed: u64, operation: OperationV1) -> Resu
                 operation,
                 output_world,
             }),
-        });
-    crate::soul_counters_v1::validate(state)
+        })?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Amulet completion validation");
+    crate::soul_counters_v1::validate(state)?;
+    Ok(())
 }
-pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), String> {
+pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), StopV1> {
     let Some(owner) = owner else {
         return Ok(());
     };
@@ -513,7 +525,7 @@ pub(crate) fn resolve(
     state: &mut GameState,
     owner: OwnerV1,
     ctx: &crate::effect::ExecCtx,
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     let mut expected = crate::effect::ExecCtx::no_targets(owner.item.source, owner.item.controller);
     expected.stack_item_id = Some(owner.item.v4.stack_item_id);
     expected.paid_cost_refs = owner.item.v4.paid_cost_refs.clone();
@@ -523,7 +535,7 @@ pub(crate) fn resolve(
     }
     let removed = remove_owned(state, &owner, RemovalKindV1::Resolving)?;
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         owner
             .item
             .inline_effect
@@ -531,7 +543,7 @@ pub(crate) fn resolve(
             .ok_or("Amulet program absent")?,
         ctx,
         state,
-    );
+    )?;
     if state.engine.halted.is_some() || state.engine.pending_effect.is_some() {
         return Err("Amulet atomic program halted or suspended".into());
     }
@@ -1104,6 +1116,7 @@ pub(crate) fn record_paid(
         .event_history
         .push(CommittedEvent::RavenousPaymentV1 {
             paid: Box::new(paid),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }

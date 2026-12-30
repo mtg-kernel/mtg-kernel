@@ -30,6 +30,18 @@ impl Scan<'_> {
     fn historical_ability(&self, source: &AbilitySourceContractV4) -> bool {
         self.raw(source.source) || source.attached_to.is_some_and(|link| self.raw(link.object))
     }
+    fn historical_cast(&self, binding: crate::state::FinalizedCastBindingV1) -> bool {
+        binding
+            .chosen_creature_cost
+            .is_some_and(|cost| self.raw(cost.object))
+            || binding.mandatory_additional_cost.is_some_and(|paid| {
+                paid.original_creature
+                    .is_some_and(|creature| self.raw(creature.object))
+                    || paid
+                        .paid_creature
+                        .is_some_and(|creature| self.raw(creature.object))
+            })
+    }
     fn historical_object(&self, object: &crate::state::GameObject) -> bool {
         object.attachments.iter().any(|id| self.raw(*id))
             || object
@@ -43,18 +55,10 @@ impl Scan<'_> {
                 .v4
                 .exiled_by
                 .is_some_and(|link| self.raw(link.object))
-            || object.v4.finalized_cast_binding.is_some_and(|binding| {
-                binding
-                    .chosen_creature_cost
-                    .is_some_and(|cost| self.raw(cost.object))
-                    || binding.mandatory_additional_cost.is_some_and(|paid| {
-                        paid.original_creature
-                            .is_some_and(|creature| self.raw(creature.object))
-                            || paid
-                                .paid_creature
-                                .is_some_and(|creature| self.raw(creature.object))
-                    })
-            })
+            || object
+                .v4
+                .finalized_cast_binding
+                .is_some_and(|binding| self.historical_cast(binding))
             || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
                 upgrade
                     .suppressed_by
@@ -147,6 +151,45 @@ impl Scan<'_> {
                 .and_then(|b| b.chosen_creature_cost)
                 .is_some_and(|r| self.raw(r.object))
     }
+    // An optional resolution cost stores the whole physical spell. Its target
+    // may have left the stack, so walk the saved contracts as well as the
+    // visible targets and payments. A stack item ID alone is not an object.
+    fn optional_spell(&self, spell: &crate::state::StackItem) -> bool {
+        use crate::state::StackTargetContractV4;
+        self.storm_snapshot(spell)
+            || spell.v4.source_contract.is_some_and(|source| {
+                self.raw(source.source)
+                    || source
+                        .spell_copy_origin
+                        .is_some_and(|origin| self.raw(origin.parent))
+                    || source
+                        .finalized_cast_binding
+                        .is_some_and(|binding| self.historical_cast(binding))
+            })
+            || spell.v4.target_contracts.iter().any(|target| match target {
+                StackTargetContractV4::Object {
+                    object,
+                    spell_copy_origin,
+                    ..
+                } => {
+                    self.raw(*object)
+                        || spell_copy_origin.is_some_and(|origin| self.raw(origin.parent))
+                }
+                StackTargetContractV4::StackItem { source, .. } => self.raw(*source),
+                StackTargetContractV4::Player(_) => false,
+            })
+    }
+
+    fn spell_record(&self, event: &crate::event::CommittedEvent) -> bool {
+        use crate::event::CommittedEvent::*;
+        match event {
+            SpellResolutionOptionalCostOfferedV1 { item, .. } => self.optional_spell(item),
+            SpellCopyCreatedV1 { copy, origin, .. } => self.raw(*copy) || self.raw(origin.parent),
+            SpellCopyCeasedV1 { copy, .. } => self.raw(*copy),
+            _ => false,
+        }
+    }
+
     fn op(&self, op: &EffectOp) -> bool {
         use EffectOp::*;
         match op {
@@ -516,6 +559,10 @@ impl Scan<'_> {
                 self.bs(&choice.hand) || self.bs(selected) || self.fs(&choice.remaining)
             }
             EternalSelectionV1 { choice, .. } => {
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w07_v1::cover_search(choice) {
+                    return true;
+                }
                 choice.is_extraction_search()
                     || self.bs(&choice.referenced_bindings())
                     || self.fs(&choice.remaining)
@@ -800,6 +847,10 @@ impl Scan<'_> {
             DiscardPaymentV1 { choice } => self.bs(&choice.hand) || self.op(&choice.unpaid),
             DiscardDraw { choice } => self.bs(&choice.hand) || self.fs(&choice.remaining),
             EternalV1 { choice } => {
+                #[cfg(feature = "popular-202612-fixtures")]
+                if crate::popular_w07_v1::cover_search(choice) {
+                    return true;
+                }
                 choice.is_extraction_search()
                     || self.bs(&choice.referenced_bindings())
                     || self.fs(&choice.remaining)
@@ -1396,6 +1447,20 @@ fn conflicts_in_scope(
     scope: ReferenceScopeV68,
 ) -> bool {
     let s = Scan { state, pool, scope };
+    // These records are normally written directly to history without ever
+    // passing through the pending event log. Check both before permutation.
+    if state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::SpellResolutionOptionalCostOfferedV1,
+            EventKindV1::SpellCopyCreatedV1,
+            EventKindV1::SpellCopyCeasedV1,
+        ])
+        .any(|(_, event)| s.spell_record(event))
+    {
+        return true;
+    }
     if crate::engine::pending_martyr_reveal_v1(state)
         || crate::controlled_creature_grants_v1::validate_color_history(state).is_err()
         || state
@@ -2239,7 +2304,15 @@ fn conflicts_in_scope(
             | BeginningPrecombatMainV1 { .. }
             // This receipt is history-only. Active snapshot references are
             // already visited through the owning pending continuation above.
-            | InspirationResolutionBoundaryV1 { .. } => false,
+            | InspirationResolutionBoundaryV1 { .. }
+            // Stack identities and a history index only.
+            | PrepareCopyCeasedV1 { .. }
+            | StormCopiesCreatedV1 { .. }
+            | StormTriggerPlacedV1 { .. }
+            | StormCopyTargetsFinalizedV1 { .. } => false,
+            SpellResolutionOptionalCostOfferedV1 { .. }
+            | SpellCopyCreatedV1 { .. }
+            | SpellCopyCeasedV1 { .. } => s.spell_record(event),
             ThousandYearStormV1 { journal } => match journal {
                 crate::effect::thousand_year_storm_v1::JournalV1::Cast { spell, observers, .. } => s.storm_snapshot(spell) || observers.iter().any(|source| s.a(source)),
                 crate::effect::thousand_year_storm_v1::JournalV1::Collected { .. }
@@ -2313,7 +2386,7 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{castable_spells,..} if castable_spells.contains(&spell))
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{player,..} if player==actor)
             );
@@ -2330,7 +2403,7 @@ mod tests {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }));
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.objects.get(spell).zone, Zone::Exile);
             assert!(state
@@ -2365,11 +2438,15 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
             );
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(target)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
@@ -2455,9 +2532,11 @@ mod tests {
                     let mut forged: GameState = serde_json::from_value(value).unwrap();
                     assert_ne!(forged.state_hash(), original.state_hash());
                     let before = forged.clone();
-                    assert!(
-                        engine::step(&mut forged, Action::Discard(choices[..2].to_vec())).is_err()
-                    );
+                    assert!(engine::issue_and_step_for_test(
+                        &mut forged,
+                        Action::Discard(choices[..2].to_vec())
+                    )
+                    .is_err());
                     assert_eq!(forged, before);
                 }
             });
@@ -2465,7 +2544,11 @@ mod tests {
             // expired. A forged terminal suffix cannot suppress that next
             // mandatory native operation by erasing the transient owner.
             let mut expiration = state.clone();
-            engine::step(&mut expiration, Action::Discard(choices[..2].to_vec())).unwrap();
+            engine::issue_and_step_for_test(
+                &mut expiration,
+                Action::Discard(choices[..2].to_vec()),
+            )
+            .unwrap();
             assert_eq!(
                 engine::checked_effective_pt(&expiration, target).unwrap(),
                 (5, 5)
@@ -2499,7 +2582,7 @@ mod tests {
                     assert!(engine::ordinary_cleanup_v1::validate(&branch).is_err());
                     assert!(conflicts(&branch, &pool, None));
                     let before = branch.clone();
-                    assert!(engine::step(&mut branch, Action::Pass).is_err());
+                    assert!(engine::issue_and_step_for_test(&mut branch, Action::Pass).is_err());
                     assert_eq!(branch, before);
                     assert!(
                         super::super::sampler::redeterminize(&mut branch, actor, 110_516).is_err()
@@ -2509,7 +2592,8 @@ mod tests {
             }
             let mut replay = restored;
             for branch in [&mut state, &mut replay, &mut sampled] {
-                engine::step(branch, Action::Discard(choices[..2].to_vec())).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Discard(choices[..2].to_vec()))
+                    .unwrap();
                 for _ in 0..48 {
                     let decision = engine::advance_until_decision(branch);
                     assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");

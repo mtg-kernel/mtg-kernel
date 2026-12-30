@@ -177,8 +177,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -445,12 +446,17 @@ mod future_printed {
         for actor in [PlayerId::P0, PlayerId::P1] {
             let (mut session, source, target) = session(actor);
             let state = session.inner.zul_ashur_fixture_state_mut();
-            crate::engine::step(state, Action::ActivateAbility(source, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(state, Action::ActivateAbility(source, 0))
+                .unwrap();
             assert!(matches!(
                 crate::engine::advance_until_decision(state),
                 Decision::ChooseTargets { .. }
             ));
-            crate::engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            crate::engine::issue_and_step_for_test(
+                state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             let _ = crate::engine::advance_until_decision(state);
             let original = state.clone();
             let mut bad = original.clone();

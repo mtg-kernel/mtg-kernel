@@ -64,9 +64,10 @@ fn settle(state: &mut GameState) -> Option<Decision> {
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => return Some(other),
         }
@@ -92,7 +93,7 @@ fn discard(state: &mut GameState, player: PlayerId, wanted: ObjectId) {
     let before = serde_json::to_vec(state).unwrap();
     assert!(engine::step(state, Action::Discard(vec![])).is_err());
     assert_eq!(serde_json::to_vec(state).unwrap(), before);
-    engine::step(state, Action::Discard(vec![wanted])).unwrap();
+    crate::issue_v1::step(state, Action::Discard(vec![wanted])).unwrap();
 }
 
 #[test]
@@ -121,7 +122,7 @@ fn empty_draw_finishes_automatic_or_chosen_discard_before_natural_loss_and_resto
                 .collect::<Vec<_>>();
             let source = put(&mut state, player, "Dreadwing Scavenger", Zone::Hand);
             next(&mut state);
-            engine::step(&mut state, Action::CastSpell(source)).unwrap();
+            crate::issue_v1::step(&mut state, Action::CastSpell(source)).unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
             let mut replay = copy(&state);
@@ -136,7 +137,7 @@ fn empty_draw_finishes_automatic_or_chosen_discard_before_natural_loss_and_resto
                     assert_eq!(current.stack.last().unwrap().source, source);
                     let mut private_replay = copy(current);
                     for branch in [&mut *current, &mut private_replay] {
-                        engine::step(branch, Action::Discard(vec![kept[0]])).unwrap();
+                        crate::issue_v1::step(branch, Action::Discard(vec![kept[0]])).unwrap();
                         assert!(
                             matches!(next(branch),Decision::GameOver{winner:Some(winner)}if winner==player.opponent())
                         );
@@ -195,7 +196,7 @@ fn printed_metadata_and_real_cast_payment_replay_for_both_seats() {
         state.players[player.index()].mana_pool[5] = 1;
         state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[player.index()].mana_pool[ManaColor::B.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         assert!(state.engine.pending_cast.is_none());
         assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
@@ -214,7 +215,7 @@ fn printed_metadata_and_real_cast_payment_replay_for_both_seats() {
             let drawn = *choices.iter().find(|&&object| object != kept).unwrap();
             assert_eq!(current.objects.get(source).zone, Zone::Battlefield);
             assert_eq!(current.players[player.index()].library.len(), 39);
-            engine::step(current, Action::Discard(vec![drawn])).unwrap();
+            crate::issue_v1::step(current, Action::Discard(vec![drawn])).unwrap();
             assert!(settle(current).is_none());
             assert_eq!(current.players[player.index()].hand, vec![kept]);
             assert_eq!(current.players[player.index()].graveyard.len(), 1);
@@ -275,7 +276,7 @@ fn actual_attack_declaration_loots_once_and_preserves_madness_discard() {
         let other = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
         let temper = put(&mut state, player, "Fiery Temper", Zone::Hand);
         state.step = Step::DeclareAttackers;
-        engine::step(&mut state, Action::DeclareAttackers(vec![source, other])).unwrap();
+        crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![source, other])).unwrap();
         assert_eq!(state.engine.pending_triggers.len(), 1);
         assert_eq!(state.engine.pending_triggers[0].source, source);
         discard(&mut state, player, temper);
@@ -348,9 +349,9 @@ fn witness_protection_removes_both_threshold_bonus_and_printed_trigger() {
     let aura = put(&mut state, PlayerId::P0, "Witness Protection", Zone::Hand);
     state.players[0].mana_pool[ManaColor::U.pool_index()] = 1;
     next(&mut state);
-    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
     assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
     assert!(settle(&mut state).is_none());
     assert_eq!(stats(&state, source), (1, 1, false));
     assert!(!engine::has_effective_keyword(
@@ -359,7 +360,7 @@ fn witness_protection_removes_both_threshold_bonus_and_printed_trigger() {
         Keywords::FLYING
     ));
     state.step = Step::DeclareAttackers;
-    engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
     assert!(state.engine.pending_triggers.is_empty());
     event::propose_and_commit(
         &mut state,

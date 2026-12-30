@@ -1607,7 +1607,7 @@ mod tests {
                     put(&mut state, owner, name, Zone::Library);
                 }
             }
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ActivateAbility(source, 0),
             )
@@ -1615,7 +1615,11 @@ mod tests {
             for _ in 0..16 {
                 match crate::engine::advance_until_decision(&mut state) {
                     crate::engine::Decision::CastSpellOrPass { .. } => {
-                        crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap()
+                        crate::engine::issue_and_step_for_test(
+                            &mut state,
+                            crate::engine::Action::Pass,
+                        )
+                        .unwrap()
                     }
                     crate::engine::Decision::ChooseEffectTargets { .. } => break,
                     other => panic!("unexpected {other:?}"),

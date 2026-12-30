@@ -9,8 +9,10 @@
 //! report shroud on permanents and players instead of refusing such games.
 //! This plumbing does not claim complete Limited rules or FDN support.
 
-use crate::card_def::{card_id_by_name, CARD_DEFS, KERNEL_CARDDB_HASH};
+use crate::card_def::{card_id_by_name, imported_deck_card_id, CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::rl::parse_strict_json_value;
+#[cfg(feature = "eternal-fixtures")]
+use crate::rl_session::CubeDealtResetV2;
 use crate::rl_session::{
     RlEpisodeSessionV1, RlSessionDecisionV1, RlSessionError, RlSessionResponseV1,
     RlSessionTerminalV1,
@@ -29,6 +31,8 @@ pub const LIMITED_PUBLIC_SHROUD_SCHEMA_V1: u32 = 5;
 /// Schema 5 with effect rows in the fast session's canonical form
 /// (`effect_rows: canonical_v1`, `rl::canonical_effect_rows_v1`).
 pub const LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1: u32 = 6;
+/// Schema 6 with the fast session's reset of pregame draws after London.
+pub const LIMITED_LONDON_HANDOFF_SCHEMA_V1: u32 = 7;
 /// A process input bound, not a Magic format rule.
 pub const MAX_CUSTOM_DECK_CARDS_V1: usize = 10_000;
 pub const MAX_LIMITED_LINE_BYTES_V1: usize = 8 * 1024 * 1024;
@@ -145,8 +149,8 @@ impl CustomDeckV1 {
                     "deck exceeds the {MAX_CUSTOM_DECK_CARDS_V1}-card input limit"
                 ));
             }
-            let id =
-                card_id_by_name(&row.name).ok_or_else(|| format!("unknown card {:?}", row.name))?;
+            let id = imported_deck_card_id(&row.name)
+                .ok_or_else(|| format!("unknown card {:?}", row.name))?;
             let card = &CARD_DEFS[id as usize];
             if card.is_token || !card.has_full_support() {
                 return Err(format!(
@@ -200,7 +204,7 @@ fn content_identity_with_companion(ids: &[u16], companion: Option<u16>) -> Strin
 
 /// One seat's cards outside the game, sorted by id: fully supported,
 /// nontoken cards within the custom-deck input bound.
-fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, String> {
+pub fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, String> {
     if !cfg!(feature = "eternal-fixtures") && !rows.is_empty() {
         return Err("cards outside the game need the eternal-fixtures build".to_string());
     }
@@ -209,7 +213,7 @@ fn resolve_outside_the_game(rows: &[CustomCardCountV1]) -> Result<Vec<u16>, Stri
         if row.count == 0 {
             return Err(format!("zero copies of {:?} outside the game", row.name));
         }
-        let id = card_id_by_name(&row.name)
+        let id = imported_deck_card_id(&row.name)
             .ok_or_else(|| format!("unknown card {:?} outside the game", row.name))?;
         let card = &CARD_DEFS[id as usize];
         if card.is_token || !card.has_full_support() {
@@ -307,7 +311,7 @@ pub struct LimitedReplyV1 {
     pub mulligan_rules: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_rules: Option<String>,
-    /// `canonical_v1` in schema 6: a pending effect's rows name the source the
+    /// `canonical_v1` from schema 6: a pending effect's rows name the source the
     /// resolving stack record captured, and library-search rows follow the
     /// positionless visible card order. Absent in every older schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +322,9 @@ pub struct LimitedReplyV1 {
     /// The current chooser's outside-game choices in effect-option order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_game_options: Option<Vec<crate::eternal_outside_game_v1::OutsideGameOptionV1>>,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_up_search_look_v1: Option<crate::eternal_sideboard_s1a_v1::SurgicalSearchLookV1>,
     /// Present only in the caster's actual Surgical Extraction search decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surgical_search_look_v1: Option<crate::eternal_sideboard_s1a_v1::SurgicalSearchLookV1>,
@@ -343,6 +350,8 @@ impl LimitedReplyV1 {
             effect_rows: None,
             outside_game_rules: None,
             outside_game_options: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            cover_up_search_look_v1: None,
             surgical_search_look_v1: None,
             extirpate_search_look_v1: None,
             request_id,
@@ -358,6 +367,8 @@ impl LimitedReplyV1 {
         session: &RlEpisodeSessionV1,
     ) -> Self {
         let mut outside_game_options = None;
+        #[cfg(feature = "popular-202612-fixtures")]
+        let mut cover_up_search_look_v1 = None;
         let mut surgical_search_look_v1 = None;
         let mut extirpate_search_look_v1 = None;
         let body = match response {
@@ -367,6 +378,11 @@ impl LimitedReplyV1 {
                     crate::rl::PlayerSeatV1::P0 => crate::ids::PlayerId::P0,
                     crate::rl::PlayerSeatV1::P1 => crate::ids::PlayerId::P1,
                 };
+                #[cfg(feature = "popular-202612-fixtures")]
+                {
+                    cover_up_search_look_v1 =
+                        crate::popular_w07_v1::cover_look(session.game_state(), viewer);
+                }
                 match crate::eternal_sideboard_s1a_v1::surgical_search_look_v1(
                     session.game_state(),
                     viewer,
@@ -401,6 +417,10 @@ impl LimitedReplyV1 {
         };
         let mut reply = Self::new(Some(request_id), body);
         reply.outside_game_options = outside_game_options;
+        #[cfg(feature = "popular-202612-fixtures")]
+        {
+            reply.cover_up_search_look_v1 = cover_up_search_look_v1;
+        }
         reply.surgical_search_look_v1 = surgical_search_look_v1;
         reply.extirpate_search_look_v1 = extirpate_search_look_v1;
         reply.outside_game_rules =
@@ -438,6 +458,11 @@ pub struct LimitedJsonlServerV1 {
     london_mulligans: bool,
     public_shroud: bool,
     canonical_effect_rows: bool,
+    london_handoff: bool,
+    // Some only for the in-process Cube census. Its value describes one
+    // exchange, independent of any active session left by a previous reset.
+    #[cfg(feature = "eternal-fixtures")]
+    cube_dealt_reset: Option<CubeDealtResetV2>,
     active: Option<RlEpisodeSessionV1>,
     /// The immediate exchange only, matching the existing JSONL retry model.
     last_exchange: Option<(LimitedRequestV1, String)>,
@@ -484,6 +509,27 @@ impl LimitedJsonlServerV1 {
         }
     }
 
+    /// A private server mode. The reset and step wire contract stays at 5.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn new_for_cube_dealt_v2() -> Self {
+        Self {
+            cube_dealt_reset: Some(CubeDealtResetV2::Unconfirmed),
+            ..Self::new_with_public_shroud_v1()
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn cube_dealt_reset_v2(&self) -> CubeDealtResetV2 {
+        self.cube_dealt_reset.unwrap_or_default()
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    fn clear_cube_dealt_reset(&mut self) {
+        if let Some(reset) = &mut self.cube_dealt_reset {
+            *reset = CubeDealtResetV2::Unconfirmed;
+        }
+    }
+
     /// Schema 6: schema 5 with effect rows in the canonical form the fast
     /// session offers (`rl::canonical_effect_rows_v1`). Schema 5 is unchanged.
     pub fn new_with_canonical_effect_rows_v1() -> Self {
@@ -493,7 +539,18 @@ impl LimitedJsonlServerV1 {
         }
     }
 
+    /// Schema 7 keeps canonical effect rows and starts play with a fresh draw count.
+    pub fn new_with_london_handoff_v1() -> Self {
+        Self {
+            london_handoff: true,
+            ..Self::new_with_canonical_effect_rows_v1()
+        }
+    }
+
     fn schema_version(&self) -> u32 {
+        if self.london_handoff {
+            return LIMITED_LONDON_HANDOFF_SCHEMA_V1;
+        }
         if self.canonical_effect_rows {
             return LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1;
         }
@@ -533,6 +590,9 @@ impl LimitedJsonlServerV1 {
     }
 
     pub fn handle_line(&mut self, line: &str) -> String {
+        // Rejected input and cached replies never ran a new reset.
+        #[cfg(feature = "eternal-fixtures")]
+        self.clear_cube_dealt_reset();
         let request = if line.len() <= MAX_LIMITED_LINE_BYTES_V1 {
             parse_strict_json_value(line)
                 .and_then(serde_json::from_value::<LimitedRequestV1>)
@@ -589,6 +649,8 @@ impl LimitedJsonlServerV1 {
     /// for every call. JSONL input validation and retry caching stay in
     /// `handle_line`. Do not mix the two transports within one session.
     pub(crate) fn handle_request(&mut self, request: &LimitedRequestV1) -> LimitedReplyV1 {
+        #[cfg(feature = "eternal-fixtures")]
+        self.clear_cube_dealt_reset();
         let request_id = request.request_id().to_string();
         match request {
             LimitedRequestV1::Reset {
@@ -641,8 +703,10 @@ impl LimitedJsonlServerV1 {
                 }
                 let deck_ids = [0, 1]
                     .map(|seat| content_identity_with_companion(&ids[seat], companions[seat]));
+                #[cfg(feature = "eternal-fixtures")]
+                let mut observed = self.cube_dealt_reset;
                 let session = if self.london_mulligans {
-                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+                    RlEpisodeSessionV1::reset_with_limited_rules_v1(
                         *episode_id,
                         *env_seed,
                         *max_physical_decisions,
@@ -658,6 +722,9 @@ impl LimitedJsonlServerV1 {
                         true,
                         self.public_shroud,
                         self.canonical_effect_rows,
+                        self.london_handoff,
+                        #[cfg(feature = "eternal-fixtures")]
+                        observed.as_mut(),
                     )
                 } else if companions.iter().any(Option::is_some) {
                     return LimitedReplyV1::error(
@@ -672,7 +739,7 @@ impl LimitedJsonlServerV1 {
                         "cards outside the game need the London mulligan schema",
                     );
                 } else {
-                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_and_stack_cap_v1(
+                    RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
                         *episode_id,
                         *env_seed,
                         *max_physical_decisions,
@@ -687,6 +754,7 @@ impl LimitedJsonlServerV1 {
                         self.foundations_combat,
                         false,
                         false,
+                        false,
                     )
                 };
                 match session {
@@ -694,6 +762,10 @@ impl LimitedJsonlServerV1 {
                         let reply =
                             LimitedReplyV1::state(request_id, session.current_response(), &session);
                         self.active = Some(session);
+                        #[cfg(feature = "eternal-fixtures")]
+                        if !matches!(reply.body, LimitedReplyBodyV1::Error { .. }) {
+                            self.cube_dealt_reset = observed;
+                        }
                         reply
                     }
                     Err(error) => LimitedReplyV1::session_error(request_id, error),
@@ -726,6 +798,12 @@ impl LimitedJsonlServerV1 {
         }
     }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod cube_dealt_tests;
+
+#[cfg(test)]
+mod london_handoff_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1878,9 +1956,414 @@ mod tests {
                 } => assert!(activatable_abilities.contains(&(monolith, 0))),
                 other => panic!("expected priority, got {other:?}"),
             }
-            crate::engine::step(&mut state, Action::ActivateAbility(monolith, 0)).unwrap();
+            crate::engine::issue_and_step_for_test(
+                &mut state,
+                Action::ActivateAbility(monolith, 0),
+            )
+            .unwrap();
         }
         (state, monolith)
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn popular_exile_order_public_session_bolt_answers_and_snapshot_replay() {
+        use crate::event::popular_exile_v1::PublicOutcomeV1;
+        use crate::ids::PlayerId;
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::rl::{ActionSemanticV1, PlayerSeatV1, TargetRefV1};
+        use crate::state::Zone;
+
+        fn submit(
+            server: &mut LimitedJsonlServerV1,
+            matches: impl Fn(&ActionSemanticV1) -> bool,
+        ) -> Box<RlSessionDecisionV1> {
+            let RlSessionResponseV1::Decision(before) =
+                server.active.as_ref().unwrap().current_response()
+            else {
+                panic!("missing public decision")
+            };
+            let action = before
+                .legal_actions
+                .iter()
+                .find(|a| matches(&a.semantic))
+                .unwrap_or_else(|| panic!("unexpected actions {:?}", before.legal_actions));
+            let request = LimitedRequestV1::Step {
+                schema_version: LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                request_id: format!("exile-{}", before.step),
+                episode_id: before.episode_id,
+                expected_step: before.step,
+                selected_index: action.selected_index,
+                selected_action_id: action.stable_id.clone(),
+            };
+            let reply: LimitedReplyV1 = serde_json::from_str(
+                &server.handle_line(&serde_json::to_string(&request).unwrap()),
+            )
+            .unwrap();
+            match reply.body {
+                LimitedReplyBodyV1::Decision { decision } => decision,
+                other => panic!("expected public decision, got {other:?}"),
+            }
+        }
+        let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+        let reset = serde_json::json!({
+            "request_type": "reset",
+            "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+            "request_id": "reset",
+            "episode_id": 1178,
+            "env_seed": 603,
+            "max_physical_decisions": 4096,
+            "max_policy_steps": 4096,
+            "decks": [
+                {"cards": [{"name": "Forest", "count": 40}]},
+                {"cards": [{"name": "Forest", "count": 40}]}
+            ]
+        });
+        let reply: LimitedReplyV1 =
+            serde_json::from_str(&server.handle_line(&reset.to_string())).unwrap();
+        assert!(matches!(reply.body, LimitedReplyBodyV1::Decision { .. }));
+        let mut state = ready_state_for(PlayerId::P1);
+        crate::rl::enable_public_shroud_v1(&mut state);
+        put(
+            &mut state,
+            PlayerId::P0,
+            "Sanctifier en-Vec",
+            Zone::Battlefield,
+        );
+        put(
+            &mut state,
+            PlayerId::P0,
+            "Dauthi Voidwalker",
+            Zone::Battlefield,
+        );
+        let bolt = put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
+        state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
+        server
+            .active
+            .as_mut()
+            .unwrap()
+            .install_fixture_state_preserving_limits_for_test(
+                state,
+                PriorityModeV1::EngineWindowsV1,
+            );
+        submit(
+            &mut server,
+            |a| matches!(a, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == bolt.0),
+        );
+        submit(&mut server, |a| {
+            matches!(
+                a,
+                ActionSemanticV1::ChooseTarget {
+                    target: TargetRefV1::Player {
+                        player: PlayerSeatV1::P0
+                    },
+                    ..
+                }
+            )
+        });
+        submit(&mut server, |a| matches!(a, ActionSemanticV1::Pass { .. }));
+        let at_menu = submit(&mut server, |a| matches!(a, ActionSemanticV1::Pass { .. }));
+        assert_eq!(at_menu.acting_player, PlayerSeatV1::P1);
+        let menu = at_menu.observation.projection.exile_order.as_ref().unwrap();
+        assert_eq!((menu.player, menu.source), (PlayerId::P1, bolt));
+        assert_eq!(
+            menu.outcomes,
+            [
+                PublicOutcomeV1::Exile,
+                PublicOutcomeV1::ExileWithVoidCounter
+            ]
+        );
+        assert!(at_menu.observation.projection.copy_entry.is_none());
+        assert_eq!(at_menu.legal_actions.len(), 2);
+        let checkpoint = server.active.as_ref().unwrap().snapshot_v5();
+        for index in [0u16, 1] {
+            let mut prior = None;
+            for _ in 0..2 {
+                server.active.as_mut().unwrap().restore_v5(&checkpoint);
+                server.last_exchange = None;
+                let decision = submit(&mut server, |a| {
+                    matches!(a, ActionSemanticV1::ChooseEffectOption {
+                    source, option_index, option_count: 2, ..
+                } if *option_index == index && source.arena_id == bolt.0)
+                });
+                let session = server.active.as_ref().unwrap();
+                let state = session.game_state();
+                assert_eq!(state.players[0].life, 17);
+                assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+                assert_eq!(
+                    crate::eternal_e9b_v1::has_void_counter(state, bolt),
+                    index == 1
+                );
+                assert!(decision.observation.projection.exile_order.is_none());
+                let result = (decision, session.privileged_environment_hash());
+                if let Some(expected) = prior.replace(result.clone()) {
+                    assert_eq!(expected, result);
+                }
+            }
+        }
+    }
+
+    /// Reckoner's Bargain sacrifices Gurmag Angler, or Grab the Prize discards
+    /// Lightning Bolt. Sanctifier en-Vec and Dauthi Voidwalker both want to exile
+    /// that card. The public session asks for the order in the middle of the
+    /// payment, when the spell has no receipt yet. Both players can see that
+    /// position, in the running game and in the loaded one, and each answer goes on
+    /// to the end of the spell.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn issue1837_popular_session_asks_in_the_middle_of_a_payment() {
+        use crate::engine::{advance_until_decision, step, Action};
+        use crate::event::popular_exile_v1::PublicOutcomeV1;
+        use crate::ids::{ObjectId, PlayerId};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        use crate::rl::{ActionSemanticV1, ObservationV5, PlayerSeatV1};
+        use crate::state::{GameState, Zone};
+
+        const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+        fn reload(state: &GameState) -> GameState {
+            let mut loaded: GameState =
+                serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+            // The saved game leaves these two out.
+            loaded.observation_journal = state.observation_journal.clone();
+            loaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+            loaded
+        }
+
+        /// What each player sees at the open question.
+        fn views(state: &GameState) -> [ObservationV5; 2] {
+            let mut state = state.clone();
+            let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+            surface.next_decision(&mut state).unwrap();
+            SEATS.map(|viewer| {
+                crate::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1)
+                    .unwrap_or_else(|error| panic!("{viewer:?}: {}", error.0))
+            })
+        }
+
+        fn install(server: &mut LimitedJsonlServerV1, state: GameState) {
+            server
+                .active
+                .as_mut()
+                .unwrap()
+                .install_fixture_state_preserving_limits_for_test(
+                    state,
+                    PriorityModeV1::EngineWindowsV1,
+                );
+        }
+
+        fn current(server: &LimitedJsonlServerV1) -> RlSessionDecisionV1 {
+            match server.active.as_ref().unwrap().current_response() {
+                RlSessionResponseV1::Decision(decision) => decision,
+                other => panic!("expected a public decision, got {other:?}"),
+            }
+        }
+
+        fn submit(
+            server: &mut LimitedJsonlServerV1,
+            matches: impl Fn(&ActionSemanticV1) -> bool,
+        ) -> RlSessionDecisionV1 {
+            let before = current(server);
+            let action = before
+                .legal_actions
+                .iter()
+                .find(|action| matches(&action.semantic))
+                .unwrap_or_else(|| panic!("unexpected actions {:?}", before.legal_actions));
+            let request = LimitedRequestV1::Step {
+                schema_version: LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                request_id: format!("payment-{}", before.step),
+                episode_id: before.episode_id,
+                expected_step: before.step,
+                selected_index: action.selected_index,
+                selected_action_id: action.stable_id.clone(),
+            };
+            // A loaded game counts its steps from zero again.
+            server.last_exchange = None;
+            let reply: LimitedReplyV1 = serde_json::from_str(
+                &server.handle_line(&serde_json::to_string(&request).unwrap()),
+            )
+            .unwrap();
+            match reply.body {
+                LimitedReplyBodyV1::Decision { decision } => *decision,
+                other => panic!("expected a public decision, got {other:?}"),
+            }
+        }
+
+        fn answer(
+            server: &mut LimitedJsonlServerV1,
+            index: u16,
+            object: ObjectId,
+        ) -> RlSessionDecisionV1 {
+            submit(server, |action| {
+                matches!(action, ActionSemanticV1::ChooseEffectOption {
+                    source, option_index, option_count: 2, ..
+                } if *option_index == index && source.arena_id == object.0)
+            })
+        }
+
+        for (player, discards) in SEATS
+            .into_iter()
+            .flat_map(|seat| [(seat, false), (seat, true)])
+        {
+            let opponent = player.opponent();
+            let mut ready = ready_state_for(player);
+            crate::rl::enable_public_shroud_v1(&mut ready);
+            for _ in 0..3 {
+                put(&mut ready, player, "Island", Zone::Library);
+            }
+            // The card that pays, and another one, so the player has to choose.
+            let (spell, color, from, cards) = if discards {
+                let cards = ["Lightning Bolt", "Island"];
+                ("Grab the Prize", ManaColor::R, Zone::Hand, cards)
+            } else {
+                let cards = ["Gurmag Angler", "Llanowar Elves"];
+                ("Reckoner's Bargain", ManaColor::B, Zone::Battlefield, cards)
+            };
+            let [victim, _] = cards.map(|name| put(&mut ready, player, name, from));
+            put(&mut ready, opponent, "Sanctifier en-Vec", Zone::Battlefield);
+            let voidwalker = put(&mut ready, opponent, "Dauthi Voidwalker", Zone::Battlefield);
+            let spell = put(&mut ready, player, spell, Zone::Hand);
+            let pool = &mut ready.players[player.index()].mana_pool;
+            pool[color.pool_index()] = 1;
+            pool[ManaColor::C.pool_index()] = 1;
+            let pay = if discards {
+                Action::Discard(vec![victim])
+            } else {
+                Action::ChooseCostTarget(victim)
+            };
+            // The question never names a card from the hand.
+            let asking = if discards { voidwalker } else { victim };
+
+            // The views first: without the repair they name the missing receipt.
+            let mut asked = ready.clone();
+            for action in [Action::CastSpell(spell), pay] {
+                advance_until_decision(&mut asked);
+                step(&mut asked, action).unwrap();
+            }
+            advance_until_decision(&mut asked);
+            let seen = views(&asked);
+            assert_eq!(views(&reload(&asked)), seen, "{player:?} {discards}");
+            for (viewer, view) in SEATS.into_iter().zip(&seen) {
+                let what = format!("{player:?} {discards} seen by {viewer:?}");
+                let menu = view.projection.exile_order.as_ref();
+                assert_eq!(menu.is_some(), viewer == player, "{what}");
+                let [row] = view.projection.surface.stack.as_slice() else {
+                    panic!("{what}: {:?}", view.projection.surface.stack);
+                };
+                assert_eq!(row.source.arena_id, spell.0, "{what}");
+                assert_eq!(row.controller, PlayerSeatV1::from(player), "{what}");
+                assert!(row.targets.is_empty(), "{what}");
+                assert!(row.paid_cost_refs.is_empty(), "{what}");
+            }
+
+            for index in [0u16, 1] {
+                let mut ends = Vec::new();
+                for loaded in [false, true] {
+                    let what = format!("{player:?} {discards} option {index}, loaded: {loaded}");
+                    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+                    let reset = serde_json::json!({
+                        "request_type": "reset",
+                        "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                        "request_id": "reset",
+                        "episode_id": 1837,
+                        "env_seed": 603,
+                        "max_physical_decisions": 4096,
+                        "max_policy_steps": 4096,
+                        "decks": [
+                            {"cards": [{"name": "Forest", "count": 40}]},
+                            {"cards": [{"name": "Forest", "count": 40}]}
+                        ]
+                    });
+                    let reply: LimitedReplyV1 =
+                        serde_json::from_str(&server.handle_line(&reset.to_string())).unwrap();
+                    assert!(matches!(reply.body, LimitedReplyBodyV1::Decision { .. }));
+
+                    install(&mut server, ready.clone());
+                    submit(
+                        &mut server,
+                        |action| matches!(action, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == spell.0),
+                    );
+                    let mut question = submit(&mut server, |action| match action {
+                        ActionSemanticV1::ChooseCostTarget { candidate, .. } => {
+                            candidate.arena_id == victim.0
+                        }
+                        ActionSemanticV1::Discard { cards, .. } => {
+                            matches!(cards.as_slice(), [card] if card.arena_id == victim.0)
+                        }
+                        _ => false,
+                    });
+                    if loaded {
+                        let saved = reload(server.active.as_ref().unwrap().game_state());
+                        install(&mut server, saved);
+                        question = current(&server);
+                    }
+
+                    assert_eq!(question.acting_player, PlayerSeatV1::from(player), "{what}");
+                    let projection = &question.observation.projection;
+                    assert_eq!(
+                        projection.surface.stack,
+                        seen[player.index()].projection.surface.stack,
+                        "{what}"
+                    );
+                    let menu = projection.exile_order.as_ref().unwrap();
+                    assert_eq!((menu.player, menu.source), (player, asking), "{what}");
+                    assert_eq!(
+                        menu.outcomes,
+                        [
+                            PublicOutcomeV1::Exile,
+                            PublicOutcomeV1::ExileWithVoidCounter
+                        ],
+                        "{what}"
+                    );
+                    let options = question
+                        .legal_actions
+                        .iter()
+                        .map(|action| match &action.semantic {
+                            ActionSemanticV1::ChooseEffectOption {
+                                source,
+                                option_index,
+                                option_count: 2,
+                                ..
+                            } if source.arena_id == asking.0 => *option_index,
+                            other => panic!("{what}: {other:?}"),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(options, [0, 1], "{what}");
+
+                    let paid = answer(&mut server, index, asking);
+                    assert_eq!(paid.acting_player, PlayerSeatV1::from(player), "{what}");
+                    assert!(paid.observation.projection.exile_order.is_none(), "{what}");
+                    let game = server.active.as_ref().unwrap().game_state();
+                    assert_eq!(game.objects.get(victim).zone, Zone::Exile, "{what}");
+                    assert_eq!(
+                        crate::eternal_e9b_v1::has_void_counter(game, victim),
+                        index == 1,
+                        "{what}"
+                    );
+
+                    // The spell is black or red too, so it asks again as it leaves
+                    // the stack.
+                    for _ in 0..2 {
+                        submit(&mut server, |action| {
+                            matches!(action, ActionSemanticV1::Pass { .. })
+                        });
+                    }
+                    answer(&mut server, 0, spell);
+                    let game = server.active.as_ref().unwrap().game_state();
+                    assert!(game.stack.is_empty(), "{what}");
+                    // Two cards, and life equal to the Angler's mana value. Or two
+                    // cards beside the Island, and 2 damage.
+                    let [own, other] = [player, opponent].map(|seat| &game.players[seat.index()]);
+                    let expected = if discards { (3, 20, 18) } else { (2, 27, 20) };
+                    assert_eq!((own.hand.len(), own.life, other.life), expected, "{what}");
+                    ends.push(serde_json::to_string(game).unwrap());
+                }
+                assert_eq!(ends[0], ends[1], "{player:?} {discards} option {index}");
+            }
+        }
     }
 
     #[cfg(feature = "eternal-fixtures")]
@@ -2151,6 +2634,55 @@ mod tests {
             assert_eq!(
                 active.game_state().engine.halted,
                 Some((UnsupportedMechanic::StackSizeCapExceeded, monolith))
+            );
+        }
+    }
+
+    /// c4 rows 25 and 26 (round 12): an opening deal that crosses the work
+    /// bound ends the reset there. The halted world gets none of the reset's
+    /// setup (Foundations combat first), and the session's first response is
+    /// the terminal. Below that point the reset sets combat up as before.
+    #[test]
+    #[cfg(feature = "limited-fdn-fixtures")]
+    fn a_crossing_in_the_opening_deal_writes_no_reset_setup() {
+        use crate::ids::PlayerId;
+        let forest = card_id_by_name("Forest").unwrap();
+        let elves = card_id_by_name("Llanowar Elves").unwrap();
+        let cards = [vec![forest; 20], vec![elves; 20]].concat();
+        let identity = content_identity(&cards);
+        let reset = || {
+            RlEpisodeSessionV1::reset_with_custom_decks_companions_london_shroud_stack_cap_and_effect_rows_v1(
+                7,
+                123,
+                8192,
+                16384,
+                None,
+                PlayerId::P0,
+                [identity.clone(), identity.clone()],
+                [&cards, &cards],
+                [None, None],
+                None,
+                PriorityModeV1::EngineWindowsV1,
+                true,
+                true,
+                true,
+                false,
+            )
+        };
+        let fit = reset().unwrap();
+        assert!(fit.game_state().engine.combat.foundations_v1.is_some());
+        // Each bound below the deal's own charges makes one of them the
+        // crossing (the deal of 2 x 7 cards charges more than 13 steps).
+        for bound in [0, 1, 6, 13] {
+            let crossed = crate::step_bound_v1::with_bound_v1(bound, || reset().unwrap());
+            let state = crossed.game_state();
+            assert!(
+                state.engine.combat.foundations_v1.is_none(),
+                "bound {bound}: combat set up after the crossing"
+            );
+            assert!(
+                matches!(crossed.current_response(), RlSessionResponseV1::Terminal(_)),
+                "bound {bound}: the first response is not the terminal"
             );
         }
     }

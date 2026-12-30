@@ -12,7 +12,7 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{ManaColor, Pip};
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Zone};
+use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
 fn ready(actor: PlayerId) -> GameState {
     let forest = card_id_by_name("Forest").unwrap();
@@ -518,6 +518,136 @@ fn unupgraded_combat_has_no_impulse_and_rogue_double_strike_exiles_twice_both_se
                 engine::has_effective_keyword(&state, source, Keywords::DOUBLE_STRIKE),
                 upgraded
             );
+        }
+    }
+}
+
+/// Pass, without blocks, until `done` accepts a decision, and leave it open.
+fn pass_until(state: &mut GameState, done: impl Fn(&GameState, &Decision) -> bool) {
+    for _ in 0..200 {
+        let decision = next(state);
+        if done(state, &decision) {
+            return;
+        }
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        engine::step(state, action).unwrap();
+    }
+    panic!("pass bound");
+}
+
+/// The Sanctuary under Witness Protection. `animated` says whether its own
+/// ability resolved after the Aura attached.
+fn assert_protected(state: &GameState, land: ObjectId, aura: ObjectId, animated: bool) {
+    assert_eq!(state.objects.get(land).attachments, [aura]);
+    assert!(engine::object_has_type(state, land, CardType::Creature));
+    assert!(!engine::object_has_type(state, land, CardType::Land));
+    assert_eq!(
+        engine::effective_name(state, land),
+        "Legitimate Businessperson"
+    );
+    let size = if animated { 3 } else { 1 };
+    assert_eq!(engine::effective_power(state, land), size);
+    assert_eq!(engine::effective_toughness(state, land), size);
+    assert_eq!(
+        engine::has_effective_keyword(state, land, Keywords::VIGILANCE),
+        animated
+    );
+    if animated {
+        for &subtype in Subtype::CREATURE_TYPES {
+            assert!(
+                engine::has_effective_subtype(state, land, subtype),
+                "{subtype:?}"
+            );
+        }
+    } else {
+        assert_eq!(
+            engine::effective_subtype_ids(state, land),
+            [Subtype::Citizen.stable_id()]
+        );
+    }
+}
+
+/// Soulstone Sanctuary's ability resolves once, so that Witness Protection can
+/// enchant it. If the Aura attaches while a second activation waits on the
+/// stack, that activation applies over it when it resolves (CR 613.7): the
+/// Sanctuary has vigilance and every creature type again, and it attacks
+/// without tapping (CR 702.20b). In the other order the Aura is the later
+/// effect, and the Sanctuary has neither.
+///
+/// Before #1442, only vigilance, the creature types and the untapped attacker
+/// were wrong. Power, toughness, card types and name were already right, so
+/// they are no proof of the change. The other order is a control.
+#[test]
+fn issue1442_a_later_sanctuary_activation_keeps_vigilance_over_witness_protection() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for in_response in [true, false] {
+            let mut state = ready(actor);
+            let land = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+            put(&mut state, actor, "High Fae Trickster", Zone::Battlefield);
+            let aura = put(&mut state, actor, "Witness Protection", Zone::Hand);
+            activate(&mut state, actor, land, 0, 0, 4);
+            settle(&mut state);
+            assert!(engine::object_has_type(&state, land, CardType::Creature));
+            activate(&mut state, actor, land, 0, 0, 4);
+            if !in_response {
+                settle(&mut state);
+            }
+
+            // With the ability on the stack, this needs the Trickster's flash.
+            actor_priority(&mut state, actor);
+            state.players[actor.index()].mana_pool = [0; 6];
+            state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+            assert!(
+                matches!(next(&mut state), Decision::CastSpellOrPass { castable_spells, .. }
+                if castable_spells.contains(&aura))
+            );
+            engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+            assert!(
+                matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(land)))
+            );
+            engine::step(&mut state, Action::ChooseTarget(Target::Object(land))).unwrap();
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+            let waiting = usize::from(in_response);
+            assert_eq!(state.stack.len(), waiting + 1);
+            assert_eq!(state.stack[waiting].source, aura);
+
+            let mut reloaded = restore(&state);
+            for game in [&mut state, &mut reloaded] {
+                // The Aura resolves first. The Sanctuary has lost its abilities.
+                pass_until(game, |now, _| now.stack.len() == waiting);
+                assert_protected(game, land, aura, false);
+                settle(game);
+                assert_protected(game, land, aura, in_response);
+
+                pass_until(game, |_, decision| {
+                    matches!(decision, Decision::DeclareAttackers { .. })
+                });
+                let mut again = restore(game);
+                for current in [&mut *game, &mut again] {
+                    assert!(
+                        matches!(next(current), Decision::DeclareAttackers { eligible, .. }
+                        if eligible.contains(&land))
+                    );
+                    assert!(!current.objects.get(land).tapped);
+                    engine::step(current, Action::DeclareAttackers(vec![land])).unwrap();
+                    assert_eq!(current.objects.get(land).tapped, !in_response);
+                    pass_until(current, |now, _| now.step == Step::Main2);
+                    assert_eq!(current.objects.get(land).tapped, !in_response);
+                    assert_eq!(
+                        current.players[actor.opponent().index()].life,
+                        if in_response { 17 } else { 19 }
+                    );
+                    assert_protected(current, land, aura, in_response);
+                }
+                assert_eq!(*game, again);
+            }
+            assert_eq!(state, reloaded);
         }
     }
 }

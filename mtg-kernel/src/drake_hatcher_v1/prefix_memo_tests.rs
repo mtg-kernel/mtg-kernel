@@ -11,6 +11,8 @@ use crate::limited_match_v1::{
     RulesAdmissionV1, SessionKindV1,
 };
 use crate::state::GameState;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 const SAMPLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -92,7 +94,16 @@ const SLOW: [DealV1; 4] = [
 
 /// Plays `deal`, showing `observe` the state before each step, and checks
 /// it ends as recorded.
+/// Plays `deal` outside validation frames: the engine's Drake validations are
+/// unmetered and use the memos these tests are about. Metered validations
+/// (inside a frame) consult no memo and replay every enclosing row;
+/// `metered_drake_validation_cost_by_history_length` measures them and checks
+/// their verdicts against these.
 fn play(deal: &DealV1, observe: &mut dyn FnMut(&GameState)) {
+    crate::step_bound_v1::without_validation_frames_v1(|| play_framed(deal, observe));
+}
+
+fn play_framed(deal: &DealV1, observe: &mut dyn FnMut(&GameState)) {
     let decks = split_decks(deal.split);
     let (indices, env_seed, starting) = deal_pair_v1(1, deal.pair, decks.len()).unwrap();
     assert_eq!(indices.map(|i| decks[i].0.as_str()), deal.decks);
@@ -278,6 +289,312 @@ fn slow_drake_staging_eval_458() {
     compare_slow_deal_staging(&SLOW[3], false);
 }
 
+/// Cost of metered Drake custody validation by history length (T17 row 19).
+/// Along recorded train pair 29, at the first decision with at least 1, 2,
+/// 4, ... journal rows and at its last decision: one metered validation
+/// (every enclosing row replayed and charged, no memo consulted) against one
+/// unmetered validation with the memos the game left, and one decision
+/// interval (a pass or an empty declaration) played metered and unmetered.
+/// Prints the charged steps and wall times, and checks that the metered and
+/// unmetered verdicts agree. Measurement only: `cargo test --features
+/// limited-fdn-fixtures --lib metered_drake_validation_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "measurement of metered Drake custody validation"]
+fn metered_drake_validation_cost_by_history_length() {
+    use crate::engine::{self, Action, Decision};
+    use crate::step_bound_v1::{
+        steps_since_decision_v1, take_driver_counts_v1, validate_metered_v1,
+        without_validation_frames_v1, StopV1,
+    };
+    use std::time::Instant;
+
+    let mut samples = Vec::new();
+    let mut next = 1;
+    let mut last = None;
+    play(&PAIR_29, &mut |state| {
+        if rows(state) >= next {
+            next = rows(state) * 2;
+            samples.push(state.clone());
+        }
+        last = Some(state.clone());
+    });
+    samples.extend(last);
+    for state in samples {
+        let journal_rows = rows(&state);
+        let enclosing = state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(custody::journal)
+            .filter(|row| matches!(row.value, JournalV1::Enclosing { .. }))
+            .count();
+        let started = Instant::now();
+        let unmetered = custody::validate(&state);
+        let unmetered_ms = started.elapsed().as_millis() as u64;
+        let mut world = state.clone();
+        world.engine.event_history.take_step_budget_v1();
+        custody::reset_replay_memo_for_test();
+        let started = Instant::now();
+        let metered = validate_metered_v1(&mut world, custody::validate);
+        let metered_ms = started.elapsed().as_millis() as u64;
+        let crossed = matches!(metered, Err(StopV1::Crossed(_)));
+        if !crossed {
+            assert_eq!(metered.is_ok(), unmetered.is_ok(), "{journal_rows} rows");
+        }
+        // One decision interval from this state: (charged steps, ms).
+        let interval = |framed: bool| {
+            let mut world = state.clone();
+            let mut run = || {
+                let action = match engine::advance_until_decision(&mut world) {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                    _ => return None,
+                };
+                take_driver_counts_v1();
+                let started = Instant::now();
+                let _ = engine::step(&mut world, action);
+                engine::advance_until_decision(&mut world);
+                let steps = take_driver_counts_v1().into_iter().sum::<u64>();
+                Some((steps, started.elapsed().as_millis() as u64))
+            };
+            if framed {
+                run()
+            } else {
+                without_validation_frames_v1(run)
+            }
+        };
+        println!(
+            "metered_drake_validation_v1 {}",
+            serde_json::json!({
+                "rows": journal_rows,
+                "enclosing_rows": enclosing,
+                "validation_metered_steps": steps_since_decision_v1(&world),
+                "validation_metered_ms": metered_ms,
+                "validation_unmetered_ms": unmetered_ms,
+                "validation_crossed": crossed,
+                "interval_metered": interval(true),
+                "interval_unmetered": interval(false),
+            })
+        );
+    }
+}
+
+/// T17 crossing sweep in a recorded game: from the first decision at which
+/// train pair 29 has Drake custody rows, every charge of the next intervals
+/// (the custody replays and the native work of the deal's cards included),
+/// made the crossing, ends that interval there, and no reconstruction runs
+/// outside a metered frame. Heavy: `cargo test --features
+/// limited-fdn-fixtures --lib sweep_of_recorded_drake -- --ignored`.
+#[test]
+#[ignore = "heavy recorded-game crossing sweep"]
+fn step_bound_sweep_of_recorded_drake_pair_29_after_the_hatcher() {
+    use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+    let mut start = None;
+    play(&PAIR_29, &mut |state| {
+        if start.is_none() && rows(state) > 0 {
+            start = Some(state.clone());
+        }
+    });
+    let state = start.expect("the deal reaches Drake custody");
+    unmetered_reconstructions_v1::take();
+    let (swept, late) = sweep_v1::sweep(state, 12, 29);
+    let unmetered = unmetered_reconstructions_v1::take();
+    println!("drake_pair_29_sweep_v1 swept={swept} late={}", late.len());
+    assert!(swept > 50, "{swept}");
+    assert!(
+        late.is_empty(),
+        "{} intervals did not end at their crossing: {:?}",
+        late.len(),
+        late.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// Train pair `pair` of the sample played 40 decisions in with random
+/// policies: the world the limited deal sweeps start from.
+fn limited_deal_opening_v1(decks: &[(String, Vec<u16>)], pair: u64) -> GameState {
+    let limits = GameLimitsV1 {
+        max_turns: 100,
+        max_decisions: 40,
+        full_validation: false,
+        session: RULES_ONLY_ALL,
+    };
+    let random = PolicySpecV1::Random;
+    let (indices, env_seed, starting) = deal_pair_v1(1, pair, decks.len()).unwrap();
+    let mut last = None;
+    let _ = play_game_observed_v1(
+        indices.map(|i| decks[i].1.as_slice()),
+        [&random, &random],
+        [None, None],
+        env_seed,
+        starting,
+        limits,
+        &mut |session| last = Some(session.game_state().clone()),
+    );
+    last.expect("an observed state")
+}
+
+/// T17 crossing sweep at the openings of limited deals, reaching the
+/// deferral sites of more cards: train pairs 0 to 7 of the sample, each
+/// played 40 decisions in with random policies, then 8 intervals swept with
+/// seeded answers. Every charge, made the crossing, ends its interval there
+/// (an interval that ends before its crossing charge did no work past it),
+/// and no reconstruction runs outside a metered frame. Heavy: `cargo test
+/// --features limited-fdn-fixtures --lib sweep_of_limited_deal_openings --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "heavy crossing sweep over limited deals"]
+fn step_bound_sweep_of_limited_deal_openings() {
+    use crate::step_bound_v1::{sweep_v1, unmetered_reconstructions_v1};
+    let decks = split_decks("train");
+    let mut swept = 0;
+    let mut late = Vec::new();
+    unmetered_reconstructions_v1::take();
+    for pair in 0..8 {
+        let (count, found) = sweep_v1::sweep(limited_deal_opening_v1(&decks, pair), 8, pair);
+        swept += count;
+        // Each finding keeps its deal: (pair, late work).
+        late.extend(found.into_iter().map(|work| (pair, work)));
+    }
+    let unmetered = unmetered_reconstructions_v1::take();
+    let (early, late): (Vec<_>, Vec<_>) = late
+        .into_iter()
+        .partition(|(_, work)| work.ended_at < work.crossing_charge);
+    println!(
+        "limited_deal_openings_sweep_v1 swept={swept} early={} late={}",
+        early.len(),
+        late.len()
+    );
+    for (pair, work) in &late {
+        println!("limited_deal_openings_late_v1 pair={pair} {work:?}");
+    }
+    assert!(swept > 100, "{swept}");
+    assert!(early
+        .iter()
+        .all(|(_, work)| work.appended_after.is_empty() && work.sites.is_empty()));
+    assert!(
+        late.is_empty(),
+        "{} intervals ran on after their crossing: {:?}",
+        late.len(),
+        late.iter().take(4).collect::<Vec<_>>()
+    );
+    assert!(
+        unmetered.is_empty(),
+        "unmetered reconstructions: {unmetered:?}"
+    );
+}
+
+/// The limited deal sweep's two late intervals at 331e4a25, each run on its
+/// own: at a turn's Untap entry the first-life-gain turn receipt was the
+/// crossing charge, and the first-life-loss receipt, both turn ledgers and
+/// the priority reset still followed it. Over the same deals and intervals,
+/// every charge whose crossing is a turn receipt (found by the crossing's
+/// call site) is replayed alone: the interval ends at that charge, with no
+/// later charge, ledger write or priority reset. Each is printed with its
+/// deal, interval and charge, and both historical intervals (pair 1's
+/// interval 2 and pair 3's interval 0, a life-gain receipt crossing in
+/// each) must be among them. Heavy: `cargo test --features
+/// limited-fdn-fixtures --lib untap_turn_receipt_crossings -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "heavy: replays the limited deal sweep's intervals"]
+fn step_bound_untap_turn_receipt_crossings_end_their_intervals() {
+    use crate::engine::{self, Decision};
+    use crate::step_bound_v1::{
+        late_charges_v1, late_fingerprints_v1, late_writes_v1, sweep_v1, take_driver_counts_v1,
+        with_bound_v1,
+    };
+    let decks = split_decks("train");
+    let mut found = Vec::new();
+    let mut late = Vec::new();
+    for pair in 0..8u64 {
+        let mut world = limited_deal_opening_v1(&decks, pair);
+        let mut decision = engine::advance_until_decision(&mut world);
+        for interval in 0..8usize {
+            let Some(action) = sweep_v1::answer(&world, &decision, pair, interval) else {
+                break;
+            };
+            let before = world.clone();
+            take_driver_counts_v1();
+            if engine::step(&mut world, action.clone()).is_err() {
+                break;
+            }
+            decision = engine::advance_until_decision(&mut world);
+            let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+            for k in 1..=cost {
+                let mut branch = before.clone();
+                with_bound_v1(k - 1, || {
+                    take_driver_counts_v1();
+                    late_charges_v1::take();
+                    late_fingerprints_v1::take();
+                    late_writes_v1::take();
+                    let _ = engine::step(&mut branch, action.clone());
+                    let terminal = engine::advance_until_decision(&mut branch);
+                    let ended_at = take_driver_counts_v1().into_iter().sum::<u64>();
+                    let halted = matches!(
+                        terminal,
+                        Decision::Halted {
+                            mechanic: crate::engine::UnsupportedMechanic::StepBoundExceeded,
+                            ..
+                        }
+                    );
+                    let crossing = late_charges_v1::crossing_site().unwrap_or_default();
+                    let sites = late_charges_v1::take();
+                    let fingerprints = late_fingerprints_v1::take();
+                    let writes = late_writes_v1::take();
+                    if !(crossing.contains("life_gain_turn_v1.rs")
+                        || crossing.contains("life_loss_turn_v1.rs"))
+                    {
+                        return;
+                    }
+                    println!(
+                        "untap_turn_receipt_crossing_v1 pair={pair} interval={interval} \
+                         charge={k} site={crossing} ended_at={ended_at} \
+                         late_charges={sites:?} late_writes={writes:?} \
+                         late_fingerprints={fingerprints}"
+                    );
+                    found.push((pair, interval, k, crossing.contains("life_gain_turn_v1.rs")));
+                    if ended_at != k
+                        || !sites.is_empty()
+                        || !writes.is_empty()
+                        || fingerprints != 0
+                        || !halted
+                    {
+                        late.push((pair, interval, k, ended_at, sites, writes, fingerprints));
+                    }
+                });
+            }
+            if matches!(
+                decision,
+                Decision::GameOver { .. } | Decision::Halted { .. }
+            ) {
+                break;
+            }
+        }
+    }
+    // The two historical late intervals are among them, each its own
+    // interval: pair 1's interval 2 and pair 3's interval 0, where the
+    // life-gain turn receipt was the crossing and the life-loss receipt
+    // still followed it at 331e4a25.
+    for (pair, interval) in [(1u64, 2usize), (3, 0)] {
+        assert!(
+            found
+                .iter()
+                .any(|&(p, i, _, gain)| p == pair && i == interval && gain),
+            "pair {pair} interval {interval}: {found:?}"
+        );
+    }
+    assert!(
+        late.is_empty(),
+        "(pair, interval, charge, ended at, late charges, late writes, late fingerprints): {late:?}"
+    );
+}
+
 fn kind_name(value: &JournalV1) -> &'static str {
     match value {
         JournalV1::CombatInput { .. } => "CombatInput",
@@ -314,6 +631,7 @@ fn altered(state: &GameState) -> Vec<(String, GameState)> {
         s.engine
             .event_history
             .push(CommittedEvent::DrakeHistoryRefV1 { index: 0 })
+            .defer_crossing_v1()
     });
     add("journal in trigger log".into(), &|s: &mut GameState| {
         let last = s
@@ -344,9 +662,12 @@ fn altered(state: &GameState) -> Vec<(String, GameState)> {
                     if reindex {
                         row.index = s.engine.event_history.len() as u64;
                     }
-                    s.engine.event_history.push(CommittedEvent::DrakeJournalV1 {
-                        record: std::sync::Arc::new(row),
-                    });
+                    s.engine
+                        .event_history
+                        .push(CommittedEvent::DrakeJournalV1 {
+                            record: std::sync::Arc::new(row),
+                        })
+                        .defer_crossing_v1();
                     s.engine.drake_ledger_v1.issued += 1;
                 },
             );
@@ -467,11 +788,17 @@ fn rows_checked_per_step_stay_bounded_after_drake_hatcher_is_cast() {
                 }
             });
         };
-        if memo {
-            run();
-        } else {
-            custody::without_prefix_memo_for_test(run);
-        }
+        // Metered validations (those the driver and the step run) consult
+        // neither memo (T17 row 19; `metered_drake_custody_cost_on_recorded_deals`
+        // measures them), so the memos are measured where they are still
+        // used: validations outside a metered frame.
+        crate::step_bound_v1::without_validation_frames_v1(|| {
+            if memo {
+                run();
+            } else {
+                custody::without_prefix_memo_for_test(run);
+            }
+        });
         let windows = marks
             .windows(2)
             .map(|pair| {
@@ -548,7 +875,8 @@ fn collection_tail_matches_full_scan_on_append_divergence_and_tamper() {
             .event_history
             .push(CommittedEvent::DrakeJournalV1 {
                 record: Arc::new(record),
-            });
+            })
+            .defer_crossing_v1();
         branch.engine.drake_ledger_v1.issued += 1;
         assert_eq!(
             branch.engine.event_history.prefix_memo_v1().unwrap().0,
@@ -573,7 +901,8 @@ fn collection_tail_matches_full_scan_on_append_divergence_and_tamper() {
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: Arc::new(collection),
-        });
+        })
+        .defer_crossing_v1();
     branch.engine.drake_ledger_v1.issued += 1;
     compare(&branch, Ok(&[]));
 
@@ -649,7 +978,8 @@ fn checked_relations_skip_enclosing_rows_and_reject_backward_tamper() {
             .event_history
             .push(CommittedEvent::DrakeJournalV1 {
                 record: Arc::new(row),
-            });
+            })
+            .defer_crossing_v1();
         branch.engine.drake_ledger_v1.issued += 1;
         branch
     };
@@ -715,7 +1045,10 @@ fn a_copy_adopts_the_longer_prefix_another_copy_accepted() {
     let copy = |added: &[CommittedEvent]| {
         let mut copy = later.clone();
         copy.engine.event_history = earlier.engine.event_history.clone();
-        copy.engine.event_history.extend(added.iter().cloned());
+        copy.engine
+            .event_history
+            .try_extend(added.iter().cloned())
+            .defer_crossing_v1();
         assert_eq!(covered(&copy), Some(start));
         copy
     };
@@ -784,7 +1117,8 @@ fn prefixes_expire_with_their_histories_when_added_worlds_hold_older_prefixes() 
         .event_history
         .push(CommittedEvent::DrakeJournalV1 {
             record: std::sync::Arc::new(record),
-        });
+        })
+        .defer_crossing_v1();
     custody::extend_prefix_for_test(&longer.engine.event_history);
     let extended = memo(&longer);
     assert!(!extended.ptr_eq(&shorter));

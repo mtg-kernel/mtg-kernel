@@ -71,9 +71,10 @@ fn settle(state: &mut GameState) -> Option<Decision> {
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => return Some(other),
         }
@@ -84,7 +85,7 @@ fn raid(state: &mut GameState, actor: PlayerId, nonempty: bool) {
     let attacker = put(state, actor, "Llanowar Elves", Zone::Battlefield);
     state.step = Step::DeclareAttackers;
     assert!(matches!(next(state), Decision::DeclareAttackers { player, .. } if player == actor));
-    engine::step(
+    crate::issue_v1::step(
         state,
         Action::DeclareAttackers(if nonempty { vec![attacker] } else { vec![] }),
     )
@@ -97,9 +98,9 @@ fn raid(state: &mut GameState, actor: PlayerId, nonempty: bool) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareBlockers { .. } => {
-                engine::step(state, Action::DeclareBlockers(vec![])).unwrap()
+                crate::issue_v1::step(state, Action::DeclareBlockers(vec![])).unwrap()
             }
             other => panic!("unexpected combat decision {other:?}"),
         }
@@ -114,7 +115,7 @@ fn cast(state: &mut GameState, actor: PlayerId) -> ObjectId {
         matches!(next(state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     assert!(state.stack.iter().any(|item| item.source == source));
     source
@@ -138,7 +139,7 @@ fn choose(state: &mut GameState, cards: &[ObjectId]) {
         {
             break;
         }
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
     }
     if state
         .engine
@@ -148,7 +149,7 @@ fn choose(state: &mut GameState, cards: &[ObjectId]) {
         .choice
         .is_some()
     {
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
     }
 }
 #[test]
@@ -263,7 +264,7 @@ fn multi_top_unlooked_duplicates_and_restore_authority_tampering_refuse_without_
         let original = state.players[actor.index()].library.clone();
         cast(&mut state, actor);
         settle(&mut state).unwrap();
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(original[0])),
         )
@@ -520,7 +521,7 @@ fn actual_ability_removal_suppresses_deathtouch_and_keeps_already_captured_raid_
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            crate::issue_v1::step(&mut state, Action::Pass).unwrap();
         }
         assert!(entered);
         assert!(engine::has_effective_keyword(
@@ -533,9 +534,9 @@ fn actual_ability_removal_suppresses_deathtouch_and_keeps_already_captured_raid_
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&aura))
         );
-        engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
         assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
         let mut attached = false;
         for _ in 0..20 {
@@ -545,7 +546,7 @@ fn actual_ability_removal_suppresses_deathtouch_and_keeps_already_captured_raid_
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            crate::issue_v1::step(&mut state, Action::Pass).unwrap();
         }
         assert!(attached);
         assert!(!engine::has_effective_keyword(
@@ -613,7 +614,7 @@ fn manufactured_closed_boundary_cannot_skip_the_actual_private_graveyard_operati
         forged.previous_history_index = Some(last.history_index);
         forged.ordinal += 1;
         forged.pending = None;
-        corrupt
+        let _ = corrupt
             .engine
             .event_history
             .push(event::CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt: forged });
@@ -743,7 +744,7 @@ fn genuine_legend_waiting_raid_trigger_keeps_its_original_controller_before_lege
         let mut restored = replay(&corrupt);
         assert!(engine::step(&mut restored, Action::ChooseLegendPermanent(candidates[0])).is_err());
         assert_eq!(before, serde_json::to_vec(&restored).unwrap());
-        engine::step(&mut state, Action::ChooseLegendPermanent(candidates[0])).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseLegendPermanent(candidates[0])).unwrap();
         assert!(
             matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { player, .. }) if player == actor)
         );
@@ -760,7 +761,7 @@ fn published_before_private_look(state: &mut GameState, source: ObjectId) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("expected real entry resolution {other:?}"),
         }
     }

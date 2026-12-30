@@ -179,8 +179,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -408,7 +409,7 @@ mod future_printed {
             let mut bad = core.clone();
             bad.objects.get_mut(banner).v4.chosen_color = Some(ManaColor::R);
             let bytes = serde_json::to_vec(&bad).unwrap();
-            assert!(engine::step(&mut bad, Action::Pass).is_err());
+            assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
             assert!(crate::banner_observation_v1::observe_v1(
                 &bad,
                 &crate::policy_surface_v5::PolicySurfaceV5::new_for_session(),
@@ -495,7 +496,7 @@ mod future_printed {
                 );
                 assert!(matches!(engine::advance_until_decision(&mut core),
                     engine::Decision::ChooseEntryColorV36 { player, entry_ordinal: 1, .. } if player == actor));
-                engine::step(&mut core, Action::ChooseEffectOption(4)).unwrap();
+                engine::issue_and_step_for_test(&mut core, Action::ChooseEffectOption(4)).unwrap();
                 assert!(matches!(engine::advance_until_decision(&mut core),
                     engine::Decision::ChooseEntryColorV36 { player, entry_ordinal: 0, .. } if player == actor.opponent()));
                 for id in [own, other] {

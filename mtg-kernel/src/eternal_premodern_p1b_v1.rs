@@ -43,6 +43,7 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -508,8 +509,20 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
     if live.zone != Zone::Battlefield || live.controller != player {
         return false;
     }
-    event::log_sacrifice(state, object);
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    // The resolving adapter settles a crossing at the original source.
+    // Neither a marker nor a move that crossed can start a follow-up draw.
+    if event::log_sacrifice_owned(state, object, None).is_err() {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "P1b sacrifice move");
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard))
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "P1b sacrifice destination");
     state.objects.get(object).zone != Zone::Battlefield
 }
 
@@ -517,14 +530,23 @@ fn sacrifice(state: &mut GameState, object: ObjectId, player: PlayerId) -> bool 
 fn create_tokens(ctx: &ExecCtx, state: &mut GameState, name: &str, count: u16) {
     let token = token_id(name);
     for _ in 0..count {
-        crate::effect::execute(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Decree of Justice token iteration",
+        );
+        if crate::effect::try_execute_v1(
             &EffectOp::CreateToken {
                 token_def: token,
                 controller: PlayerRef::Controller,
             },
             ctx,
             state,
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -551,7 +573,9 @@ fn counter_spell_item(state: &mut GameState, item: StackItemId, source: ObjectId
     if uncounterable {
         return;
     }
-    if crate::engine::counter_stack_item_by_id(state, item).is_err() {
+    if let Err(crate::step_bound_v1::StopV1::Refused(_)) =
+        crate::engine::counter_stack_item_by_id(state, item)
+    {
         halt(state, source);
     }
 }
@@ -851,6 +875,25 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 
 // ---- Effect leaves ------------------------------------------------------------------
 
+fn resolve_wave_exile(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
+    let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
+        return Ok(());
+    };
+    let Some(wave) = ability_source_link(ctx) else {
+        return Ok(());
+    };
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile))?;
+    let live = state.objects.get(creature);
+    // A token ceases to exist in exile and never returns.
+    if live.zone != Zone::Exile || live.v4.is_token {
+        return Ok(());
+    }
+    let exiled = live_link(state, creature);
+    p1b_state(state).wave_exiles.push((wave, exiled));
+    Ok(())
+}
+
 pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         P1bOpV1::WrathOfGodV1 => {
@@ -886,6 +929,9 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             crate::engine::pay_plan(state, ctx.controller, &plan);
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
             create_tokens(ctx, state, SOLDIER_TOKEN, *x);
         }
         P1bOpV1::DecreeCounterV1 { spell } => {
@@ -953,7 +999,11 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if crate::engine::effective_power(state, creature) > i32::from(counters) {
                 return;
             }
-            crate::standard_cards_v1::gain_control(state, creature, ctx.controller);
+            let Ok(()) =
+                crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)
+            else {
+                return;
+            };
         }
         P1bOpV1::AllureCounterV1 => {
             let Some(allure) = live_ability_source(ctx, state) else {
@@ -967,20 +1017,9 @@ pub(crate) fn execute(op: &P1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         P1bOpV1::WaveExileV1 => {
-            let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
-            };
-            let Some(wave) = ability_source_link(ctx) else {
-                return;
-            };
-            event::propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile));
-            let live = state.objects.get(creature);
-            // A token ceases to exist in exile and never returns.
-            if live.zone != Zone::Exile || live.v4.is_token {
-                return;
+            if let Err(crossed) = resolve_wave_exile(ctx, state) {
+                crossed.settle_at(state, ctx.source);
             }
-            let exiled = live_link(state, creature);
-            p1b_state(state).wave_exiles.push((wave, exiled));
         }
         P1bOpV1::FadingUpkeepV1 => {
             let Some(wave) = live_ability_source(ctx, state) else {
@@ -1147,7 +1186,7 @@ fn replenish_return(
         .copied()
         .filter(|&(aura, host)| binding_live(state, aura) && binding_live(state, host))
         .collect::<Vec<_>>();
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         rest.iter()
             .copied()
@@ -1155,8 +1194,11 @@ fn replenish_return(
             .chain(chosen.iter().map(|(aura, _)| *aura))
             .map(|card| ProposedEvent::zone_change(card.object, Zone::Battlefield))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     for (aura, host) in chosen {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Replenish Aura attachment");
         let live = state.objects.get(aura.object);
         if live.zone != Zone::Battlefield || !binding_live(state, host) {
             continue;
@@ -1270,6 +1312,12 @@ pub(crate) fn drive(
                 &path,
                 caster.opponent(),
             );
+            // Dredge or Miracle can require a generated-draw receipt here.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill draw frame");
             push_frame(
                 continuation,
                 EffectOp::DrawCards { player, count: 3 },
@@ -1417,6 +1465,13 @@ pub(crate) fn drive(
                 rest,
                 path,
             )
+        }
+        P1bOpV1::WaveExileV1 => {
+            resolve_wave_exile(&continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+            })?;
+            Ok(false)
         }
         other => {
             execute(other, &continuation.ctx, state);
@@ -1581,10 +1636,15 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "eternal-fixtures") || crate::step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
     note_spell_casts(state, events);
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill observer cleanup");
     note_entries(state, events);
     note_departures(state, events);
     prune(state);
@@ -1644,9 +1704,18 @@ fn note_spell_casts(state: &mut GameState, events: &[CommittedEvent]) {
         for standstill in standstills {
             let source = AbilitySourceContractV4::capture(state, standstill);
             let owner = state.objects.get(standstill).controller;
-            let effect = match crate::eternal_cards_v1::owned_draws_v1::standstill::capture(
+            let captured = crate::eternal_cards_v1::owned_draws_v1::standstill::capture(
                 state, source, spell, controller,
-            ) {
+            );
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Standstill observer continuation",
+            );
+            let effect = match captured {
                 Ok(Some(bound)) => bound,
                 // Copied/token sources retain their existing ordinary recipe;
                 // this physical successor does not claim their draw ownership.
@@ -1717,7 +1786,7 @@ fn note_entries(state: &mut GameState, events: &[CommittedEvent]) {
 
 /// Permanents leaving the battlefield: Parallax Wave's return.
 fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::ZoneChange {
             object,
             from: Zone::Battlefield,
@@ -1730,14 +1799,32 @@ fn note_departures(state: &mut GameState, events: &[CommittedEvent]) {
         let Some(live) = state.objects.try_get(object) else {
             continue;
         };
-        let departed = ObjectLinkV4 {
-            object,
-            zone_change_count: live.zone_change_count.saturating_sub(1),
-        };
         // "When this enchantment leaves the battlefield, each player returns
         // to the battlefield all cards they own exiled with it."
         if definition_name(state, object) == Some(PARALLAX_WAVE) && live.v4.face_index == 0 {
-            let source = AbilitySourceContractV4::capture(state, object);
+            // Control resets on departure and a flicker can already have
+            // returned the Wave. Bind both the trigger and its exile links
+            // to the battlefield incarnation that actually left.
+            let Some(zone_change_count) = crate::trigger::generation_before_move(
+                object,
+                live.zone_change_count,
+                &events[index..],
+            ) else {
+                continue;
+            };
+            let source = AbilitySourceContractV4 {
+                source: object,
+                card_def: live.card_def,
+                owner: live.owner,
+                controller: controller_before,
+                zone: Zone::Battlefield,
+                zone_change_count,
+                attached_to: None,
+            };
+            let departed = ObjectLinkV4 {
+                object,
+                zone_change_count,
+            };
             queue_trigger(
                 state,
                 source,

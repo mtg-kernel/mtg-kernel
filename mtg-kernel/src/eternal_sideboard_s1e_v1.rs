@@ -34,6 +34,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -411,22 +412,25 @@ pub(crate) fn base_power_toughness(state: &GameState, object: ObjectId) -> Optio
         .max_by_key(|(_, _, timestamp)| *timestamp)
 }
 
-/// Unable to Scream: "is a Toy artifact creature ... in addition to its
-/// other types" (layer 4). Whether `object` is an artifact and a creature
-/// because of it.
-pub(crate) fn adds_artifact_creature(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures") && scream_timestamp(state, object).is_some()
-}
-
-/// The Toy creature type Unable to Scream adds with those types.
-pub(crate) fn is_toy(state: &GameState, object: ObjectId) -> bool {
-    adds_artifact_creature(state, object)
+/// Scream adds its types in layer 4. A later type setter overwrites that
+/// addition, but leaves the Aura's other effects in force (CR 613.7).
+pub(crate) fn scream_type_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    let timestamp = scream_timestamp(state, host)?;
+    crate::eternal_sideboard_s1f_v1::type_settings(state, host)
+        .chain(crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(
+            state, host,
+        ))
+        .chain(crate::eternal_premodern_p3f_v1::skirge_timestamp(
+            state, host,
+        ))
+        .all(|setter| setter < timestamp)
+        .then_some(timestamp)
 }
 
 /// Unable to Scream: "As long as enchanted creature is face down, it can't
 /// be turned face up."
 pub(crate) fn cant_turn_face_up(state: &GameState, object: ObjectId) -> bool {
-    adds_artifact_creature(state, object)
+    scream_timestamp(state, object).is_some()
         && state
             .objects
             .try_get(object)
@@ -670,7 +674,11 @@ fn opponent_creatures(state: &GameState, controller: PlayerId) -> Vec<EffectObje
 
 /// Sacrifices every still-live permanent in `chosen` that `player`
 /// controls, at once.
-fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObjectBinding]) {
+fn sacrifice_all(
+    state: &mut GameState,
+    player: PlayerId,
+    chosen: &[EffectObjectBinding],
+) -> ChargeV1 {
     let live = chosen
         .iter()
         .copied()
@@ -682,17 +690,22 @@ fn sacrifice_all(state: &mut GameState, player: PlayerId, chosen: &[EffectObject
             })
         })
         .collect::<Vec<_>>();
+    if live.is_empty() {
+        return Ok(());
+    }
     for binding in &live {
-        event::log_sacrifice(state, binding.object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portal sacrifice iteration");
+        event::log_sacrifice_owned(state, binding.object, None)?;
     }
-    if !live.is_empty() {
-        event::propose_and_commit_batch(
-            state,
-            live.iter()
-                .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
-                .collect(),
-        );
-    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portal sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
+        state,
+        live.iter()
+            .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
+            .collect(),
+    )
 }
 
 /// Drives this module's choice-bearing leaves in the resumable interpreter.
@@ -717,7 +730,8 @@ pub(crate) fn drive(
             }
             let creatures = opponent_creatures(state, continuation.ctx.controller);
             if creatures.len() <= usize::from(PORTAL_SACRIFICES) {
-                sacrifice_all(state, opponent, &creatures);
+                sacrifice_all(state, opponent, &creatures)
+                    .map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let remaining = continuation.frames.clone();
@@ -773,7 +787,16 @@ pub(crate) fn execute(op: &S1eOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile));
+            // A crossing at the exile ends the spell before the time counters
+            // and the suspend record.
+            if event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(creature, Zone::Exile),
+            )
+            .is_err()
+            {
+                return;
+            }
             // A token ceases to exist in exile (704.5d). No catalog creature has
             // printed suspend, so the card always gains it.
             let exiled = state

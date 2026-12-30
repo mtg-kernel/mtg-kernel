@@ -155,9 +155,9 @@ pub(crate) fn capture_type_input(
 
 /// History validation runs this for every retained departure on every
 /// decision, and each run replays a scratch arena. The result depends only on
-/// the snapshot and, through the single `arena_len > arena_bound` check, on
-/// the bound. A snapshot that passed once therefore passes again exactly when
-/// its arena length is within the new bound; every other case, including
+/// the snapshot and the arena size it requires. A snapshot that passed
+/// once therefore passes again when that size is within the new bound.
+/// Every other case, including
 /// every failure, takes the full check below.
 pub(crate) fn validate_snapshot_types(
     snapshot: &crate::controlled_creature_grants_v1::DepartureColorV1,
@@ -167,11 +167,7 @@ pub(crate) fn validate_snapshot_types(
     thread_local! {
         static PASSED: std::cell::RefCell<Passed> = std::cell::RefCell::default();
     }
-    let within_bound = snapshot
-        .source_type_input_v1
-        .0
-        .as_ref()
-        .is_some_and(|input| input.arena_len as usize <= arena_bound);
+    let within_bound = snapshot_arena_len(snapshot) <= arena_bound as u64;
     // try_with: during thread teardown the set may be gone; then this is
     // simply the full check.
     if within_bound
@@ -193,17 +189,21 @@ pub(crate) fn validate_snapshot_types(
     Ok(())
 }
 
-/// The arena length `validate_snapshot_types` compares with its bound (0
-/// without source-type inputs): a snapshot that passed once passes again
-/// under any bound at least this.
+/// The arena size the replay needs (0 without source-type inputs). A rebuild
+/// can move an object beyond the slots that existed at the time of departure.
 pub(crate) fn snapshot_arena_len(
     snapshot: &crate::controlled_creature_grants_v1::DepartureColorV1,
 ) -> u64 {
-    snapshot
-        .source_type_input_v1
-        .0
-        .as_ref()
-        .map_or(0, |input| u64::from(input.arena_len))
+    snapshot.source_type_input_v1.0.as_ref().map_or(0, |input| {
+        input
+            .dependencies
+            .iter()
+            .map(|(id, _)| u64::from(id.0) + 1)
+            .fold(
+                u64::from(input.arena_len).max(u64::from(snapshot.source.source.0) + 1),
+                u64::max,
+            )
+    })
 }
 
 fn validate_snapshot_types_full(
@@ -217,6 +217,7 @@ fn validate_snapshot_types_full(
         .ok_or("source types lost independent prebatch inputs")?;
     let captured: crate::state::GameObject = serde_json::from_str(&snapshot.private_snapshot_json)
         .map_err(|_| "source type input object JSON malformed")?;
+    let replay_len = snapshot_arena_len(snapshot);
     if serde_json::to_string(&captured).map_err(|_| "source type input serialization")?
         != snapshot.private_snapshot_json
         || usize::from(captured.card_def) >= CARD_DEFS.len()
@@ -225,16 +226,10 @@ fn validate_snapshot_types_full(
         || captured.owner != snapshot.source.owner
         || captured.controller != snapshot.source.controller
         || captured.zone_change_count != snapshot.source.zone_change_count
-        || input.arena_len as usize > arena_bound
-        || snapshot.source.source.0 >= input.arena_len
-        || !input
-            .dependencies
-            .windows(2)
-            .all(|pair| pair[0].0 < pair[1].0)
+        || replay_len > arena_bound as u64
+        || input.dependencies.len() >= input.arena_len as usize
         || input.dependencies.iter().any(|(id, object)| {
-            *id == snapshot.source.source
-                || id.0 >= input.arena_len
-                || usize::from(object.card_def) >= CARD_DEFS.len()
+            *id == snapshot.source.source || usize::from(object.card_def) >= CARD_DEFS.len()
         })
     {
         return Err("source type prebatch input changed source or dependency identities".into());
@@ -242,6 +237,9 @@ fn validate_snapshot_types_full(
     let nodes = std::iter::once((snapshot.source.source, &captured))
         .chain(input.dependencies.iter().map(|(id, object)| (*id, object)))
         .collect::<std::collections::BTreeMap<_, _>>();
+    if nodes.len() != input.dependencies.len() + 1 {
+        return Err("source type prebatch input contains duplicate dependencies".into());
+    }
     let mut needed = std::collections::BTreeSet::from([snapshot.source.source]);
     let mut pending = type_dependencies(&captured);
     while let Some(id) = pending.pop() {
@@ -262,13 +260,16 @@ fn validate_snapshot_types_full(
     absent.attachments.clear();
     absent.v4 = crate::state::ObjectStateV4::from_card_def(absent.card_def);
     absent.spell_copy_origin = None;
-    for _ in 0..input.arena_len {
+    for _ in 0..replay_len {
         replay.objects.push(absent.clone());
     }
     for (id, object) in nodes {
         *replay.objects.get_mut(id) = object.clone();
         if object.zone == Zone::Battlefield {
-            replay.players[object.controller.index()]
+            replay
+                .players
+                .get_mut(object.controller.index())
+                .ok_or("source-type snapshot names a controller outside the game")?
                 .battlefield
                 .push(id);
         }
@@ -368,7 +369,9 @@ pub(crate) fn current_types(state: &GameState, object: ObjectId) -> Result<Sourc
             return Err("copy lost immutable source-type projection".into());
         }
     }
-    let def = &CARD_DEFS[usize::from(live.card_def)];
+    let def = CARD_DEFS
+        .get(usize::from(live.card_def))
+        .ok_or("source printing is outside the card table")?;
     if let Some(pending) = state
         .engine
         .pending_cast
@@ -449,7 +452,12 @@ pub(crate) fn validate_retained_spell_types(
     if !enabled() {
         return Ok(());
     }
-    let expected = spell_types(&CARD_DEFS[usize::from(source.card_def)], source.cast_method)?;
+    let expected = spell_types(
+        CARD_DEFS
+            .get(usize::from(source.card_def))
+            .ok_or("retained spell printing is outside the card table")?,
+        source.cast_method,
+    )?;
     if let Some(origin) = source.spell_copy_origin {
         let object = state
             .objects

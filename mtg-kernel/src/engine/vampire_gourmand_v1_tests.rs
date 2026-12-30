@@ -41,7 +41,7 @@ fn registered_incarnation_evasion_uses_real_blocker_validator_restore_and_reentr
         );
         let source = AbilitySourceContractV4::capture(&state, attacker);
         state.step = Step::DeclareAttackers;
-        step(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![attacker])).unwrap();
         state.step = Step::DeclareBlockers;
         assert!(legal_blockers_for(&state, attacker).contains(&blocker));
         vampire_gourmand_v1::install(&mut state, source);
@@ -56,7 +56,11 @@ fn registered_incarnation_evasion_uses_real_blocker_validator_restore_and_reentr
                 Keywords::CANT_BE_BLOCKED
             ));
             let before = serde_json::to_vec(current).unwrap();
-            assert!(step(current, Action::DeclareBlockers(vec![(blocker, attacker)])).is_err());
+            assert!(issue_and_step_for_test(
+                current,
+                Action::DeclareBlockers(vec![(blocker, attacker)])
+            )
+            .is_err());
             assert_eq!(serde_json::to_vec(current).unwrap(), before);
             event::propose_and_commit(
                 current,

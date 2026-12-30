@@ -13,6 +13,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::StandardTargetV1;
 use crate::state::{GameState, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 
 /// Target `index`, if it is still the incarnation chosen and still legal
 /// for the resolving spell or ability under `spec`.
@@ -148,14 +149,20 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .try_get(ctx.source)
                 .is_some_and(|live| live.zone == Zone::Stack)
             {
-                crate::effect::execute(
+                // A crossing in the entry ends the program: no charge
+                // counters follow.
+                if crate::effect::try_execute_v1(
                     &EffectOp::MoveObject {
                         object: ObjectRef::ThisSource,
                         to_zone: Zone::Battlefield,
                     },
                     ctx,
                     state,
-                );
+                )
+                .is_err()
+                {
+                    return;
+                }
             }
             if state.objects.get(ctx.source).zone == Zone::Battlefield {
                 state.objects.get_mut(ctx.source).counters.charge = i32::from(ctx.x_value);
@@ -248,8 +255,8 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         E5aOpV1::OathRevealV1 { player } => {
-            if oath_reveal(state, *player).is_err() {
-                halt(state, ctx.source);
+            if let Err(crossed) = oath_reveal(state, *player) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         E5aOpV1::OrchardSpiritV1 { player } => {
@@ -335,8 +342,15 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if first == second || first_controller == second_controller {
                 return;
             }
-            crate::standard_cards_v1::gain_control(state, first, second_controller);
-            crate::standard_cards_v1::gain_control(state, second, first_controller);
+            if crate::standard_cards_v1::try_gain_control(state, first, second_controller).is_err()
+            {
+                return;
+            }
+            let Ok(()) =
+                crate::standard_cards_v1::try_gain_control(state, second, first_controller)
+            else {
+                return;
+            };
         }
         E5aOpV1::SuplexDamageV1 => {
             let Some(object) = legal_permanent(ctx, state, 0, TargetSpec::Creature) else {
@@ -399,7 +413,8 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
 /// library until they reveal a creature card. If the first player does,
 /// that player puts that card onto the battlefield and all other cards
 /// revealed this way into their graveyard."
-fn oath_reveal(state: &mut GameState, player: PlayerId) -> Result<(), String> {
+pub(super) fn oath_reveal(state: &mut GameState, player: PlayerId) -> ChargeV1 {
+    crossed_v1(state)?;
     let library = state.players[player.index()].library.clone();
     let found = library.iter().position(|&card| {
         crate::card_def::CARD_DEFS
@@ -412,16 +427,18 @@ fn oath_reveal(state: &mut GameState, player: PlayerId) -> Result<(), String> {
         state.reveal_library_top(observer, player, revealed);
     }
     if let Some(index) = found {
-        event::propose_and_commit(
+        event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_to_battlefield_under_controller(library[index], player),
-        );
+        )?;
         if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
             || state.engine.halted.is_some()
         {
             return Ok(());
         }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Oath revealed prefix");
     let rest = library[..found.unwrap_or(library.len())]
         .iter()
         .copied()
@@ -429,7 +446,7 @@ fn oath_reveal(state: &mut GameState, player: PlayerId) -> Result<(), String> {
         .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
         .collect::<Vec<_>>();
     if !rest.is_empty() {
-        event::propose_and_commit_batch(state, rest);
+        return event::try_propose_and_commit_batch(state, rest);
     }
     Ok(())
 }

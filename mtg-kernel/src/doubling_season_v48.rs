@@ -1,5 +1,7 @@
 //! Shared replacement inputs. No registry entry or consumer admission.
 use crate::event_history_v1::EventKindV1;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{
         CardCapability, CardType, Keywords, TargetSpec, TokenCounterReplacementDefV48, CARD_DEFS,
@@ -291,8 +293,11 @@ pub(crate) fn entry_loyalty_amount(
     state: &GameState,
     input: Option<&ReplacementInputV48>,
     controller: PlayerId,
-    amount: u16,
+    amount: impl Into<i32>,
 ) -> Result<u32, String> {
+    // Printed loyalty is u16. A spell copy can instead start with the
+    // sacrificed creature's effective power, which is an i32.
+    let amount = amount.into();
     let original =
         if requires_successor(state) || input.is_some_and(|input| !input.seasons.is_empty()) {
             let doublings = input
@@ -300,16 +305,17 @@ pub(crate) fn entry_loyalty_amount(
                 .unwrap_or_else(|| {
                     crate::standard_cards_v1::counter_modifier_doublings_v48(state, controller)
                 });
-            (0..doublings).try_fold(u32::from(amount), |amount, _| {
-                amount
-                    .checked_mul(2)
-                    .ok_or("starting loyalty modifier overflow")
-            })?
+            (0..doublings).try_fold(
+                u32::try_from(amount).map_err(|_| "negative starting loyalty")?,
+                |amount, _| {
+                    amount
+                        .checked_mul(2)
+                        .ok_or("starting loyalty modifier overflow")
+                },
+            )?
         } else {
             u32::try_from(crate::standard_cards_v1::scale_counters(
-                state,
-                controller,
-                i32::from(amount),
+                state, controller, amount,
             ))
             .map_err(|_| "negative starting loyalty")?
         };
@@ -601,7 +607,8 @@ pub(crate) fn record_bait_transfer_input(
                 actor,
                 original,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(Some(index))
 }
 pub(crate) fn record_bait_transfer_applied(
@@ -630,7 +637,8 @@ pub(crate) fn record_bait_transfer_applied(
                 before,
                 after,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn bait_transfer_balance(
@@ -721,6 +729,12 @@ pub struct TokenEntryV48 {
     pub copied_end_step_sacrifices_v1: u32,
     #[serde(default, skip_serializing_if = "copied_nightmare_false_v1")]
     pub copied_nightmare_v1: bool,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_entry_v1::CreatureGrantV1::is_empty"
+    )]
+    pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
 fn copied_nightmare_false_v1(value: &bool) -> bool {
@@ -746,6 +760,8 @@ impl std::hash::Hash for TokenEntryV48 {
             std::hash::Hash::hash("copied-nightmare/v1", h);
             std::hash::Hash::hash(&self.copied_nightmare_v1, h);
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        std::hash::Hash::hash(&self.creature_grant_v1, h);
     }
 }
 
@@ -818,7 +834,10 @@ impl TokenInputV48 {
             .collect()
     }
 }
-pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48) -> u64 {
+pub(crate) fn record_token_input(
+    state: &mut GameState,
+    mut input: TokenInputV48,
+) -> Result<u64, crate::step_bound_v1::BoundCrossedV1> {
     input.index = state.engine.event_history.len() as u64;
     let index = input.index;
     state
@@ -826,8 +845,8 @@ pub(crate) fn record_token_input(state: &mut GameState, mut input: TokenInputV48
         .event_history
         .push(crate::event::CommittedEvent::TokenCreationInputV48 {
             input: Box::new(input),
-        });
-    index
+        })?;
+    Ok(index)
 }
 
 /// Intrinsic input binding on the actual issued counter occurrence. The
@@ -1009,6 +1028,10 @@ pub(crate) fn preflight_token_initialization(
         if (init.copied_end_step_sacrifices_v1 != 0 || init.copied_nightmare_v1) && !init.copied {
             return Err("copiable token ability exceptions require a copied template".into());
         }
+        #[cfg(feature = "popular-202612-fixtures")]
+        if !init.creature_grant_v1.is_empty() && !init.copied {
+            return Err("creature copy exception requires a copied template".into());
+        }
         let def = CARD_DEFS
             .get(usize::from(token.token_def))
             .ok_or("token blueprint absent")?;
@@ -1113,7 +1136,7 @@ pub(crate) fn record_token_creation(
     start: usize,
     input: u64,
     original: Vec<TokenRequestV48>,
-) -> Result<(), String> {
+) -> Result<(), crate::step_bound_v1::StopV1> {
     if original.is_empty() {
         return Ok(());
     }
@@ -1139,8 +1162,8 @@ pub(crate) fn record_token_creation(
                 original,
                 created,
             }),
-        });
-    validate_token_journals(state)
+        })?;
+    validate_token_journals(state).map_err(crate::step_bound_v1::StopV1::from)
 }
 
 struct TokenJournalsValidKeyV48;

@@ -5,6 +5,8 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, StackTargetContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 pub(crate) fn legal_targets(state: &GameState, prefix: &[Target]) -> Vec<Target> {
     if prefix.len() >= 2 {
@@ -89,7 +91,8 @@ pub(crate) fn record_entry(state: &mut GameState, source: ObjectId, entry_event_
         .push(CommittedEvent::SingleGraveyardEntryV1 {
             source_contract,
             entry_event_index,
-        });
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn validate_source(
@@ -198,17 +201,25 @@ pub(crate) fn execute(state: &mut GameState, ctx: &ExecCtx) {
         .collect::<Vec<_>>();
     let mut exiled_creature = false;
     for (card, generation, was_creature) in targets {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Zombie exile iteration");
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
         let object = state.objects.get(card);
         exiled_creature |= was_creature
             && object.zone == Zone::Exile
             && generation.checked_add(1) == Some(object.zone_change_count);
     }
-    if exiled_creature {
-        event::propose_and_commit(
+    if exiled_creature
+        && event::try_propose_and_commit(
             state,
             ProposedEvent::life_loss(ctx.controller.opponent(), 2),
-        );
+        )
+        .is_ok()
+    {
         event::propose_and_commit(state, ProposedEvent::life_gain(ctx.controller, 2));
     }
 }

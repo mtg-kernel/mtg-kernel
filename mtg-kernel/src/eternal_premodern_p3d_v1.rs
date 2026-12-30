@@ -31,6 +31,7 @@ use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, Zone};
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const KARMIC_JUSTICE: &str = "Karmic Justice";
@@ -154,8 +155,9 @@ pub(crate) fn abeyance_prohibits_cast(
 /// compared.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DepartureCauseV1 {
-    /// The controller of the spell or ability whose effects are running.
+    /// The controller and source of the spell or ability whose effects are running.
     cause: Option<PlayerId>,
+    resolving_source: Option<ObjectId>,
     /// The resolving ability's source as its contract froze it when the
     /// ability was activated or triggered. Wave P3g's Circles of Protection
     /// read it to find damage a departed source deals (113.7a).
@@ -169,6 +171,7 @@ pub(crate) struct DepartureCauseV1 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EnclosingResolutionV1 {
     cause: Option<PlayerId>,
+    resolving_source: Option<ObjectId>,
     ability_source: Option<AbilitySourceContractV4>,
 }
 
@@ -222,6 +225,7 @@ fn enclosing(state: &GameState) -> EnclosingResolutionV1 {
     let scope = &state.engine.departure_cause_v1;
     EnclosingResolutionV1 {
         cause: scope.cause,
+        resolving_source: scope.resolving_source,
         ability_source: scope.ability_source,
     }
 }
@@ -234,10 +238,13 @@ fn enclosing(state: &GameState) -> EnclosingResolutionV1 {
 /// ability, a cost, a state-based action) sets nothing.
 pub(crate) fn enter_resolution(state: &mut GameState, ctx: &ExecCtx) -> EnclosingResolutionV1 {
     let enclosing = enclosing(state);
-    if enclosing.cause.is_none() && ctx.stack_item_id.is_some() {
+    if enclosing.resolving_source.is_none() && ctx.stack_item_id.is_some() {
         let scope = scope(state);
-        scope.cause = Some(ctx.controller);
-        scope.ability_source = ctx.ability_source_contract;
+        scope.resolving_source = Some(ctx.source);
+        if cfg!(feature = "eternal-fixtures") {
+            scope.cause = Some(ctx.controller);
+            scope.ability_source = ctx.ability_source_contract;
+        }
     }
     enclosing
 }
@@ -251,11 +258,22 @@ pub(crate) fn enter_pending_resolution(state: &mut GameState) -> EnclosingResolu
         .pending_effect
         .as_ref()
         .filter(|pending| pending.ctx.stack_item_id.is_some())
-        .map(|pending| (pending.ctx.controller, pending.ctx.ability_source_contract));
-    if let (None, Some((controller, ability_source))) = (enclosing.cause, resolving) {
+        .map(|pending| {
+            (
+                pending.ctx.controller,
+                pending.ctx.source,
+                pending.ctx.ability_source_contract,
+            )
+        });
+    if let (None, Some((controller, source, ability_source))) =
+        (enclosing.resolving_source, resolving)
+    {
         let scope = scope(state);
-        scope.cause = Some(controller);
-        scope.ability_source = ability_source;
+        scope.resolving_source = Some(source);
+        if cfg!(feature = "eternal-fixtures") {
+            scope.cause = Some(controller);
+            scope.ability_source = ability_source;
+        }
     }
     enclosing
 }
@@ -265,7 +283,13 @@ pub(crate) fn enter_pending_resolution(state: &mut GameState) -> EnclosingResolu
 pub(crate) fn leave_resolution(state: &mut GameState, enclosing: EnclosingResolutionV1) {
     let scope = scope(state);
     scope.cause = enclosing.cause;
+    scope.resolving_source = enclosing.resolving_source;
     scope.ability_source = enclosing.ability_source;
+}
+
+/// The resolution that an event or its private quote is executing.
+pub(crate) fn resolving_source(state: &GameState) -> Option<ObjectId> {
+    state.engine.departure_cause_v1.resolving_source
 }
 
 /// The source contract of the ability whose effects are running, if a
@@ -310,6 +334,16 @@ pub(crate) fn begin_departure_batch(
 /// Restores the batch `begin_departure_batch` returned.
 pub(crate) fn end_departure_batch(state: &mut GameState, enclosing: Option<DepartureBatchV1>) {
     scope(state).batch = enclosing;
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn departure_batch_sizes(state: &GameState) -> Option<(usize, usize)> {
+    state
+        .engine
+        .departure_cause_v1
+        .batch
+        .as_ref()
+        .map(|batch| (batch.watchers.len(), batch.departing.len()))
 }
 
 fn watchers(state: &GameState) -> Vec<WatcherV1> {
@@ -477,7 +511,7 @@ pub(crate) fn execute(op: &P3dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P3dOpV1::KarmicDestroyV1 => {
             if let Some(permanent) = legal_object_target(ctx, state, 0, KARMIC_TARGET) {
-                destroy(ctx, state, permanent);
+                destroy(ctx, state, permanent).defer_crossing_v1();
             }
         }
         P3dOpV1::NoEffectV1 => {}

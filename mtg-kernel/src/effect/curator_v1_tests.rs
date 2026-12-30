@@ -1,6 +1,8 @@
 //! Genuine native paid Curator fixtures. Initial libraries are declared before
 //! the first action; control/zone primitives are labelled where used.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     event::CommittedEvent,
@@ -84,7 +86,7 @@ fn pass(s: &mut GameState, d: Decision) {
         }
         d => panic!("native Curator decision {d:?}"),
     };
-    engine::step(s, a).unwrap()
+    engine::issue_and_step_for_test(s, a).unwrap()
 }
 fn priority(s: &mut GameState, p: PlayerId) {
     for _ in 0..20 {
@@ -110,7 +112,7 @@ fn cast(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
     assert!(
         matches!(next(s),Decision::CastSpellOrPass{castable_spells,..}if castable_spells.contains(&card))
     );
-    engine::step(s, Action::CastSpell(card)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     let mut chosen = 0;
     for _ in 0..16 {
         match next(s) {
@@ -121,7 +123,7 @@ fn cast(s: &mut GameState, p: PlayerId, name: &str, targets: &[Target], cost: us
             } => {
                 assert_eq!(player, p);
                 assert!(legal_targets.contains(&targets[chosen]));
-                engine::step(s, Action::ChooseTarget(targets[chosen])).unwrap();
+                engine::issue_and_step_for_test(s, Action::ChooseTarget(targets[chosen])).unwrap();
                 chosen += 1
             }
             Decision::CastSpellOrPass { player, .. } => {
@@ -212,10 +214,11 @@ pub(crate) fn partition(s: &mut GameState, down: &[ObjectId]) {
         assert!(
             matches!(d,Decision::ChooseEffectTargets{legal_targets,..}if legal_targets.contains(&Target::Object(*object)))
         );
-        engine::step(s, Action::ChooseEffectTarget(Target::Object(*object))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseEffectTarget(Target::Object(*object)))
+            .unwrap();
     }
     if s.engine.pending_effect.as_ref().unwrap().choice.is_some() {
-        engine::step(s, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(s, Action::FinishEffectSelection).unwrap();
     }
     assert!(s.engine.pending_effect.as_ref().unwrap().choice.is_none());
     assert!(s
@@ -245,7 +248,11 @@ pub(crate) fn finish(s: &mut GameState) -> Vec<ObjectId> {
                     panic!()
                 };
                 ordered.push(object);
-                engine::step(s, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+                engine::issue_and_step_for_test(
+                    s,
+                    Action::ChooseEffectTarget(Target::Object(object)),
+                )
+                .unwrap();
             }
             Decision::CastSpellOrPass { .. }
                 if s.stack.is_empty() && s.engine.pending_effect.is_none() =>
@@ -267,7 +274,7 @@ fn resolve_piles(s: &mut GameState, p: PlayerId, down: &[ObjectId], choose_down:
     assert_eq!(pile_prompt(&mut copy, p, down.len(), total - down.len()), d);
     assert_eq!(s, &copy);
     for b in [&mut *s, &mut copy] {
-        engine::step(b, Action::ChooseEffectBoolean(choose_down)).unwrap();
+        engine::issue_and_step_for_test(b, Action::ChooseEffectBoolean(choose_down)).unwrap();
         validate_pending_effect_choice(b).unwrap();
     }
     assert_eq!(s, &copy);
@@ -294,7 +301,7 @@ fn closed_list_v2_curator_order_reconstructs_only_public_library_receipts() {
         let prefix = partition_prompt(&mut state, actor);
         partition(&mut state, &prefix[..2]);
         pile_prompt(&mut state, actor, 2, 3);
-        engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::ChooseEffectTargets { player, .. } if player == actor)
         );
@@ -520,7 +527,7 @@ fn genuine_paid_face_up_only_opponent_knowledge_and_private_pile_boolean_restore
                 assert_eq!(hidden_world.objects.get(*object), s.objects.get(*object));
             }
             assert!(crate::optional_trigger_public_v1::validate_state_checked(&s).is_err());
-            engine::step(&mut s, Action::ChooseEffectBoolean(true)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ChooseEffectBoolean(true)).unwrap();
             let mut r = restore(&s);
             finish(&mut s);
             finish(&mut r);
@@ -616,7 +623,8 @@ fn genuine_paid_original_graveyard_permutation_and_all_empty_pile_choices_restor
             let down = if down_all { prefix.clone() } else { vec![] };
             partition(&mut s, &down);
             pile_prompt(&mut s, actor, down.len(), 5 - down.len());
-            engine::step(&mut s, Action::ChooseEffectBoolean(!down_all)).unwrap();
+            engine::issue_and_step_for_test(&mut s, Action::ChooseEffectBoolean(!down_all))
+                .unwrap();
             let mut copy = restore(&s);
             let ordered = finish(&mut s);
             assert_eq!(finish(&mut copy), ordered);
@@ -765,7 +773,7 @@ fn genuine_paid_private_native_stage_and_public_api_forgeries_refuse_readonly_bo
         let mut invalid_pick = restore(&s);
         let outsider = invalid_pick.players[actor.opponent().index()].battlefield[0];
         let before = invalid_pick.clone();
-        assert!(engine::step(
+        assert!(engine::issue_and_step_for_test(
             &mut invalid_pick,
             Action::ChooseEffectTarget(Target::Object(outsider))
         )
@@ -835,7 +843,7 @@ fn genuine_paid_private_native_stage_and_public_api_forgeries_refuse_readonly_bo
                         .position(|e| matches!(e, CommittedEvent::CuratorEnteredV1 { .. }))
                         .unwrap();
                     let receipt = bad.engine.event_history[at].clone();
-                    bad.engine.event_history.push(receipt);
+                    bad.engine.event_history.push(receipt).defer_crossing_v1();
                 }
                 10 => {
                     p.resolving_item.kind = StackItemKind::Spell;
@@ -893,7 +901,7 @@ fn genuine_paid_private_native_stage_and_public_api_forgeries_refuse_readonly_bo
             *face_down_count = 5;
         }
         readonly_reject(wrong);
-        engine::step(&mut s, Action::ChooseEffectBoolean(false)).unwrap();
+        engine::issue_and_step_for_test(&mut s, Action::ChooseEffectBoolean(false)).unwrap();
         ready_native_handoff(&s);
         let mut replay = restore(&s);
         replay

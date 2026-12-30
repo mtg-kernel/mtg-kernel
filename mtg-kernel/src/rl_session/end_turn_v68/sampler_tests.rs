@@ -1,6 +1,8 @@
 //! Genuine paid Time Stop sampling. Initial library reordering and virtual spell
 //! copying below are explicitly labelled native setup/copy primitives.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, time_stop_v1::tests as native, Action, Decision},
     ids::PlayerId,
@@ -199,11 +201,12 @@ fn genuine_paid_mixed_physical_ability_virtual_disposal_sampling_and_tamper_refu
         assert!(
             matches!(native::next(&mut state),Decision::CastSpellOrPass{activatable_abilities,..} if activatable_abilities.contains(&(source,0)))
         );
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(
             matches!(native::next(&mut state),Decision::ChooseTargets{legal_targets,..} if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(
             matches!(native::next(&mut state),Decision::CastSpellOrPass{player,..} if player==p)
         );
@@ -250,7 +253,7 @@ fn genuine_paid_mixed_physical_ability_virtual_disposal_sampling_and_tamper_refu
             if log {
                 bad.engine.event_log.push(journal);
             } else {
-                bad.engine.event_history.push(journal);
+                bad.engine.event_history.push(journal).defer_crossing_v1();
             }
             let before = serde_json::to_vec(&bad).unwrap();
             assert!(

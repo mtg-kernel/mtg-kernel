@@ -25,6 +25,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
 };
@@ -35,6 +36,7 @@ use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{
     AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Step, Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, BoundCrossedV1, ChargeV1, DeferCrossingV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -192,21 +194,24 @@ fn legal_target(
     .then_some(object)
 }
 
-/// Puts `card` onto the battlefield under `controller`'s control.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) {
-    event::propose_and_commit(
+/// Puts `card` onto the battlefield under `controller`'s control. Returns
+/// the move's crossing signal.
+fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) -> ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card, controller),
-    );
+    )
 }
 
 /// Sacrifices `object` if it is still on the battlefield.
-fn sacrifice(state: &mut GameState, object: ObjectId) {
+fn sacrifice(state: &mut GameState, object: ObjectId) -> ChargeV1 {
     if state.objects.get(object).zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
-    event::log_sacrifice(state, object);
-    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    event::log_sacrifice_owned(state, object, None)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "C5c sacrifice move");
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard))
 }
 
 /// "Sacrifice this permanent" for a delayed trigger's own source (wave E3's
@@ -358,7 +363,7 @@ pub(crate) fn activation_allowed(
     ability_index: usize,
 ) -> bool {
     if name == AANGS_ICEBERG {
-        return crate::waterbend_v1::activation_allowed(state, source, ability_index);
+        return crate::waterbend_v1::activation_allowed(state, source, name, ability_index);
     }
     if name != SHIFTING_WOODLAND || ability_index != 0 {
         return true;
@@ -417,6 +422,22 @@ pub(crate) fn invalid_necromancy_aura(state: &GameState, id: ObjectId) -> Option
     Some(!valid)
 }
 
+/// Whether `host` became a copy through Shifting Woodland's ability this
+/// turn and that copy has not ended.
+pub(crate) fn is_woodland_copy(state: &GameState, host: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|c5c| c5c.woodland_copies.contains(&host))
+}
+
+/// A newer copy with no end replaced the Woodland copy on `host`, so cleanup
+/// has nothing to end there.
+pub(crate) fn retire_woodland_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if is_woodland_copy(state, host) {
+        c5c_state(state)
+            .woodland_copies
+            .retain(|&link| link != host);
+    }
+}
+
 /// The beginning of a cleanup step: Shifting Woodland copies end ("until end
 /// of turn"), and a Necromancy cast at instant speed this turn is sacrificed
 /// by a trigger ("at the beginning of the next cleanup step").
@@ -428,7 +449,9 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     for link in copies {
         // A phased-out Woodland's copy effect still ends (702.26e): it
         // phases in as its own card.
-        if crate::state::battlefield_incarnation_holds(state, link) {
+        if crate::state::battlefield_incarnation_holds(state, link)
+            && !crate::copy_order_v1::end(state, link, CopyKindV1::Woodland)
+        {
             crate::eternal_legacy_e7a_v1::end_copy_before_departure(state, link.object);
         }
     }
@@ -525,10 +548,11 @@ fn corpse_dance_exile_triggers(state: &mut GameState, triggers: &mut Vec<Pending
         .map(|eternal| std::mem::take(&mut eternal.c5c.dance_exiles))
         .unwrap_or_default();
     for (creature, controller) in records {
-        if !link_live_in(state, creature, Zone::Battlefield) {
+        if !crate::state::battlefield_incarnation_holds(state, creature) {
             continue;
         }
         let mut source = AbilitySourceContractV4::capture(state, creature.object);
+        source.zone = Zone::Battlefield;
         source.controller = controller;
         triggers.push(crate::eternal_cards_v1::delayed_trigger(
             source,
@@ -556,7 +580,7 @@ fn prune(state: &mut GameState) {
         .dance_exiles
         .iter()
         .copied()
-        .filter(|&(link, _)| link_live_in(state, link, Zone::Battlefield))
+        .filter(|&(link, _)| crate::state::battlefield_incarnation_holds(state, link))
         .collect::<Vec<_>>();
     let instant_casts = c5c
         .instant_casts
@@ -600,7 +624,7 @@ fn prune(state: &mut GameState) {
 /// number that left it (tokens included: they were exiled, then ceased to
 /// exist). Exile ignores indestructible and regeneration, and no creature
 /// dies.
-fn exile_all_creatures(state: &mut GameState) -> u32 {
+fn exile_all_creatures(state: &mut GameState) -> Result<u32, BoundCrossedV1> {
     let creatures = [PlayerId::P0, PlayerId::P1]
         .into_iter()
         .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
@@ -608,23 +632,25 @@ fn exile_all_creatures(state: &mut GameState) -> u32 {
         .map(|object| live_link(state, object))
         .collect::<Vec<_>>();
     if creatures.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         creatures
             .iter()
             .map(|link| ProposedEvent::zone_change(link.object, Zone::Exile))
             .collect(),
-    );
+    )?;
     if state.engine.halted.is_some() || crate::graveyard_order_v1::paused(state) {
-        return 0;
+        return Ok(0);
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Sunfall exile tally");
     let exiled = creatures
         .iter()
         .filter(|&&link| !link_live_in(state, link, Zone::Battlefield))
         .count();
-    u32::try_from(exiled).unwrap_or(u32::MAX)
+    Ok(u32::try_from(exiled).unwrap_or(u32::MAX))
 }
 
 /// Marks the resolving Corpse Dance spell as bought back.
@@ -664,8 +690,11 @@ fn corpse_dance_resolve(ctx: &ExecCtx, state: &mut GameState) {
         }
         return;
     };
-    put_onto_battlefield(state, card, controller);
-    if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+    // A crossing move stays latched: the check below stops here, and the
+    // tail latch of `try_execute` settles it.
+    put_onto_battlefield(state, card, controller).defer_crossing_v1();
+    if crate::step_bound_v1::work_exceeded_v1(state)
+        || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
         || state.engine.halted.is_some()
     {
         return;
@@ -682,18 +711,19 @@ fn corpse_dance_resolve(ctx: &ExecCtx, state: &mut GameState) {
     c5c_state(state).dance_exiles.push((creature, controller));
 }
 
-fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) {
+fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     // "If it's on the battlefield": the whole ability does nothing otherwise.
     let Some(necromancy) = live_ability_source(ctx, state) else {
-        return;
+        return Ok(());
     };
     let spec = TargetSpec::StandardV1(StandardTargetV1::CreatureCardInAGraveyardV1);
     // A target that is gone leaves Necromancy as it was, an Enchantment.
     let Some(card) = legal_target(ctx, state, spec, 0, Zone::Graveyard) else {
-        return;
+        return Ok(());
     };
     let aura = live_link(state, necromancy);
-    put_onto_battlefield(state, card, ctx.controller);
+    // A crossing move ends the ability: no attachment and no record.
+    put_onto_battlefield(state, card, ctx.controller)?;
     let creature =
         (state.objects.get(card).zone == Zone::Battlefield).then(|| live_link(state, card));
     if let Some(creature) = creature {
@@ -707,11 +737,12 @@ fn necromancy_resolve_enters(ctx: &ExecCtx, state: &mut GameState) {
         );
     }
     c5c_state(state).necromancies.push((aura, creature));
+    Ok(())
 }
 
-fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) {
+fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(contract) = ctx.ability_source_contract else {
-        return;
+        return Ok(());
     };
     let aura = ObjectLinkV4 {
         object: contract.source,
@@ -720,12 +751,13 @@ fn necromancy_resolve_leaves(ctx: &ExecCtx, state: &mut GameState) {
     let Some(position) = read_state(state)
         .and_then(|c5c| c5c.necromancies.iter().position(|(link, _)| *link == aura))
     else {
-        return;
+        return Ok(());
     };
     let (_, creature) = c5c_state(state).necromancies.remove(position);
     if let Some(creature) = creature.filter(|&link| link_live_in(state, link, Zone::Battlefield)) {
-        sacrifice(state, creature.object);
+        sacrifice(state, creature.object)?;
     }
+    Ok(())
 }
 
 fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
@@ -742,7 +774,7 @@ fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
         return;
     };
     let copied = state.objects.get(card).card_def;
-    crate::eternal_legacy_e7a_v1::become_copy(state, host, copied, 0);
+    crate::eternal_legacy_e7a_v1::become_copy(state, host, CopyKindV1::Woodland, copied, 0);
     let link = live_link(state, host);
     let copies = &mut c5c_state(state).woodland_copies;
     if !copies.contains(&link) {
@@ -752,9 +784,16 @@ fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
 
 /// Runs one of this module's leaves in synchronous execution.
 pub(crate) fn execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+    if let Err(crossed) = try_execute(op, ctx, state) {
+        crossed.settle_at(state, ctx.source);
+    }
+}
+
+pub(crate) fn try_execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    crossed_v1(state)?;
     match op {
         C5cOpV1::SunfallV1 => {
-            let exiled = exile_all_creatures(state);
+            let exiled = exile_all_creatures(state)?;
             if state.engine.halted.is_none() && !crate::graveyard_order_v1::paused(state) {
                 // Incubate happens even for X = 0.
                 crate::effect::execute(
@@ -775,12 +814,13 @@ pub(crate) fn execute(op: &C5cOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 );
             }
         }
-        C5cOpV1::NecromancyEntersV1 => necromancy_resolve_enters(ctx, state),
-        C5cOpV1::NecromancyLeavesV1 => necromancy_resolve_leaves(ctx, state),
+        C5cOpV1::NecromancyEntersV1 => necromancy_resolve_enters(ctx, state)?,
+        C5cOpV1::NecromancyLeavesV1 => necromancy_resolve_leaves(ctx, state)?,
         C5cOpV1::WoodlandCopyV1 => woodland_resolve_copy(ctx, state),
         // The scry runs in `drive`.
         C5cOpV1::IcebergSacrificeScryV1 => halt(state, ctx.source),
     }
+    crossed_v1(state)
 }
 
 /// Runs one of this module's leaves in the resumable interpreter.
@@ -800,11 +840,14 @@ pub(crate) fn drive(
             if state.objects.get(iceberg).controller != continuation.ctx.controller {
                 return Ok(false);
             }
-            sacrifice(state, iceberg);
+            sacrifice(state, iceberg)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             if state.engine.halted.is_none()
                 && !crate::graveyard_order_v1::paused(state)
                 && state.objects.get(iceberg).zone != Zone::Battlefield
             {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Iceberg scry frame");
                 continuation.frames.push(EffectFrame::Program {
                     op: EffectOp::Scry {
                         player: PlayerRef::Controller,
@@ -816,7 +859,10 @@ pub(crate) fn drive(
             Ok(false)
         }
         other => {
-            execute(other, &continuation.ctx, state);
+            try_execute(other, &continuation.ctx, state).map_err(|crossed| {
+                crossed.settle_at(state, continuation.ctx.source);
+                crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_string()
+            })?;
             Ok(false)
         }
     }

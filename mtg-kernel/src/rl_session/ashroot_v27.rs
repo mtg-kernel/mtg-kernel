@@ -186,7 +186,7 @@ impl FastActorSessionV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_observation_v6::tests::{put, ready_state};
+    use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
 
     #[cfg(all(
         feature = "limited-fdn-fixtures",
@@ -196,8 +196,7 @@ mod tests {
     fn genuine_pending_occurrence_erasure_invalidates_existing_v27_binding_readonly() {
         use crate::engine::{self, Action, Decision};
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state =
-                crate::policy_observation_v6::tests::ready_state_with_turn_authority(actor);
+            let mut state = ready_state_with_turn_authority(actor);
             state.step = crate::state::Step::DeclareAttackers;
             let source = put(&mut state, actor, "Ashroot Animist", Zone::Battlefield);
             put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
@@ -205,7 +204,8 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::DeclareAttackers {eligible,..} if eligible.contains(&source))
             );
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             let mut session = FastActorSessionV1::from_ashroot_v27_fixture_state(state);
             let FastActorResponseV1::Decision(expected) = session.current_response() else {
                 panic!("actual mandatory target decision");
@@ -236,9 +236,7 @@ mod tests {
     #[test]
     fn complete_ordered_binding_observation_identity_seat_and_menu_changes_refuse_readonly() {
         for actor in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state();
-            state.active_player = actor;
-            state.priority_player = actor;
+            let mut state = ready_state_with_turn_authority(actor);
             put(&mut state, actor, "Forest", Zone::Hand);
             put(&mut state, actor, "Mountain", Zone::Hand);
             let mut session = FastActorSessionV1::from_ashroot_v27_fixture_state(state);

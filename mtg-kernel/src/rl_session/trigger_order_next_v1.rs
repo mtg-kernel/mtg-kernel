@@ -230,8 +230,9 @@ where
             option_index: narrow(*trigger_index)?,
             option_count: narrow(*pending_count)?,
             selected_count: narrow(ordered_prefix.len())?,
-            remaining: u8::try_from(*pending_count - ordered_prefix.len())
-                .map_err(|_| E::CheckedIntegerRange)?,
+            // The exact remainder is option_count minus selected_count.
+            // The legacy byte lane saturates when that value exceeds 255.
+            remaining: (*pending_count - ordered_prefix.len()).min(usize::from(u8::MAX)) as u8,
             ref_start,
             ref_len: 1,
             ..FlatActionCoreV1::default()

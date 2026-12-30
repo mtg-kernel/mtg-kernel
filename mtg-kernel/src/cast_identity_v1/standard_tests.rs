@@ -40,12 +40,13 @@ fn genuinely_paid_concealed_cast_publishes_no_private_printing_both_seats() {
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseCastMode { .. }
         ));
-        engine::step(&mut state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCastMode(CastMode::Alternative))
+            .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );

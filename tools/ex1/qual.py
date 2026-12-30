@@ -605,9 +605,12 @@ def postboard_exposure_episode(entry, spec, namespace, run, update, slot):
 
 def build_config(base, dose, root, run, namespace, offset, updates, workers, coefficient=None, kappa=None,
                  prep_workers=None, keep_offset=None, pregame_advantage=None, pregame_announcement_step_scale=None,
-                 pass_offset=None, postboard_exposure=None):
+                 pass_offset=None, postboard_exposure=None, *, consume_iterations=False):
     """An RT1 run config from an OH1/OH2 base and a dose record: the base's schedule from global update `offset`,
     episode ids and deal seeds keyed by (namespace, run, update, slot), and EX1 when `coefficient` is given.
+
+    `consume_iterations` lets a caller give up a freshly JSON-decoded base. Only then may we stamp its iterations
+    in place, and only when each schedule slot is used at most once. Other callers keep independent copies.
 
     `keep_offset` (`{"b0", "end_update", "shape": "linear-v1"}`, see `keep_offset_value`) stamps every episode that
     has an `opening` with `london_keep_offset = b(u)` for the iteration's global update u = offset + i, while
@@ -668,10 +671,13 @@ def build_config(base, dose, root, run, namespace, offset, updates, workers, coe
     assert pinned is not None, "the parent has neither a checkpoint nor an S initial state"
     assert sha(pinned["path"]) == pinned["sha256"], "parent differs from its dose pin"
     plan = base["iterations"]
+    take = consume_iterations and updates <= len(plan)
     iterations = []
     for i in range(updates):
         update = offset + i
-        item = copy.deepcopy(plan[update % len(plan)])
+        item = plan[update % len(plan)]
+        if not take:
+            item = copy.deepcopy(item)
         for j, entry in enumerate(item["episodes"]):
             episode = entry["episode"]
             episode["id"] = f"{namespace}-{run}-u{update}-j{j}-s{episode['learner_seat']}"

@@ -41,8 +41,9 @@ pub(crate) fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        crate::engine::step(&mut state, crate::engine::Action::CastSpell(spell)).unwrap();
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::CastSpell(spell))
+            .unwrap();
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::ChooseTarget(crate::state::Target::Object(target)),
         )
@@ -117,7 +118,7 @@ pub(crate) fn finish(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual source program must complete");
 }
@@ -133,7 +134,7 @@ pub(crate) fn paid(actor: PlayerId) -> (GameState, crate::ids::ObjectId) {
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     // A real instant response keeps the paid activation visible to the actor
@@ -145,7 +146,7 @@ pub(crate) fn paid(actor: PlayerId) -> (GameState, crate::ids::ObjectId) {
         matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, activatable_abilities, .. }
         if player == actor && activatable_abilities.contains(&(source, 0)))
     );
-    engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -257,7 +258,7 @@ fn future_actual_counter_and_erased_original_operation_refuse_projection_and_act
             1
         )
         .is_err());
-        assert!(engine::step(&mut restored, Action::Pass).is_err());
+        assert!(engine::issue_and_step_for_test(&mut restored, Action::Pass).is_err());
         assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
     }
 }

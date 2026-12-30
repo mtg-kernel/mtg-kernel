@@ -18,13 +18,14 @@ fn end_step_raid_primitive_checks_real_declarations_and_captured_controller() {
             let source = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
             if declaration == 2 {
                 let before = serde_json::to_vec(&state).unwrap();
-                assert!(
-                    engine::step(&mut state, Action::DeclareAttackers(vec![source, source]))
-                        .is_err()
-                );
+                assert!(engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::DeclareAttackers(vec![source, source])
+                )
+                .is_err());
                 assert_eq!(serde_json::to_vec(&state).unwrap(), before);
             } else {
-                engine::step(
+                engine::issue_and_step_for_test(
                     &mut state,
                     Action::DeclareAttackers(if declaration == 1 {
                         vec![source]
@@ -105,7 +106,8 @@ fn resolving_raid_token_uses_capture_after_source_departure_and_refuses_stale_tu
         let mut state = crate::policy_observation_v6::tests::ready_state_with_turn_authority(actor);
         state.step = Step::DeclareAttackers;
         let source = put(&mut state, actor, "Guttersnipe", Zone::Battlefield);
-        engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+            .unwrap();
         event::propose_and_commit(
             &mut state,
             ProposedEvent::zone_change(source, Zone::Graveyard),

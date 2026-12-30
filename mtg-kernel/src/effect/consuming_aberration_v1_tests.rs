@@ -70,7 +70,7 @@ fn respond(state: &mut GameState, decision: Decision, reverse: bool) {
         ),
         other => panic!("Aberration genuine native decision: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none(), "{:?}", state.engine.halted);
 }
 pub(crate) fn finish(state: &mut GameState, reverse: bool) {
@@ -100,18 +100,20 @@ pub(crate) fn cast(
     );
     let source = put(state, actor, name, Zone::Hand);
     let before = taps(state, actor);
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(engine::advance_until_decision(state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&target))
         );
-        engine::step(state, Action::ChooseTarget(target)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
     }
     loop {
         match engine::advance_until_decision(state) {
-            Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-            }
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+                state,
+                Action::OrderTriggers((0..pending.len()).collect()),
+            )
+            .unwrap(),
             Decision::CastSpellOrPass { player, .. } => {
                 assert_eq!(player, actor);
                 break;
@@ -354,7 +356,7 @@ fn paid_trigger_keeps_original_controller_after_real_bolt_source_death_both_seat
         let generation = state.objects.get(source).zone_change_count;
         cast(&mut state, actor, "Think Twice", None, 2);
         assert_eq!(trigger_rows(&state).len(), 1);
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         cast(
             &mut state,
             actor.opponent(),
@@ -531,7 +533,7 @@ fn genuine_paid_copy_and_witness_suppression_preserve_cda_and_cast_occurrences_b
             engine::checked_effective_pt(&state, source).unwrap(),
             (4, 4)
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         cast(
             &mut state,
             actor.opponent(),
@@ -601,7 +603,7 @@ fn paid_zero_graveyard_dies_and_paid_counter_keeps_costs_without_self_trigger_bo
 
         let mut state = ready(actor, &["Forest"; 8]);
         let source = cast(&mut state, actor, "Consuming Aberration", None, 5);
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         cast(
             &mut state,
             actor.opponent(),
@@ -870,7 +872,7 @@ fn advance_to_expected_pt_refusal(state: &mut GameState, source: ObjectId, rever
             ),
             other => panic!("genuine overflow continuation changed decision: {other:?}"),
         };
-        let result = engine::step(state, action);
+        let result = engine::issue_and_step_for_test(state, action);
         if state.engine.halted.is_some() {
             break;
         }
@@ -948,7 +950,7 @@ fn genuine_paid_waiting_answered_mill_overflow_restore_keeps_original_zones_both
             let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
                 panic!("original revealed order missing");
             };
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectTarget(
                     *if reverse {
@@ -1152,7 +1154,7 @@ fn genuine_paid_looting_madness_abort_overflow_keeps_placeholder_and_graveyard_b
                 }
                 other => panic!("genuine paid Looting/Madness stage: {other:?}"),
             };
-            engine::step(&mut state, action).unwrap();
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
         }
         assert!(reached_madness);
         assert_eq!(state.objects.get(looting).zone, Zone::Graveyard);
@@ -1166,7 +1168,7 @@ fn genuine_paid_looting_madness_abort_overflow_keeps_placeholder_and_graveyard_b
             engine::checked_effective_pt(&state, source).unwrap(),
             (i32::MAX, i32::MAX)
         );
-        engine::step(&mut state, Action::ChooseMadnessCast(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseMadnessCast(true)).unwrap();
         let Decision::ChooseTargets {
             player,
             spell,
@@ -1178,7 +1180,8 @@ fn genuine_paid_looting_madness_abort_overflow_keeps_placeholder_and_graveyard_b
         };
         assert_eq!((player, spell), (caster, temper));
         assert!(legal_targets.contains(&Target::Player(actor)));
-        engine::step(&mut state, Action::ChooseTarget(Target::Player(actor))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(actor)))
+            .unwrap();
         let original = state.clone();
         let mut restored = restore(&state);
         engine::advance_until_decision(&mut state);
@@ -1229,14 +1232,14 @@ fn native_checked_negative_power_flashback_announcement_refuses_before_stack_mov
             engine::checked_effective_pt(&state, source).unwrap(),
             (i32::MIN, 2)
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, ref castable_spells, .. }
                 if player == actor.opponent() && castable_spells.contains(&flashback)));
         let original = state.clone();
         let mut restored = restore(&state);
-        engine::step(&mut state, Action::CastSpell(flashback)).unwrap();
-        engine::step(&mut restored, Action::CastSpell(flashback)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(flashback)).unwrap();
+        engine::issue_and_step_for_test(&mut restored, Action::CastSpell(flashback)).unwrap();
         assert_eq!(state, restored);
         assert_eq!(
             state.engine.halted,
@@ -1258,11 +1261,12 @@ fn paid_longbow_granted_activation_above_original_mill_keeps_native_owner_both_s
         let equipment = cast(&mut state, actor, "Viridian Longbow", None, 1);
         finish(&mut state, false);
         let before = taps(&state, actor);
-        engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -1277,11 +1281,11 @@ fn paid_longbow_granted_activation_above_original_mill_keeps_native_owner_both_s
         cast(&mut state, actor, "Think Twice", None, 2);
         let waiting = trigger_rows(&state)[0].clone();
         assert!(aberration_item_v1(&waiting));
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Player(actor.opponent())))
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )

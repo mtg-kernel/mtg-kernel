@@ -177,8 +177,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -291,7 +292,7 @@ mod future_printed {
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..100 {
             let decision = engine::advance_until_decision(&mut state);
             if state.objects.get(source).zone == Zone::Battlefield
@@ -309,9 +310,12 @@ mod future_printed {
                 return state;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::DeclareAttackers { .. } => {
-                    engine::step(&mut state, Action::DeclareAttackers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![]))
+                        .unwrap()
                 }
                 other => panic!("genuine cast/Untap traversal {other:?}"),
             }

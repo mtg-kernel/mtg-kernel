@@ -2,6 +2,8 @@
 //! historical world or a disposed-stack outcome. The active player's hand is
 //! bound only while the actual discard decision is outstanding.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +40,7 @@ enum PhaseV1 {
     GameOver,
     Finished,
     EndedByTimeStop,
-    /// Native completion of End in a catalog without beginning-End triggers.
+    /// Completion of the empty-stack pass round without an earlier End marker.
     /// This is not a retroactive beginning-of-step occurrence.
     EndCompleted,
 }
@@ -78,7 +80,8 @@ fn set_phase(state: &mut GameState, phase: PhaseV1) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::OrdinaryCleanupStageV1 { stage });
+        .push(CommittedEvent::OrdinaryCleanupStageV1 { stage })
+        .defer_crossing_v1();
     Ok(())
 }
 fn validate_stages(state: &GameState) -> Result<Option<(usize, &StageV1)>, String> {
@@ -196,15 +199,183 @@ fn current_hand(state: &GameState, player: PlayerId) -> Vec<(ObjectId, u32)> {
         .map(|&id| (id, state.objects.get(id).zone_change_count))
         .collect()
 }
-fn discard_count(state: &GameState) -> usize {
-    if event::niv_mizzet_visionary_removes_hand_limit_v1(state, state.active_player) {
-        0
-    } else {
-        state.players[state.active_player.index()]
-            .hand
-            .len()
-            .saturating_sub(7)
+fn needs_fdn_cleanup(state: &GameState) -> bool {
+    cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) || state.engine.active_replacements.iter().any(|replacement| {
+        matches!(
+            replacement.kind,
+            event::ReplacementEffectKind::ExileIfDiesUntilEndOfTurnV1 { .. }
+        )
+    })
+}
+
+// A creature can lose its last point of toughness in 514.2. Match the
+// recipients used by checked_effective_pt, including the incarnation for
+// single-object effects. The normal SBA check decides who actually dies
+// after damage and all the bonuses have gone away together.
+fn has_expiring_toughness_bonus(state: &GameState) -> bool {
+    state
+        .engine
+        .until_end_of_turn
+        .iter()
+        .any(|effect| match effect {
+            UntilEndOfTurnEffect::ResolvedObjectEffect {
+                object_id,
+                object_zone_change_count,
+                toughness,
+                ..
+            } if *toughness > 0 => state.objects.try_get(*object_id).is_some_and(|object| {
+                object.zone == Zone::Battlefield
+                    && object.zone_change_count == *object_zone_change_count
+            }),
+            UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids,
+                toughness,
+                ..
+            } if *toughness > 0 => object_ids.iter().any(|&id| {
+                state
+                    .objects
+                    .try_get(id)
+                    .is_some_and(|object| object.zone == Zone::Battlefield)
+            }),
+            _ => false,
+        })
+}
+
+pub(super) fn needs_stages(state: &GameState) -> bool {
+    // Check the raw hand size. Even the ability removing the limit can
+    // expire in 514.2. Necromancy's sacrifice or an Aura losing its legal
+    // host when Life or Coating ends can open priority even with seven
+    // cards or fewer. Check the hand limit again after priority (514.3a).
+    #[cfg(feature = "eternal-fixtures")]
+    if state.eternal_v1.as_ref().is_some_and(|eternal| {
+        !eternal.c5c.instant_casts.is_empty()
+            || !eternal.p2c.life_lands.is_empty()
+            || !eternal.s1b.artifact_until.is_empty()
+            // Rancor can lose its creature when a copy or animation ends.
+            // Utopia Sprawl can lose its Forest when Vision Charm or
+            // Navigator's Compass wears off.
+            // A phased-out host takes its Aura with it.
+            || eternal
+                .c5c
+                .woodland_copies
+                .iter()
+                .chain(eternal.c8b.saheeli_copies.iter().map(|copy| &copy.host))
+                .chain(eternal.e5a.animated.iter().filter_map(|(host, effect)| {
+                    effect.current(state).then_some(host)
+                }))
+                .chain(eternal.p1a.land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_legacy_e9a_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .chain(eternal.s1d.extra_land_types.iter().filter_map(|change| {
+                    (change.turn == crate::eternal_sideboard_s1d_v1::TurnV1::now(state))
+                        .then_some(&change.land)
+                }))
+                .any(|link| {
+                    state.objects.try_get(link.object).is_some_and(|host| {
+                        host.zone == Zone::Battlefield
+                            && host.zone_change_count == link.zone_change_count
+                    })
+                })
+            // Inside Out can keep a creature alive. Pairs of switches
+            // on the same incarnation cancel.
+            || (!eternal.pf2c.pt_switches.is_empty()
+                && battlefield_objects(state)
+                    .any(|id| crate::eternal_pauper_pf2c_v1::is_pt_switched(state, id)))
+    }) {
+        return true;
     }
+    if needs_fdn_cleanup(state) {
+        return true;
+    }
+    if state.players[state.active_player.index()].hand.len() <= 7 {
+        // In Standard and later catalogs, check for deaths and illegal
+        // attachments in 514.3a after bonuses and animations expire. Keep
+        // the base Pauper history unchanged for Basilisk Gate.
+        return cfg!(feature = "standard-magezero-fixtures")
+            && (has_expiring_toughness_bonus(state)
+                || crate::standard_cards_v1::has_expiring_crew(state)
+                || battlefield_objects(state)
+                    .filter_map(|id| state.objects.try_get(id))
+                    // Vinestalk's 3/3 effect can outlast the attacking land.
+                    .any(|object| {
+                        object.v4.temporary_base_pt_v1.is_some()
+                            || animation_expires_at_cleanup(object)
+                            // Tough Cookie stores its animation on the target artifact.
+                            || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                                upgrade.temporary_creature.is_some()
+                            })
+                    }));
+    }
+    // Standard and its successors also keep temporary effects and
+    // discard observers in catalog-specific records (Crew, Woodland).
+    // In the base catalog, preserve the original pending discard and
+    // history when there is no 514.2 work to defer. Never inspect the
+    // identities of hidden cards to decide whether to stage a discard.
+    cfg!(feature = "standard-magezero-fixtures")
+        || !state.engine.until_end_of_turn.is_empty()
+        || !state.engine.active_replacements.is_empty()
+        || state
+            .engine
+            .exile_play_permissions
+            .iter()
+            .any(|permission| !permission.survives_cleanup(state.active_player))
+        || state
+            .players
+            .iter()
+            .any(|player| player.poison_prevention_v1.0)
+        || state.objects.iter().any(|(_, object)| {
+            object.damage != 0
+                || object.v4.deathtouch_damage
+                || object.v4.temporary_base_pt_v1.is_some()
+                || object.v4.skrelv_grants_v1.is_some()
+                || object.v4.melira_protection_v1.is_some()
+                || object.v4.animation_timestamp.is_some()
+        })
+}
+
+/// FDN and Fiery already showed the pre-expiration state at discard.
+pub(crate) fn newly_staged_discard(state: &GameState) -> bool {
+    state
+        .engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| owns_discard(state, pending))
+        && !needs_fdn_cleanup(state)
+}
+
+/// The original Pauper scorers learned on the post-expiration board at a
+/// discard. Build their inputs from that board before deriving effective
+/// characteristics. Never run a cleanup, advance a meter or alter the live
+/// decision on behalf of a scorer.
+pub(crate) fn pauper_scoring_view(state: &GameState) -> Option<Box<GameState>> {
+    if cfg!(feature = "limited-fdn-fixtures") || !newly_staged_discard(state) {
+        return None;
+    }
+    let mut view = Box::new(state.clone());
+    clear_cleanup_characteristics_v1(&mut view);
+    view.engine.until_end_of_turn.clear();
+    clear_cleanup_prevention_and_land_count_v1(&mut view);
+    view.engine
+        .exile_play_permissions
+        .retain(|grant| grant.survives_cleanup(state.active_player));
+    Some(view)
+}
+
+pub(super) fn discard_count(state: &GameState) -> usize {
+    let player = state.active_player;
+    let excess = state.players[player.index()].hand.len().saturating_sub(7);
+    if excess == 0 || event::niv_mizzet_visionary_removes_hand_limit_v1(state, player) {
+        return 0;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_cards_v1::no_maximum_hand_size(state, player) {
+        return 0;
+    }
+    excess
 }
 fn last_end_step(state: &GameState) -> Option<usize> {
     let index = state.engine.event_history.iter().rposition(|event| {
@@ -327,6 +498,28 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+/// Export rebuilds both hands, including the opponent's anonymous slots.
+/// This binding duplicates the whole active hand in zone order. It conveys
+/// no independent knowledge about any particular card.
+pub(crate) fn bind_exported_hand(native: &GameState, out: &mut GameState) -> Result<(), String> {
+    let Some(stage) = &native.engine.ordinary_cleanup_v1.0 else {
+        return Ok(());
+    };
+    // Never turn stale native evidence into a valid new discard.
+    validate(native)?;
+    if stage.phase == PhaseV1::Discard {
+        let hand = current_hand(out, stage.active);
+        let saved = out
+            .engine
+            .ordinary_cleanup_v1
+            .0
+            .as_mut()
+            .ok_or("export lost cleanup")?;
+        saved.hand = hand;
+    }
+    validate(out)
+}
+
 /// The only new hidden references are current hand incarnations. They are
 /// released immediately after the answer, so later unknown current slots can
 /// still be sampled using the existing lawful slot permutation.
@@ -385,17 +578,51 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
     {
         return Err("ordinary cleanup lost its actual completed End step".into());
     }
+    if !open_cleanup(state)? {
+        return Ok(());
+    }
+    state.step = Step::Cleanup;
+    empty_mana(state);
+    start_discard(state)
+}
+
+/// A discard with nothing to expire can still produce a Madness offer.
+/// Start tracking 514.3a only once a trigger actually exists. Whether a
+/// hidden card has madness cannot change the preceding public decision.
+pub(super) fn after_unstaged_discard(state: &mut GameState) -> Result<(), String> {
+    if state.step != Step::Cleanup
+        || state.engine.pending_triggers.is_empty()
+        || state.engine.halted.is_some()
+        || crate::step_bound_v1::work_exceeded_v1(state)
+        || !state.engine.time_stop_v1.is_empty()
+    {
+        return Ok(());
+    }
+    if !state.engine.ordinary_cleanup_v1.is_empty() {
+        return Err("ordinary cleanup discard already had an owner".into());
+    }
+    if open_cleanup(state)? {
+        // The short path has already done its (empty) expiration and
+        // collected discard triggers. Do not run either operation twice.
+        set_phase(state, PhaseV1::Expiration)?;
+        if !crate::step_bound_v1::work_exceeded_v1(state) {
+            set_phase(state, PhaseV1::Priority)?;
+        }
+    }
+    Ok(())
+}
+
+fn open_cleanup(state: &mut GameState) -> Result<bool, String> {
     let end_step = match last_end_step(state) {
         Some(index) => index,
         None if !cfg!(any(
             feature = "limited-fdn-fixtures",
             feature = "standard-magezero-fixtures"
-        )) =>
+        )) || !needs_fdn_cleanup(state) =>
         {
-            // Default games retain their old history when cleanup is ordinary.
-            // An actual Fiery replacement can be installed during End itself.
-            // Bind its cleanup here, after the genuine empty-stack pass round,
-            // without inventing an earlier BeginningEndStep event.
+            // Default games omit the marker. A Standard or Eternal setup
+            // can also start in End. Bind the completed pass round without
+            // inventing an earlier BeginningEndStep or relaxing FDN checks.
             let index = state.engine.event_history.len();
             let stage = StageV1 {
                 turn: state.turn_key_v1(),
@@ -404,10 +631,17 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
                     .map_err(|_| "ordinary cleanup completion exceeds u64")?,
                 phase: PhaseV1::EndCompleted,
             };
-            state
+            if state
                 .engine
                 .event_history
-                .push(CommittedEvent::OrdinaryCleanupStageV1 { stage });
+                .push(CommittedEvent::OrdinaryCleanupStageV1 { stage })
+                .is_err()
+            {
+                // The stage receipt is the crossing: no cleanup owner, hand
+                // capture or discard follows it; the advance loop's next
+                // pass settles it.
+                return Ok(false);
+            }
             index
         }
         None => return Err("ordinary cleanup has no actual beginning End step".into()),
@@ -420,9 +654,7 @@ pub(crate) fn begin(state: &mut GameState) -> Result<(), String> {
         stage_index: 0,
         hand: Vec::new(),
     }));
-    state.step = Step::Cleanup;
-    empty_mana(state);
-    start_discard(state)
+    Ok(true)
 }
 fn start_discard(state: &mut GameState) -> Result<(), String> {
     // The completed End/cleanup priority window belongs to the previous
@@ -446,6 +678,7 @@ fn start_discard(state: &mut GameState) -> Result<(), String> {
             count,
             resume: DiscardResume::None,
         });
+        crate::engine::record_unbound_discard_owner_v1(state, None);
         set_phase(state, PhaseV1::Discard)
     } else {
         set_phase(state, PhaseV1::Expiration)
@@ -475,8 +708,16 @@ pub(crate) fn answer_discard(state: &mut GameState, chosen: Vec<ObjectId>) -> Re
         commit_discarded_cards(state, &chosen);
     } else {
         for id in chosen {
+            // A discard may be the crossing: no further discard follows.
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
             commit_discarded_card(state, id);
         }
+    }
+    // Nor any capture clear or stage receipt after it.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
     }
     state
         .engine
@@ -499,10 +740,31 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
         return Ok(false);
     }
     validate(state)?;
+    // Each stage may carry the interval past the bound: settle and stop
+    // before the next expiration, collection or phase change.
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
+    // Match discard triggers while the 514.1 sources still exist (for
+    // example, Shifting Woodland copying Tourach). Preserve queued Madness
+    // offers and wait until after expiration for SBAs and trigger placement.
+    if !state.engine.event_log.is_empty() {
+        let captured = trigger::capture_triggers_without_sba(state);
+        if super::stop_at_crossing_v1(state) || state.engine.halted.is_some() {
+            return Ok(true);
+        }
+        state.engine.pending_triggers.extend(captured);
+    }
     expire_cleanup_effects_v1(state).map_err(|_| "ordinary cleanup expiration failed")?;
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     let waiting = state.engine.pending_triggers.clone();
     let (waiting, sba_changed, triggered) =
         trigger::collect_and_process_with_sba_result_v1(state, waiting);
+    if super::stop_at_crossing_v1(state) {
+        return Ok(true);
+    }
     state.engine.pending_triggers = waiting;
     if check_game_over(state).is_some() {
         set_phase(state, PhaseV1::GameOver)?;
@@ -512,9 +774,16 @@ pub(crate) fn drive(state: &mut GameState) -> Result<bool, String> {
         || !state.engine.pending_triggers.is_empty()
     {
         set_phase(state, PhaseV1::Priority)?;
+        // The stage receipt may be the crossing: nothing changes after it.
+        if super::stop_at_crossing_v1(state) {
+            return Ok(true);
+        }
         reset_priority(state);
     } else {
         set_phase(state, PhaseV1::Finished)?;
+        if super::stop_at_crossing_v1(state) {
+            return Ok(true);
+        }
         state.engine.ordinary_cleanup_v1 = StateV1::default();
     }
     Ok(true)
@@ -542,6 +811,10 @@ pub(super) fn replaced_by_time_stop(state: &mut GameState) -> Result<(), String>
         return Err("end-turn replaced an unfinished ordinary discard".into());
     }
     set_phase(state, PhaseV1::EndedByTimeStop)?;
+    // A crossing stage receipt leaves the owner as it stood; the caller stops.
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     state.engine.ordinary_cleanup_v1 = StateV1::default();
     Ok(())
 }
@@ -550,4 +823,6 @@ fn empty_mana(state: &mut GameState) {
         player.mana_pool = [0; 6];
         player.restricted_mana_pool.0.clear();
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_pool_clear(state, Step::Cleanup);
 }

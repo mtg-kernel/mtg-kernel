@@ -348,7 +348,12 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
         remaining = entry.1;
     }
     if remaining == 0 {
-        event::log_sacrifice(state, land);
+        // The sacrifice marker may be the crossing: the land then does not
+        // move (the observer's caller stops at the same latch).
+        if let Err(crossed) = event::log_sacrifice_owned(state, land, None) {
+            crossed.settle_at(state, land);
+            return;
+        }
         event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
     }
 }
@@ -456,6 +461,7 @@ pub(crate) fn split_card(name: &str) -> bool {
         || name == crate::eternal_sideboard_s1a_v1::ROUGH_TUMBLE
         // Dead // Gone (Vintage Cube wave C1c).
         || name == "Dead // Gone"
+        || (cfg!(feature = "popular-202612-fixtures") && name == "Wear // Tear")
 }
 
 /// The split card spell `item`'s half: `true` for the second.
@@ -480,6 +486,12 @@ pub(crate) fn split_spell_mana_value(state: &GameState, item: &StackItem) -> Opt
     if !split_card(def.name) || item.kind != StackItemKind::Spell {
         return None;
     }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        let mode = crate::popular_w04_v1::split_mode(state, item.source)?;
+        let cost = crate::popular_w04_v1::split_cost(def, mode)?;
+        return Some(u16::from(cost.generic) + cost.pips.len() as u16);
+    }
     // Overload (702.96) changes the cost, not the mana value (118.9c).
     if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
         return Some(def.mana_value);
@@ -492,7 +504,7 @@ pub(crate) fn split_spell_mana_value(state: &GameState, item: &StackItem) -> Opt
     Some(u16::from(cost.generic).saturating_add(u16::try_from(cost.pips.len()).unwrap_or(0)))
 }
 
-/// The colors of a split card spell on the stack: only its half's.
+/// A split spell uses the chosen half's colors. Overload keeps the card's colors.
 fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
     let live = state.objects.try_get(id)?;
     if live.zone != Zone::Stack {
@@ -502,33 +514,37 @@ fn split_spell_colors(state: &GameState, id: ObjectId) -> Option<u8> {
     if !split_card(def.name) {
         return None;
     }
-    let pending_half = state
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::has_fuse(def) {
+        return crate::popular_w04_v1::split_mode(state, id)
+            .map(crate::popular_w04_v1::mode_colors);
+    }
+    let second = if let Some(pending) = state
         .engine
         .pending_cast
         .as_ref()
         .filter(|pending| pending.spell == id)
-        .map(|pending| pending.mode_chosen.map(|mode| mode == 1));
-    let second = match pending_half {
-        Some(half) => half?,
-        None => {
-            let item = state
-                .stack
-                .iter()
-                .find(|item| item.kind == StackItemKind::Spell && item.source == id)?;
-            second_half(state, item)?
-        }
-    };
-    let cost = if second {
-        def.adventure.as_ref()?.cost
+    {
+        pending.mode_chosen? == 1
+    } else if let Some(item) = state
+        .stack
+        .iter()
+        .find(|item| item.kind == StackItemKind::Spell && item.source == id)
+    {
+        second_half(state, item)?
     } else {
-        def.cost
-    };
-    Some(cost.pips.iter().fold(0, |mask, pip| match *pip {
-        Pip::Colored(color) if color != ManaColor::C => {
-            mask | crate::card_def::mana_color_mask(color)
+        // Fire rechecks each share after its row is popped, while the physical
+        // card still has the cast origin of this stack incarnation.
+        if def.name != FIRE_ICE || live.spell_copy_origin.is_some() {
+            return None;
         }
-        _ => mask,
-    }))
+        let origin = live.v4.spell_cast_origin?;
+        if origin.origin_zone_change_count.checked_add(1) != Some(live.zone_change_count) {
+            return None;
+        }
+        origin.finalized_method? == CastMethodV4::Omen
+    };
+    Some(crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, second))
 }
 
 // ---- Morph ---------------------------------------------------------------------------

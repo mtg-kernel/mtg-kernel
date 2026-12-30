@@ -1,4 +1,5 @@
 //! The paid physical Accumulated Knowledge spell owns two sequential instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     completed_attempts, has_started, record, start_instruction, InstructionV1,
     JournalV1 as DrawJournal, SourceV1, StartedV1,
@@ -8,6 +9,7 @@ use crate::effect::{EffectContinuation, EffectFrame, EffectOp};
 use crate::event::{self, CommittedEvent};
 use crate::ids::StackItemId;
 use crate::state::{GameState, StackItem, StackItemKind, StackSourceContractV4, Zone};
+use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -85,10 +87,13 @@ fn digest(item: &StackItem) -> Option<[u8; 32]> {
     Some(Sha256::digest(serde_json::to_vec(item).ok()?).into())
 }
 /// This hook runs only after the native cast has paid and published its final row.
-pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<(), String> {
+pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<(), StopV1> {
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Knowledge cast dispatch");
     let live = state
         .stack
         .iter()
@@ -101,14 +106,14 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
         return Err("Knowledge cast changed its physical source".into());
     }
     let stack_sha256 = digest(live).ok_or("Knowledge cast could not bind its paid row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Paid {
+        DrawJournal::KnowledgeV1(JournalV1::Paid {
             item,
             source,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 
@@ -127,6 +132,54 @@ fn matches_controller_binding(
     prior.controller = historical.controller;
     prior.v4.source_contract = Some(historical);
     digest(&prior) == Some(stack_sha256)
+}
+
+/// `binding` reads the payment and every rebind of a waiting row, each with
+/// the row's controller at that time.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Rebound};
+    let (Paid {
+        item,
+        source: before,
+        stack_sha256: stored,
+    }
+    | Rebound {
+        item,
+        source: before,
+        stack_sha256: stored,
+        ..
+    }) = row
+    else {
+        return Ok(());
+    };
+    let (Paid {
+        source,
+        stack_sha256,
+        ..
+    }
+    | Rebound {
+        source,
+        stack_sha256,
+        ..
+    }) = new
+    else {
+        return Err("an export changed a Knowledge entry".into());
+    };
+    let hash = |row: &StackItem, source: StackSourceContractV4| {
+        let mut row = row.clone();
+        row.controller = source.controller;
+        row.v4.source_contract = Some(source);
+        digest(&row)
+    };
+    *stack_sha256 = match worlds.waiting(*item) {
+        Some([native, out]) => rebuilt(*stored, [hash(native, *before), hash(out, *source)])?,
+        None => [0; 32],
+    };
+    Ok(())
 }
 
 fn binding(
@@ -183,7 +236,9 @@ fn binding(
 }
 
 /// Rebinds the originally paid row after native spell control changes.
-pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), String> {
+pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), StopV1> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Knowledge rebind dispatch");
     let Some(original) = source(before) else {
         return Ok(());
     };
@@ -211,16 +266,16 @@ pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result
         return Err("Knowledge control change changed more than the controller".into());
     }
     let stack_sha256 = digest(live).ok_or("Knowledge control change could not bind its row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Rebound {
+        DrawJournal::KnowledgeV1(JournalV1::Rebound {
             paid_at,
             previous_at,
             item,
             source: next,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 
@@ -296,8 +351,8 @@ pub(crate) fn begin(
         SourceV1::Spell(source),
         1,
         extra,
-    );
-    Ok(())
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 /// Reconstruct this instruction's count from public zone events. Later dredges
 /// can change the current graveyards but cannot change the captured count.
@@ -357,6 +412,7 @@ pub(super) fn finish_first(
             count,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if count > 0 {
         let extra = event::draw_instruction_extra(state, pending.ctx.controller, count);
         start_instruction(
@@ -369,7 +425,8 @@ pub(super) fn finish_first(
             source,
             count,
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

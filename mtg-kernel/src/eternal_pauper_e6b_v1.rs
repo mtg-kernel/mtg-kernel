@@ -39,6 +39,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind, Step, Target,
     Zone,
 };
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -996,14 +997,17 @@ pub(crate) fn execute(op: &E6bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
             }
             if let Some(target) = bound_battlefield_target(ctx, state, 0) {
-                if crate::engine::effect_target_is_legal(
-                    state,
-                    ctx.source,
-                    ctx.controller,
-                    TargetSpec::StandardV1(StandardTargetV1::UpToOneOpponentCreatureV1),
-                    &ctx.targets,
-                    0,
-                ) {
+                // A tapped creature can't become tapped again.
+                if !state.objects.get(target).tapped
+                    && crate::engine::effect_target_is_legal(
+                        state,
+                        ctx.source,
+                        ctx.controller,
+                        TargetSpec::StandardV1(StandardTargetV1::UpToOneOpponentCreatureV1),
+                        &ctx.targets,
+                        0,
+                    )
+                {
                     event::propose_and_commit(state, ProposedEvent::tap(target));
                 }
             }
@@ -1103,7 +1107,10 @@ pub(crate) fn drive(
                 .filter(|binding| definition(state, binding.object).is_some_and(is_permanent_card))
                 .collect::<Vec<_>>();
             if permanents.is_empty() {
-                rest_to_graveyard(state, &revealed, &[]);
+                rest_to_graveyard(state, &revealed, &[]).map_err(|crossed| {
+                    crossed.settle_at(state, continuation.ctx.source);
+                    crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+                })?;
                 return Ok(false);
             }
             let remaining = continuation.frames.clone();
@@ -1139,7 +1146,7 @@ fn rest_to_graveyard(
     state: &mut GameState,
     revealed: &[EffectObjectBinding],
     kept: &[EffectObjectBinding],
-) {
+) -> ChargeV1 {
     let rest = revealed
         .iter()
         .filter(|binding| !kept.contains(binding))
@@ -1156,8 +1163,9 @@ fn rest_to_graveyard(
         .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Graveyard))
         .collect::<Vec<_>>();
     if !rest.is_empty() {
-        event::propose_and_commit_batch(state, rest);
+        return event::try_propose_and_commit_batch(state, rest);
     }
+    Ok(())
 }
 
 /// Applies an answered choice of this module.
@@ -1168,18 +1176,35 @@ pub(crate) fn finish_selection(
     kind: &E6bChoiceV1,
     bindings: Vec<EffectObjectBinding>,
 ) -> Result<bool, String> {
+    try_finish_selection(state, continuation, choice, kind, bindings).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_finish_selection(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    kind: &E6bChoiceV1,
+    bindings: Vec<EffectObjectBinding>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let player = choice.player;
     match kind {
         E6bChoiceV1::ConniveDiscardV1 => {
             let [card] = bindings.as_slice() else {
-                return Err("connive discards exactly one card".to_string());
+                return Err("connive discards exactly one card".into());
             };
             let live = state.objects.get(card.object);
             if live.zone != Zone::Hand
                 || live.zone_change_count != card.expected_zone_change_count
                 || !state.players[player.index()].hand.contains(&card.object)
             {
-                return Err("connive chose a card no longer in hand".to_string());
+                return Err("connive chose a card no longer in hand".into());
             }
             let nonland =
                 definition(state, card.object).is_some_and(|def| !def.has_type(CardType::Land));
@@ -1193,7 +1218,7 @@ pub(crate) fn finish_selection(
         }
         E6bChoiceV1::RumblePickV1 { revealed } => {
             if bindings.len() > 1 || bindings.iter().any(|binding| !revealed.contains(binding)) {
-                return Err("Malevolent Rumble chose a card it did not reveal".to_string());
+                return Err("Malevolent Rumble chose a card it did not reveal".into());
             }
             for binding in &bindings {
                 let card = ObjectLinkV4 {
@@ -1201,14 +1226,14 @@ pub(crate) fn finish_selection(
                     zone_change_count: binding.expected_zone_change_count,
                 };
                 if !link_live_in(state, card, Zone::Library) {
-                    return Err("Malevolent Rumble's card left the library".to_string());
+                    return Err("Malevolent Rumble's card left the library".into());
                 }
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(binding.object, Zone::Hand),
-                );
+                )?;
             }
-            rest_to_graveyard(state, revealed, &bindings);
+            rest_to_graveyard(state, revealed, &bindings)?;
             Ok(false)
         }
     }
@@ -1627,8 +1652,7 @@ pub(crate) fn aura_host_legal(
 }
 
 /// Abundant Growth: 'Enchanted land has "{T}: Add one mana of any color."'
-/// The colors the granted ability adds beyond the land's own primary mana
-/// ability, which keeps adding its colors.
+/// Merge with other grants before comparing the land's printed abilities.
 pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<ManaColor> {
     if attached_named(state, object, ABUNDANT_GROWTH)
         .next()
@@ -1637,7 +1661,6 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    let live = state.objects.get(object);
     let printed_active =
         crate::continuous_characteristics_v1::printed_abilities_active(state, object);
     // While the land's printed abilities are removed, the Aura's grant still
@@ -1654,19 +1677,34 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     {
         return Vec::new();
     }
-    let own = definition(state, object)
-        .map(|def| {
-            if printed_active {
-                def.primary_mana_ability_choices(live.v4.chosen_color)
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap_or_default();
-    COLORS
-        .into_iter()
-        .filter(|color| !own.contains(color))
-        .collect()
+    COLORS.to_vec()
+}
+
+fn sprawl_colors(state: &GameState, land: ObjectId) -> impl Iterator<Item = ManaColor> + '_ {
+    attached_named(state, land, UTOPIA_SPRAWL)
+        .filter_map(move |sprawl| state.objects.get(sprawl).v4.chosen_color)
+}
+
+/// Read-only counterpart of the mana additions below. Depletion lands
+/// leave before Wild Growth, Gemstone Mine leaves after it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn tap_bonus(state: &GameState, land: ObjectId, printed: bool) -> [usize; 6] {
+    let mut bonus = [0; 6];
+    if printed && crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land) {
+        return bonus;
+    }
+    let green = ManaColor::G.pool_index();
+    bonus[green] = crate::eternal_e9b_v1::wild_growth_mana(state, land);
+    if !printed
+        || !crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land)
+    {
+        bonus[green] += crate::eternal_cube_c9a_v1::badgermole_mana(state, land)
+            + crate::eternal_cube_c9c_v1::nissa_mana(state, land);
+        for color in sprawl_colors(state, land) {
+            bonus[color.pool_index()] += 1;
+        }
+    }
+    bonus
 }
 
 /// Utopia Sprawl: "Whenever enchanted Forest is tapped for mana, its
@@ -1674,22 +1712,51 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 /// mana ability (605.1b): it resolves at once. Called after `land` was
 /// tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
+    after_mana_tap_v1(state, land, true);
+}
+
+pub(crate) fn after_mana_tap_v1(state: &mut GameState, land: ObjectId, printed: bool) {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
+    }
+    // Each observer may itself be the crossing: no later observer runs, and
+    // the caller stops at the same latch (`step_bound_v1`).
+    let crossed = |state: &GameState| crate::step_bound_v1::crossed_v1(state).is_err();
     // Hickory Woodlot and Sandstone Needle remove a depletion counter.
-    crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "mana observer dispatch");
+    if printed {
+        crate::eternal_pauper_e8b_v1::after_tapped_for_mana(state, land);
+    }
+    if crossed(state) {
+        return;
+    }
     // Wild Growth adds {G}.
     crate::eternal_e9b_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Eumidian Hatchery gets a hatchling counter (wave E9a).
-    crate::eternal_legacy_e9a_v1::statics::after_tapped_for_mana(state, land);
+    if printed {
+        crate::eternal_legacy_e9a_v1::statics::after_tapped_for_mana(state, land);
+    }
+    if crossed(state) {
+        return;
+    }
     // Badgermole Cub adds {G} when its controller taps a creature for mana (wave C9a).
     crate::eternal_cube_c9a_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     // Nissa, Who Shakes the World adds an additional {G} for Forests (wave C9c).
     crate::eternal_cube_c9c_v1::after_tapped_for_mana(state, land);
+    if crossed(state) {
+        return;
+    }
     if state.objects.get(land).zone != Zone::Battlefield {
         return;
     }
-    let colors = attached_named(state, land, UTOPIA_SPRAWL)
-        .filter_map(|sprawl| state.objects.get(sprawl).v4.chosen_color)
-        .collect::<Vec<_>>();
+    let colors = sprawl_colors(state, land).collect::<Vec<_>>();
     if colors.is_empty() {
         return;
     }

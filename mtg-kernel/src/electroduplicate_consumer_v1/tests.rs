@@ -108,7 +108,7 @@ fn paid_target_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, Ob
         player, ..
     } if player != actor)
     {
-        engine::step(&mut state, engine::Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::Pass).unwrap();
     }
     assert!(
         matches!(engine::advance_until_decision(&mut state), engine::Decision::CastSpellOrPass {
@@ -116,7 +116,7 @@ fn paid_target_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, Ob
     } if player == actor)
     );
     let source = put(&mut state, actor, public::NAME, Zone::Hand);
-    engine::step(&mut state, engine::Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, engine::Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), engine::Decision::ChooseTargets {
         spell, player, ..

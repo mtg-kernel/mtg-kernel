@@ -41,7 +41,16 @@ def command_length(command: list[str]) -> int:
 def suite_modules(root: Path, suite: str) -> list[str]:
     directory = root / "mtg-kernel" / "tests"
     source = (directory / f"{suite}.rs").read_text()
-    declared = re.findall(r"^mod (\w+);$", source, re.MULTILINE)
+    # A module that a `#[path]` attribute places outside the suite's own
+    # directory (a helper the suites share, such as `common/issue_v1.rs`) is
+    # not one of the suite's modules.
+    declared, outside = [], False
+    for line in source.splitlines():
+        module = re.fullmatch(r"mod (\w+);", line)
+        if module and not outside:
+            declared.append(module.group(1))
+        path = re.fullmatch(r'#\[path = "([^"]+)"\]', line)
+        outside = bool(path) and not path.group(1).startswith(SUITES[suite] + "/")
     expected = sorted(path.stem for path in (directory / SUITES[suite]).glob("*.rs"))
     ungrouped = [path.name for path in directory.glob(SUITES[suite] + "_*.rs")
                  if path.stem != suite]

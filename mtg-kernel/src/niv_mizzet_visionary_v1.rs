@@ -19,13 +19,15 @@ mod tests {
     fn finish(state: &mut GameState) {
         for _ in 0..96 {
             match engine::advance_until_decision(state) {
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     state,
                     Action::OrderTriggers((0..pending.len()).rev().collect()),
                 )
                 .unwrap(),
                 Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("Niv fixture unexpected decision while finishing: {other:?}"),
             }
         }
@@ -58,7 +60,7 @@ mod tests {
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[responder.index()].mana_pool[ManaColor::C.pool_index()] = 1;
         state.players[responder.index()].mana_pool[ManaColor::B.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(niv)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(niv)).unwrap();
         finish(&mut state);
         assert_eq!(state.objects.get(niv).zone, Zone::Battlefield);
         assert_eq!(state.objects.get(niv).controller, actor);
@@ -92,12 +94,12 @@ mod tests {
     fn cast_bolt(actor: PlayerId, state: &mut GameState) {
         let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::ChooseTargets { spell, .. } if spell == bolt
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -111,12 +113,12 @@ mod tests {
     ) -> crate::state::StackItem {
         let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(state, Action::CastSpell(bolt)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(bolt)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::ChooseTargets { spell, .. } if spell == bolt
         ));
-        engine::step(
+        engine::issue_and_step_for_test(
             state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -131,7 +133,7 @@ mod tests {
                     .filter(|index| *index != archer_index)
                     .collect();
                 order.push(archer_index);
-                engine::step(state, Action::OrderTriggers(order)).unwrap();
+                engine::issue_and_step_for_test(state, Action::OrderTriggers(order)).unwrap();
             }
             // A singleton is already placed by the native APNAP drain. Niv
             // triggers on damage, so it adds no second trigger at this cast.
@@ -172,8 +174,10 @@ mod tests {
                 return;
             }
             match decision {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     state,
                     Action::OrderTriggers((0..pending.len()).rev().collect()),
                 )
@@ -191,18 +195,19 @@ mod tests {
     ) {
         let responder = actor.opponent();
         let archer_trigger = archer_trigger_on_stack(actor, archer, state);
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::CastSpellOrPass { player, .. } if player == responder
         ));
         let removal = put(state, responder, "Hero's Downfall", Zone::Hand);
-        engine::step(state, Action::CastSpell(removal)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(removal)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::ChooseTargets { spell, .. } if spell == removal
         ));
-        engine::step(state, Action::ChooseTarget(Target::Object(archer))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(archer)))
+            .unwrap();
         pass_until_archer_trigger_returns(state, &archer_trigger);
         assert_eq!(state.objects.get(archer).zone, Zone::Graveyard);
         let departure = state
@@ -284,7 +289,7 @@ mod tests {
                         .filter(|index| *index != archer_index)
                         .collect();
                     order.push(archer_index);
-                    engine::step(state, Action::OrderTriggers(order)).unwrap();
+                    engine::issue_and_step_for_test(state, Action::OrderTriggers(order)).unwrap();
                 }
                 Decision::CastSpellOrPass { player, .. }
                     if player == actor && top_niv_damage_amount(state) == Some(1) =>
@@ -292,7 +297,7 @@ mod tests {
                     return;
                 }
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap();
                 }
                 other => panic!(
                     "Niv fixture unexpected decision before Archer damage trigger: {other:?}"
@@ -308,7 +313,7 @@ mod tests {
             engine::advance_until_decision(state),
             Decision::CastSpellOrPass { player, .. } if player == actor
         ));
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::CastSpellOrPass { player, .. } if player == responder
@@ -316,12 +321,13 @@ mod tests {
         let employment = put(state, responder, "Involuntary Employment", Zone::Hand);
         state.players[responder.index()].mana_pool[ManaColor::C.pool_index()] = 3;
         state.players[responder.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(state, Action::CastSpell(employment)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(employment)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(state),
             Decision::ChooseTargets { spell, .. } if spell == employment
         ));
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         finish(state);
         assert_eq!(state.objects.get(target).controller, responder);
     }
@@ -344,14 +350,18 @@ mod tests {
                     assert_eq!(player, actor);
                     return Some((count, choices));
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 Decision::DeclareAttackers { .. } => {
-                    engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
+                    engine::issue_and_step_for_test(state, Action::DeclareAttackers(Vec::new()))
+                        .unwrap()
                 }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap()
+                    engine::issue_and_step_for_test(state, Action::DeclareBlockers(Vec::new()))
+                        .unwrap()
                 }
-                Decision::OrderTriggers { pending, .. } => engine::step(
+                Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                     state,
                     Action::OrderTriggers((0..pending.len()).rev().collect()),
                 )
@@ -424,7 +434,11 @@ mod tests {
             let mut replay: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
             for branch in [&mut state, &mut replay] {
-                engine::step(branch, Action::Discard(choices[..discard_count].to_vec())).unwrap();
+                engine::issue_and_step_for_test(
+                    branch,
+                    Action::Discard(choices[..discard_count].to_vec()),
+                )
+                .unwrap();
                 assert_eq!(branch.players[actor.index()].hand.len(), 7);
                 assert_eq!(branch.objects.get(niv).controller, responder);
                 // Cleanup discards before expiring "until end of turn" control.
@@ -453,18 +467,19 @@ mod tests {
         state.players[responder.index()].mana_pool[ManaColor::R.pool_index()] = 1;
         let archer_trigger = archer_trigger_on_stack(actor, archer, &mut state);
 
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == responder
         ));
         let employment = put(&mut state, responder, "Involuntary Employment", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(employment)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(employment)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { spell, .. } if spell == employment
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(archer))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(archer)))
+            .unwrap();
         pass_until_archer_trigger_returns(&mut state, &archer_trigger);
         assert_eq!(state.objects.get(archer).controller, responder);
         assert_eq!(archer_trigger.controller, actor);
@@ -476,18 +491,19 @@ mod tests {
         assert_eq!(restored, state);
         state = restored;
 
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == responder
         ));
         let removal = put(&mut state, responder, "Hero's Downfall", Zone::Hand);
-        engine::step(&mut state, Action::CastSpell(removal)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(removal)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { spell, .. } if spell == removal
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(archer))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(archer)))
+            .unwrap();
         pass_until_archer_trigger_returns(&mut state, &archer_trigger);
         assert_eq!(state.objects.get(archer).zone, Zone::Graveyard);
         assert!(state.engine.event_history.iter().any(|event| matches!(

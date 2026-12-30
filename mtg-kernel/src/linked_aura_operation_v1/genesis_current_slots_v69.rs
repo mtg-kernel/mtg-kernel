@@ -85,14 +85,15 @@ pub(crate) fn sample_genesis_checkpoint_v69(
         );
     }
     let input = InputV69 { actor, seed };
-    let (next, _) = replay_general_current_slots_v69(
+    let (mut next, _) = replay_general_current_slots_v69(
         &pending.original,
         &pending.operation,
         &pending.answers,
         true,
         Some(&input),
         None,
-    )?;
+    )
+    .map_err(crate::step_bound_v1::StopV1::into_refusal)?;
     if next.engine.event_history != state.engine.event_history
         || next.engine.event_log != state.engine.event_log
     {
@@ -101,6 +102,18 @@ pub(crate) fn sample_genesis_checkpoint_v69(
         );
     }
     validate(&next)?;
+    // Sampling reconstructs a decision already issued by the session. Its
+    // private replay must not charge the next answer's live interval.
+    next.engine
+        .event_history
+        .set_step_budget_v1(state.engine.event_history.step_budget_v1());
+    // The replay staged its world with no issuance, which admits no answer.
+    // The sampled world is changed outside its driver: like a world restored
+    // from bytes, its first answer reissues the decision under that answer's
+    // meter.
+    next.engine
+        .event_history
+        .set_issuance_v1(crate::step_bound_v1::IssuanceV1::Restored);
     *state = next;
     Ok(())
 }

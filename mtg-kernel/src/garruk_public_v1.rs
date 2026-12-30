@@ -799,7 +799,11 @@ mod attachment_history_tests {
             ]);
             crate::effect::execute(&sequence, &ctx, &mut state);
             assert!(crate::linked_aura_operation_v1::has_pending(&state));
-            engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(host))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectTarget(Target::Object(host)),
+            )
+            .unwrap();
             assert_eq!(state.objects.get(own_aura).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(other_aura).zone, Zone::Exile);
             assert_eq!(
@@ -852,7 +856,11 @@ mod attachment_history_tests {
                 assert_eq!(public.linked_exile.triggers, triggers);
                 assert_eq!(public.linked_exile.links, links);
                 assert_eq!(public.linked_exile.attachment_choice, choice);
-                engine::step(branch, Action::ChooseEffectTarget(Target::Object(host))).unwrap();
+                engine::issue_and_step_for_test(
+                    branch,
+                    Action::ChooseEffectTarget(Target::Object(host)),
+                )
+                .unwrap();
                 assert_eq!(branch.objects.get(other_aura).zone, Zone::Battlefield);
                 assert_eq!(
                     confirmed_linked_attachments(branch, Vec::new())
@@ -885,7 +893,11 @@ mod attachment_history_tests {
                     })
                     .unwrap()
             });
-            engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(host))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseEffectTarget(Target::Object(host)),
+            )
+            .unwrap();
             let facts = confirmed_linked_attachments(&state, Vec::new()).unwrap();
             assert_eq!(facts.len(), 2);
             for (row, capture) in facts.iter().zip(&captures) {

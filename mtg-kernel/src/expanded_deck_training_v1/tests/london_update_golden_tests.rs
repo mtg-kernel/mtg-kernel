@@ -107,6 +107,7 @@ fn episode(
         max_physical_decisions: 100_000,
         max_policy_steps: 1_000_000,
         cube_flat_action_contract: false,
+        hand_knowledge_by_name_v2: false,
         flat_v9: false,
         max_stack_objects: None,
         runtime_rules: None,
@@ -217,6 +218,10 @@ fn assert_after_state_pinned_v1(label: &str, receipt: &Value, pinned: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "limited-fdn-fixtures",
+    ignore = "pins games of the default catalog (#1171)"
+)]
 fn flag_free_london_60_game_prepared_update_state_is_pinned() {
     let label = "flag-free";
     let receipt = london_60_game_update_receipt_v1(label, None, gae(PregameAdvantageV1::Gae));
@@ -225,6 +230,10 @@ fn flag_free_london_60_game_prepared_update_state_is_pinned() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "limited-fdn-fixtures",
+    ignore = "pins games of the default catalog (#1171)"
+)]
 fn london_60_game_prepared_update_with_windows_and_terminal_pregame_state_is_pinned() {
     use SeatPriorityWindowsV1::ActionWindowsV1;
     let label = "windows-terminal";

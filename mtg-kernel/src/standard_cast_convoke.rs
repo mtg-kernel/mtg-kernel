@@ -4,7 +4,7 @@
 use super::*;
 use spell_costs_v1::SpellManaPaymentV1;
 /// The catalog uses ConvokeMana to encode printed convoke and improvise.
-pub(super) fn printed_tap_payment(def: &card_def::CardDef) -> bool {
+pub(crate) fn printed_tap_payment(def: &card_def::CardDef) -> bool {
     cfg!(feature = "eternal-fixtures")
         && def.alt_cost.is_some_and(|alt| {
             alt.components
@@ -234,20 +234,22 @@ pub(super) fn payment(
             delve_exiled,
         });
     }
-    // Recursive payment search carries the chosen creatures and remaining colored pips.
+    // A creature may pay either a matching pip or generic mana. Compare
+    // retries across all assignments of the same chosen creatures, using
+    // the same priority as the wide and capped balances.
     fn assign(
         state: &GameState,
         p: &PendingCast,
         chosen: &[EffectObjectBinding],
-        i: usize,
         remaining_cost: (Vec<mana::Pip>, u32),
         creature_spell: bool,
         excluded: &[ObjectId],
-    ) -> Option<mana::PaymentPlan> {
+        fallback: &mut Option<mana::TapSolution<()>>,
+    ) -> Option<mana::TapSolution<()>> {
         let (pips, generic) = remaining_cost;
-        if i == chosen.len() {
+        let Some((current, remaining)) = chosen.split_first() else {
             let spell = selected(state, p)?;
-            return mana::plan_spell_mana_total_with_restrictions_with_grant_v72(
+            let solution = mana::plan_spell_mana_total_with_restrictions_with_grant_v72(
                 &pips,
                 generic,
                 p.controller,
@@ -262,12 +264,18 @@ pub(super) fn payment(
                 spell.any_mana_type,
                 spell.types.contains(&CardType::Artifact),
                 spell.colorless_eldrazi,
-            );
-        }
+                #[cfg(feature = "popular-202612-fixtures")]
+                spell
+                    .types
+                    .iter()
+                    .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
+            )?;
+            return solution.defer_retry(fallback);
+        };
         let colors = if improvises(state, p) {
             0
         } else {
-            object_color_mask(state, chosen[i].object)
+            object_color_mask(state, current.object)
         };
         for (j, pip) in pips.iter().enumerate() {
             if matches!(pip, mana::Pip::Colored(c) if colors & card_def::mana_color_mask(*c) != 0) {
@@ -276,11 +284,11 @@ pub(super) fn payment(
                 if let Some(plan) = assign(
                     state,
                     p,
-                    chosen,
-                    i + 1,
+                    remaining,
                     (rest, generic),
                     creature_spell,
                     excluded,
+                    fallback,
                 ) {
                     return Some(plan);
                 }
@@ -290,25 +298,28 @@ pub(super) fn payment(
             assign(
                 state,
                 p,
-                chosen,
-                i + 1,
+                remaining,
                 (pips, generic - 1),
                 creature_spell,
                 excluded,
+                fallback,
             )
         } else {
             None
         }
     }
+    let mut fallback = None;
     let mana = assign(
         state,
         p,
         chosen,
-        0,
         (pips, generic),
         creature_spell,
         &excluded,
-    )?;
+        &mut fallback,
+    )
+    .or(fallback)?
+    .plan;
     Some(SpellManaPaymentV1 {
         mana,
         convoke_tapped: excluded,

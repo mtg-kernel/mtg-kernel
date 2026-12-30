@@ -57,7 +57,7 @@ fn island_activation_is_u_taps_once_and_reuses_after_untap() {
     let mut state = ready_main1();
     let island = put_on_battlefield(&mut state, "Island");
 
-    engine::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
     assert!(state.objects.get(island).tapped);
     assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 1);
     assert!(engine::step(&mut state, Action::ActivateManaAbility(island)).is_err());
@@ -66,7 +66,7 @@ fn island_activation_is_u_taps_once_and_reuses_after_untap() {
     // directly here to isolate the reusable mana-source contract from the
     // phase driver, then prove the ability is available again.
     state.objects.get_mut(island).tapped = false;
-    engine::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
     assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 2);
 }
 
@@ -87,8 +87,8 @@ fn two_islands_pay_uu_exactly() {
         vec![(first, ManaColor::U), (second, ManaColor::U)]
     );
 
-    engine::step(&mut state, Action::ActivateManaAbility(first)).unwrap();
-    engine::step(&mut state, Action::ActivateManaAbility(second)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(first)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(second)).unwrap();
     let pool_plan = mana::can_pay(&uu, 0, PlayerId::P0, &state).expect("floating UU pays UU");
     assert!(pool_plan.taps.is_empty());
     assert_eq!(pool_plan.pool_used[ManaColor::U.pool_index()], 2);
@@ -104,12 +104,12 @@ fn island_snapshot_restore_preserves_schema_v4_and_stable_action_identity() {
     let action_id = mana_action_id(&state, island);
     let hash = state.state_hash();
     let snapshot = state.snapshot();
-    engine::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
     assert_ne!(state.state_hash(), hash);
 
     state.restore(&snapshot);
     assert_eq!(state.state_hash(), hash);
     assert_eq!(mana_action_id(&state, island), action_id);
-    engine::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(island)).unwrap();
     assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 1);
 }

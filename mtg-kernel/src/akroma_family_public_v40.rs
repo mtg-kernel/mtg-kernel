@@ -1158,6 +1158,33 @@ pub(crate) fn build_for_scope_fully_rebuilt(
     )
 }
 
+/// Every family value must equal the one from repeating the common build for each
+/// family, and one complete assembly must make that build once instead of 25 times.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn assert_shared_build_equals_full_rebuild(
+    state: &GameState,
+    surface: &PolicySurfaceV5,
+    actor: PlayerId,
+    step: u64,
+    physical: u64,
+    substep: (u32, u32),
+    scope: crate::rl::CommonProjectionScopeV42,
+) {
+    let build = |families: FamilyPartsBuilderV40| {
+        crate::rl::test_counting_common_family_builds(|| {
+            families(state, surface, actor, step, physical, substep, scope).unwrap()
+        })
+    };
+    let (shared, shared_builds) = build(build_for_scope);
+    let (rebuilt, rebuilt_builds) = build(build_for_scope_fully_rebuilt);
+    assert!(shared == rebuilt);
+    assert_eq!((shared_builds, rebuilt_builds), (1, 25));
+}
+
 fn build_for_scope_with_assembly(
     request: (crate::rl::CommonProjectionScopeV42, &GameState),
     surface: &PolicySurfaceV5,

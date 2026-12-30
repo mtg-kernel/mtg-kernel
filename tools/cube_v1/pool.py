@@ -14,6 +14,10 @@ from pathlib import Path
 import sys
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pod_record  # noqa: E402
+
 POOL_SCHEMA = "cube_pool/v1"
 GAP_KEYS = ("partial", "fdn_only", "missing")
 VALID_COLORS = ("W", "U", "B", "R", "G")
@@ -32,7 +36,8 @@ def _is_card_id(value: Any) -> bool:
 
 
 def _read_json_with_sha256(path: Path) -> tuple[Any, str]:
-    raw = path.read_bytes()
+    # PR4 round B4: the one read path (a regular file by its own metadata).
+    raw = pod_record.read_regular(path)
     digest = hashlib.sha256(raw).hexdigest()
     try:
         doc = json.loads(raw.decode("utf-8"))

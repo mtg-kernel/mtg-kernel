@@ -28,6 +28,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{card_id_by_name, CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
     TargetRef,
@@ -39,6 +40,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTriggerV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItem, Target, Zone};
+use crate::step_bound_v1::{BoundCrossedV1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -63,8 +65,9 @@ pub struct E7aStateV1 {
     /// battlefield (Thespian's Stage, Curie), with what they were.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyRecordV1>,
-    /// Battlefield incarnations that were Thespian's Stage copies: their
-    /// retained ability resolves even after they leave.
+    /// Battlefield incarnations that are Thespian's Stage copies, or were when
+    /// they left: their retained ability resolves even after they leave.
+    /// Another copy with no end takes a permanent off this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_hosts: Vec<ObjectLinkV4>,
     /// Maze of Ith: creatures whose combat damage, dealt and received, is
@@ -591,25 +594,29 @@ fn destroy(state: &mut GameState, object: ObjectId) {
 }
 
 /// Sacrifices each of `objects` still on the battlefield, as one batch.
-fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) {
+fn sacrifice_all(state: &mut GameState, objects: &[ObjectId]) -> ChargeV1 {
     let objects = objects
         .iter()
         .copied()
         .filter(|&object| state.objects.get(object).zone == Zone::Battlefield)
         .collect::<Vec<_>>();
     if objects.is_empty() {
-        return;
+        return Ok(());
     }
     for &object in &objects {
-        event::log_sacrifice(state, object);
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E7a sacrifice iteration");
+        event::log_sacrifice_owned(state, object, None)?;
     }
-    event::propose_and_commit_batch(
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E7a sacrifice batch proposal");
+    event::try_propose_and_commit_batch(
         state,
         objects
             .iter()
             .map(|&object| ProposedEvent::zone_change(object, Zone::Graveyard))
             .collect(),
-    );
+    )
 }
 
 /// The cards (not tokens or copies) in `player`'s graveyard, in order.
@@ -651,11 +658,15 @@ fn shuffle(state: &mut GameState, player: PlayerId) -> Result<(), String> {
 }
 
 /// Puts `card` onto the battlefield under `controller`'s control.
-fn put_onto_battlefield(state: &mut GameState, card: ObjectId, controller: PlayerId) {
-    event::propose_and_commit(
+fn put_onto_battlefield(
+    state: &mut GameState,
+    card: ObjectId,
+    controller: PlayerId,
+) -> crate::step_bound_v1::ChargeV1 {
+    event::try_propose_and_commit(
         state,
         ProposedEvent::zone_change_to_battlefield_under_controller(card, controller),
-    );
+    )
 }
 
 // ---- Programs named by the card database -------------------------------------------
@@ -1293,7 +1304,10 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            sacrifice_all(state, &[depths.object]);
+            if let Err(crossed) = sacrifice_all(state, &[depths.object]) {
+                crossed.settle_at(state, ctx.source);
+                return;
+            }
             if state.objects.get(depths.object).zone != Zone::Battlefield {
                 crate::effect::execute(
                     &EffectOp::CreateToken {
@@ -1326,7 +1340,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
-            become_copy(state, stage, copied, face);
+            become_copy(state, stage, CopyKindV1::Stage, copied, face);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
@@ -1346,19 +1360,21 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             let card = live_link(state, card);
             // The Aura enters enchanting the card in the graveyard; its
-            // entry trigger returns the card.
-            crate::effect::execute(
+            // entry trigger returns the card. A crossing in the entry ends
+            // the program: no animating record follows.
+            if crate::effect::try_execute_v1(
                 &EffectOp::MoveObject {
                     object: ObjectRef::ThisSource,
                     to_zone: Zone::Battlefield,
                 },
                 ctx,
                 state,
-            );
-            if state.objects.get(ctx.source).zone == Zone::Battlefield {
-                let aura = live_link(state, ctx.source);
-                e7a_state(state).animating.push((aura, card));
+            )
+            .is_err()
+            {
+                return;
             }
+            bind_animate_dead_entry(state, ctx.source, card);
         }
         E7aOpV1::AnimateDeadReturnV1 => {
             let Some(aura) = live_ability_source(ctx, state) else {
@@ -1382,8 +1398,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .retain(|(host, _)| *host != aura_link);
                 return;
             }
-            put_onto_battlefield(state, card.object, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card.object, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
@@ -1426,8 +1442,11 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             e7a_state(state).animated.retain(|(host, _)| *host != aura);
-            if link_live_in(state, creature, Zone::Battlefield) {
-                sacrifice_all(state, &[creature.object]);
+            if !link_live_in(state, creature, Zone::Battlefield) {
+                return;
+            }
+            if let Err(crossed) = sacrifice_all(state, &[creature.object]) {
+                crossed.settle_at(state, ctx.source);
             }
         }
         E7aOpV1::ReanimateV1 => {
@@ -1443,13 +1462,18 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             }
             // The common pre-batch copy hook may suspend this resolution before entry.
-            put_onto_battlefield(state, card, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
             }
             if life > 0 {
+                #[cfg(test)]
+                crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                    state,
+                    "Reanimate life-loss effect",
+                );
                 crate::effect::execute(
                     &EffectOp::LoseLife {
                         player: PlayerRef::Controller,
@@ -1477,8 +1501,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             else {
                 return;
             };
-            put_onto_battlefield(state, card, ctx.controller);
-            if crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+            if put_onto_battlefield(state, card, ctx.controller).is_err()
+                || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
                 || state.engine.halted.is_some()
             {
                 return;
@@ -1513,6 +1537,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E7aOpV1::DiscardHandThenDrawV1 { count } => {
             discard_controller_hand(state, ctx.controller);
+            if crate::engine::stop_crossed_at_v1(state, ctx.source) {
+                return;
+            }
             if state.engine.halted.is_none() {
                 crate::eternal_cards_v1::owned_draws_v1::draw_uninterrupted(
                     state,
@@ -1527,7 +1554,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             );
             if let Some(card) = legal_object_target(ctx, state, 0, spec) {
                 let owner = state.objects.get(card).owner;
-                put_onto_battlefield(state, card, owner);
+                if let Err(crossed) = put_onto_battlefield(state, card, owner) {
+                    crossed.settle_at(state, ctx.source);
+                }
             }
         }
         E7aOpV1::GoblinWelderV1 => goblin_welder_effect(ctx, state),
@@ -1568,7 +1597,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            become_copy(state, curie, copied, 0);
+            become_copy(state, curie, CopyKindV1::Curie, copied, 0);
         }
         E7aOpV1::CurieDrawV1 { fallback } => {
             let count = curie::legacy_draw_count(state, ctx, *fallback);
@@ -1606,12 +1635,19 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         E7aOpV1::TapTargetV1 => {
-            if let Some(object) = bound_target_in(ctx, state, 0, Zone::Battlefield) {
+            // A tapped permanent stays a legal target, but can't become tapped.
+            if let Some(object) = bound_target_in(ctx, state, 0, Zone::Battlefield)
+                .filter(|&object| !state.objects.get(object).tapped)
+            {
                 event::propose_and_commit(state, ProposedEvent::tap(object));
             }
         }
         E7aOpV1::TabernaclePayV1 => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], 1, state) {
+            // A crossing stays latched for the enclosing dispatcher.
+            if matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[], 1, state),
+                Ok(false)
+            ) {
                 // The option is offered only while the payment is possible.
                 halt(state, ctx.source);
             }
@@ -1676,20 +1712,22 @@ fn therapy(ctx: &ExecCtx, state: &mut GameState, named: u16) {
 /// Echo of Eons: each player, in turn order, shuffles their hand and
 /// graveyard into their library; then each draws seven.
 fn echo_of_eons_effect(ctx: &ExecCtx, state: &mut GameState) {
-    if shuffle_echo_libraries(state).is_err() {
-        halt(state, ctx.source);
-        return;
+    match shuffle_echo_libraries(state) {
+        Ok(_) => draw_echo_cards(state),
+        Err(StopV1::Crossed(crossed)) => {
+            crossed.settle_at(state, ctx.source);
+        }
+        Err(StopV1::Refused(_)) => halt(state, ctx.source),
     }
-    draw_echo_cards(state);
 }
 
 pub(crate) fn shuffle_echo_libraries(
     state: &mut GameState,
-) -> Result<[crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1; 2], String> {
+) -> Result<[crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1; 2], StopV1> {
     fn one(
         state: &mut GameState,
         player: PlayerId,
-    ) -> Result<crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1, String> {
+    ) -> Result<crate::eternal_cards_v1::owned_draws_v1::echo::ShuffleCommitV1, StopV1> {
         let moves_start = state.engine.event_history.len();
         let cards = state.players[player.index()]
             .hand
@@ -1698,19 +1736,21 @@ pub(crate) fn shuffle_echo_libraries(
             .chain(graveyard_cards(state, player))
             .collect::<Vec<_>>();
         if !cards.is_empty() {
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 cards
                     .into_iter()
                     .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                     .collect(),
-            );
+            )?;
         }
         if state.engine.halted.is_some() || crate::linked_aura_operation_v1::has_pending(state) {
             return Err("Echo of Eons could not complete its return batch".into());
         }
         crate::eternal_cards_v1::owned_draws_v1::echo::commit_shuffle(state, player, moves_start)
+            .map_err(StopV1::from)
     }
+    crate::step_bound_v1::crossed_v1(state)?;
     let first = state.active_player;
     Ok([one(state, first)?, one(state, first.opponent())?])
 }
@@ -1731,7 +1771,9 @@ fn galvanic_relay_effect(ctx: &ExecCtx, state: &mut GameState) {
     let Some(&top) = state.players[player.index()].library.first() else {
         return;
     };
-    event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile)).is_err() {
+        return;
+    }
     let live = state.objects.get(top);
     if live.zone != Zone::Exile {
         return;
@@ -1789,25 +1831,32 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
     if state.objects.get(card).owner != player {
         return;
     }
-    event::propose_and_commit_sacrifice_batch(
+    if let Err(crossed) = event::try_propose_and_commit_sacrifice_batch(
         state,
         artifact,
         vec![
             ProposedEvent::zone_change(artifact, Zone::Graveyard),
             ProposedEvent::zone_change_to_battlefield_under_controller(card, player),
         ],
-    );
+    ) {
+        crossed.settle_at(state, ctx.source);
+    }
 }
 
-/// `host` becomes a copy of `copied` (shown with `face`), keeping its own
-/// identity and any copy record for when it leaves.
-pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, face: u8) {
+/// `host` becomes a copy of `copied` (shown with `face`) through `kind`'s
+/// effect, keeping its own identity. Unless a record it has already stays,
+/// it saves how it looks now for when the copy ends.
+pub(crate) fn become_copy(
+    state: &mut GameState,
+    host: ObjectId,
+    kind: CopyKindV1,
+    copied: u16,
+    face: u8,
+) {
     let link = live_link(state, host);
-    let recorded =
-        read_state(state).is_some_and(|e7a| e7a.copies.iter().any(|copy| copy.host == link));
-    let live = state.objects.get_mut(host);
-    let own_def = live.card_def;
-    if !recorded {
+    let own_def = state.objects.get(host).card_def;
+    if !crate::copy_order_v1::start(state, link, kind) {
+        let live = state.objects.get_mut(host);
         let record = CopyRecordV1 {
             host: link,
             card_def: live.card_def,
@@ -1825,6 +1874,7 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
     live.v4.face_index = face;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     crate::standard_cards_v1::note_copied_definitions(
         state,
         host,
@@ -1863,26 +1913,38 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_color_mask = record.color_mask;
     live.v4.effective_subtype_ids = record.subtype_ids;
     live.v4.face_index = record.face_index;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
 }
 
 /// Agatha's Soul Cauldron marks the cards it exiles without a linked-exile
 /// record. Once that Cauldron leaves the battlefield (sacrificed to Goblin
 /// Engineer, swapped by Goblin Welder), the mark points at a past
-/// incarnation that nothing reads, so it is dropped.
+/// incarnation that nothing reads, so it is dropped. The same holds for a
+/// permanent that was a Cauldron only through a copy effect and is something
+/// else as it leaves.
 pub(crate) fn release_unlinked_exiles(state: &mut GameState, departing: ObjectId) {
     let Some(live) = state.objects.try_get(departing) else {
         return;
     };
-    if CARD_DEFS
-        .get(usize::from(live.card_def))
-        .is_none_or(|def| def.name != "Agatha's Soul Cauldron")
-    {
-        return;
-    }
     let link = ObjectLinkV4 {
         object: departing,
         zone_change_count: live.zone_change_count,
     };
+    let is_cauldron = |def: u16| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|def| def.name == "Agatha's Soul Cauldron")
+    };
+    if !is_cauldron(live.card_def)
+        && !crate::standard_cards_v1::had_card_def_matching(
+            state,
+            departing,
+            link.zone_change_count,
+            is_cauldron,
+        )
+    {
+        return;
+    }
     let marked = state
         .exile
         .iter()
@@ -1982,7 +2044,8 @@ pub(crate) fn drive(
     let controller = continuation.ctx.controller;
     match op {
         E7aOpV1::EchoOfEonsV1 => {
-            crate::eternal_cards_v1::owned_draws_v1::echo::begin(state, continuation, &path)?;
+            crate::eternal_cards_v1::owned_draws_v1::echo::begin(state, continuation, &path)
+                .map_err(StopV1::into_native_v1)?;
             Ok(false)
         }
         E7aOpV1::GhostQuarterV1 => {
@@ -2030,6 +2093,11 @@ pub(crate) fn drive(
             Ok(true)
         }
         E7aOpV1::GambleV1 => {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if crate::popular_w09_v1::self_search_blocked(state, controller, controller) {
+                gamble_finish(state, controller, None)?;
+                return Ok(false);
+            }
             let cards = library_cards(state, controller, |_| true);
             if cards.is_empty() {
                 gamble_finish(state, controller, None)?;
@@ -2092,7 +2160,8 @@ pub(crate) fn drive(
                 return Ok(false);
             }
             if candidates.len() == 1 {
-                sacrifice_all(state, &[candidates[0].object]);
+                sacrifice_all(state, &[candidates[0].object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             offer(
@@ -2123,7 +2192,7 @@ pub(crate) fn drive(
                 .sum::<i64>();
             if total < 12 {
                 // No set of creatures can pay; the Dreadnought is sacrificed.
-                sacrifice_all(state, &[dreadnought]);
+                sacrifice_all(state, &[dreadnought]).map_err(BoundCrossedV1::into_native_v1)?;
                 return Ok(false);
             }
             let max = u16::try_from(creatures.len()).unwrap_or(u16::MAX);
@@ -2233,12 +2302,22 @@ fn gamble_finish(
     found: Option<EffectObjectBinding>,
 ) -> Result<(), String> {
     if let Some(card) = found {
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        // A crossing at the move ends Gamble before the random discard.
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(BoundCrossedV1::into_native_v1)?;
     }
     match state.random_hand_card_v1(player) {
-        Ok(Some(card)) => crate::engine::commit_discarded_card(state, card),
+        Ok(Some(card)) => {
+            crate::engine::commit_discarded_card(state, card);
+            // A crossing in the discard ends Gamble before either shuffle.
+            crate::step_bound_v1::crossed_v1(state).map_err(BoundCrossedV1::into_native_v1)?;
+        }
         Ok(None) => {}
         Err(error) => return Err(format!("Gamble's random discard failed: {error:?}")),
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+        return Ok(());
     }
     shuffle(state, player)
 }
@@ -2255,7 +2334,9 @@ pub(crate) fn finish_selection(
     match kind {
         E7aChoiceV1::GhostQuarterSearchV1 => {
             if let Some(card) = bindings.first() {
-                put_onto_battlefield(state, card.object, player);
+                put_onto_battlefield(state, card.object, player).map_err(|crossed| {
+                    crate::step_bound_v1::StopV1::Crossed(crossed).into_native_v1()
+                })?;
             }
             shuffle(state, player)?;
             Ok(false)
@@ -2266,17 +2347,20 @@ pub(crate) fn finish_selection(
         }
         E7aChoiceV1::EngineerSearchV1 => {
             if let Some(card) = bindings.first() {
-                event::propose_and_commit(
+                // A crossing at the move ends the search before the shuffle.
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::zone_change(card.object, Zone::Graveyard),
-                );
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             shuffle(state, player)?;
             Ok(false)
         }
         E7aChoiceV1::ArchonSacrificeV1 => {
             if let Some(permanent) = bindings.first() {
-                sacrifice_all(state, &[permanent.object]);
+                sacrifice_all(state, &[permanent.object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }
@@ -2290,11 +2374,12 @@ pub(crate) fn finish_selection(
                 .map(|&object| i64::from(crate::engine::effective_power(state, object).max(0)))
                 .sum::<i64>();
             if power >= 12 {
-                sacrifice_all(state, &chosen);
+                sacrifice_all(state, &chosen).map_err(BoundCrossedV1::into_native_v1)?;
             } else if link_live_in(state, *dreadnought, Zone::Battlefield) {
                 // Creatures with less total power can't pay; it is
                 // sacrificed.
-                sacrifice_all(state, &[dreadnought.object]);
+                sacrifice_all(state, &[dreadnought.object])
+                    .map_err(BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }
@@ -2305,14 +2390,16 @@ pub(crate) fn finish_selection(
             if looked.iter().any(|card| !binding_live(state, *card)) {
                 return Err("manifest dread's cards left the library".to_string());
             }
-            manifest(state, player, chosen.object);
+            manifest(state, player, chosen.object)
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             let rest = looked
                 .iter()
                 .filter(|card| card.object != chosen.object)
                 .map(|card| ProposedEvent::zone_change(card.object, Zone::Graveyard))
                 .collect::<Vec<_>>();
             if !rest.is_empty() {
-                event::propose_and_commit_batch(state, rest);
+                event::try_propose_and_commit_batch(state, rest)
+                    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             Ok(false)
         }
@@ -2320,20 +2407,26 @@ pub(crate) fn finish_selection(
 }
 
 /// Puts `card` onto the battlefield face down as a 2/2 creature under
-/// `player`'s control; only `player` may look at it.
-fn manifest(state: &mut GameState, player: PlayerId, card: ObjectId) {
+/// `player`'s control; only `player` may look at it. A crossing at the entry
+/// is returned before the manifested record.
+fn manifest(
+    state: &mut GameState,
+    player: PlayerId,
+    card: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     let ProposedEvent::ZoneChange(mut entry) =
         ProposedEvent::zone_change_to_battlefield_under_controller(card, player)
     else {
         unreachable!("manifest uses a native zone change");
     };
     entry.battlefield_manifested_v1 = true;
-    event::propose_and_commit(state, ProposedEvent::ZoneChange(entry));
+    event::try_propose_and_commit(state, ProposedEvent::ZoneChange(entry))?;
     if state.objects.get(card).zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     let link = live_link(state, card);
     e7a_state(state).manifested.push(link);
+    Ok(())
 }
 
 // ---- Hooks: triggers ----------------------------------------------------------------
@@ -2637,7 +2730,7 @@ fn prune(state: &mut GameState, events: &[CommittedEvent]) {
         .ice_counters
         .iter()
         .copied()
-        .filter(|(link, _)| link_live_in(state, *link, Zone::Battlefield))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .collect::<Vec<_>>();
     let mazed = battlefield_links(&e7a.mazed);
     let stripped = battlefield_links(&e7a.stripped);
@@ -2779,6 +2872,8 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
             let entering = &mut e7a_state(state).mox_entering;
             if !entering.contains(&link) {
                 entering.push(link);
+                #[cfg(feature = "eternal-fixtures")]
+                crate::engine::stage_eternal_entry_owner_v1(state);
             }
         }
         _ => crate::eternal_pauper_e8b_v1::apply_entry_counters(state, object),
@@ -2830,10 +2925,6 @@ pub(crate) fn extra_land_candidates(state: &GameState, player: PlayerId) -> Vec<
 /// paying one: from exile (suspend) or from a hand under a free-cast
 /// permission.
 pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
-    // Deafening Silence and Gaddock Teeg (wave S1b).
-    if crate::eternal_sideboard_s1b_v1::cast_prohibited(state, player, card) {
-        return true;
-    }
     let Some(live) = state.objects.try_get(card) else {
         return false;
     };
@@ -3017,23 +3108,16 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
             Vec::new()
         };
     }
-    let live = state.objects.get(object);
-    let def = &CARD_DEFS[live.card_def as usize];
-    let own_green = def
-        .primary_mana_ability_choices(live.v4.chosen_color)
-        .contains(&ManaColor::G)
-        || def
-            .additional_mana_abilities
-            .iter()
-            .any(|ability| ability.colors.contains(&ManaColor::G))
-        || def
-            .restricted_mana_abilities
-            .iter()
-            .any(|ability| ability.colors.contains(&ManaColor::G));
-    if own_green {
-        return Vec::new();
-    }
     vec![ManaColor::G]
+}
+
+/// The spell and a noncast entry both bind the chosen graveyard incarnation
+/// to the new Aura. The previous Aura's leave trigger owns a separate link.
+pub(crate) fn bind_animate_dead_entry(state: &mut GameState, object: ObjectId, card: ObjectLinkV4) {
+    if state.objects.get(object).zone == Zone::Battlefield {
+        let aura = live_link(state, object);
+        e7a_state(state).animating.push((aura, card));
+    }
 }
 
 /// Animate Dead enchants a creature card in a graveyard until its entry
@@ -3189,9 +3273,27 @@ pub(crate) fn turn_face_up_cost(state: &GameState, id: ObjectId) -> Option<crate
     def.has_type(CardType::Creature).then_some(def.cost)
 }
 
-/// Whether activating `source`'s ability `index` is one this module
-/// performs without the stack: Arena of Glory's exert mana ability, Gaea's
-/// Will's suspend.
+/// Printed mana abilities offered through ActivateAbility. Keep these
+/// distinct from special actions such as suspend, which also skip the stack.
+pub(crate) enum ManaActivation {
+    ExertArena,
+    ExileGuide(ManaColor),
+}
+
+pub(crate) fn printed_mana_activation(name: &str, index: usize) -> Option<ManaActivation> {
+    match (name, index) {
+        (ARENA_OF_GLORY, 0) => Some(ManaActivation::ExertArena),
+        (crate::eternal_e9b_v1::ELVISH_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::G))
+        }
+        (crate::eternal_legacy_e9a_v1::SIMIAN_SPIRIT_GUIDE, 0) => {
+            Some(ManaActivation::ExileGuide(ManaColor::R))
+        }
+        _ => None,
+    }
+}
+
+/// This module performs the printed mana abilities and suspend without the stack.
 pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: u8) -> bool {
     if index != 0 {
         return false;
@@ -3199,16 +3301,15 @@ pub(crate) fn is_special_activation(state: &GameState, source: ObjectId, index: 
     let Some(live) = state.objects.try_get(source) else {
         return false;
     };
-    match definition_name(state, source) {
-        Some(ARENA_OF_GLORY) => live.zone == Zone::Battlefield,
-        Some(GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER) => live.zone == Zone::Hand,
-        // Elvish Spirit Guide's (wave E9b) and Simian Spirit Guide's (wave
-        // E9a) mana abilities.
-        _ => {
-            crate::eternal_e9b_v1::is_special_activation(state, source, index)
-                || crate::eternal_legacy_e9a_v1::statics::is_special_activation(
-                    state, source, index,
-                )
+    let Some(name) = definition_name(state, source) else {
+        return false;
+    };
+    match printed_mana_activation(name, usize::from(index)) {
+        Some(ManaActivation::ExertArena) => live.zone == Zone::Battlefield,
+        Some(ManaActivation::ExileGuide(_)) => live.zone == Zone::Hand,
+        None => {
+            live.zone == Zone::Hand
+                && matches!(name, GAEAS_WILL | crate::eternal_pauper_pf2b_v1::RIFT_SOWER)
         }
     }
 }
@@ -3221,6 +3322,7 @@ pub(crate) fn special_activation(
     source: ObjectId,
 ) -> Result<(), String> {
     match definition_name(state, source) {
+        #[cfg(feature = "eternal-fixtures")]
         Some(ARENA_OF_GLORY) => activate_arena(state, player, source),
         Some(GAEAS_WILL) => suspend(state, player, source, SUSPEND_TIME_COUNTERS),
         Some(crate::eternal_pauper_pf2b_v1::RIFT_SOWER) => {
@@ -3233,34 +3335,37 @@ pub(crate) fn special_activation(
     }
 }
 
-/// Arena of Glory's exert ability: pays {R} from other sources, taps and
-/// exerts the land (it won't untap during its controller's next untap
-/// step) and adds {R}{R}. The two mana remember their source, so a creature
-/// spell paid with them gains haste.
+/// Only the mana produced by Arena itself grants haste, even if a
+/// replacement changed its color or amount (106.12b).
+#[cfg(feature = "eternal-fixtures")]
 fn activate_arena(state: &mut GameState, player: PlayerId, source: ObjectId) -> Result<(), String> {
-    let live = state.objects.get(source);
-    if live.zone != Zone::Battlefield || live.controller != player || live.tapped {
-        return Err("Arena of Glory can't be exerted now".to_string());
-    }
-    let cost = crate::mana::Cost {
-        pips: &[crate::mana::Pip::Colored(ManaColor::R)],
-        generic: 0,
-        x_count: 0,
-    };
-    let plan = crate::mana::can_pay_excluding_source(&cost, 0, player, state, source)
-        .ok_or("Arena of Glory's {R} is not payable")?;
+    let plan = crate::engine::replaced_mana_v1::arena_exert_payment(state, player, source)
+        .ok_or("Arena of Glory can't be exerted now")?;
     crate::engine::pay_plan(state, player, &plan);
-    event::propose_and_commit(state, ProposedEvent::tap(source));
+    // A crossing in the payment or at the tap ends the activation there: no
+    // exert mark and no mana. The crossing stays latched for the engine's
+    // special-action arm, which settles it at this land.
+    if crate::step_bound_v1::crossed_v1(state).is_err()
+        || event::try_propose_and_commit(state, ProposedEvent::tap(source)).is_err()
+    {
+        return Ok(());
+    }
     state.objects.get_mut(source).v4.skip_next_untap = true;
+    let (color, amount) = crate::engine::replaced_mana_v1::arena_exert_output(state, source);
     let unit = crate::mana::RestrictedManaUnitV1 {
-        color: ManaColor::R,
+        color,
         restriction: crate::card_def::ManaSpendRestrictionDef::Unrestricted,
         source: live_link(state, source),
         source_card_def: state.objects.get(source).card_def,
     };
-    let seat = &mut state.players[player.index()];
-    seat.restricted_mana_pool.0.push(unit.clone());
-    seat.restricted_mana_pool.0.push(unit);
+    state.players[player.index()]
+        .restricted_mana_pool
+        .0
+        .extend(std::iter::repeat_n(unit, amount));
+    // Keep Arena's tagged units out of the ordinary pool. Wild Growth,
+    // Utopia Sprawl, Nissa and Badgermole Cub add their own mana there.
+    // The special-action caller checks for a crossing before any more work.
+    crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
     Ok(())
 }
 
@@ -3318,11 +3423,17 @@ fn suspend(
     if live.zone != Zone::Hand || live.owner != player {
         return Err("suspend needs the card in its owner's hand".to_string());
     }
-    if !crate::engine::pay_effect_mana(player, &[ManaColor::G], 0, state) {
-        return Err("suspend's {G} is not payable".to_string());
+    match crate::engine::pay_effect_mana(player, &[ManaColor::G], 0, state) {
+        Ok(true) => {}
+        Ok(false) => return Err("suspend's {G} is not payable".to_string()),
+        Err(crossed) => return Err(crossed.into_native_v1()),
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
-    if state.objects.get(source).zone != Zone::Exile {
+    // A crossed exile still moved the card. The special-action boundary
+    // settles the charge before suspend can add counters or track the card.
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+        || state.objects.get(source).zone != Zone::Exile
+    {
         return Ok(());
     }
     state.objects.get_mut(source).v4.time_counters_v1 = counters;
@@ -3333,23 +3444,43 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield.
+/// `object` is a Stage copy on the battlefield. No other copy has that
+/// exception, so while a newer one covers Stage's the ability is gone.
+/// The permanent need not be a Stage card: a Woodland that was a copy of
+/// Stage keeps the ability in the same way once it has used it. A Stage card
+/// that became a copy through Curie's ability does not have it.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let index = copy_index(state, object)?;
-    let own = read_state(state)?.copies[index].card_def;
-    let def = CARD_DEFS.get(usize::from(own))?;
-    if def.name != THESPIANS_STAGE {
+    let e7a = read_state(state)?;
+    let record = &e7a.copies[copy_index(state, object)?];
+    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
+        || crate::copy_order_v1::top(state, object).is_some()
+    {
         return None;
     }
-    def.activated_abilities.first().copied()
+    if !e7a.stage_hosts.contains(&record.host) {
+        return None;
+    }
+    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    stage.activated_abilities.first().copied()
+}
+
+/// The host is no longer a Stage copy: another copy with no end replaced
+/// Stage's, so the ability it kept is gone.
+pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&host)) {
+        e7a_state(state).stage_hosts.retain(|&link| link != host);
+    }
 }
 
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
-/// copied definition's own.
+/// copied definition's own. The source may have become another copy since.
+/// It then was both Stage and the copied card during this stay. If the copied
+/// card is a planeswalker, Avatar of Burgeoning Echoes can give it an ability
+/// at the same index.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,
@@ -3363,10 +3494,21 @@ pub(crate) fn retained_stage_ability_on_stack(
         object: host.source,
         zone_change_count: host.zone_change_count,
     };
-    if !read_state(state)?.stage_hosts.contains(&link) {
+    let stage = card_id_by_name(THESPIANS_STAGE)?;
+    let was = |definition| {
+        crate::standard_cards_v1::had_card_def(
+            state,
+            link.object,
+            link.zone_change_count,
+            definition,
+        )
+    };
+    let had_ability = read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&link))
+        || (was(stage) && was(host.card_def));
+    if !had_ability {
         return None;
     }
-    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    let stage = CARD_DEFS.get(usize::from(stage))?;
     stage.activated_abilities.first().copied()
 }
 
@@ -3389,9 +3531,11 @@ pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::
 pub(crate) fn clear_paid_mox_entry(state: &mut GameState, object: ObjectId) {
     let host = live_link(state, object);
     e7a_state(state).mox_entering.retain(|&entry| entry != host);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
 }
 
-fn live_mox_entry(state: &GameState) -> Option<ObjectLinkV4> {
+pub(crate) fn live_mox_entry(state: &GameState) -> Option<ObjectLinkV4> {
     read_state(state)?
         .mox_entering
         .iter()

@@ -109,7 +109,7 @@ pub(in crate::expanded_deck_training_v1) fn holds_bytes_v1(
     holds_bytes_in_v1(
         path,
         expected,
-        crate::expanded_deck_training_v1::verified_bytes_cache_v1::global_v1().resident_v1(),
+        crate::expanded_deck_training_v1::verified_bytes_cache_v1::global_v1().serves_resident_v1(),
     )
 }
 

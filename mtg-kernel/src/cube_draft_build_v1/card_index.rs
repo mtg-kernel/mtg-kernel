@@ -477,8 +477,10 @@ impl CubeTableSourceV1 {
     /// checks its bytes ([`CubeTableSourceV1::from_bytes_v1`]).
     pub fn read_v1(path: &Path, expected_sha256: &str) -> Result<Self, CardIndexErrorV1> {
         let file_error = |error: std::io::Error| CardIndexErrorV1::File(error.to_string());
-        let metadata = std::fs::metadata(path).map_err(file_error)?;
-        if !metadata.is_file() || metadata.len() > TABLE_FILE_CAP_V1 {
+        // PR4 round B4: by its own metadata (no link followed) before the
+        // open, so a link, a folder or a FIFO is refused alike everywhere.
+        let metadata = std::fs::symlink_metadata(path).map_err(file_error)?;
+        if !metadata.file_type().is_file() || metadata.len() > TABLE_FILE_CAP_V1 {
             return Err(CardIndexErrorV1::File(
                 "the table must be a regular file of at most 64 MiB".to_owned(),
             ));

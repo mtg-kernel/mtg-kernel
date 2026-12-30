@@ -446,7 +446,14 @@ pub(super) fn begin(
             || graveyard_permission_zone_change_count(player, card, state).is_some()
             || greatwurm_cast_v1::allowed(state, card, player)
             || crate::standard_creatures_v1::graveyard_adventure_allowed(state, card, player)
-            || !sphinx_lore_cast_v1::routes(state, card, player).is_empty());
+            || !sphinx_lore_cast_v1::routes(
+                state,
+                card,
+                player,
+                // Muldrotha is not in the Cube pool (class B, row C3).
+                &crate::step_bound_v1::PreviewMeterV1::detached(),
+            )
+            .is_empty());
     let options = OptionsV1 {
         card: EffectObjectBinding {
             object: card,
@@ -461,16 +468,41 @@ pub(super) fn begin(
         permissions: ps,
     };
     let index = state.engine.event_history.len() as u64;
-    state
+    if let Err(crossed) = state
         .engine
         .event_history
-        .push(CommittedEvent::MuldrothaOptionsV1 { options });
+        .push(CommittedEvent::MuldrothaOptionsV1 { options })
+    {
+        // The pending choice does not own a source until the menu is installed.
+        crossed.settle_at(state, card);
+        return Ok(());
+    }
     state.engine.muldrotha_v1.0 = Some(PendingV1 {
         options_history_index: index,
         selected: None,
     });
+    state.engine.decision_owners_v1.muldrotha = Some((index, card));
     Ok(())
 }
+pub(super) fn pending_decision_source_v1(state: &GameState) -> Option<ObjectId> {
+    let pending = state.engine.muldrotha_v1.0?;
+    let (index, card) = state.engine.decision_owners_v1.muldrotha?;
+    (pending.selected.is_none() && pending.options_history_index == index).then_some(card)
+}
+
+pub(super) fn restore_decision_source_v1(state: &GameState) -> Option<(u64, ObjectId)> {
+    let pending = state.engine.muldrotha_v1.0?;
+    if pending.selected.is_some() {
+        return None;
+    }
+    let index = usize::try_from(pending.options_history_index).ok()?;
+    let CommittedEvent::MuldrothaOptionsV1 { options } = state.engine.event_history.get(index)?
+    else {
+        return None;
+    };
+    Some((pending.options_history_index, options.card.object))
+}
+
 pub(super) fn decision(state: &GameState) -> Result<Option<Decision>, String> {
     let Some(p) = state.engine.muldrotha_v1.0 else {
         return Ok(None);
@@ -527,11 +559,12 @@ pub(super) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
     state
         .engine
         .event_history
-        .push(CommittedEvent::MuldrothaSelectedV1 { pending: p });
+        .push(CommittedEvent::MuldrothaSelectedV1 { pending: p })
+        .map_err(|crossed| crossed.into_native_v1())?;
     state.engine.muldrotha_v1.0 = if permission.is_some() { Some(p) } else { None };
     if o.land {
         let d = &card_def::CARD_DEFS[o.card_def as usize];
-        if let Some(excluded_color) = d.as_enters_choose_color_other_than {
+        if let Some(excluded_color) = d.land_play_choice_key() {
             state.engine.pending_land_play = Some(PendingLandPlay {
                 source: o.card.object,
                 source_zone_change_count: o.card.expected_zone_change_count,
@@ -544,6 +577,10 @@ pub(super) fn answer(state: &mut GameState, index: u16) -> Result<(), String> {
         }
     } else {
         begin_cast(state, o.controller, o.card.object);
+        if let Err(crossed) = step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, o.card.object);
+            return Ok(());
+        }
         state.engine.muldrotha_v1.0 = None;
     }
     Ok(())
@@ -684,7 +721,7 @@ pub(super) fn validate_pending(state: &GameState, p: &PendingCast) -> Result<(),
     }
     Ok(())
 }
-pub(super) fn record_cast(state: &mut GameState, p: &PendingCast) -> Result<(), String> {
+pub(super) fn record_cast(state: &mut GameState, p: &PendingCast) -> Result<(), StopV1> {
     let Some(index) = route_index(p.source_contract) else {
         return Ok(());
     };
@@ -738,7 +775,7 @@ pub(super) fn record_cast(state: &mut GameState, p: &PendingCast) -> Result<(), 
                 turn: o.turn,
                 spell: Some((p.source_contract, stack_item_id)),
             },
-        });
+        })?;
     Ok(())
 }
 pub(super) fn land_input(
@@ -774,14 +811,18 @@ pub(super) fn land_input(
         spell: None,
     }))
 }
-pub(super) fn record_land(state: &mut GameState, input: Option<PlayedV1>) {
+pub(super) fn record_land(
+    state: &mut GameState,
+    input: Option<PlayedV1>,
+) -> step_bound_v1::ChargeV1 {
     if let Some(played) = input {
         state
             .engine
             .event_history
-            .push(CommittedEvent::MuldrothaPlayedV1 { played });
+            .push(CommittedEvent::MuldrothaPlayedV1 { played })?;
         state.engine.muldrotha_v1.0 = None;
     }
+    Ok(())
 }
 pub(super) fn validate_finalized(
     state: &GameState,

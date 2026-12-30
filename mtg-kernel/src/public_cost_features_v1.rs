@@ -198,7 +198,8 @@ pub(crate) fn from_actor_v4_v1(
     })
 }
 
-#[cfg(test)]
+// The cost contract pins the hash and token order of the Pauper registry.
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
 mod tests {
     use super::*;
     #[test]

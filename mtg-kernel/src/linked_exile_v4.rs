@@ -4,6 +4,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::PlayerId;
 use crate::state::{GameObject, GameState, LinkedExileRecordV4, ObjectLinkV4, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 fn fiend_or_journey(record: &LinkedExileRecordV4) -> bool {
     CARD_DEFS
@@ -68,7 +70,8 @@ impl Departure {
                     owner: self.owner,
                     card_def: self.card_def,
                     move_history_index: at as u64,
-                });
+                })
+                .defer_crossing_v1();
         }
     }
 }

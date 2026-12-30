@@ -90,7 +90,7 @@ fn ready_spell(
 }
 
 fn thought_target_decision(state: &mut GameState, thought_scour: ObjectId) -> Decision {
-    engine::step(state, Action::CastSpell(thought_scour)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(thought_scour)).unwrap();
     let decision = engine::advance_until_decision(state);
     assert!(matches!(
         decision,
@@ -112,7 +112,7 @@ fn advance_to_mill_order(state: &mut GameState, source: ObjectId) -> Decision {
                 source: decision_source,
                 ..
             } if decision_source == source => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before mill ordering: {other:?}"),
         }
     }
@@ -132,7 +132,8 @@ fn resolve_without_or_after_order(
                 ..
             } if decision_source == source => {
                 let first = first_milled_card.expect("an ordering choice was not expected");
-                engine::step(state, Action::ChooseEffectTarget(Target::Object(first))).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(first)))
+                    .unwrap();
             }
             Decision::CastSpellOrPass { .. }
             | Decision::GameOver { .. }
@@ -142,7 +143,7 @@ fn resolve_without_or_after_order(
             {
                 return;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving mill spell: {other:?}"),
         }
     }
@@ -214,7 +215,7 @@ fn thought_scour_any_player_targets_are_exact_ordered_stable_and_restorable() {
     );
     let snapshot = state.snapshot();
     let snapshot_hash = state.state_hash();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -263,7 +264,7 @@ fn thought_scour_opponent_mill_is_owner_private_then_public_and_precedes_draw() 
             .collect::<Vec<_>>(),
         vec![PlayerSeatV1::P0, PlayerSeatV1::P1]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -359,7 +360,7 @@ fn thought_scour_opponent_mill_is_owner_private_then_public_and_precedes_draw() 
     let order_snapshot = state.snapshot();
     let order_hash = state.state_hash();
     let history_start = state.engine.event_history.len();
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(milled[1])),
     )
@@ -440,7 +441,7 @@ fn thought_scour_opponent_mill_is_owner_private_then_public_and_precedes_draw() 
     assert_eq!(state.state_hash(), order_hash);
     let restored_order = engine::advance_until_decision(&mut state);
     assert_eq!(mill_order_actions(&state, &restored_order), order_actions);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(milled[1])),
     )
@@ -472,7 +473,7 @@ fn mill_preserves_prior_opponent_library_knowledge_and_shifts_the_remaining_card
     );
 
     thought_target_decision(&mut state, thought);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -499,7 +500,7 @@ fn mill_preserves_prior_opponent_library_knowledge_and_shifts_the_remaining_card
         "a private ordering prompt must not erase identities the opponent already knew"
     );
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(libraries[1][0])),
     )
@@ -531,7 +532,7 @@ fn mental_note_and_thought_scour_cover_both_targets_and_both_owner_orders() {
             &["Fiery Temper", "Lava Dart", "Lightning Bolt"],
             &[],
         );
-        engine::step(&mut state, Action::CastSpell(mental)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(mental)).unwrap();
         let order = advance_to_mill_order(&mut state, mental);
         assert!(matches!(
             order,
@@ -556,7 +557,7 @@ fn mental_note_and_thought_scour_cover_both_targets_and_both_owner_orders() {
                 ]
             );
         }
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseEffectTarget(Target::Object(libraries[0][first_index])),
         )
@@ -581,14 +582,15 @@ fn mental_note_and_thought_scour_cover_both_targets_and_both_owner_orders() {
                 &["Fiery Temper", "Lava Dart", "Highway Robbery"],
             );
             thought_target_decision(&mut state, thought);
-            engine::step(&mut state, Action::ChooseTarget(Target::Player(target))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Player(target)))
+                .unwrap();
             let order = advance_to_mill_order(&mut state, thought);
             assert!(matches!(
                 order,
                 Decision::ChooseEffectTargets { player, .. } if player == target
             ));
             let target_library = &libraries[target.index()];
-            engine::step(
+            crate::issue_v1::step(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(target_library[first_index])),
             )
@@ -614,7 +616,7 @@ fn mill_cards_short_libraries_zero_one_two_are_bounded_and_not_draws() {
     const SHORT: [&str; 2] = ["Fiery Temper", "Lava Dart"];
     for count in 0..=2 {
         let (mut state, mental, libraries) = ready_spell("Mental Note", &SHORT[..count], &[]);
-        engine::step(&mut state, Action::CastSpell(mental)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(mental)).unwrap();
         resolve_without_or_after_order(&mut state, mental, (count == 2).then(|| libraries[0][0]));
         assert!(state.players[0].library.is_empty());
         assert!(state.players[0].hand.is_empty());
@@ -642,7 +644,7 @@ fn mill_cards_short_libraries_zero_one_two_are_bounded_and_not_draws() {
             ready_spell("Thought Scour", &["Lightning Bolt"], &SHORT[..count]);
         let draw = libraries[0][0];
         thought_target_decision(&mut state, thought);
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
@@ -665,7 +667,7 @@ fn mill_order_rejects_a_stale_library_incarnation_without_partial_effects() {
         &["Fiery Temper", "Lava Dart", "Highway Robbery"],
     );
     thought_target_decision(&mut state, thought);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -718,7 +720,7 @@ fn mill_order_fails_closed_before_observation_on_tampered_chooser() {
         &["Fiery Temper", "Lava Dart", "Highway Robbery"],
     );
     thought_target_decision(&mut state, thought);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -772,7 +774,7 @@ fn a_countered_thought_scour_does_not_mill_or_draw() {
     let counterspell = put_object(&mut state, PlayerId::P1, "Counterspell", Zone::Hand);
 
     thought_target_decision(&mut state, thought);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -792,7 +794,7 @@ fn a_countered_thought_scour_does_not_mill_or_draw() {
                 ..
             } if !counter_announced => {
                 assert!(castable_spells.contains(&counterspell));
-                engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+                crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
                 counter_announced = true;
             }
             Decision::ChooseTargets {
@@ -802,9 +804,12 @@ fn a_countered_thought_scour_does_not_mill_or_draw() {
                 ..
             } if spell == counterspell => {
                 assert!(legal_targets.contains(&Target::Object(thought)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(thought))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(thought)))
+                    .unwrap();
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Counterspell decision: {other:?}"),
         }
     }

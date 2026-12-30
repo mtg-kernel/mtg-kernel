@@ -63,7 +63,7 @@ fn pass(s: &mut GameState, d: Decision) {
         ),
         d => panic!("native priority {d:?}"),
     };
-    step(s, a).unwrap();
+    issue_and_step_for_test(s, a).unwrap();
 }
 /// Drives actual turn work until `player`'s first main phase begins.
 pub(crate) fn to_first_main(s: &mut GameState, player: PlayerId) {
@@ -129,7 +129,7 @@ pub(crate) fn pay_form(
         s.objects.get(card).name,
         s.step
     );
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     complete_cast(s, p, card, permission, target, form, x)
 }
 fn complete_cast(
@@ -205,8 +205,8 @@ fn complete_cast(
             d => panic!("native cast {d:?}"),
         };
         let mut r = restore(s);
-        step(&mut r, a.clone()).unwrap();
-        step(s, a).unwrap();
+        issue_and_step_for_test(&mut r, a.clone()).unwrap();
+        issue_and_step_for_test(s, a).unwrap();
         assert_eq!(*s, r);
     }
     panic!("native cast unfinished");
@@ -291,7 +291,7 @@ fn land_is_real_land_play_with_one_drop_and_no_stack_both_seats() {
         priority(&mut s, p);
         let land = put(&mut s, p, "Forest", Zone::Graveyard);
         assert!(land_drop_candidates(p, &s).contains(&land));
-        step(&mut s, Action::PlayLand(land)).unwrap();
+        issue_and_step_for_test(&mut s, Action::PlayLand(land)).unwrap();
         assert!(matches!(
             next(&mut s),
             Decision::ChooseEffectOption {
@@ -301,7 +301,7 @@ fn land_is_real_land_play_with_one_drop_and_no_stack_both_seats() {
         ));
         let r = restore(&s);
         assert_eq!(r.engine.muldrotha_v1, s.engine.muldrotha_v1);
-        step(&mut s, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(0)).unwrap();
         assert_eq!(s.objects.get(land).zone, Zone::Battlefield);
         assert!(s.stack.is_empty());
         assert_eq!(s.players[p.index()].lands_played_this_turn, 1);
@@ -312,7 +312,7 @@ fn land_is_real_land_play_with_one_drop_and_no_stack_both_seats() {
         let hand = put(&mut s, p, "Forest", Zone::Hand);
         assert!(!land_drop_candidates(p, &s).contains(&hand));
         let before = s.clone();
-        assert!(step(&mut s, Action::PlayLand(hand)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::PlayLand(hand)).is_err());
         assert_eq!(s, before);
         validate_state(&s).unwrap();
     }
@@ -401,7 +401,7 @@ fn own_turn_graveyard_timing_payment_and_no_activation_permission_both_seats() {
         }
         assert!(!castable_spells(p, &s).contains(&elf));
         let before = s.clone();
-        assert!(step(&mut s, Action::CastSpell(elf)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::CastSpell(elf)).is_err());
         assert_eq!(s, before);
         assert_eq!(s.objects.get(m).zone, Zone::Battlefield);
     }
@@ -413,11 +413,11 @@ fn stale_erased_foreign_and_out_of_range_choices_refuse_without_mutation_both_se
         let m = paid(&mut s, p);
         priority(&mut s, p);
         let elf = put(&mut s, p, "Llanowar Elves", Zone::Graveyard);
-        step(&mut s, Action::CastSpell(elf)).unwrap();
+        issue_and_step_for_test(&mut s, Action::CastSpell(elf)).unwrap();
         next(&mut s);
         let original = restore(&s);
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseEffectOption(99)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ChooseEffectOption(99)).is_err());
         assert_eq!(s, before);
         for mode in 0..5 {
             let mut bad = original.clone();
@@ -429,12 +429,12 @@ fn stale_erased_foreign_and_out_of_range_choices_refuse_without_mutation_both_se
                 _ => bad.active_player = p.opponent(),
             }
             let before = bad.clone();
-            assert!(step(&mut bad, Action::ChooseEffectOption(0)).is_err());
+            assert!(issue_and_step_for_test(&mut bad, Action::ChooseEffectOption(0)).is_err());
             assert_eq!(bad, before);
         }
         let mut r = restore(&s);
-        step(&mut r, Action::ChooseEffectOption(0)).unwrap();
-        step(&mut s, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut r, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(0)).unwrap();
         assert_eq!(s, r);
     }
 }
@@ -540,7 +540,7 @@ fn genuinely_paid_new_muldrotha_has_independent_budget_through_real_legend_choic
         assert!(ps
             .iter()
             .any(|q| q.source.source == other && q.permanent_type == CardType::Artifact));
-        step(&mut s, Action::ChooseLegendPermanent(other)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseLegendPermanent(other)).unwrap();
         priority(&mut s, p);
         pay(&mut s, p, elf, Some((other, CardType::Creature)), None);
         finish(&mut s);
@@ -559,7 +559,7 @@ fn erased_consumption_and_relabelled_finalized_route_are_readonly_refusals_both_
             .event_history
             .retain(|e| !matches!(e, CommittedEvent::MuldrothaPlayedV1 { .. }));
         let before = bad.clone();
-        assert!(step(&mut bad, Action::Pass).is_err());
+        assert!(issue_and_step_for_test(&mut bad, Action::Pass).is_err());
         assert_eq!(bad, before);
         let mut bad = s.clone();
         let row = bad.stack.last_mut().unwrap();
@@ -659,7 +659,7 @@ fn choose_permission(
     kind: CardType,
 ) {
     priority(s, p);
-    step(s, Action::CastSpell(card)).unwrap();
+    issue_and_step_for_test(s, Action::CastSpell(card)).unwrap();
     assert!(matches!(next(s), Decision::ChooseEffectOption { source, .. } if source == card));
     let pending = s.engine.muldrotha_v1.0.unwrap();
     let o = options(s, pending.options_history_index).unwrap();
@@ -670,8 +670,8 @@ fn choose_permission(
         .unwrap();
     let index = u16::try_from(index + usize::from(o.ordinary)).unwrap();
     let mut r = restore(s);
-    step(&mut r, Action::ChooseEffectOption(index)).unwrap();
-    step(s, Action::ChooseEffectOption(index)).unwrap();
+    issue_and_step_for_test(&mut r, Action::ChooseEffectOption(index)).unwrap();
+    issue_and_step_for_test(s, Action::ChooseEffectOption(index)).unwrap();
     assert_eq!(*s, r);
 }
 
@@ -692,7 +692,7 @@ fn genuine_loot_extra_land_allowance_cannot_use_artifact_budget_for_seat_both_se
         assert_eq!(ps.len(), 1);
         assert_eq!(ps[0].permanent_type, CardType::Land);
         priority(&mut s, p);
-        step(&mut s, Action::PlayLand(seat)).unwrap();
+        issue_and_step_for_test(&mut s, Action::PlayLand(seat)).unwrap();
         assert!(matches!(
             next(&mut s),
             Decision::ChooseEffectOption {
@@ -701,19 +701,19 @@ fn genuine_loot_extra_land_allowance_cannot_use_artifact_budget_for_seat_both_se
             }
         ));
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseEffectOption(1)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ChooseEffectOption(1)).is_err());
         assert_eq!(s, before);
-        step(&mut s, Action::ChooseEffectOption(0)).unwrap();
+        issue_and_step_for_test(&mut s, Action::ChooseEffectOption(0)).unwrap();
         assert_eq!(s.objects.get(seat).zone, Zone::Battlefield);
         assert_eq!(s.players[p.index()].lands_played_this_turn, 1);
         assert_eq!(effect::loot_v1::land_allowance(&s, p), 2);
         assert!(permissions(&s, forest, p).is_empty());
         assert!(!land_drop_candidates(p, &s).contains(&forest));
         let before = s.clone();
-        assert!(step(&mut s, Action::PlayLand(forest)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::PlayLand(forest)).is_err());
         assert_eq!(s, before);
         let hand = put(&mut s, p, "Forest", Zone::Hand);
-        step(&mut s, Action::PlayLand(hand)).unwrap();
+        issue_and_step_for_test(&mut s, Action::PlayLand(hand)).unwrap();
         assert_eq!(s.players[p.index()].lands_played_this_turn, 2);
         let pick = cast(&mut s, p, "Goldvein Pick", m, CardType::Artifact, 2);
         finish(&mut s);
@@ -732,11 +732,19 @@ fn adventure_and_omen_cards_pay_for_permanent_only_and_refuse_nonpermanent_form_
             choose_permission(&mut s, p, card, m, CardType::Creature);
             let pending = s.engine.pending_cast.as_ref().unwrap();
             let def = &card_def::CARD_DEFS[id(name) as usize];
-            assert_eq!(viable_pending_spell_forms(def, pending, &s), vec![0]);
+            assert_eq!(
+                viable_pending_spell_forms(
+                    def,
+                    pending,
+                    &s,
+                    &crate::step_bound_v1::PreviewMeterV1::detached()
+                ),
+                vec![0]
+            );
             assert!(pending_has_graveyard_creature_permission(pending, &s));
             assert!(!form_allowed(&s, pending, CastMethodV4::Omen));
             let before = s.clone();
-            assert!(step(&mut s, Action::ChooseSpellMode(1)).is_err());
+            assert!(issue_and_step_for_test(&mut s, Action::ChooseSpellMode(1)).is_err());
             assert_eq!(s, before);
             let before = tapped(&s, p);
             let row = complete_cast(&mut s, p, card, Some((m, CardType::Creature)), None, 0, 0);
@@ -821,10 +829,18 @@ fn creature_budget_cannot_choose_or_relabel_bestow_and_pays_normal_hydra_both_se
         choose_permission(&mut s, p, hydra, m, CardType::Creature);
         let pending = s.engine.pending_cast.as_ref().unwrap();
         let def = &card_def::CARD_DEFS[id("Nyxborn Hydra") as usize];
-        assert_eq!(viable_pending_spell_forms(def, pending, &s), vec![0]);
+        assert_eq!(
+            viable_pending_spell_forms(
+                def,
+                pending,
+                &s,
+                &crate::step_bound_v1::PreviewMeterV1::detached()
+            ),
+            vec![0]
+        );
         assert!(!form_allowed(&s, pending, CastMethodV4::Bestow));
         let before = s.clone();
-        assert!(step(&mut s, Action::ChooseSpellMode(1)).is_err());
+        assert!(issue_and_step_for_test(&mut s, Action::ChooseSpellMode(1)).is_err());
         assert_eq!(s, before);
         let before = tapped(&s, p);
         let row = complete_cast(&mut s, p, hydra, Some((m, CardType::Creature)), None, 0, 2);

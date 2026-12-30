@@ -62,9 +62,10 @@ fn targets(state: &mut GameState) -> Decision {
     for _ in 0..32 {
         match next(state) {
             choice @ Decision::ChooseTargets { .. } => return choice,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             other => panic!("unexpected target decision {other:?}"),
         }
@@ -80,7 +81,7 @@ fn settle(state: &mut GameState) {
             {
                 return
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected resolution decision {other:?}"),
         }
     }
@@ -99,7 +100,7 @@ fn refuse(state: &mut GameState, action: Action) {
 
 fn declare(state: &mut GameState, attackers: Vec<ObjectId>) {
     state.step = Step::DeclareAttackers;
-    engine::step(state, Action::DeclareAttackers(attackers)).unwrap();
+    crate::issue_v1::step(state, Action::DeclareAttackers(attackers)).unwrap();
 }
 
 #[test]
@@ -128,7 +129,7 @@ fn exact_metadata_payment_and_pending_cast_restore_for_both_seats() {
         refuse(&mut state, Action::CastSpell(source));
         state.players[player.index()].mana_pool[5] = 4;
         state.players[player.index()].mana_pool[ManaColor::W.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(source)).unwrap();
         next(&mut state);
         let mut replay = restored(&state);
         for current in [&mut state, &mut replay] {
@@ -176,7 +177,8 @@ fn threshold_is_one_trigger_per_declaration_and_source_need_not_attack() {
                 assert!(!can_finish);
                 assert_eq!(remaining, 1);
                 assert!(legal_targets.contains(&Target::Object(source)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(source)))
+                    .unwrap();
                 settle(&mut state);
                 assert_eq!(state.objects.get(source).counters.plus1_plus1, 1);
                 for attacker in attackers.into_iter().filter(|&id| id != source) {
@@ -235,7 +237,8 @@ fn target_legality_source_departure_and_restored_resolution() {
             refuse(&mut state, Action::ChooseTarget(Target::Object(land)));
             refuse(&mut state, Action::ChooseTarget(Target::Object(foreign)));
             refuse(&mut state, Action::FinishEffectSelection);
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+            crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(recipient)))
+                .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert_eq!(state.stack.len(), 1);
             event::propose_and_commit(&mut state, ProposedEvent::zone_change(source, Zone::Exile));

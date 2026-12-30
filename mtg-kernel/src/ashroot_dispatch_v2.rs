@@ -6,6 +6,8 @@ use crate::event::CommittedEvent;
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::PendingTrigger;
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +77,8 @@ fn append(state: &mut GameState, journal: JournalV2) -> u64 {
     state
         .engine
         .event_history
-        .push(CommittedEvent::AshrootDispatchV2 { journal });
+        .push(CommittedEvent::AshrootDispatchV2 { journal })
+        .defer_crossing_v1();
     at
 }
 pub(crate) fn capture_of(op: &EffectOp) -> Option<u64> {
@@ -139,10 +142,21 @@ pub(crate) fn record_attack(state: &mut GameState, source: ObjectId) {
             active: state.active_player,
         },
     );
+    // Each receipt may be the crossing: no later receipt or log entry
+    // follows it (the declaration stops at the same latch).
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return;
+    }
     let capture = CommittedEvent::AshrootDispatchV2 {
         journal: JournalV2::Capture { attack },
     };
-    state.engine.event_history.push(capture.clone());
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "ashroot capture receipt");
+    if state.engine.event_history.push(capture.clone()).is_err() {
+        return;
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "capture log");
     state.engine.event_log.push(capture);
 }
 fn indices(state: &GameState) -> Vec<u64> {
@@ -212,6 +226,9 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Result<Vec<PendingTrigger>, ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(Vec::new());
+    }
     let mut result = Vec::new();
     let mut used = Vec::new();
     for capture in indices(state) {
@@ -257,8 +274,13 @@ pub(crate) fn collect(
             return Err(ObjectId(0));
         }
     }
-    for capture in used {
+    for (capture, source) in used.into_iter().zip(result.iter().map(|t| t.source)) {
         append(state, JournalV2::Collected { capture });
+        // Each row may be the crossing: no later row follows, and the
+        // crossing names the attacker.
+        if crate::engine::stop_crossed_at_v1(state, source) {
+            return Ok(Vec::new());
+        }
     }
     Ok(result)
 }
@@ -336,6 +358,7 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
     if crate::engine::pending_trigger_targets_can_complete(pending, state) {
         return Err("Ashroot legal placement silently dropped".into());
     }
+    // Each row may be the crossing: no later row follows it.
     let removal = append(
         state,
         JournalV2::PlacementRemoved {
@@ -343,6 +366,9 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             pending: Box::new(pending.clone()),
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     let operation = append(
         state,
         JournalV2::Operation {
@@ -351,6 +377,9 @@ pub(crate) fn unavailable(state: &mut GameState, pending: &PendingTrigger) -> Re
             installation: None,
         },
     );
+    if crate::step_bound_v1::work_exceeded_v1(state) {
+        return Ok(());
+    }
     append(state, JournalV2::Completed { capture, operation });
     Ok(())
 }
@@ -486,6 +515,9 @@ pub(crate) fn counter(state: &mut GameState, owner: Option<&RemovedOwnerV2>) -> 
     Ok(())
 }
 pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     validate_state(state)?;
     let active: Vec<_> = state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootDispatchV2]).iter().enumerate().filter_map(|(at,e)| match e {
         CommittedEvent::AshrootDispatchV2 {journal:JournalV2::Installed {..}} if !state.engine.event_history.scan_for_v1(&[EventKindV1::AshrootDispatchV2]).iter().any(|e| matches!(e,CommittedEvent::AshrootDispatchV2 {journal:JournalV2::Expired {installation,..}} if *installation == at as u64)) => Some(at as u64), _=>None
@@ -504,6 +536,9 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
             ending_player: state.active_player,
         },
     );
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     for installation in active {
         append(
             state,
@@ -512,6 +547,9 @@ pub(crate) fn expire(state: &mut GameState) -> Result<(), String> {
                 cleanup,
             },
         );
+        if crate::step_bound_v1::crossed_v1(state).is_err() {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -939,11 +977,16 @@ mod tests {
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::DeclareAttackers {eligible,..} if eligible.contains(&source))
             );
-            engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![source]))
+                .unwrap();
             assert!(
                 matches!(engine::advance_until_decision(&mut state),Decision::ChooseTargets {legal_targets,..} if legal_targets.contains(&Target::Object(target)))
             );
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -974,7 +1017,7 @@ mod tests {
                 );
                 append(&mut bad, JournalV2::Completed { capture, operation });
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
             }
             engine::counter_stack_item_by_id(&mut state, original.v4.stack_item_id).unwrap();
@@ -1008,10 +1051,10 @@ mod tests {
                     }),
                 }
                 let before = serde_json::to_vec(&bad).unwrap();
-                assert!(engine::step(&mut bad, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut bad, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&bad).unwrap(), before);
                 let mut again: GameState = serde_json::from_slice(&before).unwrap();
-                assert!(engine::step(&mut again, Action::Pass).is_err());
+                assert!(engine::issue_and_step_for_test(&mut again, Action::Pass).is_err());
                 assert_eq!(serde_json::to_vec(&again).unwrap(), before);
             }
         }

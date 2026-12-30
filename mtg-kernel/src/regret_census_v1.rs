@@ -26,6 +26,7 @@ pub(crate) mod stage4a;
 mod validity;
 
 pub(crate) use stage4a::decision_replay_key;
+pub use stage4a::pauper_play::PauperPlaySearchV1;
 
 /// Reconstruct a retained completed guide by executing its recorded actions.
 #[cfg(feature = "viewer-recording-v1")]
@@ -1097,6 +1098,12 @@ pub fn run_v1(cfg: CensusConfigV1) -> Result<(), String> {
     }
     if cfg.mode == "s4a-blunder-price" {
         return stage4a::run_blunder_price(&cfg);
+    }
+    if cfg.mode == stage4a::PAIRED_SERVE_MODE {
+        return stage4a::run_paired_serve(&cfg);
+    }
+    if cfg.mode == stage4a::PAIRED_PANEL_MODE {
+        return stage4a::run_paired_panel(&cfg);
     }
     let policy = load_policy_v1(&cfg.source)?;
     if stage4a::is_mode(&cfg.mode) {

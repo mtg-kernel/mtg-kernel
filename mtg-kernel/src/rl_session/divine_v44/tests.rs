@@ -127,7 +127,7 @@ fn actual_normal_one_and_kicked_zero_two_three_have_exact_costs_targets_and_rest
             );
             if !kicked {
                 let before = serde_json::to_vec(&session.state).unwrap();
-                assert!(crate::engine::step(
+                assert!(crate::engine::issue_and_step_for_test(
                     &mut session.state,
                     crate::engine::Action::FinishEffectSelection
                 )
@@ -260,7 +260,7 @@ fn actual_zero_normal_refusal_protection_and_incarnation_recheck_partial_and_all
             [ActionSemanticV1::ChooseDivineKickerV44 { pay: true, .. }]
         ));
         let before = serde_json::to_vec(&session.state).unwrap();
-        assert!(crate::engine::step(
+        assert!(crate::engine::issue_and_step_for_test(
             &mut session.state,
             crate::engine::Action::ChooseKicker(false)
         )

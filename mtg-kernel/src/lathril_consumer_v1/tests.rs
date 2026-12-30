@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{card_id_by_name, KERNEL_CARDDB_HASH},
     current_mixed_policy_v1::KaitoDecision,
@@ -237,7 +239,8 @@ fn payment_fixture(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, Vec<O
     let mut elves = vec![physical];
     elves.extend(native_fixture::create_elves(&mut state, actor));
     put(&mut state, actor.opponent(), hidden, Zone::Hand);
-    engine::step(&mut state, engine::Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(&mut state, engine::Action::ActivateAbility(source, 0))
+        .unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), engine::Decision::ChooseCostTargets {
         player, source: actual, remaining: 10, ..
@@ -275,7 +278,7 @@ fn move_receipt_start_to_terminal(
             }
         }
     }
-    history.insert(end, marker);
+    history.insert(end, marker).defer_crossing_v1();
 }
 
 #[test]

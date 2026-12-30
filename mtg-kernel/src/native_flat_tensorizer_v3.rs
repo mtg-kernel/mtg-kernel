@@ -115,8 +115,9 @@ pub(crate) fn monstrous_emergence_cost_fixture_v3(
         Zone::Battlefield,
     );
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(engine::advance_until_decision(&mut state),
         Decision::ChooseCostTargets { cost_kind: CostKind::ChooseCreatureOrRevealCreature,
             remaining: 1, candidates: ref offered, .. } if offered == &candidates));
@@ -137,7 +138,7 @@ pub(crate) fn monstrous_emergence_paid_fixture_v3(
 
     let (mut state, candidates) = monstrous_emergence_cost_fixture_v3(own_hand);
     let chosen = candidates[0];
-    engine::step(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -178,8 +179,9 @@ pub(crate) fn monstrous_emergence_zone_fixture_v3() -> crate::state::GameState {
         Zone::Battlefield,
     );
     state.players[0].mana_pool[ManaColor::G.pool_index()] = 2;
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseEffectOption {
@@ -228,7 +230,8 @@ mod tests {
             }
             for chosen in candidates {
                 let mut selected = state.clone();
-                engine::step(&mut selected, Action::ChooseCostTarget(chosen)).unwrap();
+                engine::issue_and_step_for_test(&mut selected, Action::ChooseCostTarget(chosen))
+                    .unwrap();
                 let next = engine::advance_until_decision(&mut selected);
                 assert!(matches!(next, Decision::CastSpellOrPass { .. }));
                 assert!(
@@ -240,7 +243,8 @@ mod tests {
         let zone_choice = monstrous_emergence_zone_fixture_v3();
         for (option, expected_zone) in [(0, Zone::Battlefield), (1, Zone::Hand)] {
             let mut state = zone_choice.clone();
-            engine::step(&mut state, Action::ChooseEffectOption(option)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(option))
+                .unwrap();
             let Decision::ChooseCostTargets {
                 candidates,
                 cost_kind,

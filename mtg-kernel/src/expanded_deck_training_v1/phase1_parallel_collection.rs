@@ -11,11 +11,28 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
+/// An answer to a question inside a payment plays the whole step again, so a
+/// game with the cards of `eternal-fixtures` can nest deeper than any other.
+/// An overflow would end the whole process.
+const COLLECTOR_STACK_BYTES: usize = if cfg!(feature = "eternal-fixtures") {
+    64 * 1024 * 1024
+} else {
+    8 * 1024 * 1024
+};
+
 pub(crate) fn validate_collection_workers_v1(workers: usize) -> Result<(), String> {
     ensure(
         (1..=1024).contains(&workers),
         "collection workers must be in 1..=1024",
     )
+}
+
+impl ExpandedEpisodeV1 {
+    /// Use the collector's admission and ordinary session construction for
+    /// the native priority control, before the first advance in either opening.
+    pub(crate) fn validated_priority_session_v1(&self) -> Result<FastActorSessionV1, String> {
+        episode_session_v1(self, &self.configurations()?)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -75,15 +92,22 @@ where
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(contexts.len());
         let mut failure = None;
-        for (worker, mut context) in contexts.into_iter().enumerate() {
+        for (worker, context) in contexts.into_iter().enumerate() {
             let next = &next;
             let cancelled = &cancelled;
             let work = &work;
             let on_idle = &on_idle;
+            #[cfg(feature = "eternal-fixtures")]
+            let watched = m3_supervision_v1::Worker::of_this_driver();
             let spawned = thread::Builder::new()
                 .name(format!("expanded-collector-{worker}"))
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(COLLECTOR_STACK_BYTES)
                 .spawn_scoped(scope, move || {
+                    // The first one here is dropped last, so it sees every panic,
+                    // also one while the context is dropped.
+                    #[cfg(feature = "eternal-fixtures")]
+                    let _watched = watched;
+                    let mut context = context;
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]
@@ -133,6 +157,8 @@ where
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
                     cancelled.store(true, Ordering::Release);
+                    #[cfg(feature = "eternal-fixtures")]
+                    m3_supervision_v1::worker_not_started(worker, &error);
                     failure = Some(format!("could not start collector {worker}: {error}"));
                     break;
                 }
@@ -191,8 +217,19 @@ pub(super) fn collect_parallel_v1(
     encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
     carried: Option<&super::CarriedLearnerV1>,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<Value, String> {
     let started = Instant::now();
+    if collection_sampler.is_encoder_checked_uniform_v1() {
+        ensure(
+            max_non_natural_episode_fraction == 0.0 && encoder_refusal_voids.is_none(),
+            "encoder-checked uniform measurement refuses retries",
+        )?;
+        ensure(
+            ex1.is_none(),
+            "encoder-checked uniform measurement refuses search hooks",
+        )?;
+    }
     if let Some(voids) = &encoder_refusal_voids {
         voids.validate_v1()?;
         super::encoder_refusal_voids_v1::validate_voiding_batch_v1(&episodes, ex1.is_some())?;
@@ -203,6 +240,7 @@ pub(super) fn collect_parallel_v1(
         !episodes.is_empty() && episodes.len() <= 1024,
         "invalid collection size",
     )?;
+    super::cube_hand_v2::check_batch(&episodes)?;
     ensure(
         !trajectory_format.uses_zstd1_payload() || record_envelope.is_none(),
         "binary_zstd1 trajectory format cannot be double-wrapped with record_envelope zstd1",
@@ -238,7 +276,7 @@ pub(super) fn collect_parallel_v1(
             training_math,
             &mut policy,
         )?;
-        collection_sampler.apply_to_learner_v1(&mut policy);
+        collection_sampler.apply_to_learner_v1(&mut policy)?;
         if let Some(context) = &transfer {
             context.validate_batch(&episodes)?;
         }
@@ -309,6 +347,7 @@ pub(super) fn collect_parallel_v1(
             record_envelope,
             trajectory_format,
             voids: &voids,
+            observer,
             output_directory: &output_directory,
             contexts,
             schedule: &schedule,
@@ -362,6 +401,7 @@ pub(super) fn collect_parallel_v1(
                 max_non_natural_episode_fraction,
                 ex1.as_ref(),
                 trajectory_format.omits_opponent_tensors(),
+                observer,
             )
             .map_err(|(collection_error, entries)| {
                 ledger
@@ -374,6 +414,12 @@ pub(super) fn collect_parallel_v1(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(entries);
+            // Encoder-checked uniform collection: the published game's own
+            // counts by chair, which must equal its stored rows by actor.
+            let uniform = collector.policy.uniform_selection_counts_v1().transpose()?;
+            if let Some(counts) = &uniform {
+                counts.matches_rows_v1(trajectory.decisions.iter().map(|row| row.actor))?;
+            }
             // Publish directly from each private worker. The published bytes,
             // at most one batch of them, are kept with the trajectory they were
             // serialized from for validation and the update
@@ -381,11 +427,7 @@ pub(super) fn collect_parallel_v1(
             // the serialized bytes (`record_envelope_v1`), and the sealed
             // bytes are the published and offered ones.
             let name = format!("episode-{index:04}.json");
-            let raw_bytes = if trajectory_format.is_binary() {
-                super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-            } else {
-                serialize_json_v1(&name, &trajectory)?
-            };
+            let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
             let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
             let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
             trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
@@ -398,7 +440,7 @@ pub(super) fn collect_parallel_v1(
                     publish_json_shared_v1(&output_directory, &ex1_name, &ex1_bytes)
                 })
                 .transpose()?;
-            Ok((pin, ex1_pin))
+            Ok((pin, ex1_pin, uniform))
         },
         trajectory_parse_ahead_v1::start_helper_v1,
     );
@@ -422,8 +464,16 @@ pub(super) fn collect_parallel_v1(
         None
     };
     let (outputs, worker_timings) = collection_result?;
-    let (outputs, ex1_outputs): (Vec<PinnedFileV1>, Vec<Option<PinnedFileV1>>) =
-        outputs.into_iter().unzip();
+    let mut ex1_outputs: Vec<Option<PinnedFileV1>> = Vec::with_capacity(outputs.len());
+    let mut uniform_outputs = Vec::with_capacity(outputs.len());
+    let outputs: Vec<PinnedFileV1> = outputs
+        .into_iter()
+        .map(|(pin, ex1_pin, uniform)| {
+            ex1_outputs.push(ex1_pin);
+            uniform_outputs.push(uniform);
+            pin
+        })
+        .collect();
     if max_non_natural_episode_fraction > 0.0 {
         ensure(
             failed_fraction <= max_non_natural_episode_fraction,
@@ -447,6 +497,9 @@ pub(super) fn collect_parallel_v1(
         "collection_worker_timings":worker_timings,
     });
     collection_sampler.record_v1(&mut result);
+    if collection_sampler.is_encoder_checked_uniform_v1() {
+        result["uniform_selection"] = uniform_selection_record_v1(uniform_outputs)?;
+    }
     training_math.record_v1(&mut result);
     if let Some(record) = &input_contract {
         result["input_contract"] = json!(record);
@@ -460,6 +513,31 @@ pub(super) fn collect_parallel_v1(
     }
     publish_json(&output_directory, "collection.json", &result)?;
     Ok(result)
+}
+
+/// The collection receipt's `uniform_selection` member: each published
+/// game's checked and selected decisions by chair, in schedule order, and
+/// their sum. Every game must carry its counts.
+fn uniform_selection_record_v1(
+    episodes: Vec<Option<crate::encoder_checked_uniform_v1::UniformSelectionCountsV1>>,
+) -> Result<Value, String> {
+    let episodes = episodes
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("an encoder-checked uniform game is missing its counts")?;
+    let mut total = crate::encoder_checked_uniform_v1::UniformSelectionCountsV1::default();
+    for counts in &episodes {
+        ensure(
+            counts.every_selection_checked_v1(),
+            "an encoder-checked uniform game has an unchecked selection",
+        )?;
+        total = total.checked_add_v1(counts)?;
+    }
+    Ok(json!({
+        "selector": crate::encoder_checked_uniform_v1::ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1,
+        "episodes": episodes,
+        "total": total,
+    }))
 }
 
 /// A voiding worker: its collector and a pristine fork to recover from.
@@ -480,6 +558,7 @@ struct VoidingRunV1<'a> {
     record_envelope: RecordEnvelopeV1,
     trajectory_format: TrajectoryRecordFormatV1,
     voids: &'a EncoderRefusalVoidsCommandV1,
+    observer: Option<&'a m3_progress_v1::Observer>,
     output_directory: &'a Path,
     contexts: Vec<CollectorV1>,
     schedule: &'a [usize],
@@ -497,7 +576,9 @@ struct VoidingRunV1<'a> {
 /// published episodes and the stop are the same at every worker count. The
 /// ledgers are published first, then exactly one of `collection-stop.json`
 /// (the lowest failing slot, else the first cap crossed) or
-/// `collection.json`.
+/// `collection.json`. Under supervision (`m3_supervision_v1`) the first fatal
+/// outcome or gap stops the batch, and the other slots don't all get to their
+/// end.
 fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
     use super::encoder_refusal_voids_v1::{
         collection_stop_v1, publish_stop_v1, void_summary_v1, CollectionStopReasonV1,
@@ -515,6 +596,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         record_envelope,
         trajectory_format,
         voids,
+        observer,
         output_directory,
         contexts,
         schedule,
@@ -538,10 +620,21 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(batch) = batch {
+        batch.wait_to_play()?;
+    }
     let collection_result = ordered_parallel_jobs_scheduled_v1(
         workers_state,
         schedule,
         |worker: &mut VoidingCollectorV1, index| {
+            #[cfg(feature = "eternal-fixtures")]
+            let _job = match batch.map(|batch| batch.job(index)) {
+                Some(None) => return Ok(None),
+                job => job.flatten(),
+            };
             let episode = &episodes[index];
             eprintln!(
                 "collect parallel episode {}/{} {}",
@@ -580,6 +673,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     max_non_natural_episode_fraction,
                     &voids.config,
                     trajectory_format.omits_opponent_tensors(),
+                    observer,
                 ))
             }));
             let mut slot = match played {
@@ -600,6 +694,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     panicked: true,
                 },
             };
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                batch.played(index, &slot.result);
+            }
             if slot.panicked {
                 // The worker continues from its pristine fork and a new cache.
                 match worker.pristine.fork_for_collection_v3() {
@@ -616,6 +714,15 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     OpponentCacheV1::for_collection(verified_sources.to_vec())
                         .with_training_math_v1(training_math);
             }
+            // For the file of a failed slot, which must not wait for a ledger.
+            #[cfg(feature = "eternal-fixtures")]
+            let rows = batch
+                .map(|_| (slot.non_natural.clone(), slot.voids.clone()))
+                .unwrap_or_default();
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Ledgers(index));
+            }
             non_natural
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -624,16 +731,17 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(slot.voids);
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Publication(index));
+            }
             // Every outcome, publication included, is a value: a job never
             // cancels its siblings, so the stop does not depend on scheduling.
+            // Under supervision a fatal outcome does stop the batch.
             let published = slot.result.and_then(|trajectory| {
                 let name = format!("episode-{index:04}.json");
                 let publish = || -> Result<PinnedFileV1, String> {
-                    let raw_bytes = if trajectory_format.is_binary() {
-                        super::trajectory_container_v1::encode_v1(&trajectory, trajectory_format)?
-                    } else {
-                        serialize_json_v1(&name, &trajectory)?
-                    };
+                    let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
                     let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
                     let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
                     trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
@@ -641,6 +749,18 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 };
                 publish().map_err(fatal)
             });
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                match &published {
+                    Ok(pin) => batch.published(index, &pin.sha256),
+                    Err(failure) => {
+                        // Another slot's outcome can stand for this one.
+                        if !batch.fatal(index, failure, &rows.0, &rows.1) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
             match published {
                 Ok(pin) => Ok(Some(pin)),
                 Err(failure) => {
@@ -699,6 +819,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         ),
     };
     if let Some((reason, slot, text)) = stop {
+        #[cfg(feature = "eternal-fixtures")]
+        if let (Some(batch), None) = (batch, slot) {
+            batch.stopped(reason, &text);
+        }
         return Err(publish_stop_v1(
             output_directory,
             voids,
@@ -751,11 +875,36 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    /// Workers wait here for each other. The system can refuse a thread, and
+    /// then the others wait in vain. So each wait ends at a limit, and its panic
+    /// fails the job, which the test sees.
+    struct Meeting {
+        here: AtomicUsize,
+        workers: usize,
+    }
+
+    impl Meeting {
+        fn of(workers: usize) -> Self {
+            let here = AtomicUsize::new(0);
+            Self { here, workers }
+        }
+
+        fn wait(&self) {
+            let started = Instant::now();
+            self.here.fetch_add(1, Ordering::SeqCst);
+            while self.here.load(Ordering::SeqCst) < self.workers {
+                let waited = started.elapsed();
+                assert!(waited < Duration::from_secs(120), "a worker is missing");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 
     #[test]
     fn phase1_parallel_jobs_overlap_and_join_in_schedule_order() {
-        let barrier = Arc::new(Barrier::new(4));
+        let meeting = Meeting::of(4);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let idle = AtomicUsize::new(0);
@@ -767,7 +916,7 @@ mod tests {
                 let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(concurrent, Ordering::SeqCst);
                 if *seen == 1 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok(index * 17)
@@ -792,14 +941,14 @@ mod tests {
     #[test]
     fn phase1_parallel_jobs_return_error_and_join_active_workers() {
         let active = AtomicUsize::new(0);
-        let barrier = Barrier::new(2);
+        let meeting = Meeting::of(2);
         let result = ordered_parallel_jobs_v1(
             vec![(); 2],
             20,
             |_, index| {
                 active.fetch_add(1, Ordering::SeqCst);
                 if index < 2 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 if index == 0 {
@@ -927,6 +1076,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1084,6 +1234,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1200,6 +1351,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1329,6 +1481,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1425,6 +1578,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1552,6 +1706,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1682,6 +1837,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,

@@ -3,20 +3,29 @@
 //! condition and Dystopia's age counters.
 
 use super::{p3b_state, read_state, ENGINEERED_PLAGUE, GLOOM};
-use crate::card_def::{CardDef, CardType, Subtype, CARD_DEFS};
+use crate::card_def::{CardType, Subtype, CARD_DEFS};
 use crate::eternal_legacy_e9a_v1::{active_named, battlefield, live_link};
-use crate::eternal_premodern_p3a_v1::statics::{active_with_id, form_colors};
+use crate::eternal_premodern_p3a_v1::statics::active_with_id;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::state::{CastMethodV4, GameState, Zone};
+use crate::state::{GameState, Zone};
 
 fn gloom_id() -> Option<u16> {
     static ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     *ID.get_or_init(|| crate::card_def::card_id_by_name(GLOOM))
 }
 
-/// {3} for each active Gloom whose effective color word is in `colors`.
-fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
+/// One check per source inventory keeps the ordinary payment path from
+/// querying every permanent's current types when no Gloom is active.
+pub(crate) fn gloom_active(state: &GameState) -> bool {
+    active_with_id(state, gloom_id(), GLOOM, None)
+        .next()
+        .is_some()
+}
+
+/// {3} per matching Gloom, using the selected spell's colors for casts
+/// and the enchantment's current colors for activated abilities.
+pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
     if colors == 0 {
         return 0;
     }
@@ -29,29 +38,9 @@ fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
     u32::try_from(glooms).map_or(u32::MAX, |count| count.saturating_mul(3))
 }
 
-// ---- Gloom ------------------------------------------------------------------------------
-
-/// Gloom: "White spells cost {3} more to cast." The generic increase for
-/// casting `definition` as `method`'s form, by that form's colors, as for
-/// wave P3a's Chill.
-pub(crate) fn gloom_spell_tax(
-    state: &GameState,
-    definition: &CardDef,
-    method: CastMethodV4,
-) -> u32 {
-    if gloom_id().is_none()
-        || active_with_id(state, gloom_id(), GLOOM, None)
-            .next()
-            .is_none()
-    {
-        return 0;
-    }
-    gloom_matching_tax(state, form_colors(state, definition, method))
-}
-
 /// Gloom: "Activated abilities of white enchantments cost {3} more to
-/// activate." `source`'s current colors and types count. Mana abilities,
-/// which the engine activates without this cost increase, are a known gap.
+/// activate." Check the current colors and types of the ability's source,
+/// including when a white enchantment borrows a mana ability.
 pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
     if gloom_id().is_none()
         || !state
@@ -59,9 +48,7 @@ pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
             .try_get(source)
             .is_some_and(|live| live.zone == Zone::Battlefield)
         || !crate::engine::object_has_type(state, source, CardType::Enchantment)
-        || active_with_id(state, gloom_id(), GLOOM, None)
-            .next()
-            .is_none()
+        || !gloom_active(state)
     {
         return 0;
     }
@@ -124,7 +111,7 @@ pub fn plague_type_options() -> &'static [Subtype] {
 }
 
 /// The Engineered Plague that just entered and has not chosen a type.
-fn plague_needing_type(state: &GameState) -> Option<ObjectId> {
+pub(crate) fn plague_needing_type(state: &GameState) -> Option<ObjectId> {
     battlefield(state).find(|&object| {
         let live = state.objects.get(object);
         live.v4.face_index == 0

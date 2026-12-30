@@ -98,15 +98,15 @@ fn pass_until_stack_len(state: &mut GameState, wanted: usize) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseEffectTargets { legal_targets, .. } => {
                 let target = *legal_targets
                     .first()
                     .expect("a legal target remains to select");
-                engine::step(state, Action::ChooseEffectTarget(target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectTarget(target)).unwrap();
             }
             Decision::ChooseEffectBoolean { .. } => {
-                engine::step(state, Action::ChooseEffectBoolean(false)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseEffectBoolean(false)).unwrap();
             }
             Decision::GameOver { .. } | Decision::Halted { .. } => return decision,
             other => panic!("unexpected decision while resolving the stack: {other:?}"),
@@ -125,7 +125,7 @@ fn pass_until_next_decision(state: &mut GameState) -> Decision {
     loop {
         let decision = engine::advance_until_decision(state);
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => return other,
         }
     }
@@ -166,7 +166,7 @@ fn advance_to_targeted_etb(state: &mut GameState, source: ObjectId) -> Decision 
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::ChooseTargets { spell, .. } if spell == source => return decision,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision before targeted ETB: {other:?}"),
         }
     }
@@ -195,7 +195,7 @@ fn bojuka_bog_enters_tapped_and_exiles_a_targeted_graveyard() {
     // Choosing P1 empties P1's three-card graveyard into exile, leaving
     // P0's two-card graveyard untouched.
     let (mut state, bog) = bojuka_bog_state(2, 3);
-    engine::step(&mut state, Action::PlayLand(bog)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(bog)).unwrap();
     assert!(
         state.objects.get(bog).tapped,
         "Bojuka Bog enters the battlefield tapped"
@@ -208,7 +208,7 @@ fn bojuka_bog_enters_tapped_and_exiles_a_targeted_graveyard() {
         legal_targets,
         &vec![Target::Player(PlayerId::P0), Target::Player(PlayerId::P1)]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -230,9 +230,9 @@ fn bojuka_bog_enters_tapped_and_exiles_a_targeted_graveyard() {
     // the target choice, not a fixed player, controls which graveyard is
     // exiled.
     let (mut other, bog2) = bojuka_bog_state(2, 3);
-    engine::step(&mut other, Action::PlayLand(bog2)).unwrap();
+    crate::issue_v1::step(&mut other, Action::PlayLand(bog2)).unwrap();
     advance_to_targeted_etb(&mut other, bog2);
-    engine::step(
+    crate::issue_v1::step(
         &mut other,
         Action::ChooseTarget(Target::Player(PlayerId::P0)),
     )
@@ -255,9 +255,9 @@ fn bojuka_bog_enters_tapped_and_exiles_a_targeted_graveyard() {
 #[test]
 fn bojuka_bog_taps_for_black_the_turn_after() {
     let (mut state, bog) = bojuka_bog_state(0, 0);
-    engine::step(&mut state, Action::PlayLand(bog)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(bog)).unwrap();
     advance_to_targeted_etb(&mut state, bog);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P0)),
     )
@@ -269,7 +269,7 @@ fn bojuka_bog_taps_for_black_the_turn_after() {
     state.objects.get_mut(bog).tapped = false;
     let choices = mana_colors(&state, bog);
     assert_eq!(choices, vec![ManaColor::B]);
-    engine::step(&mut state, Action::ActivateManaAbility(bog)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateManaAbility(bog)).unwrap();
     assert!(state.objects.get(bog).tapped);
     assert_eq!(state.players[0].mana_pool[ManaColor::B.pool_index()], 1);
 }
@@ -292,7 +292,7 @@ fn conduit_pylons_surveils_one_on_entry() {
     let mut kept = ready_main1(&conduit_pylons_library(), &["Forest"; 8]);
     let top_before = kept.players[0].library[0];
     let pylons = put_object(&mut kept, PlayerId::P0, "Conduit Pylons", Zone::Hand);
-    engine::step(&mut kept, Action::PlayLand(pylons)).unwrap();
+    crate::issue_v1::step(&mut kept, Action::PlayLand(pylons)).unwrap();
     let decision = pass_until_next_decision(&mut kept);
     let Decision::ChooseEffectOption {
         option_count,
@@ -304,7 +304,7 @@ fn conduit_pylons_surveils_one_on_entry() {
     };
     assert_eq!(option_count, 2, "keep on top or put into the graveyard");
     assert_eq!(source, pylons);
-    engine::step(&mut kept, Action::ChooseEffectOption(0)).unwrap();
+    crate::issue_v1::step(&mut kept, Action::ChooseEffectOption(0)).unwrap();
     pass_until_stack_empty(&mut kept);
     assert_eq!(
         kept.players[0].library.first().copied(),
@@ -318,9 +318,9 @@ fn conduit_pylons_surveils_one_on_entry() {
     let mut milled = ready_main1(&conduit_pylons_library(), &["Forest"; 8]);
     let top_before2 = milled.players[0].library[0];
     let pylons2 = put_object(&mut milled, PlayerId::P0, "Conduit Pylons", Zone::Hand);
-    engine::step(&mut milled, Action::PlayLand(pylons2)).unwrap();
+    crate::issue_v1::step(&mut milled, Action::PlayLand(pylons2)).unwrap();
     pass_until_next_decision(&mut milled);
-    engine::step(&mut milled, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut milled, Action::ChooseEffectOption(1)).unwrap();
     pass_until_stack_empty(&mut milled);
     assert_eq!(
         milled.players[0].graveyard,
@@ -346,7 +346,7 @@ fn conduit_pylons_taps_for_colorless_free_and_any_color_for_one() {
         vec![ManaColor::C],
         "the paid any-color ability is not offered without another payable source"
     );
-    engine::step(&mut solo, Action::ActivateManaAbility(pylons)).unwrap();
+    crate::issue_v1::step(&mut solo, Action::ActivateManaAbility(pylons)).unwrap();
     assert!(solo.objects.get(pylons).tapped);
     assert_eq!(solo.players[0].mana_pool[ManaColor::C.pool_index()], 1);
 
@@ -372,7 +372,7 @@ fn conduit_pylons_taps_for_colorless_free_and_any_color_for_one() {
             "{color:?} is offered by the paid ability"
         );
     }
-    engine::step(
+    crate::issue_v1::step(
         &mut paid,
         Action::ActivateManaAbilityChoice(pylons2, ManaColor::U),
     )
@@ -415,7 +415,7 @@ fn expedition_map_fetches_any_land_to_hand() {
     );
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 2;
 
-    engine::step(&mut state, Action::ActivateAbility(map, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(map, 0)).unwrap();
     let decision = pass_until_next_decision(&mut state);
     let Decision::ChooseEffectTargets {
         legal_targets,
@@ -446,7 +446,7 @@ fn expedition_map_fetches_any_land_to_hand() {
         "a nonbasic land is an equally legal candidate"
     );
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(forest)),
     )
@@ -521,7 +521,7 @@ fn bonders_ornament_taps_for_any_color_and_draws_for_four() {
     solo.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
     let p0_before = solo.players[0].hand.len();
     let p1_before = solo.players[1].hand.len();
-    engine::step(&mut solo, Action::ActivateAbility(solo_ornament, 0)).unwrap();
+    crate::issue_v1::step(&mut solo, Action::ActivateAbility(solo_ornament, 0)).unwrap();
     pass_until_stack_empty(&mut solo);
     assert_eq!(solo.players[0].hand.len(), p0_before + 1);
     assert_eq!(solo.players[1].hand.len(), p1_before);
@@ -543,7 +543,7 @@ fn bonders_ornament_taps_for_any_color_and_draws_for_four() {
     both.players[0].mana_pool[ManaColor::C.pool_index()] = 4;
     let p0_before2 = both.players[0].hand.len();
     let p1_before2 = both.players[1].hand.len();
-    engine::step(&mut both, Action::ActivateAbility(mine, 0)).unwrap();
+    crate::issue_v1::step(&mut both, Action::ActivateAbility(mine, 0)).unwrap();
     pass_until_stack_empty(&mut both);
     assert_eq!(both.players[0].hand.len(), p0_before2 + 1);
     assert_eq!(both.players[1].hand.len(), p1_before2 + 1);
@@ -563,7 +563,7 @@ fn bonders_ornament_taps_for_any_color_and_draws_for_four() {
     opponent_only.priority_player = PlayerId::P1;
     let p0_before3 = opponent_only.players[0].hand.len();
     let p1_before3 = opponent_only.players[1].hand.len();
-    engine::step(&mut opponent_only, Action::ActivateAbility(theirs, 0)).unwrap();
+    crate::issue_v1::step(&mut opponent_only, Action::ActivateAbility(theirs, 0)).unwrap();
     pass_until_stack_empty(&mut opponent_only);
     assert_eq!(
         opponent_only.players[0].hand.len(),
@@ -600,7 +600,7 @@ fn barrels_of_blasting_jelly_adds_any_color_once_per_turn() {
         assert!(choices.contains(&color), "offered before use this turn");
     }
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(barrels, ManaColor::U),
     )
@@ -676,13 +676,13 @@ fn barrels_of_blasting_jelly_deals_five_to_a_creature() {
     );
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 5;
 
-    engine::step(&mut state, Action::ActivateAbility(barrels, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(barrels, 0)).unwrap();
     let decision = pass_until_next_decision(&mut state);
     let Decision::ChooseTargets { legal_targets, .. } = &decision else {
         panic!("expected ChooseTargets, got {decision:?}");
     };
     assert_eq!(legal_targets, &vec![Target::Object(creature)]);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(creature))).unwrap();
     pass_until_stack_empty(&mut state);
 
     assert_eq!(

@@ -11,6 +11,8 @@ use crate::effect::{EffectObjectBinding, EffectOp};
 use crate::event::{CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{GameState, StackItem, StackItemKind, StackTargetContractV4, Target, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn recipe() -> EffectOp {
@@ -247,7 +249,8 @@ pub(crate) fn emit(state: &mut GameState, value: JournalV50) -> u64 {
         .event_history
         .push(CommittedEvent::FakeJournalV50 {
             journal: Box::new(value),
-        });
+        })
+        .defer_crossing_v1();
     index
 }
 fn selected_item(state: &GameState, item: &StackItem) -> bool {
@@ -320,6 +323,8 @@ pub(super) fn publication_for(state: &GameState, item: &StackItem) -> Result<Opt
     }
 }
 pub(crate) fn publish_spell(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake spell publication");
     let Some(item) = state
         .stack
         .iter()
@@ -400,6 +405,8 @@ pub(super) fn copy_creation(
     }
 }
 pub(crate) fn publish_copy_created(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Fake copy creation lookup");
     let Some(item) = state
         .stack
         .iter()
@@ -444,7 +451,13 @@ pub(crate) fn record_copy_target_input(
         || row_events(state).any(|e|matches!(journal(e),Some(JournalV50::CopyTargetInput {creation:c,..}) if *c == creation))
     { return Err("Fake copy targeting did not borrow its unresolved original creation".into()); }
     // The engine has independently checked a replacement's actual legality.
-    let target = target.map(|t| (t, StackTargetContractV4::capture(state, t)));
+    let target = target
+        .map(|t| {
+            StackTargetContractV4::try_capture(state, t)
+                .map(|contract| (t, contract))
+                .ok_or("the copy target records no source")
+        })
+        .transpose()?;
     emit(state, JournalV50::CopyTargetInput { creation, target });
     Ok(())
 }

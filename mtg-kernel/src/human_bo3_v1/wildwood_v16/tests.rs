@@ -176,18 +176,18 @@ fn actual_capture(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::ChooseEffectOption { option_count, .. } if option_count > 2)
     );
-    engine::step(&mut state, Action::ChooseEffectOption(2)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(2)).unwrap();
     for _ in 0..24 {
         let decision = engine::advance_until_decision(&mut state);
         if state.stack.is_empty() {
             break;
         }
         assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     }
     assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
     assert_eq!(state.objects.get(source).counters.plus1_plus1, 2);

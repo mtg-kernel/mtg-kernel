@@ -351,9 +351,15 @@ New, each built once in the first wave that needs it:
   generic mana and delves graveyard cards for the rest, plus a graveyard cast permission.
   Teferi, Time Raveler restricts opponents' cast timing and gives sorcery flash; Harbinger
   of the Seas reuses the removal timestamp and land subtype hooks and grants {U}; Back to
-  Basics is an untap-step prohibition; Rain of Filth grants its lands a sacrifice mana
-  ability one index past their printed abilities, performed without the stack. Chandra,
-  Chill of Compliance adds restricted mana (`ManaSpendRestrictionDef::NoncreatureSpellV1`),
+  Basics is an untap-step prohibition. Rain of Filth lets a player sacrifice a land for
+  {B} without using the stack, even if the land is tapped. The action follows its
+  printed abilities or uses slot 250 when another ability occupies that position,
+  such as a retained Stage copy ability or a Viridian Longbow shot (#1375).
+  A later Alpine Moon naming the land, or Dress Down on a creature land, suppresses
+  the grant. Spreading Seas and Blood Moon leave it intact. Each Rain renews the
+  grant on the lands its caster controls when it resolves. An older save without
+  timestamps treats the grant as earlier than any active removal (#1389).
+  Chandra, Chill of Compliance adds restricted mana (`ManaSpendRestrictionDef::NoncreatureSpellV1`),
   stun counters and a spell-cast emblem. Once Upon a Time adds
   `AltCostCondition::FirstSpellThisGameV1`. Reconfigure (Lion Sash) is attach and unattach
   abilities with a type override while attached; Wishclaw Talisman's wish counters live in
@@ -522,7 +528,7 @@ New, each built once in the first wave that needs it:
   existing observer metadata and redaction without a second executable owner.
   Source review and formatting passed; native qualification is pending.
   Other noncast copy-entry producers remain outside this path. Copied Show
-  still lacks the shared pre-entry Priest replacement and does not support
+  uses the pre-entry Priest replacement of every batch (#1718) but does not support
   the new Metamorph copy path; it is not qualified by this physical-spell repair.
   Extirpate uses the shared extraction continuation to require all
   public graveyard matches, offer any subset of the hidden matches, and provide the caster
@@ -1698,8 +1704,15 @@ Known gaps:
   accept a one-card discard as the cost's shape.
 - Decree of Justice's cycling {X} is paid by the automatic mana planner (no choice of
   sources), and X is at most 20.
-- Tsabo's Web reads printed abilities only, so a land that gains a nonmana activated ability
-  still untaps.
+- Tsabo's Web checks printed abilities, the copy ability retained by Thespian's Stage
+  and the Construct ability from Urza's Saga. On creature lands it also counts Viridian
+  Longbow's damage ability and nonmana activated abilities granted by Agatha's Soul
+  Cauldron, even when their costs cannot be paid. Spreading Seas leaves these grants
+  intact. An opponent's later Alpine Moon naming the land removes them. Borrowed mana
+  abilities still allow untap. The activation menu uses the same rules for Longbow
+  and Cauldron. Moving a Longbow to a new host gives it a new timestamp. A separate
+  Foundations test checks Fishing Pole's bait grant on an animated Soulstone
+  Sanctuary because that card pool lacks the Web. Other grants are outside this check.
 - Dress Down reads printed creature type, so Opalescence's enchantment creatures keep their
   abilities under it.
 - Parallax Wave's leaves trigger does not check whether its abilities were active as it left.
@@ -1896,11 +1909,15 @@ creature type. New primitives:
 - Diabolic Tutor reuses Demonic Tutor's program; Wall of Blossoms, Ravenous Rats, Ravenous
   Baloth, Vindicate, Innocent Blood, Zombie Infestation, High Market, Phyrexian Tower and the Tainted
   lands use existing recipes (the Tainted lands are a Verge with "a Swamp" as both subtypes).
+- Phyrexian Tower and Lazotep Quarry keep the free tap separate from each creature sacrifice.
+  Mana replacements and room for the output and tap triggers depend on the battlefield after
+  that sacrifice. For example, sacrificing The Wondrous Wasp can restore Damping Sphere's
+  abilities, and sacrificing an animated Temporary Lockdown can return the Sphere. Tower then
+  produces one {C} instead of {B}{B}. While Contamination applies, Quarry needs just one
+  selector for that victim. Automatic payment never chooses a creature to sacrifice (#1333).
 
 Known gaps:
 - Pernicious Deed cannot pay an X above 8.
-- Under Contamination a land's "{T}, Sacrifice a creature" ability (Phyrexian Tower) is not
-  offered, since it adds the same single {B} as tapping the land.
 - Stasis and Forsaken City stop permanents untapping; other things an untap step does (phasing in,
   day and night) still happen.
 - Academy Rector's search may find an Aura, which the engine puts onto the battlefield with no
@@ -2051,11 +2068,19 @@ Behavior follows each card's current Oracle text, checked against its XMage sour
   object, and only while the Tinkerer is still on the battlefield.
 - Xantid Swarm has flying. Its attack trigger bans the defending player's spells for the turn
   through Orim's Chant's record (wave E9a).
-- Gloom's "White spells cost {3} more to cast" is Chill's tax with white and {3}. "Activated
-  abilities of white enchantments cost {3} more to activate" joins Anointed Peacekeeper's
-  activation tax, for battlefield enchantments that are white now (Painter's Servant counts).
-  An ability without a mana cost now pays the tax too (Seal of Cleansing's sacrifice); before,
-  the payment checked the tax but did not pay it, for Anointed Peacekeeper's tax as well.
+- Gloom adds {3} to white spells and to activated abilities of white enchantments. The
+  engine checks the source's current colors and types. The tax also applies to abilities
+  with no printed mana cost, including Seal of Cleansing's sacrifice and a mana ability
+  borrowed through Agatha's Soul Cauldron (#1339). Forensic Gadgeteer can reduce the
+  activation cost of an artifact to a minimum of one mana.
+- When Painter's Servant makes Urza's Saga white, Gloom taxes its chapter I tap. The player
+  must activate that tap explicitly and pay from other sources. Automatic payment skips
+  the taxed source. The engine checks room for the resulting mana and tap triggers after
+  payment, including when Contamination replaces the land's output (#1382).
+- Gloom also taxes the sacrifice ability that Rain of Filth grants a white enchantment
+  land. The player pays before sacrificing it, which can free space for the black mana.
+  A tapped land can still pay the sacrifice cost. Wild Growth gives no bonus because the
+  ability does not tap the land (#1383).
 - Engineered Plague's as-enters choice offers every creature type of the closed subtype pool,
   with case twins once, in a fixed order, so the choice reveals nothing hidden and can name the
   opponent's types. All creatures of the chosen type get -1/-1, beside Shared Triumph's boost
@@ -2084,8 +2109,6 @@ interpreter's view, so the copy is offered and checked against the same targets.
 Known gaps:
 - Haunting Echoes exiles every matching library card; the searching player can't choose to
   find fewer (701.19b). Finding fewer never helps its caster in the snapshot decks.
-- Gloom does not tax mana abilities of white enchantments: no white enchantment in the catalog
-  has one.
 - Plaguebearer's X stops at 8, Pernicious Deed's bound (the largest mana value in the Premodern
   pool).
 - Xantid Swarm's ban, like Orim's Chant's, is checked where casts are offered from hand and by
@@ -2616,13 +2639,16 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
   the battlefield under their owners' control in one batch; the rest stay in hand. As with Show
   and Tell's paid route, the destinations are decided from the battlefield before any entrant
   moves, so Containment Priest exiles an entrant only if it was already on the battlefield, not
-  when it enters in the same batch. A batch moves its members one at a time and Containment
-  Priest's replacement is applied as each one moves, so the entrants sent to the battlefield are
+  when it enters in the same batch. The entrants sent to the battlefield are
   recorded in the wave's state (`S1oStateV1::gambit_entries`, absent from snapshots and hashes
   while empty) and `eternal_sideboard_s1a_v1::statics::replace_zone_change` leaves them alone. The
   record stays while an entrant waits in hand for an as-enters choice (Meddling Mage's name) and
-  is dropped once the entrants have moved. A Phyrexian Metamorph with nothing to copy enters as
-  itself; one that a Priest already on the battlefield exiles needs no copy choice.
+  is dropped once the entrants have moved. After the reveal, the owner of a Phyrexian Metamorph
+  among the entrants chooses what it copies, in APNAP order. Only then are the destinations
+  decided (616.1c, 614.12), so a Priest already on the battlefield exiles the Metamorph unless it
+  would enter as an artifact that isn't a creature. With nothing to copy it enters as itself.
+  As Mox Diamond, it costs its owner a land only if it enters, so the discard comes after the
+  destinations.
 - Eowyn, Fearless Knight, {2}{R}{W}, Legendary Creature - Human Knight 3/4 (the snapshot and the
   registry spell the name without the accent): "Haste. When Eowyn enters, exile target creature an
   opponent controls with greater power. Legendary creatures you control gain protection from each
@@ -2657,13 +2683,10 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
 
 Limits:
 
-- A Phyrexian Metamorph that Stronghold Gambit would put onto the battlefield while an artifact or
-  creature is on the battlefield would let its owner choose a copy as it enters. The native
-  pre-entry copy owner serves only paid Show and Tell, Reanimate and Aether Vial, so the engine
-  halts that game (`InvalidEffectContinuation`) before revealing, as copied Show and Tell refuses
-  every Metamorph. The check runs after the replacement effects, so a Metamorph that a Priest
-  already on the battlefield would exile does not halt. No Legacy list in the snapshot plays
-  Metamorph.
+- A copy of the Stronghold Gambit spell can't ask what a Phyrexian Metamorph copies, because the
+  saved answer names the paid cast. If there is something to copy, the engine halts that game
+  (`InvalidEffectContinuation`) before revealing. Choosing a face-down creature halts the game as
+  on the other noncast routes. No Legacy list in the snapshot plays Metamorph.
 - The day or night designation is not a field of the policy observations; the face is (as for
   Brutal Cathar in Standard sessions).
 - `legacy-selesnya-depths` waits for Keen-Eyed Curator (#710).
@@ -2673,7 +2696,8 @@ both seats (lower, equal and greater power, a power change and Eowyn leaving bef
 two graveyards, zero targets, the 0/0 crewed Hearse, blink, both faces, night and day turns,
 casting at night, the front face attacking without a trigger, Priest in and before the batch,
 Priest and Meddling Mage entering together in either order, a noncreature pick, an empty hand,
-Metamorph uncopied, exiled or refused, a Metamorph copy of the Hearse counting its own exiled
+Metamorph with nothing to copy and its copy choice beside another entrant, a second Metamorph, a
+Priest, Mox Diamond and Meddling Mage, a Metamorph copy of the Hearse counting its own exiled
 cards, protection from exactly the exiled colors and none for a colorless creature, and the
 second chooser's menu and policy observation not depending on the first pick, with the chosen
 cards public after the reveal) and plays a red-white deck with Eowyn and Gambit against a green
@@ -2814,16 +2838,23 @@ eternal build; the filter arms in
 `standard_cards_v1`, `rules_vector_v1::meaning::targets` and `flagbearer` answer only the new
 filter; `engine::activation_mana_payment` became `pub(crate)` without other change.
 
+Urza's Saga grants its colorless tap and Construct ability independently (#1357).
+Countering a chapter prevents that grant. Each grant stays with that battlefield
+incarnation through a change of copied land or a land-type setter such as Blood Moon
+(305.7). A later Alpine Moon can remove it. A save without chapter timestamps for
+that incarnation retains the old cumulative interpretation of its highest chapter.
+With timestamps, only recorded chapters count. An older save recording only II
+cannot distinguish a pre-timestamp I from a countered I, so it grants only II.
+The public view still reports the highest chapter gained.
+
+A Stage copying a creature land such as Dryad Arbor reserves the slot after the
+printed abilities for its copy ability, even while Spreading Seas removes it.
+Viridian Longbow uses the next slot on that host. Abilities borrowed through
+Agatha's Soul Cauldron follow both. A Longbow activation keeps the Equipment's
+identity on the stack even if the Equipment leaves before the shot resolves.
+
 Limits:
 
-- Urza's Saga under Harbinger of the Seas, Blood Moon or Magus of the Moon loses the abilities
-  its chapters I and II granted it. 305.7 removes only the abilities generated from the land's
-  rules text and "doesn't remove any abilities that were granted to the land by other
-  effects", and the card's ruling says it keeps them for as long as it is on the battlefield.
-  The engine models the two granted abilities as printed abilities gated by the chapter
-  reached (`eternal_vintage_v1::saga_level`), so the ability-removal check that a land-type
-  setter triggers removes them too. This is earlier behavior, not changed by S1q; it is
-  drafted as its own issue.
 - Waterbend's tap count is announced with the ability (four abilities in the action list for
   one printed ability) rather than as a count chosen while paying; the payments offered are
   exactly the legal ones. The exhaust record is not a field of the policy observations; once
@@ -3065,9 +3096,17 @@ Return's flashback sacrificing a Rest in Peace that Opalescence animates). A mem
 counter or an exile-if-it-would-die shield applies to is left out: those general replacements apply
 first, as for a single event, so it gets no void counter. A Rest in Peace or Dauthi
 Voidwalker destroyed in the batch still exiles the other members (Pest Infestation, every
-sweeper, Pestilence). Containment Priest's entry replacement is still applied as each member
-enters, so a Priest entering earlier in one entry batch exiles a later nontoken creature of the
-same batch.
+sweeper, Pestilence). Containment Priest's entry replacement is decided at the same point (614.12):
+only a Priest already on the battlefield exiles an entering nontoken creature, not one that enters
+in the same batch (Exhume, a copied Show and Tell, Parallax Wave). One that leaves in the batch
+still does (Goblin Welder).
+
+A Phyrexian Metamorph that isn't cast and becomes Mox Diamond discards its land after the copy
+choices of the whole batch, and only if it enters. One that Containment Priest exiles as a creature
+never enters (614.6, 614.12), so it costs no land. This is the same for a batch and for a single
+card (Exhume, Stronghold Gambit, Reanimate, Goblin Welder, Aether Vial). Without a discard the card
+goes to the graveyard in the batch. A Dauthi Voidwalker that enters in that batch doesn't exile it,
+only one that was already on the battlefield (614.4).
 
 Granted abilities follow the timestamps of the effects that remove abilities (613.7), with the
 check `continuous_characteristics_v1::granted_ability_survives`, which leaves out a land-type
@@ -3740,12 +3779,10 @@ tracked in #365.
   cited four green from Fanatic of Rhonas at 252 and two colorless from Sol Ring at 254.
   These are boundary examples for the multi-mana checks, without evidence of a registered
   deck reaching either pool balance.
-- **Restricted mana and activation tax.** The existing Powerstone noncast payment is specific
+- **Restricted mana.** The existing Powerstone noncast payment is specific
   to that restriction. The reviewed missing payments include Eldrazi Temple's activated-ability
   clause, mana-ability costs paid with Gwenna or Secluded Courtyard, Chandra's noncreature-spell
-  mana in the total planner, and Mishra's Workshop for an artifact miracle cost. Gloom's
-  activation tax has no mana-ability path. The reviewed catalog had no white enchantment with
-  a mana ability, so that Gloom omission had no registered card witness.
+  mana in the total planner, and Mishra's Workshop for an artifact miracle cost.
 - **Depletion lands.** `mana_ability_blocked` and `after_tapped_for_mana` now require the
   printed abilities to be active. When they are active, those checks still identify the
   source card instead of the particular mana ability used. They can block or consume depletion
@@ -3765,10 +3802,8 @@ tracked in #365.
   the engine drains the choice handlers in module order; it does not order the choices by active
   player and then nonactive player. Veteran Explorer has a separate two-search order in
   `explorer_dies` that still asks its controller first.
-- **Simultaneous entry replacements.** Reanimation batches can apply Containment Priest as
-  each entry commits. A Priest that entered first can then exile another nontoken entrant of the
-  same batch. Stronghold Gambit has its own guard. External static tap requirements
-  (Archon of Emeria, Root Maze, Spider-Woman) also read the live battlefield for a later batch
+- **Simultaneous entry replacements.** External static tap requirements
+  (Archon of Emeria, Root Maze, Spider-Woman) read the live battlefield for a later batch
   member. A static source that entered earlier can tap a later creature, land or artifact in
   the same entry batch. The effective-type fix in #756 does not take a pre-entry snapshot.
 - **Printed entry hooks and controller.** The shared printed "enters tapped unless" test
@@ -3794,11 +3829,8 @@ tracked in #365.
   cleanup priority window. They remain tied to the old turn until the turn changes. The engine
   repeats cleanup for explicitly handled cases. A Necromancy cast at cleanup priority can miss
   its required subsequent cleanup sacrifice because `begin_cleanup` is not called again.
-- **Saga chapters and simultaneous state-based actions.** Urza's Saga reads the highest
-  chapter gained to decide which mana abilities it has. If Stifle countered chapter I and
-  chapter II later resolves, the engine can expose chapter I's mana ability anyway, including
-  under a compatible Moon effect. The chapter recording in #761 does not fix the shared query.
-  Completed Sagas also take a separate state-based sweep. The #768 review found that the
+- **Simultaneous state-based actions.** Completed Sagas take a separate state-based
+  sweep. The #768 review found that the
   donor audit can see an intermediate graveyard top, name-keyed replacement decisions do not
   share a simultaneous batch with other state-based deaths, the owner's order for simultaneous
   graveyard placement does not cover the Saga, and the sweep does not record the sacrifice

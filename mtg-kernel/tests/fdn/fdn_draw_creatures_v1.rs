@@ -374,7 +374,7 @@ fn vigilant_attack_leaves_lookout_available_to_loot_in_actual_second_main() {
     let lookout = put(&mut state, PlayerId::P0, "Strix Lookout", Zone::Battlefield);
     put(&mut state, PlayerId::P0, "Forest", Zone::Hand);
     state.step = Step::DeclareAttackers;
-    engine::step(&mut state, Action::DeclareAttackers(vec![lookout])).unwrap();
+    crate::issue_v1::step(&mut state, Action::DeclareAttackers(vec![lookout])).unwrap();
     assert!(!state.objects.get(lookout).tapped);
     let mut surf = surface();
     for _ in 0..100 {

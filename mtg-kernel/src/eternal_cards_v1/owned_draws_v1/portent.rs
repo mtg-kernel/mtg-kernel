@@ -1,4 +1,5 @@
 //! Paid Portent resolution, next-upkeep publication and its owned draw.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{record, JournalV1 as DrawJournalV1};
 use crate::card_def::CARD_DEFS;
 use crate::effect::{EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp};
@@ -135,6 +136,7 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(row) = state.stack.iter().find(|row| row.v4.stack_item_id == item) else {
         return Err("Portent cast lost its native row".into());
     };
@@ -158,7 +160,7 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, StackSourceContractV4)> {
     let row = &pending.resolving_item;
@@ -196,6 +198,57 @@ fn bound_digest(state: &GameState, paid_at: usize, paid: [u8; 32]) -> [u8; 32] {
         })
         .last()
         .unwrap_or(paid)
+}
+/// Only the last hash of a waiting Portent counts (`bound_digest`), and that
+/// of a delayed trigger while it waits.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    at: usize,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Published, Retargeted};
+    let (item, stored) = match row {
+        Paid {
+            item, stack_sha256, ..
+        } => (
+            last_binding(worlds.native, at, at).then_some(*item),
+            stack_sha256,
+        ),
+        Retargeted {
+            paid_at,
+            stack_sha256,
+        } => {
+            let Some(Paid { item, .. }) = journal(worlds.native, *paid_at) else {
+                return Err("a retargeted Portent lost its payment".into());
+            };
+            let last = last_binding(worlds.native, *paid_at, at);
+            (last.then_some(item), stack_sha256)
+        }
+        Published {
+            item, stack_sha256, ..
+        } => (Some(*item), stack_sha256),
+        _ => return Ok(()),
+    };
+    let (Paid { stack_sha256, .. }
+    | Retargeted { stack_sha256, .. }
+    | Published { stack_sha256, .. }) = new
+    else {
+        return Err("an export changed a Portent entry".into());
+    };
+    *stack_sha256 = match item.and_then(|item| worlds.waiting(item)) {
+        Some(waiting) => rebuilt(*stored, waiting.map(digest))?,
+        None => [0; 32],
+    };
+    Ok(())
+}
+/// Whether the entry `at` holds the hash that counts for the Portent paid at
+/// `paid_at`.
+fn last_binding(state: &GameState, paid_at: usize, at: usize) -> bool {
+    let retargets = rows(state).filter(
+        |(_, row)| matches!(row, JournalV1::Retargeted { paid_at: paid, .. } if *paid == paid_at),
+    );
+    retargets.map(|(at, _)| at).last().unwrap_or(paid_at) == at
 }
 /// The paid cast a live stack row still binds before a native retarget
 /// changes it. `None` for every other row, including a paid row that no
@@ -236,6 +289,8 @@ pub(crate) fn record_retarget(
     let Some(paid_at) = paid_at else {
         return Ok(());
     };
+    #[cfg(test)]
+    crate::step_bound_v1::late_reads_v1::note_if_crossed(state, "Portent retarget binding");
     let Some(row) = state.stack.iter().find(|row| row.v4.stack_item_id == item) else {
         return Err("retargeted Portent left the stack".into());
     };
@@ -293,6 +348,7 @@ pub(crate) fn begin_look(
     pending: &EffectContinuation,
     path: &[u16],
 ) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let (paid_at, _) = paid(state, pending).ok_or("Portent look lacks its actual paid cast")?;
     if path != [0]
         || pending.frames != remainder(0)
@@ -326,7 +382,7 @@ pub(crate) fn begin_look(
             top,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 /// Restored public/private menus must still be the actual paid spell's
 /// original look or optional shuffle, including its untouched scheduling tail.
@@ -490,6 +546,9 @@ pub(crate) fn queue_due(
     state: &mut GameState,
     active: PlayerId,
 ) -> Result<(), crate::ids::ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let now = TurnV1::now(state);
     let due: Vec<_> = rows(state).filter_map(|(at, row)| match row {
         JournalV1::Scheduled { turn, source, .. } if turn != now && !rows(state).any(|(_, row)| matches!(row, JournalV1::Queued { scheduled_at, .. } if scheduled_at == at)) => Some((at, source.source)),
@@ -509,6 +568,12 @@ pub(crate) fn queue_due(
                 turn: now,
             },
         );
+        if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+            crossed.settle_at(state, source_id);
+            return Err(source_id);
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent queue");
         // P1a's historical queue stores an ability-shaped transport. The bound
         // recipe is converted to a spell-sourced pending trigger on collection;
         // this transport is never published as an ability source contract.
@@ -584,6 +649,7 @@ pub(crate) fn validate_trigger(
     Ok(())
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let Some(item) = state.stack.iter().find(|item| item.v4.stack_item_id == id) else {
         return Err("Portent publication lost its actual stack row".into());
     };
@@ -602,7 +668,7 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(super) fn owns(state: &GameState, item: &StackItem, queued_at: usize) -> bool {
     if !trigger_matches(state, item, queued_at) {

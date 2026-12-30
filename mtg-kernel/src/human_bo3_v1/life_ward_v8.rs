@@ -62,6 +62,8 @@ pub struct HumanWardLifeCardTraitV8 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HumanExtensionsV8 {
     pub pending_cast_object_cost: Option<HumanCastObjectCostV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_staged_escape_v1: Option<HumanStagedEscapeV1>,
     pub decision_local_library: Option<HumanLibraryChoiceV1>,
     pub historical_public_sources: Vec<HumanHistoricalSourceV8>,
     pub pending_chosen_creature_cost: Option<HumanChosenCreatureCostV1>,
@@ -163,6 +165,10 @@ pub(super) fn project_state_parts(
                     .extensions
                     .pending_cast_object_cost
                     .project(handles)?,
+                pending_staged_escape_v1: observation
+                    .extensions
+                    .pending_staged_escape_v1
+                    .project(handles)?,
                 decision_local_library: observation
                     .extensions
                     .decision_local_library
@@ -261,6 +267,7 @@ pub(super) fn project_state_parts(
         restricted_mana: common.restricted_mana,
         extensions: HumanExtensionsV8 {
             pending_cast_object_cost: old.pending_cast_object_cost,
+            pending_staged_escape_v1: old.pending_staged_escape_v1,
             decision_local_library: old.decision_local_library,
             historical_public_sources,
             pending_chosen_creature_cost: old.pending_chosen_creature_cost,

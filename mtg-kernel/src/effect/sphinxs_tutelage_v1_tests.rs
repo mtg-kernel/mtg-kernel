@@ -1,5 +1,7 @@
 //! Genuine native SPG75 Partial fixtures. No owner/model/transport admission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardCapability},
     engine::{self, Action, Decision},
@@ -80,7 +82,7 @@ pub(crate) fn respond(state: &mut GameState, decision: Decision, reverse: bool) 
         } => Action::Discard(vec![choices[0]]),
         other => panic!("Tutelage native fixture decision: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none(), "{:?}", state.engine.halted);
 }
 
@@ -118,7 +120,7 @@ pub(crate) fn paid_tutelage(state: &mut GameState, actor: PlayerId) -> ObjectId 
     );
     let source = put(state, actor, "Sphinx's Tutelage", Zone::Hand);
     let before = taps(state, actor);
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -139,14 +141,14 @@ pub(crate) fn paid_tutelage(state: &mut GameState, actor: PlayerId) -> ObjectId 
 pub(crate) fn activate_to_discard(state: &mut GameState, actor: PlayerId, source: ObjectId) {
     let decision = engine::advance_until_decision(state);
     if matches!(decision, Decision::CastSpellOrPass { player, .. } if player != actor) {
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
     let before = taps(state, actor);
     let hand = state.players[actor.index()].hand.len();
-    engine::step(state, Action::ActivateAbility(source, 0)).unwrap();
+    engine::issue_and_step_for_test(state, Action::ActivateAbility(source, 0)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
@@ -439,11 +441,12 @@ fn paid_trigger_survives_genuine_broken_wings_response_and_original_controller_b
         ));
         let wings = put(&mut state, actor.opponent(), "Broken Wings", Zone::Hand);
         let before = taps(&state, actor.opponent());
-        engine::step(&mut state, Action::CastSpell(wings)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(wings)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         engine::advance_until_decision(&mut state);
         assert_eq!(taps(&state, actor.opponent()) - before, 3);
         let mut replay = restore(&state);
@@ -592,7 +595,11 @@ fn paid_repeat_receipt_pair_and_full_library_corruption_refuse_readonly_both_sea
                 }
                 1 => {
                     let duplicate = forged.engine.event_history[batch].clone();
-                    forged.engine.event_history.push(duplicate);
+                    forged
+                        .engine
+                        .event_history
+                        .push(duplicate)
+                        .defer_crossing_v1();
                 }
                 2 => {
                     if let CommittedEvent::SphinxsTutelageMillBatchV1 { ordered, .. } =
@@ -650,24 +657,25 @@ fn genuine_paid_counterspell_keeps_cast_costs_and_grants_no_ability_both_seats()
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
         assert!(state.engine.pending_cast.is_none());
         assert_eq!(state.stack.last().unwrap().source, source);
         assert_eq!(taps(&state, actor) - before, 3);
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor.opponent())
         );
         let counter = put(&mut state, actor.opponent(), "Counterspell", Zone::Hand);
         let opposing_taps = taps(&state, actor.opponent());
-        engine::step(&mut state, Action::CastSpell(counter)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(counter)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         engine::advance_until_decision(&mut state);
         assert_eq!(taps(&state, actor.opponent()) - opposing_taps, 2);
         let mut replay = restore(&state);
@@ -677,7 +685,10 @@ fn genuine_paid_counterspell_keeps_cast_costs_and_grants_no_ability_both_seats()
         assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
         assert_eq!(taps(&state, actor) - before, 3);
         let before = state.clone();
-        assert!(engine::step(&mut state, Action::ActivateAbility(source, 0)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+                .is_err()
+        );
         assert_eq!(state, before);
         assert!(!state
             .engine
@@ -694,11 +705,12 @@ fn paid_deep_analysis_captures_each_real_draw_then_orders_two_native_triggers_bo
         let source = paid_tutelage(&mut state, actor);
         let spell = put(&mut state, actor, "Deep Analysis", Zone::Hand);
         let before = taps(&state, actor);
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Player(actor)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Player(actor))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(actor)))
+            .unwrap();
         engine::advance_until_decision(&mut state);
         assert_eq!(taps(&state, actor) - before, 4);
         let mut saw_order = false;
@@ -725,9 +737,11 @@ fn paid_deep_analysis_captures_each_real_draw_then_orders_two_native_triggers_bo
                     .collect::<std::collections::BTreeSet<_>>();
                 assert_eq!(captures.len(), 2);
                 let saved = restore(&state);
-                engine::step(&mut state, Action::OrderTriggers(vec![1, 0])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![1, 0]))
+                    .unwrap();
                 let mut replay = saved;
-                engine::step(&mut replay, Action::OrderTriggers(vec![1, 0])).unwrap();
+                engine::issue_and_step_for_test(&mut replay, Action::OrderTriggers(vec![1, 0]))
+                    .unwrap();
                 finish(&mut state, false);
                 finish(&mut replay, false);
                 assert_eq!(state, replay);

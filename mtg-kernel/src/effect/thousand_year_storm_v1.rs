@@ -1,6 +1,8 @@
 //! Native FDN248 Thousand-Year Storm: finalized cast snapshots and independent copies.
 //! No predecessor public projection or caller-authored operation supplies authority.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 mod casts;
 pub(crate) mod targets;
 pub use casts::CastFormV1;
@@ -295,7 +297,7 @@ fn append(state: &mut GameState, journal: JournalV1, visible_to_collector: bool)
     if visible_to_collector {
         state.engine.event_log.push(event.clone());
     }
-    state.engine.event_history.push(event);
+    state.engine.event_history.push(event).defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV1, String> {
     match state
@@ -569,6 +571,7 @@ fn find_cast(
     else {
         return Err("Storm receipt is not a cast".into());
     };
+    let mut seen_observers = std::collections::HashSet::new();
     if event.checked_add(1) != Some(index)
         || spell.is_copy
         || !instant_or_sorcery(spell)?
@@ -578,7 +581,9 @@ fn find_cast(
                 controller: spell.controller,
             })
         || cast_event_count(state, event) != 1
-        || !observers.windows(2).all(|p| p[0].source < p[1].source)
+        || observers
+            .iter()
+            .any(|source| !seen_observers.insert(source.source))
     {
         return Err("Storm cast/observer occurrence changed".into());
     }
@@ -677,6 +682,7 @@ pub(crate) fn collect(
     state: &mut GameState,
     events: &[event::CommittedEvent],
 ) -> Result<Vec<crate::trigger::PendingTrigger>, String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
     let mut out = vec![];
     let mut seen = vec![];
     for e in events {
@@ -710,7 +716,8 @@ pub(crate) fn collect(
         seen.push(index);
     }
     for cast in seen {
-        append(state, JournalV1::Collected { cast }, false)
+        append(state, JournalV1::Collected { cast }, false);
+        crate::step_bound_v1::crossed_native_v1(state)?;
     }
     Ok(out)
 }
@@ -969,14 +976,26 @@ pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the cast at `index` is still the history's last occurrence apart
+/// from its own Storm receipts: its cast journal (with the consumer's form and
+/// target faces), then, once the batch's Storm collector has run, its
+/// `Collected` receipt. That collector runs before the batch's other triggers
+/// are materialized (`trigger::triggers_from_events`), so a cast trigger of the
+/// same cast, such as Weather the Storm's Storm trigger, sees the receipt
+/// (#1160).
 pub(crate) fn exact_cast_tail(state: &GameState, index: usize, spell: &StackItem) -> bool {
+    let history = &state.engine.event_history;
+    let collected = index.checked_add(1).is_some_and(|journal| {
+        matches!(history.last(), Some(event::CommittedEvent::ThousandYearStormV1 { journal: JournalV1::Collected { cast } }) if *cast == journal as u64)
+    });
+    let len = history.len() - usize::from(collected);
     if state.thousand_year_storm_consumer_v1 {
-        return index.checked_add(4) == Some(state.engine.event_history.len())
+        return index.checked_add(4) == Some(len)
             && casts::validate_snapshot(state, index as u64, spell).is_ok()
             && targets::for_snapshot(state, spell).is_ok();
     }
-    index.checked_add(2) == Some(state.engine.event_history.len())
-        && matches!(state.engine.event_history.last(),Some(event::CommittedEvent::ThousandYearStormV1{journal:JournalV1::Cast{event,spell:captured,..}})if *event==index as u64 && captured.as_ref()==spell)
+    index.checked_add(2) == Some(len)
+        && matches!(history.get(index + 1),Some(event::CommittedEvent::ThousandYearStormV1{journal:JournalV1::Cast{event,spell:captured,..}})if *event==index as u64 && captured.as_ref()==spell)
 }
 
 const PROOF_STRIDE: usize = 64;

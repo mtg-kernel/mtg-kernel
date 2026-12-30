@@ -672,6 +672,20 @@ impl Default for HarnessSurfaceV2 {
     }
 }
 
+// The surface walk's stack snapshots on this thread (tests only; round 23,
+// audit finding 5).
+#[cfg(test)]
+thread_local! {
+    static WALK_SNAPSHOTS_V1: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The surface walk's stack snapshots on this thread since the last take
+/// (tests only; round 23, audit finding 5).
+#[cfg(test)]
+pub(crate) fn take_walk_snapshots_v1() -> u64 {
+    WALK_SNAPSHOTS_V1.with(|snapshots| snapshots.replace(0))
+}
+
 /// `REPLAY_DEBUG_SURFACE_WALK=1` diagnostic (ReferenceRules v2 grind, Sol
 /// #107 continuation): every engine-state field relevant to the stuck-
 /// trigger investigation (`rally/coverage_ledger.md`'s "castability-gap"
@@ -679,6 +693,8 @@ impl Default for HarnessSurfaceV2 {
 /// eventual divergence can be read start to finish without cross-
 /// referencing multiple print sites by hand.
 fn walk_state_snapshot(state: &GameState) -> String {
+    #[cfg(test)]
+    WALK_SNAPSHOTS_V1.with(|snapshots| snapshots.set(snapshots.get() + 1));
     format!(
         "step={:?} turn={} active={:?} priority_player={:?} passes={:?} round={} stack_len={} stack={:?}",
         state.step,
@@ -693,7 +709,10 @@ fn walk_state_snapshot(state: &GameState) -> String {
             .iter()
             .map(|si| format!(
                 "{}({}) ctrl={:?} inline={} madness={}",
-                state.objects.get(si.source).name,
+                state
+                    .objects
+                    .try_get(si.source)
+                    .map_or("<object outside the game>", |object| object.name.as_str()),
                 si.source.0,
                 si.controller,
                 si.inline_effect.is_some(),
@@ -749,6 +768,10 @@ pub enum PriorityModeV1 {
 }
 
 impl HarnessSurfaceV2 {
+    fn has_cached_subdecision(&self) -> bool {
+        self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some()
+    }
+
     /// The id-free throttle and mana-activity context the W1 export carries
     /// (`infoset_v1`); None while a reshape or exemption that names objects
     /// is active.
@@ -756,11 +779,7 @@ impl HarnessSurfaceV2 {
     // and fixture imports still use the plain context.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn infoset_context_v1(&self) -> Option<HarnessSurfaceScalarsV1> {
-        if self.blockers.is_some()
-            || self.discard.is_some()
-            || self.optional_cost.is_some()
-            || self.madness_cast_reprompt_exemption.is_some()
-        {
+        if self.has_cached_subdecision() || self.madness_cast_reprompt_exemption.is_some() {
             return None;
         }
         self.infoset_scalars_with_reshapes_v1()
@@ -1147,10 +1166,16 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        // Round 23 (audit finding 5): no stack snapshot of a crossed interval.
+        // The driver resets the meter when it returns, so whether the interval
+        // crossed (already at entry, or in this call's work) is kept here.
+        let mut crossed = crate::step_bound_v1::work_exceeded_v1(state);
         let sd = crate::step_bound_v1::drive(state, |state| {
-            self.next_decision_inner(state, max_stack_objects)
+            let sd = self.next_decision_inner(state, max_stack_objects);
+            crossed |= crate::step_bound_v1::work_exceeded_v1(state);
+            sd
         });
-        if self.debug_surface_walk {
+        if self.debug_surface_walk && !crossed {
             eprintln!(
                 "SURFACE_WALK SURFACED {sd:?} {}",
                 walk_state_snapshot(state)
@@ -1164,7 +1189,25 @@ impl HarnessSurfaceV2 {
         state: &mut GameState,
         max_stack_objects: Option<u32>,
     ) -> SurfaceDecision {
+        if let Some(decision) = engine::restore_preflight_halt_v1(state) {
+            return SurfaceDecision::Decision(decision);
+        }
+        if self.has_cached_subdecision() {
+            if let Some(decision) = engine::halt_on_invalid_storm_cast_receipt_v1(state) {
+                return SurfaceDecision::Decision(decision);
+            }
+        }
         self.engine_window = None;
+        // Cached subdecisions can bypass engine advance entirely. Ordinary
+        // engine decisions still run their established validation order.
+        if self.blockers.is_some() || self.discard.is_some() || self.optional_cost.is_some() {
+            if let Err((source, _)) = engine::validate_cached_cast_receipts_v1(state) {
+                return SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    source,
+                });
+            }
+        }
         'decisions: loop {
             if let Some(sd) = self.next_blockers_subdecision(state) {
                 return sd;
@@ -1196,11 +1239,18 @@ impl HarnessSurfaceV2 {
                 self.awaiting_loop_pass = false;
             } else if !self.awaiting_loop_pass {
                 if let Some(draw) = self.forced_loop.observe(state) {
-                    state.mandatory_loop_draw_v1 = Some(draw);
-                    return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    if crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                        state.mandatory_loop_draw_v1 = Some(draw);
+                        return SurfaceDecision::Decision(Decision::GameOver { winner: None });
+                    }
+                    if let Some((mechanic, source)) = state.engine.halted {
+                        return SurfaceDecision::Decision(Decision::Halted { mechanic, source });
+                    }
                 }
             }
-            if self.debug_surface_walk {
+            // Round 23 (audit finding 5): no stack snapshot of a crossed
+            // interval (the inner driver returned its terminal).
+            if self.debug_surface_walk && !crate::step_bound_v1::work_exceeded_v1(state) {
                 eprintln!(
                     "SURFACE_WALK RAW_DECISION {} {}",
                     walk_decision_tag(&decision),
@@ -1370,8 +1420,13 @@ impl HarnessSurfaceV2 {
                                 self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::StackTopIsCastersOwn,
                                 || "Pass (forced: caster's own cast/activation/mana-ability still the last thing that happened this round)".to_string(),
@@ -1412,8 +1467,13 @@ impl HarnessSurfaceV2 {
                                     Some(SuppressionReason::CombatPriorityActionSpent);
                                 break 'harness;
                             }
-                            engine::step(state, Action::Pass)
-                                .expect("Pass is always legal in an offered priority window");
+                            if let Some(terminal) = forced_step_terminal_v1(
+                                state,
+                                Action::Pass,
+                                "Pass is always legal in an offered priority window",
+                            ) {
+                                return terminal;
+                            }
                             self.record(
                                 SuppressionReason::CombatPriorityActionSpent,
                                 || "Pass (forced: one action per round already taken)".to_string(),
@@ -1428,8 +1488,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(SuppressionReason::StackTopIsCastersOwn);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::StackTopIsCastersOwn,
                             || "Pass (forced: caster's own cast/activation still unresolved on the stack this round)".to_string(),
@@ -1453,8 +1518,13 @@ impl HarnessSurfaceV2 {
                             self.engine_window = Some(reason);
                             break 'harness;
                         }
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(reason, || "Pass".to_string(), before, state);
                         continue 'decisions;
                     }
@@ -1463,8 +1533,13 @@ impl HarnessSurfaceV2 {
                     // Recorded under `NoRealOption` (the audit's reasons are
                     // HarnessV2's and stay fixed).
                     if action_windows::withhold_v1(rule, state, &options) {
-                        engine::step(state, Action::Pass)
-                            .expect("Pass is always legal in an offered priority window");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::Pass,
+                            "Pass is always legal in an offered priority window",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoRealOption,
                             || {
@@ -1479,8 +1554,13 @@ impl HarnessSurfaceV2 {
                 }
                 Decision::DeclareAttackers { eligible, .. } => {
                     if eligible.is_empty() {
-                        engine::step(state, Action::DeclareAttackers(Vec::new()))
-                            .expect("declaring zero attackers is always legal here");
+                        if let Some(terminal) = forced_step_terminal_v1(
+                            state,
+                            Action::DeclareAttackers(Vec::new()),
+                            "declaring zero attackers is always legal here",
+                        ) {
+                            return terminal;
+                        }
                         self.record(
                             SuppressionReason::NoEligibleAttacker,
                             || "DeclareAttackers([])".to_string(),
@@ -1550,6 +1630,18 @@ impl HarnessSurfaceV2 {
         }
     }
 
+    /// The policy surface's XMage blocks answer the whole reshape at once:
+    /// after one attacker's answer, this presents the next attacker exactly
+    /// as `next_decision` first would, or, with none left to ask, sends the
+    /// engine the accumulated blocks then and there instead of on the next
+    /// `next_decision`. It never advances the engine past the declaration.
+    pub(crate) fn next_blockers_subdecision_v1(
+        &mut self,
+        state: &mut GameState,
+    ) -> Option<SurfaceDecision> {
+        self.next_blockers_subdecision(state)
+    }
+
     /// Read-only legality preflight for the policy-v5 fast actor. It validates
     /// the complete blocker aggregate that would exist after answering the
     /// current per-attacker reshape without consuming the reshape or mutating
@@ -1577,6 +1669,17 @@ impl HarnessSurfaceV2 {
 
     /// See `HarnessSurfaceV1::apply`.
     pub fn apply(&mut self, state: &mut GameState, action: SurfaceAction) -> Result<(), String> {
+        // An interval that already crossed admits no answer: settled here,
+        // before the reshape's blocks are cloned or validated, and before the
+        // Storm receipt check scans the stack.
+        crate::step_bound_v1::refuse_crossed_entry_v1(state)?;
+        engine::restore_preflight_v1(state).map_err(|(_, error)| error)?;
+        engine::validate_storm_cast_receipts_v1(state)?;
+        if self.has_cached_subdecision() {
+            engine::validate_cached_cast_receipts_v1(state).map_err(|(_, error)| error)?;
+        } else {
+            engine::validate_restored_cast_receipts_v1(state).map_err(|(_, error)| error)?;
+        }
         let forced_pass =
             self.awaiting_loop_pass && matches!(action, SurfaceAction::Action(Action::Pass));
         self.apply_inner(state, action)?;
@@ -1871,8 +1974,9 @@ impl HarnessSurfaceV2 {
         loop {
             let popped = self.blockers.as_mut()?.remaining.pop_front();
             let Some((attacker, legal_blockers)) = popped else {
-                self.finish_blockers_reshape(state);
-                return None;
+                // The drained reshape applies its combined pick; a crossing
+                // is returned at once (no record, hash or advance after it).
+                return self.finish_blockers_reshape(state);
             };
             let already_used: Vec<ObjectId> = self
                 .blockers
@@ -1903,7 +2007,10 @@ impl HarnessSurfaceV2 {
         }
     }
 
-    fn finish_blockers_reshape(&mut self, state: &mut GameState) {
+    /// Applies the combined pick. The terminal when its work crossed the
+    /// bound: the caller returns it with no suppression record, hash or
+    /// further advance (`step_bound_v1`).
+    fn finish_blockers_reshape(&mut self, state: &mut GameState) -> Option<SurfaceDecision> {
         let reshape = self
             .blockers
             .take()
@@ -1912,8 +2019,11 @@ impl HarnessSurfaceV2 {
             reshape.remaining.is_empty(),
             "finish_blockers_reshape called before every attacker was asked"
         );
-        engine::step(state, Action::DeclareBlockers(reshape.accumulated))
-            .expect("accumulated blocks were already checked legal one attacker at a time");
+        forced_step_terminal_v1(
+            state,
+            Action::DeclareBlockers(reshape.accumulated),
+            "accumulated blocks were already checked legal one attacker at a time",
+        )
     }
 
     /// See `DiscardReshape`'s doc. Re-presents the in-progress reshape's
@@ -1951,6 +2061,18 @@ impl HarnessSurfaceV2 {
     }
 }
 
+/// A forced answer inside one driver call. When its work crossed the bound,
+/// the call returns the terminal at once: no suppression record, hash or
+/// further advance runs after the crossing (`step_bound_v1`).
+fn forced_step_terminal_v1(
+    state: &mut GameState,
+    action: Action,
+    legal: &str,
+) -> Option<SurfaceDecision> {
+    engine::step(state, action).expect(legal);
+    crate::step_bound_v1::crossed_terminal_v1(state).map(SurfaceDecision::Decision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1961,6 +2083,109 @@ mod tests {
 
     fn empty_game() -> GameState {
         GameState::new_from_libraries(&[], &[], |c| format!("card-{c}"), 1)
+    }
+
+    /// Round 23 (audit finding 5): full surface tracing takes no stack
+    /// snapshot of a crossed interval, neither of the inner driver's raw
+    /// decision nor of the surfaced one after the driver resets the meter.
+    /// The same world uncrossed is traced (the counter counts). Round 24:
+    /// the interval crossed at entry, and crossed by the call's own work (the
+    /// inner site then runs with the crossing latched).
+    #[test]
+    fn surface_walk_takes_no_snapshot_of_a_crossed_interval() {
+        let traced = || {
+            let mut surface =
+                HarnessSurfaceV2::new_with_suppression_audit_mode(SuppressionAuditMode::Full);
+            // Full tracing, as `REPLAY_DEBUG_SURFACE_WALK` turns it on, with
+            // no process environment changed under parallel tests.
+            surface.debug_surface_walk = true;
+            surface
+        };
+        let mut control = empty_game();
+        take_walk_snapshots_v1();
+        let _ = traced().next_decision_with_stack_cap(&mut control, None);
+        assert!(
+            take_walk_snapshots_v1() > 0,
+            "an uncrossed interval is traced"
+        );
+
+        let mut crossed = empty_game();
+        let mut budget = crossed.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1 + 1;
+        crossed.engine.event_history.set_step_budget_v1(budget);
+        let decision = traced().next_decision_with_stack_cap(&mut crossed, None);
+        assert!(
+            matches!(
+                decision,
+                SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                })
+            ),
+            "{decision:?}"
+        );
+        assert_eq!(
+            take_walk_snapshots_v1(),
+            0,
+            "no snapshot of a crossed interval"
+        );
+
+        // Round 24 (the round-23 review's advisory): the call's own work
+        // crosses. The meter stands at the bound, uncrossed, so the driver
+        // runs the surface and the in-driver advance's first charge crosses:
+        // its terminal reaches the inner trace site with the interval crossed,
+        // then the surfaced site after the driver reset the meter.
+        let mut entered = empty_game();
+        let mut budget = entered.engine.event_history.step_budget_v1();
+        budget.steps = crate::step_bound_v1::STEP_BOUND_V1;
+        entered.engine.event_history.set_step_budget_v1(budget);
+        assert!(!crate::step_bound_v1::work_exceeded_v1(&entered));
+        crate::step_bound_v1::take_driver_counts_v1();
+        take_walk_snapshots_v1();
+        let decision = traced().next_decision_with_stack_cap(&mut entered, None);
+        assert!(
+            matches!(
+                decision,
+                SurfaceDecision::Decision(Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::StepBoundExceeded,
+                    ..
+                })
+            ),
+            "{decision:?}"
+        );
+        assert_eq!(
+            crate::step_bound_v1::take_driver_counts_v1().last(),
+            Some(&(crate::step_bound_v1::STEP_BOUND_V1 + 1)),
+            "the call's own first charge crossed, and nothing ran after it"
+        );
+        assert_eq!(
+            take_walk_snapshots_v1(),
+            0,
+            "no snapshot of an interval crossed inside the call"
+        );
+    }
+
+    /// The surface walk diagnostic names each stack row's source. A saved
+    /// row naming an object outside the game is reported, not a panic.
+    #[test]
+    fn surface_walk_snapshot_reports_a_stack_source_outside_the_game() {
+        let mut state = empty_game();
+        let absent = ObjectId(u32::try_from(state.objects.len()).unwrap());
+        state.stack.push(crate::state::StackItem {
+            kind: crate::state::StackItemKind::Spell,
+            source: absent,
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal),
+        });
+        assert!(walk_state_snapshot(&state).contains("<object outside the game>"));
     }
 
     /// Sources of this game's committed combat damage to a player, in
@@ -2182,6 +2407,67 @@ mod tests {
             assert_eq!(engine.engine_window_seats_v1(), [false, false]);
         }
         assert!(engine.set_engine_window_seats_v1([false, false]).is_ok());
+    }
+
+    /// T17: an answer to a blocker reshape on an interval that already
+    /// crossed is refused at `apply`'s entry, before the reshape's blocks
+    /// are cloned, validated or recorded: the reshape keeps its blocks and
+    /// current attacker, and the world gets only the bound halt.
+    #[test]
+    fn a_crossed_interval_refuses_a_blocker_reshape_answer_untouched() {
+        let mut state = empty_game();
+        let attacker_a = put_on_battlefield(&mut state, PlayerId::P0, "Guttersnipe");
+        let attacker_b = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
+        let blocker_a = put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        put_on_battlefield(&mut state, PlayerId::P1, "Masked Meower");
+        state.objects.get_mut(attacker_a).controller = PlayerId::P0;
+        state.objects.get_mut(attacker_b).controller = PlayerId::P0;
+        state.active_player = PlayerId::P0;
+        state.step = Step::DeclareBlockers;
+        state.engine.combat.attackers_declared = true;
+        state.engine.combat.attackers = vec![attacker_a, attacker_b];
+        state.priority_player = PlayerId::P0;
+
+        let mut surface = HarnessSurfaceV2::new();
+        assert!(matches!(
+            surface.next_decision(&mut state),
+            SurfaceDecision::DeclareBlockersForAttacker { attacker, .. } if attacker == attacker_a
+        ));
+        let reshape = |surface: &HarnessSurfaceV2| {
+            surface.blockers.as_ref().map(|reshape| {
+                (
+                    reshape.accumulated.clone(),
+                    reshape.current_attacker,
+                    reshape.remaining.clone(),
+                )
+            })
+        };
+        let before = reshape(&surface);
+        assert!(before
+            .as_ref()
+            .is_some_and(|(_, _, remaining)| !remaining.is_empty()));
+        let mut expected = state.clone();
+        crate::step_bound_v1::with_bound_v1(0, || {
+            use crate::step_bound_v1::DeferCrossingV1 as _;
+            state
+                .engine
+                .event_history
+                .note_step_v1()
+                .defer_crossing_v1();
+            assert!(surface
+                .apply(
+                    &mut state,
+                    SurfaceAction::DeclareBlockersForAttacker(vec![blocker_a]),
+                )
+                .is_err());
+        });
+        assert_eq!(reshape(&surface), before);
+        assert!(matches!(
+            state.engine.halted,
+            Some((crate::engine::UnsupportedMechanic::StepBoundExceeded, _))
+        ));
+        expected.engine.halted = state.engine.halted;
+        assert_eq!(state, expected);
     }
 
     /// Mirrors `surface::tests::declare_blockers_is_reshaped_per_attacker_and_skips_the_ineligible_one`.
@@ -2434,6 +2720,11 @@ mod tests {
                 ..crate::state::StackStateV4::spell(crate::state::CastMethodV4::Normal)
             },
         });
+        crate::cast_identity_v1::publish_fixture_cast(
+            &mut state,
+            source_contract,
+            crate::ids::StackItemId(1),
+        );
 
         let second = surface.next_decision(&mut state);
         assert!(

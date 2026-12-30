@@ -24,20 +24,24 @@ fn command_v1(eligible: &[&str], per_update: u32, union: u32) -> EncoderRefusalV
     }
 }
 
-fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
+pub(in crate::expanded_deck_training_v1) fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
     command_v1(&RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1, 8, 8)
 }
 
-struct FixtureV1 {
-    root: crate::test_temp_dir_v1::TempTestDir,
-    source: ExpandedModelSourceV1,
-    episodes: Vec<ExpandedEpisodeV1>,
+pub(in crate::expanded_deck_training_v1) struct FixtureV1 {
+    pub(in crate::expanded_deck_training_v1) root: crate::test_temp_dir_v1::TempTestDir,
+    pub(in crate::expanded_deck_training_v1) source: ExpandedModelSourceV1,
+    pub(in crate::expanded_deck_training_v1) episodes: Vec<ExpandedEpisodeV1>,
 }
 
 /// A synthetic FlatV4 learner (self-play, learner seat 0) and `count`
 /// Pauper episodes whose seeds start at `base_seed`; each test uses its own
 /// seeds because the injections are process-wide.
-fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
+pub(in crate::expanded_deck_training_v1) fn fixture_v1(
+    label: &str,
+    base_seed: u64,
+    count: u64,
+) -> FixtureV1 {
     let identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V4;
     let root = crate::test_temp_dir_v1::TempTestDir::new_v1(label);
     let source_struct =
@@ -96,6 +100,7 @@ fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
             london_keep_offset: None,
             deck_format: None,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
         })
         .collect();
@@ -185,7 +190,7 @@ fn trajectory_seed_v1(directory: &Path, slot: usize) -> u64 {
     value["episode"]["seed"].as_u64().unwrap()
 }
 
-fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     EncoderRefusalVoidEntryV1 {
         slot,
         attempt: 1,
@@ -215,7 +220,7 @@ fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     }
 }
 
-fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
     NonNaturalLedgerEntryV1 {
         slot,
         attempt: 1,
@@ -227,6 +232,8 @@ fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
         terminal_reason: "halted".into(),
         error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
         step: 1,
+        #[cfg(feature = "eternal-fixtures")]
+        charge: None,
     }
 }
 
@@ -431,6 +438,269 @@ fn caps_are_separate_and_report_the_first_crossed() {
 }
 
 // ---- Collection -----------------------------------------------------------------
+
+fn observed_attempt_v1(
+    handle: &m3_progress_v1::Attempt,
+    scheduled: &ExpandedEpisodeV1,
+    slot: usize,
+    attempt: u32,
+    end: m3_progress_v1::End,
+) -> m3_progress_v1::Sample {
+    assert_eq!(
+        handle.game,
+        m3_progress_v1::Game {
+            update: 37,
+            pair_index: slot / 2,
+            slot,
+            episode_id: scheduled.id.clone(),
+            scheduled_seed: scheduled.seed,
+        }
+    );
+    let seed = if attempt == 1 {
+        scheduled.seed
+    } else {
+        derived_retry_seed_v1(&scheduled.id, scheduled.seed, attempt - 1)
+    };
+    assert_eq!((handle.attempt, handle.attempt_seed), (attempt, seed));
+    let sample = handle.sample(std::time::Instant::now());
+    assert_eq!(sample.end, Some(end));
+    sample
+}
+
+/// Replay the stored choices against their pre-step menus. The trajectory
+/// contains the selected index and actor, but no last-action source.
+fn replay_submissions_v1(trajectory: &ExpandedTrajectoryV1) -> Vec<(Option<String>, u8)> {
+    let mut session = episode_session_for_test_v1(&trajectory.episode).unwrap();
+    let mut submissions = Vec::new();
+    for row in &trajectory.decisions {
+        let FastActorResponseV1::Decision(d) = session.current_response() else {
+            panic!("trajectory outlasted the session");
+        };
+        assert_eq!(row.step, session.policy_step_count());
+        assert_eq!(row.physical_decision_id, session.physical_decision_count());
+        assert_eq!(row.actor, seat(d.acting_player));
+        let source = session.current_action_source_card_v1(row.selected);
+        submissions.push((source.and_then(card_name_v1), row.actor));
+        session.step(d.episode_id, d.step, row.selected).unwrap();
+    }
+    assert_eq!(
+        session.policy_step_count(),
+        trajectory.terminal.policy_step_count
+    );
+    assert_eq!(
+        session.physical_decision_count(),
+        trajectory.terminal.physical_decision_count
+    );
+    submissions
+}
+
+#[test]
+fn m3_observes_the_serial_control_and_both_parallel_retry_paths() {
+    use m3_progress_v1::{channel, End};
+
+    let fixture = fixture_v1("m3-collector", 2_026_121_900, 2);
+    let sibling = &fixture.episodes[0];
+    let game = &fixture.episodes[1];
+    // Serial control for the original deal. Both parallel collectors below
+    // discard this natural trajectory after the test-only conversion.
+    let baseline = fixture.root.join("serial");
+    let (observer, starts) = channel(37);
+    let command = ExpandedTrainingCommandV1::Collect {
+        source: fixture.source.clone(),
+        episodes: vec![game.clone()],
+        max_non_natural_episode_fraction: 0.0,
+        collection_sampler: CollectionSamplerV1::Legacy,
+        training_math: TrainingMathV1::PlatformLibm,
+        ex1: None,
+        output_directory: baseline.clone(),
+    };
+    execute_command_v1(command, None, None, false, false, Some(observer)).unwrap();
+    let original: ExpandedTrajectoryV1 = read_json_v1(&baseline.join("episode-0000.json"));
+    assert_eq!(&original.episode, game);
+    let original_actions = replay_submissions_v1(&original);
+    let serial = observed_attempt_v1(&starts.try_recv().unwrap(), game, 0, 1, End::Natural);
+    assert_eq!(
+        serial.physical_decisions,
+        original.terminal.physical_decision_count
+    );
+    assert_eq!(serial.last_submission(), original_actions.last().cloned());
+    assert!(starts.try_recv().is_err());
+
+    let parallel = |name: &str, typed: bool| {
+        let directory = fixture.root.join(name);
+        let command = ExpandedTrainingCommandV1::CollectParallel {
+            source: fixture.source.clone(),
+            episodes: fixture.episodes.clone(),
+            workers: 2,
+            max_non_natural_episode_fraction: 0.5,
+            collection_sampler: CollectionSamplerV1::Legacy,
+            training_math: TrainingMathV1::PlatformLibm,
+            ex1: None,
+            record_envelope: Default::default(),
+            trajectory_format: Default::default(),
+            encoder_refusal_voids: typed.then(both_kinds_v1),
+            output_directory: directory.clone(),
+        };
+        let (observer, starts) = channel(37);
+        set_force_non_natural_seeds_for_test_v1([game.seed]);
+        let result =
+            execute_command_v1(command, None, None, false, false, Some(observer)).map(|_| ());
+        clear_force_non_natural_seeds_for_test_v1([game.seed]);
+        if typed {
+            let error = result.expect_err("the sibling retry must panic");
+            assert!(error.contains("injected collection panic"), "{error}");
+        } else {
+            result.unwrap();
+        }
+        // Keep per-game start order, without assuming which worker won dispatch.
+        let (others, attempts): (Vec<_>, Vec<_>) =
+            starts.try_iter().partition(|h| h.game.slot == 0);
+        assert_eq!(attempts.len(), 2);
+        let first = observed_attempt_v1(&attempts[0], game, 1, 1, End::NonNatural);
+        let second = observed_attempt_v1(&attempts[1], game, 1, 2, End::Natural);
+        let halts: NonNaturalLedgerV1 = read_json_v1(&directory.join("non-natural.json"));
+        assert_eq!(halts.entries.len(), 1);
+        let halt = &halts.entries[0];
+        assert_eq!((halt.slot, halt.attempt, halt.seed), (1, 1, game.seed));
+        assert_eq!(halt.episode_id, game.id);
+        assert_eq!(
+            halt.terminal_classification,
+            original.terminal.terminal_classification
+        );
+        assert_eq!(halt.step, original.terminal.policy_step_count);
+        assert_eq!(first.physical_decisions, serial.physical_decisions);
+        assert_eq!(first.last_submission(), serial.last_submission());
+        let retry: ExpandedTrajectoryV1 = read_json_v1(&directory.join("episode-0001.json"));
+        assert_eq!(retry.episode.id, game.id);
+        assert_eq!(retry.episode.seed, attempts[1].attempt_seed);
+        assert_eq!(
+            second.physical_decisions,
+            retry.terminal.physical_decision_count
+        );
+        assert_eq!(
+            second.last_submission(),
+            replay_submissions_v1(&retry).last().cloned()
+        );
+        (others, retry.terminal)
+    };
+
+    let (starts, retry) = parallel("ordinary", false);
+    assert_eq!(starts.len(), 1);
+    let other = observed_attempt_v1(&starts[0], sibling, 0, 1, End::Natural);
+    let played: ExpandedTrajectoryV1 =
+        read_json_v1(&fixture.root.join("ordinary/episode-0000.json"));
+    assert_eq!(&played.episode, sibling);
+    let actions = replay_submissions_v1(&played);
+    assert_eq!(
+        other.physical_decisions,
+        played.terminal.physical_decision_count
+    );
+    assert_eq!(other.last_submission(), actions.last().cloned());
+    assert!(
+        [&original.terminal, &retry, &played.terminal]
+            .iter()
+            .any(|t| t.physical_decision_count < t.policy_step_count),
+        "the fixture must distinguish physical decisions from policy steps"
+    );
+
+    // Refuse immediately after an actual sourced action, then panic on its
+    // retry. The other slot must still retain both its halt and its success.
+    let index = actions
+        .windows(2)
+        .position(|pair| pair[0].0.is_some())
+        .expect("a sourced submission before the last decision");
+    let refused = &played.decisions[index + 1];
+    inject_refusal_for_test_v1(sibling.seed, refused.step, UVO);
+    inject_panic_for_test_v1(derived_retry_seed_v1(&sibling.id, sibling.seed, 1));
+    let (starts, _) = parallel("typed", true);
+    assert_eq!(starts.len(), 2);
+    let failed = observed_attempt_v1(&starts[0], sibling, 0, 1, End::EncoderRefusal);
+    let panicked = observed_attempt_v1(&starts[1], sibling, 0, 2, End::Panicked);
+    let ledger = ledger_v1(&fixture.root.join("typed"));
+    assert_eq!(ledger.entries.len(), 1);
+    let entry = &ledger.entries[0];
+    assert_eq!(
+        (entry.slot, entry.attempt, entry.attempt_seed),
+        (0, 1, sibling.seed)
+    );
+    assert_eq!(entry.outcome, VoidOutcomeV1::Retried);
+    assert_eq!(entry.refusal.step, refused.step);
+    assert_eq!(entry.refusal.submitted_actions, refused.step);
+    assert_eq!(
+        entry.refusal.physical_decision_id,
+        refused.physical_decision_id
+    );
+    assert_eq!(failed.physical_decisions, refused.physical_decision_id);
+    assert_eq!(failed.last_submission(), Some(actions[index].clone()));
+    assert_eq!(entry.refusal.last_action_source, actions[index].0);
+    assert_eq!(entry.refusal.last_acting_seat, Some(actions[index].1));
+    assert_eq!(panicked.physical_decisions, 0);
+    assert_eq!(panicked.last_submission(), None);
+}
+
+#[test]
+fn m3_reversed_dispatch_keeps_saved_slots_on_a_reused_worker() {
+    let fixture = fixture_v1("m3-dispatch", 2_026_121_910, 2);
+    let episodes = &fixture.episodes;
+    let (policy, identity, _) =
+        load_collection_policy_and_identity_v1(&fixture.source, None).unwrap();
+    let learner = ExpandedSeatBehaviorV1 {
+        source: fixture.source.clone(),
+        identity,
+    };
+    // Slot 1 retries once. Both slots then hit an unlisted refusal before
+    // submitting anything. One context makes the reversed dispatch exact.
+    let config = command_v1(&["UnsupportedVisibleObservation"], 8, 8).config;
+    let first = &episodes[1];
+    inject_refusal_for_test_v1(first.seed, 0, UVO);
+    inject_refusal_for_test_v1(derived_retry_seed_v1(&first.id, first.seed, 1), 0, ULA);
+    inject_refusal_for_test_v1(episodes[0].seed, 0, ULA);
+    let (observer, starts) = m3_progress_v1::channel(37);
+    let (results, _) = phase1_parallel_collection::ordered_parallel_jobs_scheduled_v1(
+        vec![policy],
+        &[1, 0],
+        |policy, slot| {
+            let out = collect_slot_voiding_v1(
+                policy,
+                &learner,
+                None,
+                &episodes[slot],
+                slot,
+                0.0,
+                &config,
+                false,
+                Some(&observer),
+            );
+            assert_eq!(
+                out.result.unwrap_err().reason,
+                CollectionStopReasonV1::FatalRefusal
+            );
+            Ok(out.voids)
+        },
+        || {},
+    )
+    .unwrap();
+    assert_eq!(results[0].len(), 1);
+    assert_eq!(results[1].len(), 2);
+    for (slot, n) in [(1, 1), (1, 2), (0, 1)] {
+        let handle = starts.try_recv().unwrap();
+        let sample = observed_attempt_v1(
+            &handle,
+            &episodes[slot],
+            slot,
+            n,
+            m3_progress_v1::End::EncoderRefusal,
+        );
+        let entry = &results[slot][n as usize - 1];
+        assert_eq!(
+            (entry.slot, entry.attempt_seed),
+            (slot, handle.attempt_seed)
+        );
+        assert_eq!(sample.physical_decisions, 0);
+        assert_eq!(sample.last_submission(), None);
+    }
+    assert!(starts.try_recv().is_err());
+}
 
 /// An eligible refusal on slot 1's first attempt is voided and retried on
 /// the derived seed, slot 2 refuses at its first decision; each retried game
@@ -961,6 +1231,115 @@ fn write_halt_ledger_v1(
         },
         count,
     )
+}
+
+/// The scheduled game in `slot` halted after one policy step.
+#[cfg(feature = "eternal-fixtures")]
+fn scheduled_halt_v1(fixture: &FixtureV1, slot: usize) -> NonNaturalLedgerEntryV1 {
+    let episode = &fixture.episodes[slot];
+    NonNaturalLedgerEntryV1 {
+        episode_id: episode.id.clone(),
+        seed: episode.seed,
+        starting_player: episode.starting_player,
+        decks: episode.selected.each_ref().map(|deck| deck.label.clone()),
+        ..halt_at_v1(slot)
+    }
+}
+
+/// A by-name run charges every halt to an action. A row without that is an
+/// error there, and a row with it is one everywhere else.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
+    use m3_halt_charge_v1::HaltChargeV1;
+    let fixture = fixture_v1("t15-charge", 2_026_122_390, 2);
+    let mut by_name = fixture.episodes.clone();
+    for episode in &mut by_name {
+        episode.hand_knowledge_by_name_v2 = true;
+    }
+    let plain = scheduled_halt_v1(&fixture, 1);
+    let with_charge = |last_action, physical_decisions| {
+        let mut entry = plain.clone();
+        entry.charge = Some(HaltChargeV1::new(last_action, physical_decisions));
+        entry
+    };
+    let charged = with_charge(Some((None, 1)), 1);
+    let invalid = with_charge(Some((None, 2)), 1);
+    let too_many = with_charge(Some((None, 1)), 2);
+    let no_action = with_charge(None, 0);
+    let kinds = both_kinds_v1().config.eligible_kinds;
+    let (voids, _) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let episode = &fixture.episodes[1];
+    let second = derived_retry_seed_v1(&episode.id, episode.seed, 1);
+    for (name, entry, in_by_name, elsewhere) in [
+        ("plain", plain, false, true),
+        ("charged", charged, true, false),
+        ("invalid", invalid, false, false),
+        ("too-many", too_many, false, false),
+        ("no-action", no_action, false, false),
+    ] {
+        let ledger = NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![entry],
+        };
+        let (halts, _) = write_halt_ledger_v1(&fixture, name, ledger);
+        let with_voids = |episodes: &[ExpandedEpisodeV1]| {
+            voided_retry_seed_overrides_v1(&voids, 0, Some(&halts), &kinds, episodes)
+        };
+        let expected = |accepted: bool| accepted.then(|| vec![None, Some(second)]);
+        assert_eq!(with_voids(&by_name).ok(), expected(in_by_name), "{name}");
+        assert_eq!(
+            with_voids(&fixture.episodes).ok(),
+            expected(elsewhere),
+            "{name}"
+        );
+        // Without void rules no run charges its halts.
+        for episodes in [&by_name, &fixture.episodes] {
+            assert_eq!(
+                ledgered_retry_seed_overrides_v1(&halts, episodes).ok(),
+                expected(elsewhere),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A resume reads the ledgers of a saved collection again. In a run that
+/// charges none of its halts it takes a row without a `charge`, but not one
+/// that says `null`.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_resume_refuses_a_null_charge() {
+    let fixture = fixture_v1("t15-null-charge", 2_026_122_395, 2);
+    let (command, episodes) = (both_kinds_v1(), &fixture.episodes);
+    let halts = vec![scheduled_halt_v1(&fixture, 1)];
+    let summary = void_summary_v1(&command, episodes, &[], &halts).unwrap();
+    let (voids, count) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let mut ledger = json!(NonNaturalLedgerV1 {
+        schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+        entries: halts,
+    });
+    let resume = |name: &str, ledger: &Value| {
+        let saved = json!({
+            "encoder_refusal_voids": command,
+            "encoder_refusal_void_ledger": voids,
+            "encoder_refusal_attempts": count,
+            "encoder_refusal_void_summary": summary,
+            "non_natural_ledger": publish_json(&fixture.root, name, ledger).unwrap(),
+        });
+        validate_completed_void_collection_v1(&saved, &command, episodes, 0.5)
+    };
+    let second = derived_retry_seed_v1(&episodes[1].id, episodes[1].seed, 1);
+    assert_eq!(
+        resume("left-out.json", &ledger).unwrap(),
+        [None, Some(second)]
+    );
+    ledger["entries"][0]["charge"] = Value::Null;
+    let error = resume("null.json", &ledger).unwrap_err();
+    assert!(
+        error.contains("null, expected a `charge` object"),
+        "{error}"
+    );
 }
 
 #[test]

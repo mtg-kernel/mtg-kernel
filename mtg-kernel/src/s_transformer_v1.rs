@@ -43,6 +43,8 @@
 
 mod auxiliary;
 mod checkpoint;
+// Shares only the CPU kernels, parameter layout helpers and RNG with S.
+pub mod entity_net_v1;
 mod kernels;
 mod parallel;
 #[cfg(test)]

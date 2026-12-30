@@ -6499,17 +6499,21 @@ mod tests {
         let mut config = burn_even_batch_config_v2(2, 1, 1, 1);
         config.scheduler_timeout = Duration::from_secs(1800);
 
-        let mut first_trainer = trainer_v2(2);
-        first_trainer.set_population_opponent_v1(Some(build_population_v1()));
-        let first = first_trainer
-            .run_even_batch_update_v2(&config, NativeRunEnvironmentTrajectoryContractV1::LegacyV1)
-            .unwrap();
-
-        let mut second_trainer = trainer_v2(2);
-        second_trainer.set_population_opponent_v1(Some(build_population_v1()));
-        let second = second_trainer
-            .run_even_batch_update_v2(&config, NativeRunEnvironmentTrajectoryContractV1::LegacyV1)
-            .unwrap();
+        let run = || {
+            let mut trainer = trainer_v2(2);
+            trainer.set_population_opponent_v1(Some(build_population_v1()));
+            trainer
+                .run_even_batch_update_v2(
+                    &config,
+                    NativeRunEnvironmentTrajectoryContractV1::LegacyV1,
+                )
+                .unwrap()
+        };
+        // Each run takes minutes on one thread, so both go at the same time.
+        let (first, second) = std::thread::scope(|scope| {
+            let second = scope.spawn(run);
+            (run(), second.join().unwrap())
+        });
 
         // Deterministic repeat, bit-identical (Section 8): two fresh,
         // independently constructed population engines and trainers,

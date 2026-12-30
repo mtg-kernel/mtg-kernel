@@ -139,7 +139,8 @@ pub(super) fn stage(
         remaining: continuation.frames.clone(),
     };
     if !payable(state, &choice) {
-        crate::engine::counter_stack_item_by_id(state, id)?;
+        crate::engine::counter_stack_item_by_id(state, id)
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         return Ok(false);
     }
     validate_choice(state, continuation, &choice)?;
@@ -185,7 +186,9 @@ pub(super) fn resolve_payment(
         if !selected.is_empty() {
             return Err("declined Ward payment contains cards".into());
         }
-        return crate::engine::counter_stack_item_by_id(state, id).map(|_| ());
+        return crate::engine::counter_stack_item_by_id(state, id)
+            .map(|_| ())
+            .map_err(crate::step_bound_v1::StopV1::into_native_v1);
     }
     match *choice.root {
         EffectOp::CounterUnlessPaysLife { life, .. } if selected.is_empty() => {

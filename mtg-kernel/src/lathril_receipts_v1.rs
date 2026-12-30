@@ -1,4 +1,6 @@
 //! Native occurrence bindings for Lathril's realized token and life outcomes.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, PermanentFilter, Subtype, TargetSpec},
     effect::{EffectOp, ExecCtx, PlayerRef},
@@ -373,9 +375,13 @@ pub(crate) fn pending_selected(
 }
 
 fn push(state: &mut GameState, journal: JournalV1) {
-    state.engine.event_history.push(E::LathrilReceiptV1 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::LathrilReceiptV1 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn record_token_begin(state: &mut GameState, capture: u64) {
@@ -652,6 +658,7 @@ fn verify_paid(
         zone_change_count: source.zone_change_count,
         visible_to_mask: 3,
         power_lki: None,
+        face_down_v1: Default::default(),
     };
     if source_tap.reference != expected_source
         || source_tap.face_down_disguised.is_some()

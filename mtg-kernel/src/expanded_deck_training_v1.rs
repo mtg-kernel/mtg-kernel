@@ -13,6 +13,7 @@ pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
 pub mod exploration_probe_v1;
 pub mod no_state_digest_v1;
+pub mod opening_receipt_v1;
 #[cfg(any(test, feature = "experimental-burn-net8-packed-cuda-v1"))]
 pub mod own_registration;
 pub mod s_learner_v1;
@@ -27,6 +28,7 @@ use soft_q_teacher_v1::{SoftQDiagnosticCaseV1, SoftQTeacherOptionsV1};
 
 use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
+use crate::encoder_checked_uniform_v1::{self, ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1};
 use crate::fast_sampler::{
     WideCategoricalScratchV1, FAST_CATEGORICAL_MAX_ACTIONS, WIDE_CATEGORICAL_SAMPLER_VERSION_V1,
 };
@@ -93,6 +95,7 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
+pub(crate) mod cube_hand_v2;
 mod encoder_refusal_voids_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
@@ -105,6 +108,22 @@ pub use encoder_refusal_voids_v1::{
     voided_retry_seed_overrides_v1, EncoderRefusalVoidContextV1, EncoderRefusalVoidsCommandV1,
     EncoderRefusalVoidsV1,
 };
+/// The D9 learned pilot on M2's native collector (M5 PR3).
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_d9_collector_v1;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod cube_m3_dev_panel_v1;
+/// The player of a development read (issue #1342, M3).
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_m3_panel_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_t13_panel_v1;
+#[cfg(feature = "eternal-fixtures")]
+mod m3_halt_charge_v1;
+mod m3_progress_v1;
+/// Supervision of one training start (`--supervision-v1`, issue #1342).
+#[cfg(feature = "eternal-fixtures")]
+pub mod m3_supervision_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -146,6 +165,7 @@ pub(crate) mod checkpoint_container_v1;
 pub mod flat_v9_conversion_v1;
 mod fresh_initialization_source;
 mod fresh_registry_transfer_source;
+mod json_writer_v1;
 mod line_b_root_selection_v1;
 mod line_b_teacher_operator_v1;
 mod line_b_teacher_packet_v1;
@@ -1685,7 +1705,7 @@ fn is_false_v1(value: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ExpandedEpisodeV1 {
     pub id: String,
     pub seed: u64,
@@ -1766,16 +1786,24 @@ pub struct ExpandedEpisodeV1 {
     pub max_stack_objects: Option<u32>,
     /// Explicit Cube flat-action union admission for a `limited40-v1`
     /// episode. False is omitted and preserves every prior serialized byte.
-    /// Last so older positional arrays still decode.
+    /// Trailing default keeps older positional arrays readable.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub cube_flat_action_contract: bool,
     /// FlatV9 (M2 task T6): the game keeps the FlatV9 history record
     /// (`flat_v9_history_v1`) from its start, so collection and every replay
     /// of the episode see the same history. Required, and only allowed, with
     /// a FlatV9 learner. False is omitted and preserves every prior
-    /// serialized byte. Last so older positional arrays still decode.
+    /// serialized byte.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub flat_v9: bool,
+    /// Name-level hand observations for new Cube games. A replay must
+    /// use the recorded choice even if the same decks are dealt again.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false_v1",
+        deserialize_with = "cube_hand_v2::present_true"
+    )]
+    pub hand_knowledge_by_name_v2: bool,
 }
 
 /// Named game-level runtime rules profiles an episode may select.
@@ -1951,6 +1979,7 @@ impl ExpandedEpisodeV1 {
     }
 
     fn configurations_checked_v1(&self) -> Result<[DeckConfigurationV1; 2], String> {
+        self.check_cube_hand_v2()?;
         self.validate_opening_v1()?;
         // The priority-window rules' own refusals, with the episode's other
         // field checks: a collection is refused before any of its games is
@@ -2138,6 +2167,34 @@ impl TensorBitsV1 {
         }
     }
 
+    /// Capture before the next score can reuse the acting policy's buffers.
+    /// Never materialize an omitted opponent row, even for a paired scorer.
+    fn capture_scored_v1(policy: &FrozenPlayPolicyV1, record: bool) -> Result<Self, String> {
+        if !record {
+            return Ok(Self::empty_v1());
+        }
+        let identity = policy.feature_identity_v1();
+        if identity.generation != FreshLineageGenerationV1::V4 {
+            return Ok(Self::from_tensor(
+                &policy.last_scored_training_tensor_v3()?.common,
+            ));
+        }
+        let tensor = &policy.last_scored_training_tensor_v4()?.common;
+        if [
+            crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
+            crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
+        ]
+        .contains(&identity.feature_contract_digest)
+        {
+            Ok(Self::from_tensor_v8(
+                tensor,
+                policy.last_scored_pairing_v8()?,
+            ))
+        } else {
+            Ok(Self::from_tensor(tensor))
+        }
+    }
+
     fn tensor(&self) -> NativeFlatDecisionTensorV2 {
         NativeFlatDecisionTensorV2 {
             state: floats(&self.state),
@@ -2190,6 +2247,12 @@ pub enum CollectionSamplerV1 {
     Legacy,
     #[serde(rename = "unclamped-softmax-f64-icdf-u53-v1")]
     UnclampedSoftmaxF64IcdfU53V1,
+    /// Cube M2 (T9 `bytes-v1`, T13 uniform arm): the FlatV9 learner plays
+    /// every chair of a self-play episode by encoder-checked uniform
+    /// selection (`encoder_checked_uniform_v1`). Collection only: a training
+    /// run and an update refuse it.
+    #[serde(rename = "flat-v9-encoder-checked-uniform-u53-v1")]
+    EncoderCheckedUniformV1,
 }
 
 impl CollectionSamplerV1 {
@@ -2197,17 +2260,30 @@ impl CollectionSamplerV1 {
         *self == Self::Legacy
     }
 
+    pub(crate) fn is_encoder_checked_uniform_v1(&self) -> bool {
+        *self == Self::EncoderCheckedUniformV1
+    }
+
     pub(crate) fn identity_v1(&self) -> Option<&'static str> {
         match self {
             Self::Legacy => None,
             Self::UnclampedSoftmaxF64IcdfU53V1 => Some(UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1),
+            Self::EncoderCheckedUniformV1 => Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1),
         }
     }
 
     /// Applies the mode to the learner policy only.
-    pub(crate) fn apply_to_learner_v1(&self, policy: &mut FrozenPlayPolicyV1) {
-        if *self == Self::UnclampedSoftmaxF64IcdfU53V1 {
-            policy.enable_unclamped_collection_sampler_v1();
+    pub(crate) fn apply_to_learner_v1(
+        &self,
+        policy: &mut FrozenPlayPolicyV1,
+    ) -> Result<(), String> {
+        match self {
+            Self::Legacy => Ok(()),
+            Self::UnclampedSoftmaxF64IcdfU53V1 => {
+                policy.enable_unclamped_collection_sampler_v1();
+                Ok(())
+            }
+            Self::EncoderCheckedUniformV1 => policy.enable_encoder_checked_uniform_v1(),
         }
     }
 
@@ -2862,7 +2938,18 @@ fn load_learner_from_source_bytes_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        return load_flat_v9_uncached_v1(source, pin, bytes, inputs);
+        if let Some((policy, state, identity, kind)) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_with_kind_v1(source, bytes, inputs)?
+        {
+            return Ok(UncachedLearnerLoadV1 {
+                policy,
+                state,
+                identity,
+                transfer: None,
+                verifiable_kind: Some(kind),
+            });
+        }
+        return load_flat_v9_uncached_v1(source, pin, bytes, inputs, remember);
     }
     if flat_v8_requested_v1(source)? {
         let pin = source
@@ -2928,7 +3015,13 @@ fn load_train_policy_and_identity_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        let loaded = load_flat_v9_uncached_v1(source, pin, bytes, None)?;
+        if let Some((policy, identity)) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_policy_v1(source, bytes, None)?
+        {
+            return Ok((policy, identity, None));
+        }
+        let loaded =
+            load_flat_v9_uncached_v1(source, pin, bytes, None, CacheRememberV1::PolicyOnly)?;
         return Ok((loaded.policy, loaded.identity, loaded.transfer));
     }
     if flat_v8_requested_v1(source)? {
@@ -3004,7 +3097,18 @@ fn load_update_identity_from_source_bytes_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        load_flat_v9_uncached_v1(source, pin, bytes, Some(inputs))?
+        if let Some(hit) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_identity_v1(source, bytes, Some(inputs))?
+        {
+            return Ok(hit);
+        }
+        load_flat_v9_uncached_v1(
+            source,
+            pin,
+            bytes,
+            Some(inputs),
+            CacheRememberV1::PolicyOnly,
+        )?
     } else if flat_v8_requested_v1(source)? {
         let pin = source
             .checkpoint
@@ -3041,14 +3145,17 @@ fn load_update_identity_from_source_bytes_v1(
 
 /// A FlatV9 checkpoint: the V4 import, converted to the V8 inclusion net and
 /// then the FlatV9 net with zero new columns, then the checkpoint's own
-/// parameters, moments and step restored over it. The source cache is not
-/// used for FlatV9 (its identity key is FlatV8's).
+/// parameters, moments and step restored over it. The result is kept for the
+/// flat lookups, as FlatV8's is: both depend on the same files, which a hit
+/// checks again, and an entry is kept only under the feature identity its own
+/// network has and without resident reads (`classify_flat_checkpoint_v1`).
 #[inline(never)]
 fn load_flat_v9_uncached_v1(
     source: &ExpandedModelSourceV1,
     pin: &PinnedFileV1,
     bytes: &[u8],
     inputs: Option<&CheckpointInputExpectationV1<'_>>,
+    remember: CacheRememberV1,
 ) -> Result<UncachedLearnerLoadV1, String> {
     use crate::flat_policy_v6::{FLAT_V9_OBJECT_EXTRA_DIM_V1, FLAT_V9_STATE_EXTRA_DIM_V1};
     use crate::native_policy_value_net_v1::HIDDEN_DIM_V1;
@@ -3086,12 +3193,27 @@ fn load_flat_v9_uncached_v1(
     }
     let state = restore_checkpoint_state_v1(&saved, &mut policy, model)?;
     let identity = inference_identity_v1(source, &policy, &state)?;
+    let verifiable_kind =
+        loaded_source_cache_v1::classify_flat_checkpoint_v1(source, bytes, &policy, &saved)
+            .map(|(kind, _)| kind);
+    match remember {
+        CacheRememberV1::WithState => {
+            loaded_source_cache_v1::remember_flat_checkpoint_v1(
+                source, bytes, &policy, &state, &saved,
+            );
+        }
+        CacheRememberV1::PolicyOnly => {
+            loaded_source_cache_v1::remember_flat_checkpoint_policy_v1(
+                source, bytes, &policy, &identity, &saved,
+            );
+        }
+    }
     Ok(UncachedLearnerLoadV1 {
         policy,
         state,
         identity,
         transfer: None,
-        verifiable_kind: None,
+        verifiable_kind,
     })
 }
 
@@ -3908,6 +4030,7 @@ fn episode_session_v1(
     episode: &ExpandedEpisodeV1,
     configs: &[DeckConfigurationV1; 2],
 ) -> Result<FastActorSessionV1, String> {
+    episode.check_cube_hand_v2()?;
     ensure(
         !episode.cube_flat_action_contract
             || episode.deck_format == Some(crate::sideboard::DeckFormatV1::Limited40V1),
@@ -3931,6 +4054,7 @@ fn episode_session_v1(
                 modes,
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_pauper_london_windows_deck_format_v1(
@@ -3960,6 +4084,7 @@ fn episode_session_v1(
                 PlayerId(episode.starting_player),
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_windows_and_deck_format_v1(
@@ -4083,10 +4208,66 @@ fn collect_episode_hooked_v1(
     episode: &ExpandedEpisodeV1,
     hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
-    collect_episode_hooked_with_options_v1(policy, learner, opponent, episode, hook, false, false)
+    collect_episode_hooked_with_options_v1(
+        policy,
+        learner,
+        opponent,
+        episode,
+        hook,
+        CollectionEpisodeOptionsV1::default(),
+    )
 }
 
-/// `typed_refusals` (T15, only under `encoder_refusal_voids`) returns a V4
+#[derive(Default)]
+struct CollectionEpisodeOptionsV1<'a> {
+    omit_opponent_tensors: bool,
+    typed_refusals: bool,
+    /// D9 and T13 count successful policy steps, including substeps.
+    progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// Synchronous, one-based count in this collection, including the step
+    /// that ends play. The optional observer owns its clock.
+    #[cfg(feature = "eternal-fixtures")]
+    accepted_policy_step: Option<&'a mut dyn FnMut(u64)>,
+    /// M3 observes completed physical decisions on both seats.
+    physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
+    /// Where the source and seat of the last action submitted are kept for the
+    /// ledger row of an ordinary halt. Needs `typed_refusals`.
+    #[cfg(feature = "eternal-fixtures")]
+    last_submission: Option<&'a std::cell::Cell<m3_halt_charge_v1::SubmittedV1>>,
+    /// A development read against the uniform player (`cube_m3_panel_v1`):
+    /// this chair, never the learner's, is drawn uniformly from its own
+    /// stream. None keeps every prior behavior.
+    #[cfg(feature = "eternal-fixtures")]
+    uniform_chair: Option<u8>,
+    /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
+    /// attempt's own sampler streams. None keeps every prior behavior.
+    play: Option<&'a mut dyn CollectionPlayHookV1>,
+}
+
+/// An observer of one collection episode's play inside the collector loop
+/// (the D9 pilot's play accounting, `cube_d9_collector_v1`). It supplies both
+/// physical seats' sampler streams after reset, may end the episode before a
+/// decision is selected, and sees each action about to be submitted. It never
+/// changes a selection.
+pub(crate) trait CollectionPlayHookV1 {
+    /// Called once after reset; returns both physical seats' sampler streams.
+    fn started_v1(&mut self, session: &FastActorSessionV1) -> [u64; 2];
+    /// Called before each decision is selected; an error ends the episode.
+    fn before_decision_v1(&mut self) -> Result<(), String>;
+    /// Called with each action about to be submitted at decision `d`.
+    fn submitted_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+        d: &FastActorDecisionV1,
+        selected: u32,
+    );
+    /// Called once a watched game has accepted the submitted action, before it
+    /// goes on. An action that fails never gets here.
+    #[cfg(feature = "eternal-fixtures")]
+    fn accepted_v1(&mut self) {}
+}
+
+/// `typed_refusals` (T15 or T13) returns a V4
 /// encoder refusal as `CollectEpisodeErrorV1::EncoderRefusal` with its
 /// attribution instead of as `Other`; the text is the same.
 fn collect_episode_hooked_with_options_v1(
@@ -4095,9 +4276,27 @@ fn collect_episode_hooked_with_options_v1(
     mut opponent: Option<&mut LoadedOpponentV1>,
     episode: &ExpandedEpisodeV1,
     mut hook: Option<&mut ex1_collect_v1::Ex1EpisodeHookV1>,
-    omit_opponent_tensors: bool,
-    typed_refusals: bool,
+    options: CollectionEpisodeOptionsV1<'_>,
 ) -> Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1> {
+    let CollectionEpisodeOptionsV1 {
+        omit_opponent_tensors,
+        typed_refusals,
+        progress,
+        #[cfg(feature = "eternal-fixtures")]
+        mut accepted_policy_step,
+        mut physical_progress,
+        #[cfg(feature = "eternal-fixtures")]
+        last_submission,
+        #[cfg(feature = "eternal-fixtures")]
+        uniform_chair,
+        mut play,
+    } = options;
+    // Before the first step that can fail, because a game that can't be set up
+    // is over too.
+    #[cfg(feature = "eternal-fixtures")]
+    let guard = physical_progress
+        .as_deref()
+        .map(m3_progress_v1::ActiveAttempt::leaving);
     let configs = episode.configurations()?;
     ensure(
         episode.opponent.is_some() == opponent.is_some(),
@@ -4110,6 +4309,26 @@ fn collect_episode_hooked_with_options_v1(
             == (policy.feature_identity_v1().feature_contract_digest
                 == crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9),
         "flat_v9 episodes require a FlatV9 learner, and a FlatV9 learner requires them",
+    )?;
+    // Encoder-checked uniform selection: the one FlatV9 policy plays every
+    // chair, and every row is its own uniform draw.
+    ensure(
+        policy.uniform_selection_counts_v1().is_none()
+            || (opponent.is_none() && hook.is_none() && episode.london_keep_offset.is_none()),
+        "encoder-checked uniform collection plays both chairs itself and refuses an opponent, a collection hook and the London keep offset",
+    )?;
+    #[cfg(feature = "eternal-fixtures")]
+    ensure(
+        uniform_chair.is_none_or(|chair| {
+            chair < 2
+                && chair != episode.learner_seat
+                && typed_refusals
+                && opponent.is_none()
+                && hook.is_none()
+                && episode.london_keep_offset.is_none()
+                && policy.collection_sampler_identity_v1().is_none()
+        }),
+        "a uniform chair faces the learner's ordinary sampler, with typed refusals and without an opponent, a collection hook or a London keep offset",
     )?;
     if let Some(other) = &opponent {
         // Strict whole-generation equality (never a flag): a trajectory
@@ -4154,7 +4373,13 @@ fn collect_episode_hooked_with_options_v1(
     let config_hashes = configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1()));
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
-    let seeds = paired_policy_seeds_v1(episode.seed);
+    let initial_physical = physical_progress
+        .as_ref()
+        .map_or(0, |_| session.physical_decision_count());
+    let seeds = match play.as_deref_mut() {
+        Some(play) => play.started_v1(&session),
+        None => paired_policy_seeds_v1(episode.seed),
+    };
     policy.reset_sampling_v1(seeds);
     if let Some(other) = opponent.as_mut() {
         // Both policies use physical-seat streams, never learner/opponent
@@ -4163,12 +4388,22 @@ fn collect_episode_hooked_with_options_v1(
     }
     let mut decisions = Vec::new();
     let mut search_played = Vec::new();
-    // T15 attribution, kept only with typed refusals: the last submitted
-    // action's source card and seat.
+    #[cfg(feature = "fixture-flat-v4-json")]
+    let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
+    // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
+    // From here on below the rows, so that it is dropped before them.
+    #[cfg(feature = "eternal-fixtures")]
+    let leaving = guard;
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = &leaving {
+                    let natural =
+                        terminal.terminal_classification == TerminalClassificationV1::Natural;
+                    leaving.game_over(natural);
+                }
                 if terminal.terminal_classification != TerminalClassificationV1::Natural {
                     return Err(CollectEpisodeErrorV1::NonNatural(Box::new(terminal)));
                 }
@@ -4200,10 +4435,56 @@ fn collect_episode_hooked_with_options_v1(
                     search_played: (!search_played.is_empty()).then_some(search_played),
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
-                validate_trajectory(&result)?;
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                let rows = leaving.as_ref().and_then(m3_progress_v1::Leaving::rows);
+                // Below the finished game from here on, because that has the
+                // rows now, and its check can panic.
+                #[cfg(feature = "eternal-fixtures")]
+                let leaving = leaving;
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                if let Some(rows) = &rows {
+                    rows.check();
+                }
+                // D9 deals from the episode seed but samples from the attempt's
+                // two physical-seat streams. Replay the pair used at reset.
+                let play_seeds = play.is_some().then_some(seeds);
+                #[cfg(not(feature = "eternal-fixtures"))]
+                validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    let checked = match uniform_chair {
+                        Some(chair) => {
+                            cube_m3_panel_v1::check_uniform_game_v1(&result, chair, seeds)
+                        }
+                        None => validate_trajectory_with_play_seeds_v1(&result, play_seeds),
+                    };
+                    if let (Err(_), Some(leaving)) = (&checked, &leaving) {
+                        // Before the rows in `result` are dropped.
+                        leaving.game_over(false);
+                    }
+                    checked?;
+                }
+                #[cfg(feature = "fixture-flat-v4-json")]
+                if let Some(fixture) = fixture {
+                    fixture.finish_v1(result.decisions.len())?;
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = leaving {
+                    leaving.naturally();
+                }
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if physical_progress
+                    .as_deref_mut()
+                    .is_some_and(m3_progress_v1::ActiveAttempt::ends_here)
+                {
+                    return Err(m3_supervision_v1::CANCELLED.to_owned().into());
+                }
+                if let Some(play) = play.as_deref_mut() {
+                    play.before_decision_v1()?;
+                }
                 ensure(
                     decisions.len() < episode.max_policy_steps as usize,
                     "policy step limit",
@@ -4223,29 +4504,43 @@ fn collect_episode_hooked_with_options_v1(
                 // `NativeFlatDecisionTensorV2`), so only this selection point
                 // differs.
                 let acting_sampler = acting.collection_sampler_identity_v1();
+                #[cfg(feature = "eternal-fixtures")]
+                let uniform = uniform_chair == Some(seat(d.acting_player));
+                #[cfg(feature = "eternal-fixtures")]
+                let acting_sampler = if uniform {
+                    Some(cube_m3_panel_v1::UNIFORM_INDEX_V1)
+                } else {
+                    acting_sampler
+                };
                 let pending = match hook.as_deref_mut() {
                     Some(hook) if hook.hooks_v1(&d) => Some(hook.before_select_v1(&session, d)?),
                     _ => None,
                 };
                 let record_tensor =
                     !(omit_opponent_tensors && seat(d.acting_player) != episode.learner_seat);
-                let (selected, scores, tensor_bits) =
+                let (selected, scores) =
                     if acting.feature_identity_v1().generation == FreshLineageGenerationV1::V4 {
                         let offset = episode
                             .london_keep_offset
                             .map(london_keep_offset_v1::LondonKeepOffsetV1::resolve_v1)
                             .transpose()?;
-                        let (selected, scores, tensor) = if typed_refusals {
+                        if typed_refusals {
                             let injected =
                                 encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
                             let selection = match injected {
                                 Some(error) => Err(SelectionErrorV1::encoding_v1(error, "V4", d)),
-                                None => acting
-                                    .select_with_training_tensor_offset_typed_v4(&session, offset),
+                                #[cfg(feature = "eternal-fixtures")]
+                                None if uniform => acting.select_uniform_chair_v1(&session),
+                                None => acting.select_training_offset_typed_v4(&session, offset),
                             };
                             match selection {
                                 Ok(selected) => selected,
                                 Err(refusal @ SelectionErrorV1::Encoding { .. }) => {
+                                    #[cfg(feature = "eternal-fixtures")]
+                                    if let Some(leaving) = &leaving {
+                                        // Before the record, which reads the whole menu.
+                                        leaving.game_over(false);
+                                    }
                                     return Err(CollectEpisodeErrorV1::EncoderRefusal(Box::new(
                                         encoder_refusal_record_v1(
                                             &session,
@@ -4262,35 +4557,14 @@ fn collect_episode_hooked_with_options_v1(
                                 }
                             }
                         } else {
-                            acting.select_with_training_tensor_offset_v4(&session, offset)?
-                        };
-                        // FlatV8 rows also record their pairing relation.
-                        let bits = if !record_tensor {
-                            TensorBitsV1::empty_v1()
-                        } else if [
-                            crate::native_flat_tensorizer_v8::FEATURE_CONTRACT_DIGEST_V8,
-                            crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9,
-                        ]
-                        .contains(&acting.feature_identity_v1().feature_contract_digest)
-                        {
-                            TensorBitsV1::from_tensor_v8(
-                                &tensor.common,
-                                acting.last_scored_pairing_v8()?,
-                            )
-                        } else {
-                            TensorBitsV1::from_tensor(&tensor.common)
-                        };
-                        (selected, scores, bits)
+                            acting
+                                .select_training_offset_typed_v4(&session, offset)
+                                .map_err(String::from)?
+                        }
                     } else {
-                        let (selected, scores, tensor) =
-                            acting.select_with_training_tensor_v3(&session)?;
-                        let bits = if !record_tensor {
-                            TensorBitsV1::empty_v1()
-                        } else {
-                            TensorBitsV1::from_tensor(&tensor.common)
-                        };
-                        (selected, scores, bits)
+                        acting.select_training_v3(&session)?
                     };
+                let tensor_bits = TensorBitsV1::capture_scored_v1(acting, record_tensor)?;
                 let logits = bits(&scores.logits);
                 let played = match (hook.as_deref_mut(), pending) {
                     (Some(hook), Some(pending)) => {
@@ -4319,23 +4593,91 @@ fn collect_episode_hooked_with_options_v1(
                         .or_else(|| decision_sampler_identity_v1(scores.logits.len()))
                         .map(str::to_owned),
                 };
-                if typed_refusals {
-                    last_action = Some((
-                        session.current_action_source_card_v1(selected),
-                        seat(d.acting_player),
-                    ));
+                last_action = submitted_action_v1(
+                    typed_refusals,
+                    physical_progress.as_deref_mut(),
+                    record.actor,
+                    || session.current_action_source_card_v1(selected),
+                );
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(last) = last_submission {
+                    last.set(last_action);
+                }
+                if let Some(play) = play.as_deref_mut() {
+                    play.submitted_v1(&session, &d, selected);
                 }
                 #[cfg(feature = "engine-ir-counters")]
                 drop(select_record);
                 #[cfg(feature = "engine-ir-counters")]
                 let step = crate::engine_ir_counters::Phase::EngineStep.measure();
+                #[cfg(not(feature = "eternal-fixtures"))]
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
+                #[cfg(feature = "eternal-fixtures")]
+                observe_policy_step_v1(
+                    match physical_progress.as_deref() {
+                        // Its clock starts anew before the game goes on.
+                        Some(attempt) => {
+                            let play = play.as_deref_mut();
+                            session.step_counted_v1(d.episode_id, d.step, selected, |physical| {
+                                if let Some(play) = play {
+                                    play.accepted_v1();
+                                }
+                                attempt.after_step(initial_physical, physical)
+                            })
+                        }
+                        None => session.step(d.episode_id, d.step, selected),
+                    },
+                    decisions.len(),
+                    &mut accepted_policy_step,
+                )
+                .map_err(err)?;
                 #[cfg(feature = "engine-ir-counters")]
                 drop(step);
+                if let Some(progress) = progress {
+                    progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(not(feature = "eternal-fixtures"))]
+                if let Some(attempt) = physical_progress.as_deref() {
+                    attempt.after_step(initial_physical, session.physical_decision_count());
+                }
                 decisions.push(record);
             }
         }
     }
+}
+
+/// The session result is the acceptance boundary. A submission can fail,
+/// and a successful step need not produce another decision.
+#[cfg(feature = "eternal-fixtures")]
+#[inline]
+fn observe_policy_step_v1<T, E>(
+    result: Result<T, E>,
+    previous: usize,
+    observer: &mut Option<&mut dyn FnMut(u64)>,
+) -> Result<(), E> {
+    result?;
+    if let Some(accepted) = observer {
+        accepted(previous as u64 + 1);
+    }
+    Ok(())
+}
+
+/// Read the selected source once, while the pre-step menu is still current.
+/// M3 also needs submissions on the ordinary non-natural retry path.
+fn submitted_action_v1(
+    typed_refusals: bool,
+    observed: Option<&mut m3_progress_v1::ActiveAttempt>,
+    actor: u8,
+    source: impl FnOnce() -> Option<u16>,
+) -> Option<(Option<u16>, u8)> {
+    if !typed_refusals && observed.is_none() {
+        return None;
+    }
+    let action = (source(), actor);
+    if let Some(attempt) = observed {
+        attempt.submitted(action);
+    }
+    typed_refusals.then_some(action)
 }
 
 /// The attribution of a typed V4 encoder refusal at decision `d`, computed
@@ -4348,6 +4690,9 @@ fn encoder_refusal_record_v1(
     submitted_actions: u64,
     last_action: Option<(Option<u16>, u8)>,
 ) -> encoder_refusal_voids_v1::EncoderRefusalV1 {
+    #[cfg(test)]
+    encoder_refusal_voids_v1::RECORDED_FOR_TEST_V1
+        .with(|recorded| recorded.set(recorded.get() + 1));
     let kind = refusal
         .encoder_refusal_kind()
         .unwrap_or_default()
@@ -4432,6 +4777,15 @@ struct NonNaturalLedgerEntryV1 {
     error_text: String,
     /// `RlSessionTerminalV1::policy_step_count` at the terminal.
     step: u64,
+    /// Whom the halt is charged to, in by-name runs with
+    /// `encoder_refusal_voids` only.
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(
+        default,
+        deserialize_with = "m3_halt_charge_v1::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    charge: Option<m3_halt_charge_v1::HaltChargeV1>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4544,6 +4898,8 @@ pub(crate) fn ledgered_retry_seed_overrides_v1(
             entry.seed == expected_seed,
             "non-natural ledger seed does not re-derive from the schedule",
         )?;
+        #[cfg(feature = "eternal-fixtures")]
+        m3_halt_charge_v1::check(entry.charge.as_ref(), false, entry.step)?;
         *failed += 1;
         ensure(
             *failed < NON_NATURAL_RETRY_LIMIT,
@@ -4636,6 +4992,7 @@ type TolerantCollectionV1 = (
     Option<Value>,
 );
 
+#[cfg(test)]
 fn collect_episode_tolerant_v1(
     policy: &mut FrozenPlayPolicyV1,
     learner: &ExpandedSeatBehaviorV1,
@@ -4654,6 +5011,7 @@ fn collect_episode_tolerant_v1(
         max_non_natural_episode_fraction,
         ex1,
         false,
+        None,
     )
 }
 
@@ -4667,6 +5025,7 @@ fn collect_episode_tolerant_with_options_v1(
     max_non_natural_episode_fraction: f32,
     ex1: Option<&ex1_collect_v1::Ex1CollectOptionsV1>,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
     let mut ledger = Vec::new();
     let mut attempt_episode = episode.clone();
@@ -4674,6 +5033,8 @@ fn collect_episode_tolerant_with_options_v1(
     // and counted, its rows are never taught.
     let mut ex1_attempts = Vec::new();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let mut hook = ex1
             .map(|options| {
                 ex1_collect_v1::Ex1EpisodeHookV1::new(options, policy, &attempt_episode, slot)
@@ -4687,8 +5048,11 @@ fn collect_episode_tolerant_with_options_v1(
             reborrowed_opponent,
             &attempt_episode,
             hook.as_mut(),
-            omit_opponent_tensors,
-            false,
+            CollectionEpisodeOptionsV1 {
+                omit_opponent_tensors,
+                physical_progress: active.as_mut(),
+                ..Default::default()
+            },
         );
         let outcome = match outcome {
             Ok(trajectory) if seed_is_forced_non_natural_for_test_v1(attempt_episode.seed) => Err(
@@ -4699,6 +5063,7 @@ fn collect_episode_tolerant_with_options_v1(
         if let Some(hook) = hook {
             ex1_attempts.push(hook.finish_v1(&attempt_episode, outcome.is_ok()));
         }
+        m3_progress_v1::finish(active, &outcome);
         match outcome {
             Ok(trajectory) => {
                 let record = ex1.map(|_| {
@@ -4724,6 +5089,8 @@ fn collect_episode_tolerant_with_options_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: None,
                 });
                 if attempt == NON_NATURAL_RETRY_LIMIT {
                     return Err((NON_NATURAL_ERROR_TEXT_V1.to_string(), ledger));
@@ -4757,6 +5124,7 @@ fn collect_slot_voiding_v1(
     max_non_natural_episode_fraction: f32,
     voids: &EncoderRefusalVoidsV1,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> encoder_refusal_voids_v1::VoidingSlotV1 {
     use encoder_refusal_voids_v1::{
         panic_message_v1, void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1,
@@ -4782,7 +5150,21 @@ fn collect_slot_voiding_v1(
         Ok(())
     };
     let mut attempt_episode = episode.clone();
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    // The batch refused this start, or ended the game before a decision.
+    #[cfg(feature = "eternal-fixtures")]
+    let cancelled = || batch.is_some_and(|batch| batch.cancelled(slot));
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        let last_submission = std::cell::Cell::new(None);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -4791,13 +5173,25 @@ fn collect_slot_voiding_v1(
                 opponent.as_deref_mut(),
                 &attempt_episode,
                 None,
-                omit_opponent_tensors,
-                true,
+                CollectionEpisodeOptionsV1 {
+                    omit_opponent_tensors,
+                    typed_refusals: true,
+                    physical_progress: active.as_mut(),
+                    #[cfg(feature = "eternal-fixtures")]
+                    last_submission: Some(&last_submission),
+                    ..Default::default()
+                },
             )
         }));
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        if let Some(batch) = batch {
+            batch.reached(m3_supervision_v1::Moment::Back(slot));
+        }
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
+                #[cfg(not(feature = "eternal-fixtures"))]
+                m3_progress_v1::caught_panic(active);
                 out.panicked = true;
                 out.result = fail(
                     Reason::OtherFatal,
@@ -4806,6 +5200,13 @@ fn collect_slot_voiding_v1(
                         panic_message_v1(payload.as_ref())
                     ),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    if let Some(active) = &mut active {
+                        active.failure = out.result.as_ref().err().cloned();
+                    }
+                    m3_progress_v1::caught_panic(active);
+                }
                 return out;
             }
         };
@@ -4815,6 +5216,23 @@ fn collect_slot_voiding_v1(
             ),
             other => other,
         };
+        // A fatal end stops a supervised batch at once, not only after this
+        // worker has prepared its policies anew.
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(active) = &mut active {
+            active.failure = m3_supervision_v1::failure_of(
+                &outcome,
+                attempt == NON_NATURAL_RETRY_LIMIT,
+                max_non_natural_episode_fraction > 0.0,
+                voids,
+            );
+        }
+        m3_progress_v1::finish(active, &outcome);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
@@ -4838,6 +5256,13 @@ fn collect_slot_voiding_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: episode.hand_knowledge_by_name_v2.then(|| {
+                        m3_halt_charge_v1::HaltChargeV1::new(
+                            last_submission.get(),
+                            terminal.physical_decision_count,
+                        )
+                    }),
                 });
                 if last {
                     out.result = fail(
@@ -4986,6 +5411,14 @@ fn validate_actual_behaviors_v1(
 }
 
 fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
+    // Stored trajectories always replay from their recorded episode seed.
+    validate_trajectory_with_play_seeds_v1(t, None)
+}
+
+fn validate_trajectory_with_play_seeds_v1(
+    t: &ExpandedTrajectoryV1,
+    play_seeds: Option<[u64; 2]>,
+) -> Result<(), String> {
     validate_behavior_shape_v1(t)?;
     validate_opening_record_v1(&t.episode, t.opening_record.as_ref())?;
     // FlatV7 and FlatV8 resolve to the V4 generation (`resolve_contract_v1`)
@@ -5020,6 +5453,19 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             )?;
         }
     }
+    if t.learner_sampler.as_deref() == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1) {
+        ensure(
+            t.feature_contract_digest
+                == crate::native_flat_tensorizer_v9::FEATURE_CONTRACT_DIGEST_V9
+                && t.feature_encoding_digest
+                    == crate::native_flat_tensorizer_v9::FEATURE_ENCODING_DIGEST_V9,
+            "an encoder-checked uniform trajectory requires the FlatV9 feature identity",
+        )?;
+        ensure(
+            t.search_played.is_none(),
+            "an encoder-checked uniform trajectory refuses search-played rows",
+        )?;
+    }
     // W5: a row the search played replays the learner's own draw; the
     // update authenticates the played action against q.
     let replayed;
@@ -5050,6 +5496,18 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             &replayed
         }
     };
+    if let Some(seeds) = play_seeds {
+        return validate_episode_records_with_seeds_v1(
+            t.episode.configurations()?,
+            &t.episode,
+            &t.configuration_sha256,
+            decisions,
+            &t.terminal,
+            t.learner_sampler.as_deref(),
+            None,
+            seeds,
+        );
+    }
     validate_episode_records_with_learner_sampler_v1(
         &t.episode,
         &t.configuration_sha256,
@@ -5131,6 +5589,10 @@ pub(crate) enum SeatRowDrawV1 {
     Logits,
     /// V3 forced singleton, unscored: one draw over a single logit, action 0.
     Singleton,
+    /// `cube_draft_v1::uniform_index` over the row's width. It can take more
+    /// than one word of the seat's stream.
+    #[cfg(feature = "eternal-fixtures")]
+    UniformIndex,
 }
 
 /// A seat row check, called in order for each row of the hooked seat.
@@ -5147,12 +5609,58 @@ fn validate_episode_records_with_search_v1(
     decisions: &[DecisionRecordV1],
     terminal: &RlSessionTerminalV1,
     learner_sampler: Option<&str>,
+    search: Option<(u8, SeatRowCheckV1<'_>)>,
+) -> Result<(), String> {
+    validate_episode_records_with_seeds_v1(
+        configs,
+        episode,
+        configuration_sha256,
+        decisions,
+        terminal,
+        learner_sampler,
+        search,
+        paired_policy_seeds_v1(episode.seed),
+    )
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A successful collector outcome alone cannot show that live replay ran.
+    static LAST_REPLAYED_SEEDS_V1: std::cell::Cell<Option<[u64; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_episode_records_with_seeds_v1(
+    configs: [DeckConfigurationV1; 2],
+    episode: &ExpandedEpisodeV1,
+    configuration_sha256: &[String; 2],
+    decisions: &[DecisionRecordV1],
+    terminal: &RlSessionTerminalV1,
+    learner_sampler: Option<&str>,
     mut search: Option<(u8, SeatRowCheckV1<'_>)>,
+    seeds: [u64; 2],
 ) -> Result<(), String> {
     ensure(
-        learner_sampler.is_none_or(|identity| identity == UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1),
+        learner_sampler.is_none_or(|identity| {
+            identity == UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1
+                || identity == ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1
+        }),
         "unsupported learner collection sampler",
     )?;
+    if learner_sampler == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1) {
+        // One FlatV9 policy plays every chair uniformly: no opponent, search
+        // hook or London keep offset.
+        ensure(
+            episode.flat_v9
+                && episode.opponent.is_none()
+                && episode.opponent_kind.is_none()
+                && episode.opponent_search.is_none()
+                && episode.london_keep_offset.is_none()
+                && search.is_none(),
+            "an encoder-checked uniform trajectory is FlatV9 self-play with no opponent, search or London keep offset",
+        )?;
+    }
     ensure(
         search.as_ref().is_none_or(|(seat, _)| {
             *seat < 2 && !(learner_sampler.is_some() && *seat == episode.learner_seat)
@@ -5207,9 +5715,10 @@ fn validate_episode_records_with_search_v1(
     )?;
     let mut physical = physical_offset;
     let mut index = 0usize;
-    let mut rng = paired_policy_seeds_v1(episode.seed).map(SplitMix64::seed);
+    let mut rng = seeds.map(SplitMix64::seed);
     let mut sampler = WideCategoricalScratchV1::default();
     let mut unclamped = UnclampedSoftmaxScratchV1::default();
+    let mut uniform_zeros = Vec::new();
     while index < decisions.len() {
         let first = &decisions[index];
         ensure(
@@ -5242,6 +5751,7 @@ fn validate_episode_records_with_search_v1(
                 )
             };
             let mut use_unclamped = false;
+            let mut use_uniform = false;
             let draw = match search.as_mut().filter(|(seat, _)| *seat == row.actor) {
                 Some((_, check)) => {
                     let draw = check(row)?;
@@ -5262,6 +5772,8 @@ fn validate_episode_records_with_search_v1(
                         "stored decision sampler identity differs from action width",
                     )?;
                     use_unclamped = expected_identity == Some(UNCLAMPED_SOFTMAX_SAMPLER_VERSION_V1);
+                    use_uniform =
+                        expected_identity == Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1);
                     SeatRowDrawV1::Logits
                 }
             };
@@ -5298,9 +5810,26 @@ fn validate_episode_records_with_search_v1(
                     }
                 }
                 SeatRowDrawV1::Singleton => vec![0.0],
+                #[cfg(feature = "eternal-fixtures")]
+                SeatRowDrawV1::UniformIndex => {
+                    let stream = &mut rng[row.actor as usize];
+                    let drawn = crate::cube_draft_v1::uniform_index(stream, row.logits.len());
+                    ensure(
+                        drawn == row.selected as usize,
+                        "stored action differs from the uniform chair's draw",
+                    )?;
+                    continue;
+                }
             };
             let bits = rng[row.actor as usize].next_u64();
-            let selected = if use_unclamped {
+            let selected = if use_uniform {
+                encoder_checked_uniform_v1::uniform_index_v1(
+                    &mut unclamped,
+                    &mut uniform_zeros,
+                    logits.len(),
+                    bits,
+                )?
+            } else if use_unclamped {
                 unclamped.sample(&logits, bits).map_err(err)?
             } else {
                 sampler.sample(&logits, bits).map_err(err)?
@@ -5316,7 +5845,10 @@ fn validate_episode_records_with_search_v1(
     ensure(
         physical == terminal.physical_decision_count,
         "terminal physical count differs",
-    )
+    )?;
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    LAST_REPLAYED_SEEDS_V1.set(Some(seeds));
+    Ok(())
 }
 
 /// `(terminal_return, episode_ordinal, rows)`. `episode_ordinal` is this
@@ -5870,14 +6402,14 @@ pub enum ExpandedTrainingCommandV1 {
 }
 
 pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
-    execute_command_v1(command, None, None, false, false).map(|(value, _)| value)
+    execute_command_v1(command, None, None, false, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_collect_with_carried_v1(
     command: ExpandedTrainingCommandV1,
     carried: Option<&CarriedLearnerV1>,
 ) -> Result<Value, String> {
-    execute_command_v1(command, carried, None, true, false).map(|(value, _)| value)
+    execute_command_v1(command, carried, None, true, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_update_with_carried_v1(
@@ -5885,7 +6417,7 @@ pub(crate) fn execute_update_with_carried_v1(
     carried: Option<CarriedLearnerV1>,
     want_next_carried: bool,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
-    execute_command_v1(command, None, carried, true, want_next_carried)
+    execute_command_v1(command, None, carried, true, want_next_carried, None)
 }
 
 fn execute_command_v1(
@@ -5894,6 +6426,7 @@ fn execute_command_v1(
     carried_update: Option<CarriedLearnerV1>,
     from_run: bool,
     want_next_carried: bool,
+    observer: Option<m3_progress_v1::Observer>,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {
@@ -6185,6 +6718,7 @@ fn execute_command_v1(
             encoder_refusal_voids,
             output_directory,
             carried_collect,
+            observer.as_ref(),
         )
         .map(|value| (value, None)),
         ExpandedTrainingCommandV1::Collect {
@@ -6207,6 +6741,7 @@ fn execute_command_v1(
                 "invalid collection size",
             )?;
             validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
+            cube_hand_v2::check_batch(&episodes)?;
             let mut ids = BTreeSet::new();
             for episode in &episodes {
                 episode.configurations()?;
@@ -6244,7 +6779,11 @@ fn execute_command_v1(
                     training_math,
                     &mut policy,
                 )?;
-                collection_sampler.apply_to_learner_v1(&mut policy);
+                ensure(
+                    !collection_sampler.is_encoder_checked_uniform_v1(),
+                    "encoder-checked uniform collection runs as collect_parallel, which records its counts",
+                )?;
+                collection_sampler.apply_to_learner_v1(&mut policy)?;
                 let state_hash = identity.state_sha256.clone();
                 let learner = ExpandedSeatBehaviorV1 {
                     source: source.clone(),
@@ -6262,7 +6801,7 @@ fn execute_command_v1(
             let mut ex1_outputs = Vec::new();
             let mut ledger = Vec::new();
             // IIFE: the loop body needs `?` for ordinary per-episode errors,
-            // but a non-Natural terminal (see `collect_episode_tolerant_v1`)
+            // but a non-Natural terminal (see `collect_episode_tolerant_with_options_v1`)
             // must still let the ledger gathered so far reach disk before the
             // command as a whole fails, so the loop's outcome is captured
             // here rather than propagated directly out of the match arm.
@@ -6279,19 +6818,22 @@ fn execute_command_v1(
                         .as_ref()
                         .map(|s| opponent_cache.load(s))
                         .transpose()?;
-                    let (trajectory, entries, ex1_record) = collect_episode_tolerant_v1(
-                        &mut policy,
-                        &learner,
-                        opponent,
-                        episode,
-                        index,
-                        max_non_natural_episode_fraction,
-                        ex1.as_ref(),
-                    )
-                    .map_err(|(collection_error, entries)| {
-                        ledger.extend(entries);
-                        collection_error
-                    })?;
+                    let (trajectory, entries, ex1_record) =
+                        collect_episode_tolerant_with_options_v1(
+                            &mut policy,
+                            &learner,
+                            opponent,
+                            episode,
+                            index,
+                            max_non_natural_episode_fraction,
+                            ex1.as_ref(),
+                            false,
+                            observer.as_ref(),
+                        )
+                        .map_err(|(collection_error, entries)| {
+                            ledger.extend(entries);
+                            collection_error
+                        })?;
                     ledger.extend(entries);
                     let name = format!("episode-{index:04}.json");
                     outputs.push(publish_json(&output_directory, &name, &trajectory)?);
@@ -6645,6 +7187,22 @@ fn compute_gae_targets_of_values_v1(
         statistics,
         pregame: None,
     })
+}
+
+/// A single whole-collection normalization for the paper learner. The caller
+/// supplies one baseline per physical decision, in schedule and decision order.
+pub(crate) fn paper_gae_v1(
+    values: &[f32],
+    returns: &[i8],
+    ordinals: &[usize],
+) -> Result<Vec<[f32; 2]>, String> {
+    let targets = compute_gae_targets_of_values_v1(values, returns, ordinals, 1.0, 0.9)?;
+    Ok(targets
+        .advantages
+        .into_iter()
+        .zip(targets.value_targets)
+        .map(|(a, v)| [a, v])
+        .collect())
 }
 
 /// Every group's raw `(advantage, value_target)` under the ordinary GAE, one
@@ -8403,8 +8961,15 @@ fn execute_update_inner_v1(
         |resumed: &ExpandedModelSourceV1| -> Result<(Arc<Vec<u8>>, UncachedLearnerLoadV1), String> {
             loaded_source_profile_v1::scoped_v1(LoadRoleV1::UpdateReadback, || {
                 let resumed_bytes = read_pinned_shared_v1(&resumed.play_import)?;
-                let loaded =
-                    load_learner_from_source_bytes_v1(resumed, &resumed_bytes, None, remember)?;
+                // A FlatV9 checkpoint is decoded and restored here every
+                // time, without a lookup: this load is the check of the file
+                // just written.
+                let loaded = if flat_v9_requested_v1(resumed)? {
+                    let bytes = &resumed_bytes;
+                    load_flat_v9_uncached_v1(resumed, &checkpoint_pin, bytes, None, remember)?
+                } else {
+                    load_learner_from_source_bytes_v1(resumed, &resumed_bytes, None, remember)?
+                };
                 Ok((resumed_bytes, loaded))
             })
         };
@@ -8661,12 +9226,19 @@ fn read_trajectory_batch_bounded_v1(
     let mut total = 0u64;
     let mut episodes = Vec::with_capacity(decoded.len());
     for (bytes, episode) in decoded {
+        ensure(
+            episode.learner_sampler.as_deref() != Some(ENCODER_CHECKED_UNIFORM_SELECTOR_VERSION_V1),
+            "an encoder-checked uniform trajectory is measurement-only and never enters an update",
+        )?;
         total = total.checked_add(bytes).ok_or("batch size overflow")?;
         if total > max_batch_bytes {
             return Err(record_envelope_v1::batch_bound_error_v1(max_batch_bytes));
         }
         episodes.push(episode);
     }
+    // Standalone updates can combine pins from separate collections.
+    // Check the decoded header of every trajectory before preparation.
+    cube_hand_v2::check_batch(episodes.iter().map(|t| &t.episode))?;
     Ok(episodes)
 }
 
@@ -8766,6 +9338,18 @@ fn read_checkpoint_metadata_v1<T: for<'de> Deserialize<'de>>(
     let view = checkpoint_container_v1::metadata_view_v1(&bytes)?;
     checkpoint_metadata_memo_v1::remember_v1(&pin.sha256, &view);
     serde_json::from_slice(&view).map_err(err)
+}
+
+/// The top-level member names of the checkpoint `pin` names, any learner's
+/// (a sealed record opened, a container's JSON document, a v1 JSON file), read
+/// as every metadata probe reads it (`read_checkpoint_metadata_v1`, which
+/// checks the file against its pin) with each value skipped unparsed. The
+/// trajectory archive audits require an accepted run's checkpoints to record
+/// no member of a run class beyond the ordinary update.
+pub(crate) fn checkpoint_member_names_v1(pin: &PinnedFileV1) -> Result<Vec<String>, String> {
+    let members: std::collections::BTreeMap<String, serde::de::IgnoredAny> =
+        read_checkpoint_metadata_v1(pin)?;
+    Ok(members.into_keys().collect())
 }
 
 /// Metadata views (`checkpoint_container_v1::metadata_view_v1`) of checkpoint
@@ -8938,10 +9522,10 @@ fn check_pinned_len_in_v1(
 
 /// Whether `file.pin.path` is a regular file of exact byte length `file.len`
 /// whose contents match `file.pin.sha256` (`holds_pinned_in_v1` under the
-/// process verified-bytes memo).
+/// process verified-bytes memo, whose strict reads read the file).
 pub(super) fn holds_pinned_v1(file: &PinnedOpponentFileV1) -> bool {
     let cache = verified_bytes_cache_v1::global_v1();
-    holds_pinned_in_v1(cache, file, cache.resident_v1())
+    holds_pinned_in_v1(cache, file, cache.serves_resident_v1())
 }
 
 pub(super) fn holds_pinned_in_v1(
@@ -9083,11 +9667,34 @@ fn publish_json<T: Serialize>(
 /// Distinct document names whose serialized length is remembered.
 const SERIALIZED_LENGTH_NAMES_V1: usize = 4096;
 
-/// `serde_json::to_vec(value)`, which is `to_writer` into a 128-byte buffer,
-/// with the buffer presized from the last serialization of the same document
-/// name in this process, so a 20 MB checkpoint is not regrown from 128 bytes
-/// at every update. The bytes and any error are `to_vec`'s.
+/// Write compact JSON with the bytes and errors of `serde_json::to_vec`.
+/// Start at 128 bytes and use the previous length for repeat publications
+/// so that large checkpoints do not grow from scratch at every update.
+/// See [`json_writer_v1`] for the integer and short-write paths.
 fn serialize_json_v1<T: Serialize>(name: &str, value: &T) -> Result<Vec<u8>, String> {
+    serialize_presized_v1(name, |bytes| json_writer_v1::to_vec_into_v1(bytes, value))
+}
+
+/// Both collection paths publish the same record for a given format.
+/// Only JSON uses the per-name length history.
+fn serialize_trajectory_v1(
+    name: &str,
+    trajectory: &ExpandedTrajectoryV1,
+    format: TrajectoryRecordFormatV1,
+) -> Result<Vec<u8>, String> {
+    if format.is_binary() {
+        return trajectory_container_v1::encode_v1(trajectory, format);
+    }
+    serialize_presized_v1(name, |bytes| {
+        json_writer_v1::trajectory_into_v1(bytes, trajectory)
+    })
+}
+
+/// Remember a document's length only after the entire write succeeds.
+fn serialize_presized_v1(
+    name: &str,
+    write: impl FnOnce(&mut Vec<u8>) -> serde_json::Result<()>,
+) -> Result<Vec<u8>, String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, PoisonError};
     static LENGTHS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -9103,7 +9710,7 @@ fn serialize_json_v1<T: Serialize>(name: &str, value: &T) -> Result<Vec<u8>, Str
         .saturating_add(previous / 16)
         .clamp(128, MAX_FILE_BYTES as usize);
     let mut bytes = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut bytes, value).map_err(err)?;
+    write(&mut bytes).map_err(err)?;
     let mut lengths = lengths.lock().unwrap_or_else(PoisonError::into_inner);
     if lengths.len() < SERIALIZED_LENGTH_NAMES_V1 || lengths.contains_key(name) {
         lengths.insert(name.to_owned(), bytes.len());
@@ -10111,6 +10718,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10655,6 +11263,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10771,6 +11380,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10917,6 +11527,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11064,6 +11675,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11209,6 +11821,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11337,6 +11950,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11478,6 +12092,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11631,6 +12246,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11774,6 +12390,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11934,6 +12551,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12096,6 +12714,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12144,6 +12763,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13204,6 +13824,8 @@ pub(crate) mod tests {
             terminal_reason: "test".into(),
             error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
             step: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            charge: None,
         }
     }
 
@@ -13358,6 +13980,28 @@ pub(crate) mod tests {
         assert!(ledgered_retry_seed_overrides_v1(&tampered, &episodes)
             .unwrap_err()
             .contains("SHA differs"));
+    }
+
+    /// A row without a `charge` is an ordinary one. `null` is no charge and
+    /// not left out either.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn ledgered_retry_seed_overrides_refuse_a_null_charge() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("ledger-null-charge");
+        let episodes = ledger_fixture_episodes();
+        let mut ledger = json!(NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![ledger_entry(&episodes[0], 0, 1, episodes[0].seed)],
+        });
+        let left_out = publish_json(&root, "left-out.json", &ledger).unwrap();
+        assert!(ledgered_retry_seed_overrides_v1(&left_out, &episodes).is_ok());
+        ledger["entries"][0]["charge"] = Value::Null;
+        let null = publish_json(&root, "null.json", &ledger).unwrap();
+        let error = ledgered_retry_seed_overrides_v1(&null, &episodes).unwrap_err();
+        assert!(
+            error.contains("null, expected a `charge` object"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -13570,6 +14214,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -13636,6 +14281,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13685,6 +14331,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13815,6 +14462,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13879,6 +14527,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13929,6 +14578,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13994,6 +14644,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14074,6 +14725,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14116,6 +14768,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14176,6 +14829,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14219,6 +14873,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14371,6 +15026,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14496,6 +15152,10 @@ pub(crate) mod tests {
     /// tensors and arithmetic are V4's, so the state equals the V4 sibling's
     /// pinned state bit for bit.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn flat_v7_training_without_london_equals_v4_and_resumes_as_v7() {
         use crate::native_flat_tensorizer_v7::{
             FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
@@ -14759,6 +15419,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15194,6 +15855,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15349,6 +16011,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -15494,6 +16157,7 @@ pub(crate) mod tests {
             london_keep_offset: None,
             deck_format: None,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
         };
         let trajectory = collect_episode(&mut policy, &learner, None, &episode).unwrap();
@@ -15615,6 +16279,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16011,6 +16676,10 @@ pub(crate) mod tests {
     /// telemetry. Control, reverse and forward start from the same source and
     /// trajectory; seed entries that do not match the batch are refused.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn line_b_teacher_update_publishes_packet_and_telemetry() {
         assert_line_b_teacher_update_v1("cpu", ExpandedUpdateBackendV1::Cpu);
     }
@@ -16091,6 +16760,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16572,6 +17242,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16727,6 +17398,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16968,6 +17640,11 @@ pub(crate) mod tests {
         assert_eq!(capped_session.max_stack_objects(), Some(16));
     }
 
+    mod collected_tensor_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod cube_d9_collector_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod cube_hand_tests;
     pub(crate) mod deck_format_tests;
     mod field_coverage_probe_v1;
     mod london_update_golden_tests;
@@ -16975,6 +17652,7 @@ pub(crate) mod tests {
     mod pregame_advantage_tests;
     mod priority_windows_tests;
     mod reset_start_tests;
+    mod uniform_selector_tests;
     mod v8_inclusion_tests;
     mod widening_b512_tests;
 }

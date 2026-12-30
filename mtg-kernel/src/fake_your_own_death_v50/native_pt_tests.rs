@@ -36,19 +36,20 @@ fn paid_on(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, mana_abilities, .. }
             if player == actor && mana_abilities.contains(&swamp))
         );
-        engine::step(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(swamp)).unwrap();
         assert!(state.objects.get(swamp).tapped);
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()],
         2
     );
-    engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
     assert!(
         matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { player, legal_targets, .. }
         if player == actor && legal_targets.contains(&Target::Object(target)))
     );
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+        .unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -88,7 +89,7 @@ fn drain(state: &mut GameState) {
             matches!(decision, Decision::CastSpellOrPass { .. }),
             "{decision:?}"
         );
-        engine::step(state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(state, Action::Pass).unwrap();
     }
     panic!("actual paid Fake stack did not finish")
 }
@@ -197,7 +198,7 @@ fn actual_paid_fake_overflow_refuses_before_pop_or_grant_and_restores_both_seats
                 for _ in 0..8 {
                     match engine::advance_until_decision(branch) {
                         Decision::CastSpellOrPass { .. } => {
-                            engine::step(branch, Action::Pass).unwrap()
+                            engine::issue_and_step_for_test(branch, Action::Pass).unwrap()
                         }
                         Decision::Halted {
                             mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,

@@ -467,7 +467,7 @@ fn human_v61_paid_raid_current_and_original_departure_power_are_distinct_both_se
         let mut p = HumanGraveyardReturnProjectorV61::new(actor.into());
         let prompt = p.project_current(&current, expected(&current)).unwrap();
         assert!(prompt.state.graveyard_return.triggers.iter().any(|r|matches!(&r.program,ProgramV61::AleshaRaid{power,..}if power.amount==3&&power.source==public::PowerSourceV61::CurrentOriginalIncarnation)));
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut world,
             crate::engine::Action::ChooseTarget(crate::state::Target::Object(target)),
         )

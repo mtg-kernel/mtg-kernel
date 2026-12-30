@@ -94,10 +94,17 @@ pub(super) fn finish(
             choice.player,
             ids.iter().copied(),
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
         crate::engine::commit_discarded_cards(state, &ids);
+        crate::step_bound_v1::crossed_native_v1(state)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "discard draw frame");
     } else {
         for card in selected {
             crate::engine::commit_discarded_card(state, card.object);
+            crate::step_bound_v1::crossed_native_v1(state)?;
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "discard loop");
         }
     }
     if !selected.is_empty() {
@@ -119,17 +126,17 @@ pub(super) fn random_exile(
     if controller_graveyard_card_count(state, player) < usize::from(minimum_cards) {
         return Ok(());
     }
-    let mut staged = state.clone();
+    let mut staged_world = state.clone();
+    let mut marked = crate::step_bound_v1::mark_driver_copy_v1(state, &mut staged_world);
+    // Field borrows of the staged world, through the mark.
+    let staged: &mut GameState = &mut marked;
     let Some(card) = staged
         .random_graveyard_card_v1(player)
         .map_err(|e| e.to_string())?
     else {
         return Ok(());
     };
-    event::propose_and_commit(
-        &mut staged,
-        event::ProposedEvent::zone_change(card, Zone::Exile),
-    );
+    event::propose_and_commit(staged, event::ProposedEvent::zone_change(card, Zone::Exile));
     let live = staged.objects.get(card);
     if live.zone == Zone::Exile {
         let definition = &crate::card_def::CARD_DEFS[live.card_def as usize];
@@ -155,6 +162,6 @@ pub(super) fn random_exile(
                 });
         }
     }
-    *state = staged;
+    marked.adopt_into(state);
     Ok(())
 }

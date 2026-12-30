@@ -154,17 +154,17 @@ fn real_registered_nyxborn_normal_x_entry_and_restore_both_seats() {
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::G.pool_index()] = 2;
         state.players[actor.index()].mana_pool[crate::mana::ManaColor::C.pool_index()] = 3;
         engine::advance_until_decision(&mut state);
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseSpellMode { .. }
         ));
-        engine::step(&mut state, Action::ChooseSpellMode(0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseSpellMode(0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseEffectOption { .. }
         ));
-        engine::step(&mut state, Action::ChooseEffectOption(3)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(3)).unwrap();
         engine::advance_until_decision(&mut state); // Actual finalization.
         let mut replay: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
@@ -175,7 +175,7 @@ fn real_registered_nyxborn_normal_x_entry_and_restore_both_seats() {
                     break;
                 }
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-                engine::step(branch, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
             assert_eq!(branch.objects.get(source).zone, Zone::Battlefield);
             assert_eq!(branch.objects.get(source).counters.plus1_plus1, 3);

@@ -195,13 +195,24 @@ impl CollectionTrajectoryFieldsV1 {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut episode = Value::Null;
+                        let mut seen_episode = false;
                         let mut learner_sampler: Option<String> = None;
                         let mut training_math: Option<String> = None;
                         let mut input_contract: Option<Value> = None;
                         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                             match key.as_ref() {
                                 "episode" => {
-                                    episode = map.next_value::<Value>()?;
+                                    // Reject ambiguous hand modes even in a header-only read.
+                                    // Keep the legacy projection of unrelated repeated fields.
+                                    let next = map.next_value::<crate::rl::StrictJsonValue>()?.0;
+                                    let mode = "hand_knowledge_by_name_v2";
+                                    if seen_episode
+                                        && (episode.get(mode).is_some() || next.get(mode).is_some())
+                                    {
+                                        return Err(serde::de::Error::duplicate_field("episode"));
+                                    }
+                                    seen_episode = true;
+                                    episode = next;
                                 }
                                 "learner_sampler" => {
                                     let value = map.next_value::<Value>()?;

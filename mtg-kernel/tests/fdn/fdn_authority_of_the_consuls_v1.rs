@@ -395,7 +395,7 @@ fn restored_captured_beneficiary_source_and_collection_forgery_refuse_readonly()
                         })
                         .unwrap()
                         .clone();
-                    forged.engine.event_history.push(receipt);
+                    let _ = forged.engine.event_history.push(receipt);
                 }
                 _ => {
                     forged.stack.last_mut().unwrap().inline_effect =
@@ -593,7 +593,7 @@ fn collected_dispatch_deletion_and_resolved_item_replay_refuse_readonly_after_re
             match corruption {
                 0 => {
                     forged.stack.pop();
-                    // A matching old stack ID does not prove this operation
+                    let _ = // A matching old stack ID does not prove this operation
                     // resolved or was countered. No operation was committed.
                     forged
                         .engine
@@ -669,7 +669,7 @@ fn collected_dispatch_deletion_and_resolved_item_replay_refuse_readonly_after_re
                         })
                         .unwrap()
                         .clone();
-                    forged.engine.event_history.push(closed);
+                    let _ = forged.engine.event_history.push(closed);
                 }
                 3 => forged.engine.event_history.retain(|event| {
                     !matches!(event, CommittedEvent::AuthorityEntryOperationV1 { .. })

@@ -44,7 +44,7 @@ fn genuine_hunter_sacrifice_and_foreign_aura_owner_prompt_use_distinct_sources_a
         let hunter = put(&mut state, actor, "High-Society Hunter", Zone::Battlefield);
         put(&mut state, actor, "Forest", Zone::Hand);
         state.step = crate::state::Step::DeclareAttackers;
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::DeclareAttackers(vec![hunter]),
         )
@@ -61,9 +61,10 @@ fn genuine_hunter_sacrifice_and_foreign_aura_owner_prompt_use_distinct_sources_a
                 matches!(decision, crate::engine::Decision::CastSpellOrPass { .. }),
                 "{decision:?}"
             );
-            crate::engine::step(&mut state, crate::engine::Action::Pass).unwrap();
+            crate::engine::issue_and_step_for_test(&mut state, crate::engine::Action::Pass)
+                .unwrap();
         }
-        crate::engine::step(
+        crate::engine::issue_and_step_for_test(
             &mut state,
             crate::engine::Action::ChooseEffectTarget(Target::Object(banishing)),
         )

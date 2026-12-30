@@ -352,6 +352,8 @@ mod evaluation_tests {
         .is_err());
     }
 
+    // The V4 adapter validates the Pauper cost catalog even for zero weights.
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
     #[test]
     fn public_v4_spell_target_features_preserve_zero_control_and_hidden_invariance() {
         use crate::ids::PlayerId;

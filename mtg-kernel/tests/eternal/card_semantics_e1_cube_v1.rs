@@ -63,6 +63,36 @@ fn arm_e_reader_loads_the_declared_cube_table() {
 }
 
 #[test]
+fn issue1342_native_validation_binds_the_admitted_arm_e_table() {
+    use serde_json::json;
+    let (mut doc, validate) = super::cube_training_driver_v1::hand_validation_fixture();
+    let config = declared_config_v1(&repo_root());
+    let scales = scales_v1(&table_bytes()).unwrap();
+    doc["card_semantics"] = json!(config);
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let result = validate(&bytes, None);
+    assert_eq!(
+        result["schema"],
+        "phase1-native-expanded-config-validation/cube-hand-v2"
+    );
+    assert_eq!(result["cube_hand"]["eternal_fixtures"], true);
+    assert_eq!(
+        result["cube_hand"]["card_semantics"],
+        json!({
+            "table_sha256": TABLE_SHA256_V1,
+            "binding": scales.binding,
+            "parameters": 16 * scales.vector_width,
+        })
+    );
+    // An otherwise well-formed digest cannot select a different table.
+    doc["card_semantics"]["table_sha256"] = json!("a".repeat(64));
+    validate(
+        &serde_json::to_vec(&doc).unwrap(),
+        Some("arm E pins the declared cube table"),
+    );
+}
+
+#[test]
 fn every_active_card_has_a_nonzero_row() {
     let missing = missing_rows_v1(&table_bytes(), &active()).unwrap();
     assert!(

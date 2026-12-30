@@ -1381,6 +1381,10 @@ fn tally(reports: &[PairReportV1], totals: &mut BTreeMap<String, u64>) -> (u64, 
     (compared, truncated)
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_deal_and_f_slot_on_engine_games() {
     let mutants = super::fixtures::LEAKAGE_V1;
@@ -1427,7 +1431,8 @@ fn game_tag(family: &str, decks: [&str; 2], seed: u64, viewer: PlayerId) -> Stri
 }
 
 /// G9 (fairness gate): L13 over the AC1 engine families. Here F-deal, F-prov
-/// and F-slot on every engine-family game (F-choice runs in
+/// and F-slot on one engine-family game. The tests
+/// `l13_over_the_ac1_engine_families_*` below take every game (F-choice runs in
 /// `ac1_f_choice_over_every_engine_family_game`), with every leakage mutant.
 /// A witness is a compared decision where P agrees across the worlds and L13
 /// does not. Ruling 2 (c) accepts the written vacuity argument provisionally:
@@ -1435,36 +1440,38 @@ fn game_tag(family: &str, decks: [&str; 2], seed: u64, viewer: PlayerId) -> Stri
 /// `W1_STRICT_DUMP_DIR` set, every pair is dumped for the strict view
 /// (rulings 4 and 5), whose checker applies the same criteria to the
 /// decisions it compares, F-choice included.
-#[test]
-fn l13_over_the_ac1_engine_families() {
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+fn l13_over_one_ac1_engine_family_game(index: usize) {
     let mutants = super::fixtures::LEAKAGE_V1;
     let (mut compared, mut witnesses, mut departs) = (0u64, 0u64, 0u64);
     let (mut p_differs, mut p_equal) = (0u64, 0u64);
     let mut notes: Vec<String> = Vec::new();
-    for (decks, seed) in ENGINE_FAMILY_GAMES {
-        let game = record_game(decks, seed, 300);
-        for viewer in [PlayerId::P0, PlayerId::P1] {
-            let tag = game_tag("fam", decks, seed, viewer);
-            let mut reports = Vec::new();
-            reports.extend(f_deal(&game, viewer, &mutants, &tag));
-            reports.extend(f_prov(&game, viewer, &mutants, &tag));
-            for at in [20, 60, 120] {
-                reports.extend(f_slot(&game, viewer, at, &mutants, &tag));
+    let (decks, seed) = ENGINE_FAMILY_GAMES[index];
+    let game = record_game(decks, seed, 300);
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        let tag = game_tag("fam", decks, seed, viewer);
+        let mut reports = Vec::new();
+        reports.extend(f_deal(&game, viewer, &mutants, &tag));
+        reports.extend(f_prov(&game, viewer, &mutants, &tag));
+        for at in [20, 60, 120] {
+            reports.extend(f_slot(&game, viewer, at, &mutants, &tag));
+        }
+        for (i, r) in reports.iter().enumerate() {
+            for note in &r.notes {
+                notes.push(format!("{decks:?} seed {seed} {viewer:?} pair {i}: {note}"));
             }
-            for (i, r) in reports.iter().enumerate() {
-                for note in &r.notes {
-                    notes.push(format!("{decks:?} seed {seed} {viewer:?} pair {i}: {note}"));
-                }
-                compared += r.compared;
-                p_differs += r.p_differs;
-                p_equal += r.compared - r.p_differs;
-                witnesses += r.witnesses.get("L13").copied().unwrap_or(0);
-                departs += r.departs.get("L13").copied().unwrap_or(0);
-            }
+            compared += r.compared;
+            p_differs += r.p_differs;
+            p_equal += r.compared - r.p_differs;
+            witnesses += r.witnesses.get("L13").copied().unwrap_or(0);
+            departs += r.departs.get("L13").copied().unwrap_or(0);
         }
     }
     eprintln!(
-        "L13 over F-deal, F-prov and F-slot on the AC1 engine-family games: compared {compared} ({p_equal} with P equal across the worlds), witnesses {witnesses}, decisions where L13 departs from P {departs}"
+        "L13 over F-deal, F-prov and F-slot on the AC1 engine-family game {decks:?} seed {seed}: compared {compared} ({p_equal} with P equal across the worlds), witnesses {witnesses}, decisions where L13 departs from P {departs}"
     );
     assert!(compared > 0);
     for note in notes.iter().filter(|n| n.contains("L13")) {
@@ -1478,6 +1485,44 @@ fn l13_over_the_ac1_engine_families() {
     );
 }
 
+/// One test per game, so that CI can spread them. The list must name every
+/// game of [`ENGINE_FAMILY_GAMES`], in order.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+macro_rules! l13_engine_family_tests {
+    ($($name:ident: $index:literal),+ $(,)?) => {
+        const _: () = {
+            let indices = [$($index),+];
+            assert!(indices.len() == ENGINE_FAMILY_GAMES.len());
+            let mut at = 0;
+            while at < indices.len() {
+                assert!(indices[at] == at);
+                at += 1;
+            }
+        };
+        $(
+            #[test]
+            fn $name() {
+                l13_over_one_ac1_engine_family_game($index);
+            }
+        )+
+    };
+}
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+l13_engine_family_tests! {
+    l13_over_the_ac1_engine_families_caw_gates_faeries_11: 0,
+    l13_over_the_ac1_engine_families_wildfire_burn_12: 1,
+    l13_over_the_ac1_engine_families_spy_elves_13: 2,
+    l13_over_the_ac1_engine_families_caw_gates_faeries_31: 3,
+    l13_over_the_ac1_engine_families_terror_caw_gates_32: 4,
+    l13_over_the_ac1_engine_families_faeries_terror_33: 5,
+}
+
 /// Ruling 3, permanent AC1 witness: on Wildfire vs Burn (seed 12), viewer
 /// p0, the first two F-choice pairs once exported `engine.event_history`
 /// naming a tracked object C:25 in one world and C:24 in the other (and
@@ -1489,6 +1534,10 @@ fn l13_over_the_ac1_engine_families() {
 /// are not V-equivalent. The strict checker reads their dumps (written by
 /// `ac1_f_choice_over_every_engine_family_game`) and requires P equal at
 /// every decision whose transcript is equal; here the pairs must exist.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_wildfire_burn_handle_order_witness() {
     let game = record_game_with(["Wildfire", "Burn"], 12, 300, false);
@@ -1518,6 +1567,10 @@ fn ac1_f_choice_wildfire_burn_handle_order_witness() {
 /// handles where V receives them, and the earlier references become
 /// tombstones: P must agree across the worlds, while mutant L4 (raw history
 /// links) must not.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_wildfire_burn_fireblast_sacrifice_order_witness() {
     // The witness was found without neutral choices; it stays there.
@@ -1631,6 +1684,10 @@ fn spans_start_at_the_current_generation() {
 /// V-equivalence, which the strict checker applies to this test's dumps
 /// (`W1_STRICT_DUMP_DIR`), requiring 0 cross-world P differences among the
 /// decisions it compares.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_over_every_engine_family_game() {
     let (mut compared, mut differs, mut truncated, mut pairs) = (0u64, 0u64, 0u64, 0usize);
@@ -1661,6 +1718,10 @@ fn ac1_f_choice_over_every_engine_family_game() {
     assert!(compared > 0);
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac1_f_choice_on_engine_games() {
     let mutants = super::fixtures::LEAKAGE_V1;
@@ -1700,6 +1761,10 @@ fn ac1_f_choice_on_engine_games() {
 /// pair. Checked at every decision of the AC1 engine-family games, both
 /// viewers. If unpinned `U:` generations ever vary, or L2 ever delivers a
 /// payload P does not, this test fails and L2 needs measured witnesses.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn l2_is_vacuous_unpinned_unknown_generations_are_fixed_at_one() {
     let l2 = ExportOptionsV1 {
@@ -1759,6 +1824,10 @@ fn l2_is_vacuous_unpinned_unknown_generations_are_fixed_at_one() {
     assert!(exports > 0 && occupants > 0);
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn ac3_menu_and_rollout_smoke_from_exported_states() {
     let mut checked = 0;

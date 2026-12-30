@@ -226,7 +226,8 @@ pub(crate) fn capture(
         .event_history
         .push(E::TwinflameDynamicDamageSampleV38 {
             sample: Box::new(sample),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     Ok(())
 }
 fn lookup<'a>(

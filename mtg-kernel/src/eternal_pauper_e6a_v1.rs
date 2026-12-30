@@ -39,6 +39,7 @@ use crate::state::{
     AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, StackItemKind,
     Target, Zone,
 };
+use crate::step_bound_v1::{crossed_v1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -382,7 +383,13 @@ fn counter_target_spell() -> EffectOp {
 fn flicker(state: &mut GameState, objects: &[ObjectId], controller: Option<PlayerId>) {
     let mut exiled = Vec::new();
     for &object in objects {
-        event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "flicker return binding");
         let live = state.objects.get(object);
         if live.zone == Zone::Exile && !live.v4.is_token {
             exiled.push(live_link(state, object));
@@ -393,13 +400,17 @@ fn flicker(state: &mut GameState, objects: &[ObjectId], controller: Option<Playe
             continue;
         }
         let owner = state.objects.get(card.object).owner;
-        event::propose_and_commit(
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change_to_battlefield_under_controller(
                 card.object,
                 controller.unwrap_or(owner),
             ),
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -828,7 +839,10 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E6aOpV1::TapTargetV1 => {
             if let Some(object) = bound_battlefield_target(ctx, state, 0) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
+                // A tapped creature can't become tapped again.
+                if !state.objects.get(object).tapped {
+                    event::propose_and_commit(state, ProposedEvent::tap(object));
+                }
             }
         }
         E6aOpV1::UntapTargetV1 => {
@@ -840,7 +854,13 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::tap(object));
+            // A tapped creature can't become tapped again, but metalcraft
+            // still exiles it.
+            if !state.objects.get(object).tapped
+                && event::try_propose_and_commit(state, ProposedEvent::tap(object)).is_err()
+            {
+                return;
+            }
             let artifacts = state.players[ctx.controller.index()]
                 .battlefield
                 .iter()
@@ -854,6 +874,9 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::ControlledCreature)
             {
                 flicker(state, &[object], None);
+                if crate::step_bound_v1::crossed_v1(state).is_err() {
+                    return;
+                }
             }
             mark_rebound(ctx, state);
         }
@@ -1066,13 +1089,14 @@ pub(crate) fn finish_selection(
             if bindings.is_empty() {
                 return Ok(false);
             }
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 bindings
                     .iter()
                     .map(|binding| ProposedEvent::zone_change(binding.object, Zone::Library))
                     .collect(),
-            );
+            )
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             state
                 .shuffle_library(player)
                 .map_err(|_| "Stream of Thought could not shuffle the library".to_string())?;
@@ -1431,18 +1455,30 @@ pub(crate) fn foretell(
     player: PlayerId,
     source: ObjectId,
 ) -> Result<(), String> {
+    try_foretell(state, player, source).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_foretell(state: &mut GameState, player: PlayerId, source: ObjectId) -> Result<(), StopV1> {
+    crossed_v1(state)?;
     if !is_foretell_action(state, source, 0)
         || state.objects.get(source).owner != player
         || state.active_player != player
     {
-        return Err("the foretell special action is not available".to_string());
+        return Err("the foretell special action is not available".into());
     }
-    if !crate::engine::pay_effect_mana(player, &[], 2, state) {
-        return Err("foretell's {2} is not payable".to_string());
+    let paid = crate::engine::pay_effect_mana(player, &[], 2, state)?;
+    if !paid {
+        return Err("foretell's {2} is not payable".into());
     }
     let history_start = state.engine.event_history.len();
     state.reveal_meaning_v3.set_concealed_exile(Some(source));
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))?;
     state.reveal_meaning_v3.set_concealed_exile(None);
     if state.objects.get(source).zone != Zone::Exile {
         return Ok(());

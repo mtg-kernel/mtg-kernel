@@ -511,6 +511,14 @@ fn another_spell_cast_before<'a>(
     casts_before_batch > 0
 }
 
+/// Whether these printed abilities include the stack trigger that copies
+/// the spell itself when it is cast (Sage of the Skies).
+pub(crate) fn copies_itself_on_the_stack(abilities: &[TriggeredAbilityDef]) -> bool {
+    abilities.iter().any(|ability| {
+        ability.home_zone == Zone::Stack && ability.condition == CAST_SELF_AFTER_ANOTHER_SPELL
+    })
+}
+
 /// The archived cast uses the same intervening-if predicate as collection.
 /// Printings without this stack trigger impose no such condition.
 pub(crate) fn copy_cast_trigger_allows(
@@ -519,13 +527,12 @@ pub(crate) fn copy_cast_trigger_allows(
     cast_at: usize,
     caster: PlayerId,
 ) -> bool {
-    !abilities.iter().any(|ability| {
-        ability.home_zone == Zone::Stack && ability.condition == CAST_SELF_AFTER_ANOTHER_SPELL
-    }) || another_spell_cast_before(
-        state.engine.event_history.range_v2(..cast_at).iter(),
-        caster,
-        0,
-    )
+    !copies_itself_on_the_stack(abilities)
+        || another_spell_cast_before(
+            state.engine.event_history.range_v2(..cast_at).iter(),
+            caster,
+            0,
+        )
 }
 
 pub(crate) fn trigger_matches(
@@ -934,11 +941,16 @@ fn run_ouroboroid(ctx: &ExecCtx, state: &mut GameState) {
         if state.objects.get(creature).zone != Zone::Battlefield {
             continue;
         }
-        if event::add_plus_one_counters(state, creature, ctx.controller, power).is_err() {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                ctx.source,
-            ));
+        if let Err(stop) = event::try_add_plus_one_counters(state, creature, ctx.controller, power)
+        {
+            if let Err(crossed) = stop.into_crossing_v1() {
+                crossed.settle_at(state, ctx.source);
+            } else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+            }
             return;
         }
     }
@@ -961,11 +973,15 @@ fn run_okoye_combat(ctx: &ExecCtx, state: &mut GameState) {
         return;
     }
     let zone_change_count = live.zone_change_count;
-    if event::add_plus_one_counters(state, creature, ctx.controller, 1).is_err() {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-            ctx.source,
-        ));
+    if let Err(stop) = event::try_add_plus_one_counters(state, creature, ctx.controller, 1) {
+        if let Err(crossed) = stop.into_crossing_v1() {
+            crossed.settle_at(state, ctx.source);
+        } else {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                ctx.source,
+            ));
+        }
         return;
     }
     let source = ctx
@@ -1013,14 +1029,19 @@ fn run_nemesis_damage(ctx: &ExecCtx, state: &mut GameState, amount: i32) {
         return;
     }
     let start = state.engine.event_history.len();
-    crate::effect::execute(
+    // A crossing in the damage ends the program: no scan or lock follows.
+    if crate::effect::try_execute_v1(
         &EffectOp::DealDamage {
             target: TargetRef::Target(0),
             amount,
         },
         ctx,
         state,
-    );
+    )
+    .is_err()
+    {
+        return;
+    }
     let Target::Player(player) = target else {
         return;
     };

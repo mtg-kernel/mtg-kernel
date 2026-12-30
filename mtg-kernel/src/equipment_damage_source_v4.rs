@@ -7,6 +7,8 @@ use crate::ids::{ObjectId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, GameObject, GameState, StackItem, StackItemKind, Zone,
 };
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublicationV4 {
@@ -56,12 +58,26 @@ pub(crate) struct OwnerV4 {
     publication: u32,
 }
 fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) && *ENABLED.get_or_init(|| {
+        CARD_DEFS
+            .iter()
+            .any(|d| d.name == "Gorehorn Raider" && d.is_executable())
+    })
+}
+
+#[test]
+fn catalog_check_enabled_matches_plain_walk() {
+    let expected = cfg!(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
     )) && CARD_DEFS
         .iter()
-        .any(|d| d.name == "Gorehorn Raider" && d.is_executable())
+        .any(|d| d.name == "Gorehorn Raider" && d.is_executable());
+    assert_eq!(enabled(), expected);
 }
 pub(crate) fn selected(item: &StackItem) -> bool {
     enabled()
@@ -176,7 +192,8 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
                 item,
                 public_snapshot,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn publication(state: &GameState, id: StackItemId) -> Result<&PublicationV4, String> {
@@ -336,20 +353,23 @@ fn same_original(state: &GameState, source: AbilitySourceContractV4) -> bool {
             && o.zone_change_count == source.zone_change_count
     })
 }
-pub(crate) fn before_departure(state: &mut GameState, id: ObjectId) {
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    id: ObjectId,
+) -> crate::step_bound_v1::ChargeV1 {
     before_departure_with_waiting(state, id, &[])
 }
 fn before_departure_with_waiting(
     state: &mut GameState,
     id: ObjectId,
     waiting: &[crate::trigger::PendingTrigger],
-) {
+) -> crate::step_bound_v1::ChargeV1 {
     if !enabled() {
-        return;
+        return Ok(());
     }
     let live = state.objects.get(id);
     if live.zone != Zone::Battlefield {
-        return;
+        return Ok(());
     }
     let same = |source: AbilitySourceContractV4| {
         source.source == id
@@ -391,13 +411,13 @@ fn before_departure_with_waiting(
             .chain(waiting.iter())
             .any(pending_grant);
     if !owned {
-        return;
+        return Ok(());
     }
     if state.engine.event_history.scan_for_v1(&[EventKindV1::EquipmentDamageDepartureV4]).iter().enumerate().any(|(index,event)|matches!(event,
         CommittedEvent::EquipmentDamageDepartureV4 {departure} if departure.facts.source.source==id
             && departure.snapshot.zone_change_count==live.zone_change_count
             && !state.engine.event_history.range_v2(index+1..).iter().any(|e|matches!(e,CommittedEvent::ZoneChange {object,..} if *object==id))))
-    {return;}
+    {return Ok(());}
     let index = u32::try_from(state.engine.event_history.len())
         .expect("bounded equipment departure history");
     let snapshot = live.clone();
@@ -411,7 +431,7 @@ fn before_departure_with_waiting(
                 snapshot,
                 facts,
             }),
-        });
+        })
 }
 pub(crate) fn before_protected_departures(
     state: &mut GameState,
@@ -419,10 +439,15 @@ pub(crate) fn before_protected_departures(
     waiting: &[crate::trigger::PendingTrigger],
 ) {
     for &id in objects {
-        before_departure_with_waiting(state, id, waiting);
+        if before_departure_with_waiting(state, id, waiting).is_err() {
+            return;
+        }
     }
 }
-pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedEvent]) {
+pub(crate) fn before_batch_departures(
+    state: &mut GameState,
+    events: &[ProposedEvent],
+) -> crate::step_bound_v1::ChargeV1 {
     for event in events {
         if let ProposedEvent::ZoneChange(z) = event {
             if state
@@ -431,10 +456,11 @@ pub(crate) fn before_batch_departures(state: &mut GameState, events: &[ProposedE
                 .is_some_and(|o| o.zone == Zone::Battlefield)
                 && z.to_zone != Zone::Battlefield
             {
-                before_departure(state, z.object);
+                before_departure(state, z.object)?;
             }
         }
     }
+    Ok(())
 }
 fn departure(state: &GameState, index: u32) -> Result<&DepartureV4, String> {
     let Some(CommittedEvent::EquipmentDamageDepartureV4 { departure: d }) =
@@ -539,8 +565,8 @@ pub(crate) fn prepare_owned(
                 departure,
                 snapshot,
             }),
-        });
-    Ok(())
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)
 }
 fn prepared(state: &GameState, id: StackItemId) -> Result<&PreparationV4, String> {
     let p = publication(state, id)?;
@@ -636,7 +662,8 @@ pub(crate) fn record_countered(
                 publication: owner.publication,
                 item: Box::new(owner.item.clone()),
             }),
-        });
+        })
+        .defer_crossing_v1();
     close(
         state,
         &owner,
@@ -711,7 +738,11 @@ fn close(
                 boundary,
                 counter,
             }),
-        });
+        })
+        .defer_crossing_v1();
+    if outcome == OutcomeV4::Resolved {
+        crate::step_bound_v1::crossed_native_v1(state)?;
+    }
     validate_state(state)
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {

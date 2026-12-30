@@ -1,6 +1,8 @@
 use super::*;
 use crate::ids::PlayerId;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 #[test]
 fn public_absence_is_readonly_hidden_independent_and_forgery_refuses_both_seats() {
@@ -48,7 +50,8 @@ fn forged_public_capture_cannot_relabel_a_genuine_predecessor_gain() {
                 source: captured,
                 gain_history_index: gain as u64,
                 amount: 2,
-            });
+            })
+            .defer_crossing_v1();
         let before = serde_json::to_vec(&state).unwrap();
         assert!(capture(&state).is_err());
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
@@ -68,7 +71,7 @@ mod printed {
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 2;
         state.players[actor.index()].mana_pool[ManaColor::W.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 1;
-        engine::step(state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
         resolve(state);
         source
     }
@@ -81,7 +84,9 @@ mod printed {
                 return;
             }
             match engine::advance_until_decision(state) {
-                Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+                }
                 other => panic!("actual public Panda priority: {other:?}"),
             }
         }
@@ -171,7 +176,7 @@ mod printed {
             let mut forged = pending;
             forged.kicked = true;
             assert!(pending_source_reference(&state, &forged).is_err());
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Object(target)),
             )
@@ -230,7 +235,7 @@ mod printed {
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(crate::state::Target::Object(target)),
             )

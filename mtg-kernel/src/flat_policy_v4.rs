@@ -20,9 +20,13 @@ use crate::flat_policy_v3::{
     FlatDecisionLocalLibraryV3, FlatFinalizedChosenCreatureCostV3, FlatPendingCastObjectCostV3,
     FlatPendingChosenCreatureCostV3, FlatQueuedWardPaymentV3, FlatWardPaymentV3,
 };
+use crate::policy_observation_v6::ObservationV6;
 pub use crate::policy_observation_v7::HistoricalSourceContextV7;
 use crate::rl::StackItemKindV2;
-use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3};
+use crate::rl_session::{
+    FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3,
+    FlatActionDecisionSliceErrorV1,
+};
 
 pub const FLAT_POLICY_TYPED_LAYOUT_VERSION_V4: u32 = 4;
 pub const FLAT_SCORER_PACKET_VERSION_V4: u32 = 4;
@@ -55,6 +59,17 @@ pub struct FlatScoringExtensionsV4 {
     /// the CubeV1 action rows `native_flat_tensorizer_v2::ActionRowsV3`
     /// names; false for every frozen mode, which keeps refusing them.
     pub cube_flat_action_v1: bool,
+    /// The decision was encoded inside the FlatV9 action-coverage scope
+    /// (`flat_policy_v6::v9_scope_v1`, design v8 B2) of a CubeV1 session.
+    /// The native tensorizer admits the FlatV9 Cube rows (legend and
+    /// stack-item targets) only when it is set, so FlatV4, V7 and V8 scoring
+    /// of the same Cube session keeps refusing them.
+    pub cube_flat_action_v9: bool,
+    /// FlatV9 stack-item targets (design v8 B20): the appended detached
+    /// rows of departed or divergent captured sources, group
+    /// HistoricalStackTarget. Each is also in `appended_object_indices`.
+    /// Empty unless `cube_flat_action_v9`.
+    pub cube_v9_stack_target_rows: Vec<u32>,
 }
 
 /// Public London facts at a pregame decision, actor-relative `[self,
@@ -106,6 +121,18 @@ pub(crate) struct FlatDecisionEncoderV4 {
     pub(crate) common: FlatDecisionEncoderV2,
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    static OBSERVATIONS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many observations V4 scores on this thread have built themselves since
+/// the last call.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn take_observations_built_v1() -> usize {
+    OBSERVATIONS_BUILT.with(|count| count.replace(0))
+}
+
 impl FastActorSessionV1 {
     /// V4 sibling of `encode_current_flat_scoring_decision_owned_v3`,
     /// reachable (compiles, callable, tested) from the same
@@ -117,8 +144,53 @@ impl FastActorSessionV1 {
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
-        if self.is_cube_v1() {
-            let observation = self.flat_policy_observation_v4(expected)?;
+        self.encode_observed_flat_scoring_decision_owned_v4(expected, None, encoder, buffers)
+    }
+
+    /// [`Self::encode_current_flat_scoring_decision_owned_v4`] for a caller
+    /// that may already have this decision's `flat_policy_observation_v4`.
+    pub(crate) fn encode_observed_flat_scoring_decision_owned_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+        encoder: &mut FlatDecisionEncoderV4,
+        buffers: &mut FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        crate::rl::scoring_extensions_v4::during_score(
+            self.game_state(),
+            crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
+            self.is_cube_v1(),
+            || self.build_flat_scoring_decision_v4(expected, observation, encoder, buffers),
+        )
+    }
+
+    /// The observation the V4 scorer family encodes: the caller's, or a new
+    /// one. Building it describes every visible card, the largest part of a
+    /// score, so a caller that already has it hands it on.
+    pub(crate) fn scorer_observation_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+    ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
+        match observation {
+            Some(observation) => Ok(observation),
+            None => {
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                OBSERVATIONS_BUILT.with(|count| count.set(count.get() + 1));
+                self.flat_policy_observation_v4(expected)
+            }
+        }
+    }
+
+    fn build_flat_scoring_decision_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+        encoder: &mut FlatDecisionEncoderV4,
+        buffers: &mut FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        let observation = if self.is_cube_v1() {
+            let observation = self.scorer_observation_v4(expected, observation)?;
             if observation.projection.public_shroud.is_some() {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
@@ -133,10 +205,20 @@ impl FastActorSessionV1 {
                     actor,
                 )
                 .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
-            let frozen_v7 = crate::policy_observation_v7::policy_observation_extensions_v7(
-                self.game_state(),
-                actor,
-            )
+            // Inside the FlatV9 scope the Cube builders accept a life-payment
+            // Ward, so the frozen rows are compared with that flag set too
+            // (design v8 B7); outside it the frozen builder keeps refusing.
+            let frozen_v7 = if crate::flat_policy_v6::in_v9_scope_v1() {
+                crate::policy_observation_v7::policy_observation_extensions_v7_accepting_life_ward(
+                    self.game_state(),
+                    actor,
+                )
+            } else {
+                crate::policy_observation_v7::policy_observation_extensions_v7(
+                    self.game_state(),
+                    actor,
+                )
+            }
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
             // The common builder is golden-bound. Prove its frozen rows are
             // exactly the separately produced Cube rows before consuming them.
@@ -150,15 +232,21 @@ impl FastActorSessionV1 {
             if observation.extensions != cube_v6 || cube_v7_frozen_rows != frozen_v7 {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
-        }
-        let mut decision = encoder
-            .common
-            .build_scoring_owned_v4(self, expected, buffers)?;
+            Some(observation)
+        } else {
+            observation
+        };
+        let mut decision =
+            encoder
+                .common
+                .build_scoring_owned_v4(self, expected, observation, buffers)?;
         // FlatV7: the London facts of a pregame decision; None in-game.
         decision.extensions.london_pregame = self
             .flat_london_pregame_v7()
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
         decision.extensions.cube_flat_action_v1 = self.is_cube_v1();
+        decision.extensions.cube_flat_action_v9 =
+            self.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1();
         Ok(decision)
     }
 }
@@ -241,6 +329,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v4_scoped_extensions_match_rebuilt_rows_tensors_and_outputs() {
+        use crate::native_flat_tensorizer_v4::encoded_decision_view_v4;
+        use crate::native_policy_value_net_v1::{
+            NativePolicyValueModelConfigV1, NativePolicyValueNetV1,
+        };
+        use crate::rl::scoring_extensions_v4::take_counts;
+
+        let model =
+            NativePolicyValueNetV1::runner_fixed_v1(NativePolicyValueModelConfigV1::contract_v1())
+                .unwrap();
+        let compare = |session: FastActorSessionV1| {
+            let FastActorResponseV1::Decision(expected) = session.current_response() else {
+                panic!("missing decision");
+            };
+            take_counts();
+            let mut control = OwnedScoringV4::default();
+            let rebuilt = session
+                .build_flat_scoring_decision_v4(
+                    expected,
+                    None,
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut control.buffers(),
+                )
+                .unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            let mut actual = OwnedScoringV4::default();
+            let scored = actual.encode(&session).unwrap();
+            assert_eq!(take_counts(), (1, 2), "one build and two hits in one score");
+            assert_eq!(scored, rebuilt);
+            assert_eq!(actual, control);
+
+            let encode = |view| {
+                let mut tensorizer = NativeFlatTensorizerV4::default();
+                let mut tensor = NativeFlatDecisionTensorV4::default();
+                tensorizer.fill(view, &mut tensor).unwrap();
+                let canonical = tensorizer.canonical_observation_v1().to_vec();
+                assert!(!canonical.is_empty());
+                let output = model
+                    .forward_feature_transfer_v4(encoded_decision_view_v4(&tensor))
+                    .unwrap();
+                assert_eq!(output.logits.len(), expected.legal_action_count as usize);
+                assert!(!output.logits.is_empty());
+                let t = &tensor.common;
+                let bits = t
+                    .state
+                    .iter()
+                    .chain(&t.object_features)
+                    .chain(&t.edge_features)
+                    .chain(&t.action_features)
+                    .chain(&t.action_ref_features)
+                    .chain(&output.logits)
+                    .chain([&output.value])
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>();
+                (canonical, tensor, bits)
+            };
+            assert_eq!(encode(actual.view(&scored)), encode(control.view(&rebuilt)));
+            scored.extensions
+        };
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let state = crate::rl_session::search_library_fixture_v3(
+                actor,
+                0,
+                &["Forest", "Forest", "Island"],
+                false,
+                false,
+                false,
+            );
+            assert!(compare(FastActorSessionV1::from_v3_fixture_state(state))
+                .decision_local_library
+                .is_some());
+        }
+
+        let (mut state, hunter) =
+            crate::rl_session::avenging_hunter_hidden_source_with_stack_historical_rows_state_v1();
+        shuffle_trigger_source_into_library_v1(&mut state, hunter, PlayerId::P0);
+        let rows = compare(FastActorSessionV1::from_v3_fixture_state(state));
+        use HistoricalSourceContextV7::{PendingTrigger, Stack};
+        assert_eq!(
+            rows.historical_public_sources
+                .iter()
+                .map(|row| row.context)
+                .collect::<Vec<_>>(),
+            [
+                Stack { stack_index: 1 },
+                Stack { stack_index: 2 },
+                PendingTrigger { position: 0 }
+            ]
+        );
+    }
+
+    #[test]
+    fn v4_failed_score_drops_the_entry_and_preserves_the_published_rows() {
+        use crate::rl::scoring_extensions_v4::take_counts;
+        let session = FastActorSessionV1::from_v3_fixture_state(public_counter_state_v1().0);
+        let mut control = OwnedScoringV4::default();
+        let expected = control.encode(&session).unwrap();
+        let mut output = OwnedScoringV4::default();
+        assert_eq!(output.encode(&session).unwrap(), expected);
+        take_counts();
+        for (oil, error) in [
+            (0, FlatDecisionErrorV2::UnsupportedVisibleObservation),
+            (1, FlatDecisionErrorV2::ObservationContract),
+        ] {
+            let (mut state, card) = public_counter_state_v1();
+            state.objects.get_mut(card).counters.charge = 1;
+            state.objects.get_mut(card).counters.oil = oil;
+            let bad = FastActorSessionV1::from_v3_fixture_state(state);
+            assert_eq!(output.encode(&bad), Err(error));
+            assert_eq!(take_counts(), (1, 1));
+            assert_eq!(output, control);
+            crate::rl::policy_observation_extensions_v6(bad.game_state(), PlayerId::P0).unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            assert_eq!(output.encode(&session).unwrap(), expected);
+            assert_eq!(take_counts(), (1, 2));
+            assert_eq!(output, control);
+        }
+    }
+
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
+    #[test]
+    fn v4_discard_projection_and_cube_keep_their_own_producers() {
+        use crate::engine::{self, Action};
+        use crate::policy_observation_v6::tests::{advance_to_end_for, put, ready_state};
+        use crate::rl::scoring_extensions_v4::take_counts;
+        let mut state = ready_state();
+        for _ in 0..4 {
+            put(&mut state, PlayerId::P0, "Island", crate::state::Zone::Hand);
+            put(&mut state, PlayerId::P0, "Snap", crate::state::Zone::Hand);
+        }
+        // A large hand alone takes the short cleanup path in the base
+        // catalog. Real damage must remain on the live board at discard.
+        let card = put(
+            &mut state,
+            PlayerId::P0,
+            "Myr Enforcer",
+            crate::state::Zone::Battlefield,
+        );
+        state.objects.get_mut(card).damage = 2;
+        state.players[0].lands_played_this_turn = 1;
+        advance_to_end_for(&mut state, PlayerId::P0);
+        for _ in 0..2 {
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let cleanup = FastActorSessionV1::from_v3_fixture_state(state);
+        assert!(engine::ordinary_cleanup_v1::newly_staged_discard(
+            cleanup.game_state()
+        ));
+        assert_eq!(cleanup.game_state().objects.get(card).damage, 2);
+        let FastActorResponseV1::Decision(discard) = cleanup.current_response() else {
+            panic!("missing discard");
+        };
+        let projected = cleanup.flat_policy_observation_v4(discard).unwrap();
+        assert_eq!(projected.projection.surface.battlefield[0][0].damage, 0);
+        let cube = FastActorSessionV1::from_cube_v1_fixture_state(public_counter_state_v1().0);
+        assert!(cube.is_cube_v1() && cube.game_state().engine.pending_discard.is_none());
+        for session in [&cleanup, &cube] {
+            take_counts();
+            let mut actual = OwnedScoringV4::default();
+            let scored = actual.encode(session).unwrap();
+            assert_eq!(take_counts(), (0, 0));
+            assert_eq!(scored.extensions.cube_flat_action_v1, session.is_cube_v1());
+        }
+    }
+
     fn public_counter_state_v1() -> (crate::state::GameState, crate::ids::ObjectId) {
         use crate::policy_observation_v6::tests::{put, ready_state};
         use crate::state::Zone;
@@ -303,11 +557,11 @@ mod tests {
         if land_in_hand {
             put(&mut state, PlayerId::P0, "Mountain", Zone::Hand);
         }
-        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(mox)).unwrap();
         let option_count = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 Decision::ChooseEffectOption {
                     player,
@@ -388,8 +642,12 @@ mod tests {
         }
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
         for spell in spells {
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -462,12 +720,14 @@ mod tests {
                     Decision::CastSpellOrPass { activatable_abilities, .. }
                         if activatable_abilities.contains(&(source, 0))
                 ));
-                engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0))
+                    .unwrap();
                 if let Decision::ChooseCostTargets { candidates, .. } =
                     engine::advance_until_decision(&mut state)
                 {
                     assert!(candidates.contains(&returned));
-                    engine::step(&mut state, Action::ChooseCostTarget(returned)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(returned))
+                        .unwrap();
                 }
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
@@ -479,11 +739,11 @@ mod tests {
             assert_eq!(state.objects.get(ninja).zone, Zone::Hand);
 
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.priority_player, observer);
             let stacked = state.clone();
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -491,11 +751,26 @@ mod tests {
             assert_eq!(state.stack.len(), usize::from(activate_twice));
             assert_eq!(state.objects.get(ninja).zone, Zone::Battlefield);
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert_eq!(state.priority_player, observer);
             [stacked, state]
         })
+    }
+
+    #[test]
+    fn pauper_search_skips_either_hidden_copy_of_the_same_public_ability() {
+        use crate::regret_census_v1::stage4a::pauper_play::opponent_hand_ability;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for [stacked, resolved] in issue567_ninjutsu_worlds(
+                actor,
+                crate::state::GameState::enable_hand_knowledge_by_name_v2,
+                false,
+            ) {
+                assert!(opponent_hand_ability(&stacked, actor.opponent()));
+                assert!(!opponent_hand_ability(&resolved, actor.opponent()));
+            }
+        }
     }
 
     fn issue567_ninja_row_count(state: &crate::state::GameState, actor: PlayerId) -> usize {
@@ -621,12 +896,13 @@ mod tests {
         put(&mut initial, observer, "Lightning Bolt", Zone::Hand);
         initial.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
         initial.players[observer.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut initial, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut initial, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseEffectOption {
@@ -634,7 +910,7 @@ mod tests {
                 ..
             }
         ));
-        engine::step(&mut initial, Action::ChooseEffectOption(1)).unwrap();
+        engine::issue_and_step_for_test(&mut initial, Action::ChooseEffectOption(1)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut initial),
             Decision::ChooseCostTargets { .. }
@@ -643,7 +919,7 @@ mod tests {
         let mut encoder = FlatDecisionEncoderV4::default();
         let tensors = [known, hidden].map(|chosen| {
             let mut state = initial.clone();
-            engine::step(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(chosen)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }
@@ -653,7 +929,7 @@ mod tests {
             assert_eq!(paid.object, chosen);
             assert!(paid.visible_to(observer));
             if state.priority_player == actor {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             let (owned, decision) = issue567_encode(state, observer, &mut encoder);
             let [cost] = decision
@@ -831,19 +1107,20 @@ mod tests {
         put(&mut state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
         state.players[0].mana_pool[ManaColor::U.pool_index()] = 6;
         state.players[1].mana_pool[ManaColor::R.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
         if state.priority_player == PlayerId::P0 {
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
         let FastActorResponseV1::Decision(current) = session.current_response() else {
@@ -934,14 +1211,17 @@ mod tests {
                     player: PlayerId::P1,
                     ..
                 } => {
-                    engine::step(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0))
+                        .unwrap();
                 }
                 Decision::CastSpellOrPass { .. }
                     if state.step == Step::Main1 && state.stack.is_empty() =>
                 {
                     break
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("expected opening reveal or priority, got {other:?}"),
             }
         }
@@ -960,14 +1240,16 @@ mod tests {
 
         let mox = put(&mut state, PlayerId::P0, "Mox Pearl", Zone::Hand);
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        engine::step(&mut state, Action::CastSpell(mox)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(mox)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
                 Decision::ChooseEffectOption {
                     player: PlayerId::P0,
                     ..
                 } => break,
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("expected Chancellor tax or priority, got {other:?}"),
             }
         }
@@ -1237,16 +1519,20 @@ mod tests {
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
         match scenario {
             "player" => {
-                engine::step(&mut state, Action::CastSpell(source)).unwrap();
-                engine::step(&mut state, Action::ChooseTarget(Target::Player(opponent))).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut state,
+                    Action::ChooseTarget(Target::Player(opponent)),
+                )
+                .unwrap();
             }
             "kicked" => {
-                engine::step(&mut state, Action::CastSpell(source)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
                 assert!(matches!(
                     engine::advance_until_decision(&mut state),
                     Decision::ChooseKicker { .. }
                 ));
-                engine::step(&mut state, Action::ChooseKicker(true)).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(true)).unwrap();
             }
             "empty" => {}
             _ => panic!("unknown scenario"),
@@ -1426,12 +1712,12 @@ mod tests {
             state.players[0].mana_pool[ManaColor::R.pool_index()] = 5;
             let spell = put(&mut state, PlayerId::P0, "Goblin Bushwhacker", Zone::Hand);
             put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
-            engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseKicker { .. }
             ));
-            engine::step(&mut state, Action::ChooseKicker(kicked)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseKicker(kicked)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { .. }

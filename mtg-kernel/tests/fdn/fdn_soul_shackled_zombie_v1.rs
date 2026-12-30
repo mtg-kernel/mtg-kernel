@@ -388,7 +388,8 @@ fn finalized_contract_shape_and_entry_receipt_forgery_refuse_after_restore() {
         finish_targets(&mut state, &[one, two]);
         for corrupt in 0..6 {
             let mut forged = restore(&state);
-            let other_contract = StackTargetContractV4::capture(&forged, Target::Object(other));
+            let other_contract =
+                StackTargetContractV4::try_capture(&forged, Target::Object(other)).unwrap();
             let item = forged.stack.last_mut().unwrap();
             match corrupt {
                 0 => {

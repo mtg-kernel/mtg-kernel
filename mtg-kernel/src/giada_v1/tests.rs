@@ -29,7 +29,7 @@ fn quiet(s: &mut GameState, d: Decision) {
         }
         other => panic!("unexpected actual native choice:{other:?}"),
     };
-    engine::step(s, action).unwrap();
+    engine::issue_and_step_for_test(s, action).unwrap();
     assert!(s.engine.halted.is_none());
 }
 fn settle(s: &mut GameState) {
@@ -76,12 +76,12 @@ fn cast(s: &mut GameState, actor: PlayerId, spell: ObjectId, target: Option<Obje
         .map(|n| usize::from(*n))
         .sum();
     let restricted_before = s.players[actor.index()].restricted_mana_pool.0.len();
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(engine::advance_until_decision(s),Decision::ChooseTargets{legal_targets,..}if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(s, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseTarget(Target::Object(target))).unwrap();
     }
     // Native Step announces the cast/target; Advance finalizes the pending
     // cast, pays its actual quote and publishes the original spell before
@@ -268,7 +268,8 @@ fn floating_mana_survives_source_departure_and_restore_without_losing_restrictio
             let angel = put(&mut state, actor, "Youthful Valkyrie", Zone::Hand);
             let other = put(&mut state, actor, "Helpful Hunter", Zone::Hand);
             priority(&mut state, actor);
-            engine::step(&mut state, Action::ActivateManaAbility(giada)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(giada))
+                .unwrap();
             assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
             let unit = state.players[actor.index()].restricted_mana_pool.0[0].clone();
             assert_eq!(
@@ -312,7 +313,7 @@ fn angel_only_mana_cannot_pay_noncreature_spells_or_activated_abilities() {
         let helpful = put(&mut state, actor, "Helpful Hunter", Zone::Hand);
         let banishing = put(&mut state, actor, "Banishing Light", Zone::Hand);
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateManaAbility(giada)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(giada)).unwrap();
         let decision = engine::advance_until_decision(&mut state);
         assert!(
             matches!(decision, Decision::CastSpellOrPass { castable_spells, activatable_abilities, .. }
@@ -499,7 +500,7 @@ fn convoke_payment_primitive_distinguishes_tapping_a_creature_from_spending_rest
         )
         .is_none());
         priority(&mut state, actor);
-        engine::step(&mut state, Action::ActivateManaAbility(giada)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(giada)).unwrap();
         // A separate summoning-sick creature may Convoke but cannot produce
         // mana. The only white mana is the real saved Angel-only unit.
         let elf = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);

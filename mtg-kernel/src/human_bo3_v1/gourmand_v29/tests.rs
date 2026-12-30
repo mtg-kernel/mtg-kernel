@@ -181,8 +181,9 @@ fn ward_state(actor: PlayerId) -> GameState {
         ["Lightning Bolt", "Lightning Bolt"].map(|name| put(&mut state, actor, name, Zone::Hand));
     state.players[actor.index()].mana_pool[ManaColor::R.pool_index()] = 8;
     for spell in spells {
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(terror))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(terror)))
+            .unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -302,14 +303,14 @@ mod future_printed {
         assert!(
             matches!(next(&mut state),Decision::CastSpellOrPass {player,castable_spells,..} if player==actor && castable_spells.contains(&source))
         );
-        engine::step(&mut state, Action::CastSpell(source)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         for _ in 0..30 {
             let decision = next(&mut state);
             if state.objects.get(source).zone == Zone::Battlefield && state.stack.is_empty() {
                 break;
             }
             assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
         assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
         // Explicit physical haste grant, without fabricating a printed attack root.
@@ -329,10 +330,16 @@ mod future_printed {
             match next(&mut state) {
                 Decision::DeclareAttackers { eligible, .. } => {
                     assert!(eligible.contains(&source));
-                    engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::DeclareAttackers(vec![source]),
+                    )
+                    .unwrap();
                     break;
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual combat {other:?}"),
             }
         }
@@ -352,7 +359,9 @@ mod future_printed {
                     );
                     return (state, source, other);
                 }
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 other => panic!("actual cost {other:?}"),
             }
         }

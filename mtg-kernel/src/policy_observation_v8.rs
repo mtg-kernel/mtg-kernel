@@ -42,6 +42,8 @@ pub struct ObservationV8 {
 #[serde(deny_unknown_fields)]
 pub struct PolicyObservationExtensionsV8 {
     pub pending_cast_object_cost: Option<PendingCastObjectCostV6>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_staged_escape_v1: Option<crate::policy_observation_v6::PendingStagedEscapeV1>,
     pub decision_local_library: Option<DecisionLocalLibraryV6>,
     pub historical_public_sources: Vec<HistoricalPublicSourceV8>,
     pub pending_chosen_creature_cost: Option<PendingChosenCreatureCostV6>,
@@ -136,6 +138,16 @@ fn projected_card_sources(base: &crate::rl::PolicyObservationStorageV6) -> Vec<C
         sources.push(cost.source.clone());
         sources.extend(cost.selected.iter().cloned());
     }
+    if let Some(cost) = &extensions.pending_staged_escape_v1 {
+        sources.push(cost.source.clone());
+        if let crate::policy_observation_v6::EscapeStageV1::Paying { groups, .. } = &cost.stage {
+            sources.extend(
+                groups
+                    .iter()
+                    .flat_map(|g| g.selected.iter().flatten().cloned()),
+            );
+        }
+    }
     if let Some(cost) = &extensions.pending_chosen_creature_cost {
         sources.push(cost.source.clone());
     }
@@ -220,24 +232,14 @@ pub(crate) struct PolicyObservationStorageV8 {
     pub extensions: PolicyObservationExtensionsV8,
 }
 
-pub(crate) fn observation_storage_v8(
+/// The life-payment Ward records of `state`: the pending payment at the
+/// payer's own `CounterUnlessPaysLife` Boolean, and every queued life Ward
+/// trigger on the stack, bound to its validated targeter
+/// (`effect::validated_life_ward_observation_targeter`). Shared by the V8
+/// observation and the FlatV9 extension (`flat_policy_v6.rs`, design v8 B8).
+pub(crate) fn life_ward_payments_v8(
     state: &GameState,
-    actor: PlayerId,
-    base: crate::rl::PolicyObservationStorageV6,
-) -> Result<PolicyObservationStorageV8> {
-    // Discover identities from the projection, never from hidden objects.
-    let mut sources = projected_card_sources(&base);
-    let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
-        state,
-        actor,
-        base.extensions.clone(),
-    )?;
-    sources.extend(
-        v7.historical_public_sources
-            .iter()
-            .map(|row| row.source.clone()),
-    );
-    let ward_life_card_traits = life_ward_card_traits(state, sources)?;
+) -> Result<(Option<WardLifePaymentV8>, Vec<QueuedWardLifePaymentV8>)> {
     let payment = |trigger: &StackItem| -> Result<Option<WardLifePaymentV8>> {
         crate::effect::validated_life_ward_observation_targeter(state, trigger)
             .map_err(RlContractError)?
@@ -290,10 +292,33 @@ pub(crate) fn observation_storage_v8(
                 })?);
         }
     }
+    Ok((pending_ward_life_payment, queued_ward_life_payments))
+}
+
+pub(crate) fn observation_storage_v8(
+    state: &GameState,
+    actor: PlayerId,
+    base: crate::rl::PolicyObservationStorageV6,
+) -> Result<PolicyObservationStorageV8> {
+    // Discover identities from the projection, never from hidden objects.
+    let mut sources = projected_card_sources(&base);
+    let v7 = crate::policy_observation_v7::policy_observation_extensions_v7_from_v6(
+        state,
+        actor,
+        base.extensions.clone(),
+    )?;
+    sources.extend(
+        v7.historical_public_sources
+            .iter()
+            .map(|row| row.source.clone()),
+    );
+    let ward_life_card_traits = life_ward_card_traits(state, sources)?;
+    let (pending_ward_life_payment, queued_ward_life_payments) = life_ward_payments_v8(state)?;
     Ok(PolicyObservationStorageV8 {
         base,
         extensions: PolicyObservationExtensionsV8 {
             pending_cast_object_cost: v7.pending_cast_object_cost,
+            pending_staged_escape_v1: v7.pending_staged_escape_v1,
             decision_local_library: v7.decision_local_library,
             historical_public_sources: v7
                 .historical_public_sources
@@ -349,12 +374,13 @@ pub(crate) mod tests {
             let snap = put(&mut state, actor, "Snap", Zone::Hand);
             assert!(matches!(engine::advance_until_decision(&mut state),
                 Decision::CastSpellOrPass { player, .. } if player == actor));
-            engine::step(&mut state, Action::CastSpell(snap)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(snap)).unwrap();
             assert!(matches!(
                 engine::advance_until_decision(&mut state),
                 Decision::ChooseTargets { .. }
             ));
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(sire))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(sire)))
+                .unwrap();
         }
         if pending {
             for _ in 0..32 {
@@ -364,9 +390,9 @@ pub(crate) mod tests {
                         ..
                     } => return state,
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
-                    Decision::OrderTriggers { pending, .. } => engine::step(
+                    Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::OrderTriggers((0..pending.len()).collect()),
                     )

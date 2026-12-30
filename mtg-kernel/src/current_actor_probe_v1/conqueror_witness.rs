@@ -9,6 +9,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::linked_aura_operation_v1::PandaReplayBorrowV1;
 use crate::snack_wide_life_v59::custody::JournalV59;
 use crate::state::GameState;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::Deserialize;
 
 /// Longest event text kept in one witness line.
@@ -131,7 +133,8 @@ fn replay_v49(state: &GameState, at: usize, input: u64) -> Result<Option<String>
     replay
         .engine
         .event_history
-        .push(state.engine.event_history[input].clone());
+        .push(state.engine.event_history[input].clone())
+        .defer_crossing_v1();
     let sidecars = state
         .engine
         .event_history
@@ -148,7 +151,11 @@ fn replay_v49(state: &GameState, at: usize, input: u64) -> Result<Option<String>
     let gain = ProposedEvent::life_gain(source.controller, amount);
     let start = match sidecars.as_slice() {
         [(position, borrow, event)] if *position == input + 1 => {
-            replay.engine.event_history.push((*event).clone());
+            replay
+                .engine
+                .event_history
+                .push((*event).clone())
+                .defer_crossing_v1();
             let start = replay.engine.event_history.len();
             crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
                 &mut replay,
@@ -203,7 +210,8 @@ fn replay_v59(state: &GameState, at: usize, input: u64) -> Result<Option<String>
     replay
         .engine
         .event_history
-        .push(state.engine.event_history[input].clone());
+        .push(state.engine.event_history[input].clone())
+        .defer_crossing_v1();
     let start = replay.engine.event_history.len();
     crate::linked_aura_operation_v1::with_panda_replay_borrow_v1(
         &mut replay,

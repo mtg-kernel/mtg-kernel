@@ -325,7 +325,7 @@ fn committed_power_activation_forgeries_refuse_readonly_after_restore() {
                         })
                         .unwrap()
                         .clone();
-                    state.engine.event_history.push(event);
+                    let _ = state.engine.event_history.push(event);
                 }
                 6 => {
                     let event = state

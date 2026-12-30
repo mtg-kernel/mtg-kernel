@@ -36,6 +36,7 @@ use mtg_kernel::cube_deck_signal_v1::{
     NONLAND_CARDS, PART_A_GAMES_PER_PAIR, RUN_RECORD_SCHEMA, SEED_NAMESPACE,
 };
 use mtg_kernel::cube_draft_v1::{CubeDraftError, CubePool, GameCaps};
+use mtg_kernel::cube_training_driver_v1::{open_regular_file_v1, read_regular_file_v1};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,8 +117,19 @@ impl Args {
     }
 }
 
+/// PR4 round B4: every input through the library's one read path (a regular
+/// file by its own metadata before any open).
 fn read_bytes(path: &str) -> Fallible<Vec<u8>> {
-    std::fs::read(path).map_err(|error| format!("{path}: {error}"))
+    read_regular_file_v1(path).map_err(|error| format!("{path}: {error}"))
+}
+
+/// A worker's progress note, through the read path; none when it is absent or
+/// unreadable (the worker has not named a game).
+fn read_progress(path: &Path) -> String {
+    read_regular_file_v1(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_default()
 }
 
 fn utf8(path: &str, bytes: &[u8]) -> Fallible<String> {
@@ -315,7 +327,7 @@ fn death_of(status: ExitStatus) -> ProcessDeath {
 /// writing) is cut off.
 fn complete_lines(path: &Path) -> Fallible<u64> {
     let mut bytes = Vec::new();
-    match File::open(path) {
+    match open_regular_file_v1(path) {
         Ok(mut file) => {
             file.read_to_end(&mut bytes)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -354,8 +366,8 @@ fn spawn(args: &Args, part: &WorkerPart) -> Fallible<Child> {
 }
 
 fn part_progress(part: &WorkerPart) -> (u64, String) {
-    let size = std::fs::metadata(&part.out).map_or(0, |meta| meta.len());
-    let current = std::fs::read_to_string(&part.progress).unwrap_or_default();
+    let size = std::fs::symlink_metadata(&part.out).map_or(0, |meta| meta.len());
+    let current = read_progress(&part.progress);
     (size, current)
 }
 
@@ -476,7 +488,7 @@ fn supervise(args: &Args) -> Fallible<()> {
             }
             // The worker names the game it starts before playing it; a
             // death anywhere else (start-up, writing) stops the run.
-            let named = std::fs::read_to_string(&part.progress).unwrap_or_default();
+            let named = read_progress(&part.progress);
             if named.trim() != written.to_string() || written >= part.end || written < part.next {
                 kill_all(&mut parts);
                 return Err(format!(
@@ -523,8 +535,8 @@ fn supervise(args: &Args) -> Fallible<()> {
         File::create_new(&out).map_err(|error| format!("{}: {error}", out.display()))?;
     let mut games = 0u64;
     for part in &parts {
-        let file =
-            File::open(&part.out).map_err(|error| format!("{}: {error}", part.out.display()))?;
+        let file = open_regular_file_v1(&part.out)
+            .map_err(|error| format!("{}: {error}", part.out.display()))?;
         for line in BufReader::new(file).lines() {
             let line = line.map_err(|error| format!("{}: {error}", part.out.display()))?;
             let index = serde_json::from_str::<Value>(&line)

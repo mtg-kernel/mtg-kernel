@@ -122,6 +122,31 @@ pub struct AsyncRolloutConfigV2 {
     pub starting_player: Option<PlayerId>,
 }
 
+/// The wall time a batch of games may take: the configured limit, except for
+/// the library's tests in CI. They share a small machine with other
+/// multithreaded tests, where a batch can be slow without being stuck. The CI
+/// workflows set `MTG_CI_TEST_WALL_LIMIT_SECONDS`, and a limit of ten seconds
+/// or more is then at least that long. Shorter ones belong to the tests of
+/// the limit itself. Measurements that run through the test harness do not
+/// set the variable and keep their limits.
+pub(crate) fn wall_limit_v2(limit: Duration) -> Duration {
+    #[cfg(test)]
+    if let Ok(seconds) = std::env::var("MTG_CI_TEST_WALL_LIMIT_SECONDS") {
+        return lifted_wall_limit_v2(limit, &seconds);
+    }
+    limit
+}
+
+#[cfg(test)]
+fn lifted_wall_limit_v2(limit: Duration, seconds: &str) -> Duration {
+    let floor = Duration::from_secs(seconds.parse().expect("a whole number of seconds"));
+    if limit >= Duration::from_secs(10) {
+        limit.max(floor)
+    } else {
+        limit
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AsyncRolloutMetricsV2 {
     /// Full successful API latency, including validation, allocation, thread
@@ -1239,7 +1264,7 @@ pub fn run_seeded_uniform_async_rollout_v2(
         return Err(AsyncRolloutErrorV2::InvalidSchedulerTimeout);
     }
     let scheduler_deadline = api_started
-        .checked_add(config.scheduler_timeout)
+        .checked_add(wall_limit_v2(config.scheduler_timeout))
         .ok_or(AsyncRolloutErrorV2::InvalidSchedulerTimeout)?;
     if config.episode_count == 0 {
         return Err(AsyncRolloutErrorV2::EmptyEpisodeRange);
@@ -1750,7 +1775,9 @@ mod tests {
             logical_lane_count,
             worker_count,
             sessions_per_worker,
-            Instant::now().checked_add(Duration::from_secs(10)).unwrap(),
+            Instant::now()
+                .checked_add(Duration::from_secs(600))
+                .unwrap(),
         ))
     }
 
@@ -1956,6 +1983,22 @@ mod tests {
     }
 
     #[test]
+    fn ci_lifts_only_wall_limits_of_ten_seconds_or_more() {
+        let seconds = Duration::from_secs;
+        for (limit, expected) in [
+            (Duration::from_nanos(1), Duration::from_nanos(1)),
+            (seconds(1), seconds(1)),
+            (seconds(10), seconds(600)),
+            (seconds(30), seconds(600)),
+            (seconds(600), seconds(600)),
+            (seconds(86_400), seconds(86_400)),
+            (Duration::MAX, Duration::MAX),
+        ] {
+            assert_eq!(lifted_wall_limit_v2(limit, "600"), expected);
+        }
+    }
+
+    #[test]
     fn cooperative_deadline_fails_closed_and_joins_spawned_workers() {
         let test_state = acquire_async_rollout_test_guard_v2();
         let mut expired = config();
@@ -1993,7 +2036,7 @@ mod tests {
         }
         shared.counters.start.store(true, Ordering::Release);
         shared.wake_worker(0);
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let wait_deadline = Instant::now() + Duration::from_secs(600);
         while shared.counters.quiescent_workers.load(Ordering::Acquire) & 1 == 0 {
             assert!(
                 Instant::now() < wait_deadline,

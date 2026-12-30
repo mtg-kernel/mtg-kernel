@@ -29,7 +29,7 @@ fn pass(state: &mut GameState, decision: Decision) {
         }
         other => panic!("unexpected Valkyrie's Call decision: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 
@@ -65,14 +65,15 @@ fn paid_cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Op
         matches!(decision, Decision::CastSpellOrPass { castable_spells, .. }
         if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         let choice = engine::advance_until_decision(state);
         assert!(
             matches!(choice, Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
     }
     settle(state);
 }
@@ -99,13 +100,13 @@ fn cast_until_call_trigger(
         matches!(decision, Decision::CastSpellOrPass { castable_spells, .. }
         if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     let choice = engine::advance_until_decision(state);
     assert!(
         matches!(choice, Decision::ChooseTargets { legal_targets, .. }
         if legal_targets.contains(&Target::Object(target)))
     );
-    engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target))).unwrap();
     for _ in 0..40 {
         let decision = engine::advance_until_decision(state);
         assert!(state.engine.halted.is_none());

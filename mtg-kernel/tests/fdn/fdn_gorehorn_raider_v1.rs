@@ -319,11 +319,10 @@ fn control_primitive(state: &mut GameState, object: ObjectId, controller: Player
     let source = put(state, controller, "Lightning Bolt", Zone::Hand);
     let mut ctx = mtg_kernel::effect::ExecCtx::no_targets(source, controller);
     ctx.targets.push(Target::Object(object));
-    ctx.target_contracts
-        .push(mtg_kernel::state::StackTargetContractV4::capture(
-            state,
-            Target::Object(object),
-        ));
+    ctx.target_contracts.push(
+        mtg_kernel::state::StackTargetContractV4::try_capture(state, Target::Object(object))
+            .unwrap(),
+    );
     effect::execute(
         &EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index: 0 },
         &ctx,
@@ -555,10 +554,11 @@ fn gorehorn_publication_preparation_and_actual_damage_operation_erasure_refuse_r
                 _ => {
                     bad.stack.last_mut().unwrap().targets = vec![Target::Player(actor)];
                     bad.stack.last_mut().unwrap().v4.target_contracts =
-                        vec![mtg_kernel::state::StackTargetContractV4::capture(
+                        vec![mtg_kernel::state::StackTargetContractV4::try_capture(
                             &original,
                             Target::Player(actor),
-                        )];
+                        )
+                        .unwrap()];
                 }
             }
             let before = serde_json::to_vec(&bad).unwrap();

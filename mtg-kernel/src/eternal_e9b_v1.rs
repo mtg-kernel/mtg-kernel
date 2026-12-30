@@ -37,6 +37,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, StackItemKind, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -257,7 +258,7 @@ const BRIDGEWORKS_BATTLE: &str = "Bridgeworks Battle";
 const CAULDRON_FAMILIAR: &str = "Cauldron Familiar";
 const DAUTHI_VOIDWALKER: &str = "Dauthi Voidwalker";
 const ELDRAZI_REPURPOSER: &str = "Eldrazi Repurposer";
-const ELVISH_SPIRIT_GUIDE: &str = "Elvish Spirit Guide";
+pub(crate) const ELVISH_SPIRIT_GUIDE: &str = "Elvish Spirit Guide";
 const JEWEL_THIEF: &str = "Jewel Thief";
 const MAI: &str = "Mai, Scornful Striker";
 const MOMENTUM_BREAKER: &str = "Momentum Breaker";
@@ -346,17 +347,6 @@ fn battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
 
 fn is_creature(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Creature)
-}
-
-/// Whether `object` is a physical card rather than a token or a spell copy.
-fn is_card(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        !live.v4.is_token
-            && live.spell_copy_origin.is_none()
-            && CARD_DEFS
-                .get(live.card_def as usize)
-                .is_some_and(|def| !def.is_token)
-    })
 }
 
 /// Target `index` if it still names its announced incarnation, in `zone`.
@@ -469,10 +459,16 @@ fn exiled_to_bottom_in_random_order(
         return;
     }
     for card in &exiled {
-        event::propose_and_commit(
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cascade bottom iteration");
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::public_library_insert(card.object, event::LibraryPlacement::Bottom),
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
     }
     let moved = exiled
         .iter()
@@ -1084,8 +1080,10 @@ pub(crate) fn execute(op: &E9bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(target) = bound_target_in(ctx, state, 0, Zone::Battlefield) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
-            if state.objects.get(target).zone != Zone::Exile {
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))
+                .is_err()
+                || state.objects.get(target).zone != Zone::Exile
+            {
                 return;
             }
             // "If you do, Thief of Existence gains ...": the Thief is usually
@@ -1192,6 +1190,22 @@ pub(crate) fn drive(
     op: &E9bOpV1,
     path: Vec<u16>,
 ) -> Result<bool, String> {
+    try_drive(state, continuation, op, path).map_err(|stop| match stop {
+        StopV1::Crossed(crossed) => {
+            crossed.settle_at(state, continuation.ctx.source);
+            crate::step_bound_v1::RECONSTRUCTION_CROSSED_V1.to_owned()
+        }
+        StopV1::Refused(reason) => reason,
+    })
+}
+
+fn try_drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &E9bOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    crossed_v1(state)?;
     let controller = continuation.ctx.controller;
     match op {
         E9bOpV1::CascadeV1 => {
@@ -1218,7 +1232,7 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             let controlled = state.objects.get(target).controller == controller;
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand));
+            event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Hand))?;
             if controlled {
                 push_frame(continuation, draw_one(), &path);
             }
@@ -1399,13 +1413,13 @@ pub(crate) fn drive(
                 .take(count)
                 .copied()
                 .collect::<Vec<_>>();
-            event::propose_and_commit_batch(
+            event::try_propose_and_commit_batch(
                 state,
                 milled
                     .iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Graveyard))
                     .collect(),
-            );
+            )?;
             let creatures = milled
                 .into_iter()
                 .filter(|&card| {
@@ -1490,18 +1504,17 @@ pub(crate) fn drive(
             Ok(true)
         }
         E9bOpV1::OswaldSearchV1 => {
-            let paid = continuation
-                .ctx
-                .paid_cost_refs
-                .iter()
-                .find(|paid| {
-                    CARD_DEFS
-                        .get(paid.card_def as usize)
+            // The payment names the card, not what the permanent was. So only
+            // an artifact card counts, or a permanent that was face down. Still
+            // open in #1622: a copy of an artifact, and a permanent that
+            // another effect made one (Liquimetal Coating).
+            let paid = continuation.ctx.paid_cost_refs.iter().find(|paid| {
+                !paid.face_down_v1.is_empty()
+                    || CARD_DEFS
+                        .get(usize::from(paid.card_def))
                         .is_some_and(|def| def.has_type(CardType::Artifact))
-                })
-                .and_then(|paid| CARD_DEFS.get(paid.card_def as usize))
-                .map(|def| def.mana_value);
-            let Some(mana_value) = paid else {
+            });
+            let Some(mana_value) = paid.and_then(|paid| paid.mana_value()) else {
                 return Ok(false);
             };
             push_frame(
@@ -1546,7 +1559,13 @@ fn cascade_exile(state: &mut GameState, continuation: &mut EffectContinuation, p
     let mut exiled = Vec::new();
     let mut hit = None;
     while let Some(&top) = state.players[player.index()].library.first() {
-        event::propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile));
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "cascade exile iteration");
+        if event::try_propose_and_commit(state, ProposedEvent::zone_change(top, Zone::Exile))
+            .is_err()
+        {
+            return;
+        }
         let live = state.objects.get(top);
         if live.zone != Zone::Exile {
             break;
@@ -1599,8 +1618,14 @@ fn finish_pieces(
     chosen: &[EffectObjectBinding],
 ) {
     for card in chosen {
-        if binding_live(state, *card) {
-            event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        if binding_live(state, *card)
+            && event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(card.object, Zone::Hand),
+            )
+            .is_err()
+        {
+            return;
         }
     }
     let rest = revealed
@@ -1624,7 +1649,8 @@ fn finish_tavern(
         if !binding_live(state, *card) {
             return Err("a You Meet in a Tavern card left the library".into());
         }
-        event::propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand));
+        event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, Zone::Hand))
+            .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
         if state.objects.get(card.object).zone == Zone::Hand {
             // spellbench-public-reveal: hand card revealed by the card rules.
             state.reveal_distinct_hand_card(player.opponent(), player, card.object)?;
@@ -1733,7 +1759,7 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "eternal-fixtures") || crossed_v1(state).is_err() {
         return Vec::new();
     }
     for event in events {
@@ -1757,7 +1783,12 @@ pub(crate) fn delayed_triggers(
             } => thief_trigger(state, object, controller_before),
             _ => {}
         }
+        if crossed_v1(state).is_err() {
+            return Vec::new();
+        }
     }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "E9b trigger cleanup");
     prune(state);
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return Vec::new();
@@ -1806,7 +1837,7 @@ fn mai_triggers(state: &mut GameState, spell: ObjectId, caster: PlayerId) {
         .objects
         .try_get(spell)
         .is_none_or(|live| live.zone != Zone::Stack)
-        || is_creature(state, spell)
+        || crate::trigger::selected_spell_types(state, spell).contains(&CardType::Creature)
     {
         return;
     }
@@ -1869,7 +1900,16 @@ fn pestilence_triggers(state: &mut GameState) {
 
 /// Arcane Denial: "at the beginning of the next turn's upkeep".
 fn denial_triggers(state: &mut GameState) {
-    if let Err(source) = crate::eternal_cards_v1::owned_draws_v1::denial::queue_due(state) {
+    let queued = crate::eternal_cards_v1::owned_draws_v1::denial::queue_due(state);
+    if crossed_v1(state).is_err() {
+        return;
+    }
+    if let Err(source) = queued {
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(
+            state,
+            "Arcane Denial observer refusal",
+        );
         halt(state, source);
         return;
     }
@@ -2019,14 +2059,21 @@ pub(crate) fn replace_zone_change(
 /// a card that would be put into a graveyard while an opponent of its owner
 /// controls a Dauthi Voidwalker other than the card itself.
 pub(crate) fn voids(state: &GameState, change: &event::ZoneChangeProposed) -> bool {
-    if change.to_zone != Zone::Graveyard || !is_card(state, change.object) {
-        return false;
+    void_source(state, change).is_some()
+}
+
+/// A public reference for a replacement choice, including when the card
+/// about to leave a library or hand is hidden from a player.
+pub(crate) fn void_source(
+    state: &GameState,
+    change: &event::ZoneChangeProposed,
+) -> Option<ObjectId> {
+    let live = state.objects.try_get(change.object)?;
+    if change.to_zone != Zone::Graveyard || !live.is_physical_card() {
+        return None;
     }
-    let Some(live) = state.objects.try_get(change.object) else {
-        return false;
-    };
     let owner = live.owner;
-    battlefield(state).any(|object| {
+    battlefield(state).find(|&object| {
         active_named(state, object, DAUTHI_VOIDWALKER)
             && state.objects.get(object).controller != owner
             && object != change.object
@@ -2088,7 +2135,11 @@ pub(crate) fn special_activation(
     {
         return Err("not a special activation".to_string());
     }
-    event::propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile));
+    if event::try_propose_and_commit(state, ProposedEvent::zone_change(source, Zone::Exile))
+        .is_err()
+    {
+        return Ok(());
+    }
     if state.objects.get(source).zone != Zone::Exile {
         return Err("Elvish Spirit Guide stayed in its owner's hand".to_string());
     }
@@ -2114,19 +2165,23 @@ pub(crate) fn aura_host_legal(def: &CardDef, host: ObjectId, state: &GameState) 
     })
 }
 
+pub(crate) fn wild_growth_mana(state: &GameState, land: ObjectId) -> usize {
+    if state.objects.get(land).zone != Zone::Battlefield {
+        return 0;
+    }
+    let host = Some(live_link(state, land));
+    battlefield(state)
+        .filter(|&aura| {
+            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
+        })
+        .count()
+}
+
 /// Wild Growth: "Whenever enchanted land is tapped for mana, its controller
 /// adds an additional {G}." A triggered mana ability (605.1b): it resolves at
 /// once. Called after `land` was tapped for mana.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
-    if state.objects.get(land).zone != Zone::Battlefield {
-        return;
-    }
-    let host = Some(live_link(state, land));
-    let growths = battlefield(state)
-        .filter(|&aura| {
-            active_named(state, aura, WILD_GROWTH) && state.objects.get(aura).v4.attached_to == host
-        })
-        .count();
+    let growths = wild_growth_mana(state, land);
     if growths == 0 {
         return;
     }
@@ -2306,14 +2361,14 @@ pub(crate) mod targets {
 }
 
 // Only the authenticated native copy route retains this serialized predecessor.
-pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     let Some(spell) = bound_target_in(ctx, state, 0, Zone::Stack) else {
-        return;
+        return Ok(());
     };
     let Some(player) = spell_controller(state, spell) else {
-        return;
+        return Ok(());
     };
-    crate::effect::execute(
+    crate::effect::try_execute_v1(
         &EffectOp::Conditional {
             cond: EffectCond::TargetSpellCanBeCountered(0),
             then: Box::new(EffectOp::MoveObject {
@@ -2324,7 +2379,7 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         },
         ctx,
         state,
-    );
+    )?;
     let record = DenialDrawV1 {
         card: ctx.source,
         controller: ctx.controller,
@@ -2333,4 +2388,5 @@ pub(crate) fn resolve_denial_legacy(ctx: &ExecCtx, state: &mut GameState) {
         active: state.active_player,
     };
     e9b_state(state).denial_draws.push(record);
+    Ok(())
 }

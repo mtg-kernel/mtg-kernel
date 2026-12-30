@@ -75,7 +75,7 @@ fn pass_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) -> Decis
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while passing: {other:?}"),
         }
     }
@@ -95,7 +95,7 @@ fn make_samurai(state: &mut GameState, maker: PlayerId) -> ObjectId {
     put_object(state, maker, "Mountain", Zone::Library);
     state.players[maker.index()].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[maker.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-    engine::step(state, Action::ActivateAbility(synthesizer, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(synthesizer, 0)).unwrap();
     pass_until(state, idle);
     assert_eq!(state.objects.get(synthesizer).zone, Zone::Graveyard);
     let samurai = card_id("Samurai Token");
@@ -112,11 +112,11 @@ fn make_samurai(state: &mut GameState, maker: PlayerId) -> ObjectId {
 fn journey_exiles(state: &mut GameState, caster: PlayerId, target: ObjectId) -> ObjectId {
     let journey = put_object(state, caster, "Journey to Nowhere", Zone::Hand);
     state.players[caster.index()].mana_pool[ManaColor::W.pool_index()] = 2;
-    engine::step(state, Action::CastSpell(journey)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(journey)).unwrap();
     let mut targeted = false;
     for _ in 0..24 {
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::ChooseTargets {
                 player,
                 legal_targets,
@@ -124,7 +124,7 @@ fn journey_exiles(state: &mut GameState, caster: PlayerId, target: ObjectId) -> 
             } => {
                 assert_eq!(player, caster);
                 assert!(legal_targets.contains(&Target::Object(target)));
-                engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
                 targeted = true;
                 break;
             }

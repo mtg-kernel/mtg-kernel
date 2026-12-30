@@ -95,7 +95,7 @@ pub struct TurnV1 {
 }
 
 impl TurnV1 {
-    fn now(state: &GameState) -> Self {
+    pub(crate) fn now(state: &GameState) -> Self {
         Self {
             turn: state.turn_key_v1(),
             active: state.active_player,
@@ -1036,14 +1036,16 @@ fn circle_sources(state: &GameState, mask: u8) -> Vec<ObjectLinkV4> {
                 }
             };
             match op {
-                // Wave captures its ability source immediately after departure,
-                // but keys the linked ledger by the preceding incarnation.
+                // Wave now captures the departing permanent. Older saves
+                // used its immediate successor outside the battlefield.
                 EternalOpV1::P1bV1(P1bOpV1::WaveReturnV1 { wave })
                     if wave.object == item.source
                         && source.source == item.source
-                        && source.zone != Zone::Battlefield
-                        && wave.zone_change_count.checked_add(1)
-                            == Some(source.zone_change_count)
+                        && (if source.zone == Zone::Battlefield {
+                            wave.zone_change_count == source.zone_change_count
+                        } else {
+                            wave.zone_change_count.checked_add(1) == Some(source.zone_change_count)
+                        })
                         && crate::engine::validated_stack_item_target_spec(item, state).is_ok() =>
                 {
                     for &(host, card) in &eternal.p1b.wave_exiles {
@@ -1361,19 +1363,7 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                         )
                 })
                 .collect::<Vec<_>>();
-            let mut destroyed = Vec::new();
-            for object in candidates {
-                if !crate::eternal_vintage_e7b_v1::statics::regenerate_instead(state, object) {
-                    destroyed.push(object);
-                }
-            }
-            event::propose_and_commit_batch(
-                state,
-                destroyed
-                    .into_iter()
-                    .map(|object| ProposedEvent::zone_change(object, Zone::Graveyard))
-                    .collect(),
-            );
+            crate::effect::destroy_batch_with_regeneration_v1(state, candidates);
         }
         S1dOpV1::CryptIncursionV1 => {
             let Some(&Target::Player(player)) = ctx.targets.first() else {
@@ -1392,12 +1382,21 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if cards.is_empty() {
                 return;
             }
-            event::propose_and_commit_batch(
+            if event::try_propose_and_commit_batch(
                 state,
                 cards
                     .iter()
                     .map(|&card| ProposedEvent::zone_change(card, Zone::Exile))
                     .collect(),
+            )
+            .is_err()
+            {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(
+                state,
+                "Crypt Incursion exile count",
             );
             let exiled = cards
                 .iter()
@@ -1420,7 +1419,14 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             event::propose_and_commit_batch(state, events);
         }
         S1dOpV1::SagittarsVolleyV1 => {
-            crate::effect::execute(&destroy_target(), ctx, state);
+            if crate::effect::try_execute_v1(&destroy_target(), ctx, state).is_err() {
+                return;
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_reads_v1::note_if_crossed(
+                state,
+                "Sagittars' Volley flier scan",
+            );
             let events = battlefield(state)
                 .filter(|&object| {
                     state.objects.get(object).controller != ctx.controller
@@ -1435,7 +1441,12 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let controller = state.objects.get(target).controller;
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
+            // A crossing at the exile ends the spell before the life gain.
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             event::propose_and_commit(state, ProposedEvent::life_gain(controller, 4));
         }
         S1dOpV1::BoostAllV1 {
@@ -1479,10 +1490,15 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let owner = state.objects.get(target).owner;
-            event::propose_and_commit(
+            // A crossing at the insertion ends the spell before the shuffle.
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::public_library_insert(target, event::LibraryPlacement::Top),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if state.shuffle_library(owner).is_err() {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
@@ -1518,7 +1534,11 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         S1dOpV1::WaterbendManaV1 { amount } => {
-            if !crate::engine::pay_effect_mana(ctx.controller, &[], *amount, state) {
+            // A crossing in the payment is no invalid continuation.
+            if matches!(
+                crate::engine::pay_effect_mana(ctx.controller, &[], *amount, state),
+                Ok(false)
+            ) {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
@@ -1584,7 +1604,13 @@ pub(crate) fn drive(
         S1dOpV1::ReturnToDustV1 => {
             let ctx = continuation.ctx.clone();
             if let Some(first) = bound_target_in(&ctx, state, 0, Zone::Battlefield) {
-                event::propose_and_commit(state, ProposedEvent::zone_change(first, Zone::Exile));
+                // A crossing at the first exile ends the spell before the
+                // second target's choice is staged.
+                event::try_propose_and_commit(
+                    state,
+                    ProposedEvent::zone_change(first, Zone::Exile),
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             let main_phase = state.active_player == controller
                 && matches!(state.step, Step::Main1 | Step::Main2);
@@ -1911,6 +1937,7 @@ pub(crate) mod statics {
             // Vintage Cube wave C1a's overload cards.
             || name == "Damn"
             || name == "Winds of Abandon"
+            || (cfg!(feature = "popular-202612-fixtures") && name == "Break the Ice")
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
@@ -1923,7 +1950,9 @@ pub(crate) mod statics {
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
-    /// end of turn, each with the timestamp of the effect that gave it.
+    /// end of turn, each with the timestamp of the effect that gave it. It
+    /// has none while it isn't a land (205.3d), except as `keeps_compass_types`
+    /// says.
     pub(crate) fn extra_land_type_timestamps(
         state: &GameState,
         object: ObjectId,
@@ -1947,6 +1976,7 @@ pub(crate) mod statics {
                 record.turn == now
                     && record.land.object == object
                     && record.land.zone_change_count == live.zone_change_count
+                    && crate::eternal_legacy_e8a_v1::statics::keeps_compass_types(state, object)
             })
             .map(|record| (record.subtype, record.timestamp))
             .collect()
@@ -1964,8 +1994,6 @@ pub(crate) mod statics {
         if extra.is_empty() {
             return Vec::new();
         }
-        let live = state.objects.get(object);
-        let def = &CARD_DEFS[live.card_def as usize];
         let printed_active =
             crate::continuous_characteristics_v1::printed_abilities_active(state, object);
         let type_mana_survives = printed_active
@@ -1980,22 +2008,9 @@ pub(crate) mod statics {
                 Subtype::Forest => ManaColor::G,
                 _ => continue,
             };
-            let granted = if printed_active {
-                let own = def
-                    .primary_mana_ability_choices(live.v4.chosen_color)
-                    .contains(&color)
-                    || def
-                        .additional_mana_abilities
-                        .iter()
-                        .any(|ability| ability.colors.contains(&color))
-                    || def
-                        .restricted_mana_abilities
-                        .iter()
-                        .any(|ability| ability.colors.contains(&color));
-                !own
-            } else {
-                type_mana_survives && crate::engine::has_effective_subtype(state, object, subtype)
-            };
+            let granted = printed_active
+                || (type_mana_survives
+                    && crate::engine::has_effective_subtype(state, object, subtype));
             if granted && !colors.contains(&color) {
                 colors.push(color);
             }
@@ -2104,6 +2119,8 @@ pub(crate) mod targets {
         /// "Target artifact or enchantment" then "up to one other target
         /// artifact or enchantment" (Return to Dust).
         ArtifactOrEnchantmentThenUpToOneOtherV1,
+        #[cfg(feature = "popular-202612-fixtures")]
+        PopularW04V1(crate::popular_w04_v1::TargetV1),
     }
 
     fn kind(target: StandardTargetV1) -> Option<S1dTargetV1> {
@@ -2116,6 +2133,8 @@ pub(crate) mod targets {
     /// How many targets this module's filter takes, and how many at least.
     pub(crate) fn counts(target: StandardTargetV1) -> Option<(u8, u8)> {
         Some(match kind(target)? {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.counts(),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => (2, 0),
             S1dTargetV1::ArtifactOrEnchantmentThenUpToOneOtherV1 => (2, 1),
             _ => (1, 1),
@@ -2129,6 +2148,10 @@ pub(crate) mod targets {
 
     /// Whether this module's filter takes spells on the stack.
     pub(crate) fn on_stack(target: StandardTargetV1) -> bool {
+        #[cfg(feature = "popular-202612-fixtures")]
+        if let Some(S1dTargetV1::PopularW04V1(filter)) = kind(target) {
+            return filter.on_stack();
+        }
         kind(target) == Some(S1dTargetV1::NonFaerieSpellV1)
     }
 
@@ -2192,6 +2215,8 @@ pub(crate) mod targets {
             return Some(false);
         };
         Some(match kind {
+            #[cfg(feature = "popular-202612-fixtures")]
+            S1dTargetV1::PopularW04V1(filter) => filter.matches(state, controller, object),
             S1dTargetV1::NonFaerieSpellV1 => non_faerie_spell(state, object),
             S1dTargetV1::GraveyardCardsOfDistinctTypesV1 => {
                 graveyard_card(state, controller, object)
@@ -2226,7 +2251,7 @@ pub(crate) mod targets {
             return Some(Vec::new());
         }
         let candidates: Vec<ObjectId> = match kind {
-            S1dTargetV1::NonFaerieSpellV1 => state
+            _ if on_stack(target) => state
                 .stack
                 .iter()
                 .filter(|item| item.kind == StackItemKind::Spell)

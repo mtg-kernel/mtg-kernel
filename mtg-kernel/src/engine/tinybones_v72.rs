@@ -1,5 +1,7 @@
 //! Definition-scoped native Tinybones prerequisites. No generic exile permission.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 
 /// A lexical mana-matching grant. It is neither serialized nor constructible by
 /// a public caller and does not authorize playing or casting its bound card.
@@ -452,13 +454,16 @@ pub(super) fn adventure_contract(
 }
 fn push(state: &mut GameState, journal: JournalV72) -> u64 {
     let at = state.engine.event_history.len() as u64;
+    append(state, journal).defer_crossing_v1();
+    at
+}
+fn append(state: &mut GameState, journal: JournalV72) -> step_bound_v1::ChargeV1 {
     state
         .engine
         .event_history
         .push(CommittedEvent::TinybonesV72 {
             journal: Box::new(journal),
-        });
-    at
+        })
 }
 fn journal(state: &GameState, index: u64) -> Result<&JournalV72, String> {
     match usize::try_from(index)
@@ -531,17 +536,18 @@ fn active_source_is(state: &GameState, c: AbilitySourceContractV4) -> bool {
 pub(super) fn after_discard(
     state: &mut GameState,
     input: Option<(AbilitySourceContractV4, Vec<AbilitySourceContractV4>, usize)>,
-) {
+) -> crate::step_bound_v1::ChargeV1 {
+    crate::step_bound_v1::crossed_v1(state)?;
     let Some((card, observers, start)) = input else {
-        return;
+        return Ok(());
     };
     if state.engine.halted.is_some() {
-        return;
+        return Ok(());
     }
     let moves=state.engine.event_history.iter().enumerate().skip(start).filter_map(|(at,e)|matches!(e,CommittedEvent::ZoneChange{object,from:Zone::Hand,..} if *object==card.source).then_some(at)).collect::<Vec<_>>();
     let [at] = moves.as_slice() else {
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, card.source));
-        return;
+        return Ok(());
     };
     let outcome = binding(state, card.source);
     let record = DiscardV72 {
@@ -552,6 +558,7 @@ pub(super) fn after_discard(
         outcome,
     };
     let index = push(state, JournalV72::Discarded(record));
+    crate::step_bound_v1::crossed_v1(state)?;
     for (observer, source) in observers.into_iter().enumerate() {
         let pending = PendingTrigger {
             controller: source.controller,
@@ -580,6 +587,7 @@ pub(super) fn after_discard(
         #[cfg(not(feature = "eternal-fixtures"))]
         state.engine.pending_triggers.push(pending);
     }
+    Ok(())
 }
 fn discard(state: &GameState, index: u64) -> Result<&DiscardV72, String> {
     let JournalV72::Discarded(d) = journal(state, index)? else {
@@ -755,10 +763,14 @@ pub(crate) fn resolve_stash(
             .contains(&d.card.source)
     {
         let start = state.engine.event_history.len();
-        event::propose_and_commit(
+        if event::try_propose_and_commit(
             state,
             ProposedEvent::zone_change(d.card.source, Zone::Exile),
-        );
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
         if state.engine.halted.is_some() {
             return Err("Tinybones exile halted".into());
         }
@@ -788,6 +800,9 @@ pub(crate) fn resolve_stash(
                     after,
                 },
             );
+            if crate::step_bound_v1::crossed_v1(state).is_err() {
+                return Ok(());
+            }
         }
     }
     push(
@@ -829,20 +844,25 @@ pub(super) fn begin_play(
     card: ObjectId,
     actor: PlayerId,
     land: bool,
-) -> Option<u64> {
+) -> Result<Option<u64>, BoundCrossedV1> {
     if !play_allowed(state, card, actor) {
-        return None;
+        return Ok(None);
     }
+    let Some(source) = active_source(state, actor) else {
+        return Ok(None);
+    };
     let o = state.objects.get(card);
     let input = PlayV72 {
         card: AbilitySourceContractV4::capture(state, card),
         stash: o.counters.stash,
-        source: active_source(state, actor)?,
+        source,
         actor,
         turn: state.turn_key_v1(),
         land,
     };
-    Some(push(state, JournalV72::Play(input)))
+    let at = state.engine.event_history.len() as u64;
+    append(state, JournalV72::Play(input))?;
+    Ok(Some(at))
 }
 fn play(state: &GameState, index: u64) -> Result<PlayV72, String> {
     let JournalV72::Play(p) = journal(state, index)? else {
@@ -890,35 +910,50 @@ fn route(source: StackSourceContractV4) -> Option<u64> {
         _ => None,
     }
 }
-pub(super) fn announced(state: &mut GameState, source: StackSourceContractV4, id: StackItemId) {
+pub(super) fn announced(
+    state: &mut GameState,
+    source: StackSourceContractV4,
+    id: StackItemId,
+) -> step_bound_v1::ChargeV1 {
     if let Some(play) = route(source) {
-        push(
+        append(
             state,
             JournalV72::Announced {
                 play,
                 source,
                 stack_item_id: id,
             },
-        );
+        )?;
     }
+    Ok(())
 }
-pub(super) fn paid(state: &mut GameState, source: StackSourceContractV4, id: StackItemId) {
+pub(super) fn paid(
+    state: &mut GameState,
+    source: StackSourceContractV4,
+    id: StackItemId,
+) -> step_bound_v1::ChargeV1 {
     if let Some(play) = route(source) {
-        push(
+        append(
             state,
             JournalV72::Paid {
                 play,
                 source,
                 stack_item_id: id,
             },
-        );
+        )?;
     }
+    Ok(())
 }
-pub(super) fn record_land(state: &mut GameState, input: Option<u64>, id: ObjectId) {
+pub(super) fn record_land(
+    state: &mut GameState,
+    input: Option<u64>,
+    id: ObjectId,
+) -> step_bound_v1::ChargeV1 {
     if let Some(play) = input {
         let source = AbilitySourceContractV4::capture(state, id);
-        push(state, JournalV72::Land { play, source });
+        append(state, JournalV72::Land { play, source })?;
     }
+    Ok(())
 }
 pub(super) fn aborted(state: &mut GameState, p: &PendingCast) {
     if let Some(play) = route(p.source_contract) {
@@ -946,6 +981,9 @@ pub(super) fn aborted(state: &mut GameState, p: &PendingCast) {
                 },
             );
         }
+    }
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return;
     }
     if let Some(origin) = p
         .source_contract

@@ -9,7 +9,12 @@ use mtg_kernel::card_def::{
 use mtg_kernel::engine::{self, Action, CastMode, Decision, OptionalCostChoice};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+
+#[path = "eternal_sideboard_s1b_v1/entering_priest.rs"]
+mod entering_priest;
+#[path = "eternal_sideboard_s1b_v1/mox_copy.rs"]
+mod mox_copy;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -187,6 +192,8 @@ fn next(state: &mut GameState) -> Decision {
 }
 
 fn act(state: &mut GameState, action: Action) {
+    // The answer replies to the decision the driver issues for this world.
+    let _ = engine::advance_until_decision(state);
     engine::step(state, action.clone()).unwrap_or_else(|error| panic!("{action:?}: {error}"));
 }
 
@@ -920,6 +927,15 @@ fn released_draw_choices_accept_only_counts_their_history_allows() {
         .contains("released draw choice changed its remaining draw count"));
 }
 
+fn generator_for_draw_offer(row: &serde_json::Value) -> serde_json::Value {
+    let offer = &row["ResolutionDrawChoiceOfferedV1"];
+    serde_json::json!({
+        "EternalOwnedDrawV1": {"journal": {"GeneratedDrawV1": {
+            "item": offer["stack_item_id"], "path": offer["path"]
+        }}}
+    })
+}
+
 /// Once a released choice resumes, its retained offer binds every later
 /// stop of that draw. Without the offer, no count restores.
 #[test]
@@ -948,10 +964,30 @@ fn resaved_released_draws_require_their_retained_offer() {
             let accepted = accepted_counts(&state, &action);
             if let (Some(at), [outstanding]) = (offer, accepted.as_slice()) {
                 let mut snapshot = serde_json::to_value(&state).unwrap();
-                snapshot["engine"]["event_history"]
-                    .as_array_mut()
-                    .unwrap()
-                    .remove(at);
+                let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+                let retained_offer = history.remove(at);
+                if name == "printed" {
+                    // A marker cannot replace the retained offer and erase the
+                    // completed Dredge that precedes the current journal.
+                    let cast = snapshot["engine"]["event_history"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .rposition(|row| row.get("SpellCast").is_some())
+                        .unwrap();
+                    for position in [at, cast + 1] {
+                        let mut marked = snapshot.clone();
+                        marked["engine"]["event_history"]
+                            .as_array_mut()
+                            .unwrap()
+                            .insert(position, generator_for_draw_offer(&retained_offer));
+                        let marked = serde_json::from_value(marked).unwrap();
+                        let inflated = forge_outstanding(&marked, outstanding + 1).unwrap();
+                        assert!(restore_error(&inflated, &action)
+                            .unwrap()
+                            .contains("draw journal omitted an earlier released attempt"));
+                    }
+                }
                 let stripped: GameState = serde_json::from_value(snapshot).unwrap();
                 assert!(accepted_counts(&stripped, &action).is_empty(), "{name}");
                 let forged = forge_outstanding(&stripped, *outstanding).unwrap();
@@ -976,6 +1012,55 @@ fn resaved_released_draws_require_their_retained_offer() {
         };
         assert_eq!(checked, expected, "{name}");
     }
+}
+
+#[test]
+fn a_released_first_dredge_retains_its_offer_and_rejects_a_late_generator() {
+    let mut state = game(&[
+        "Shenanigans",
+        "Island",
+        "Island",
+        "Island",
+        "Terminus",
+        "Island",
+        "Island",
+    ]);
+    let thug = put(&mut state, P0, "Golgari Thug", Zone::Graveyard);
+    let spell = put(&mut state, P0, "Brainstorm", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U], 0);
+    cast(&mut state, spell, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+    let mut state = without_draw_journal(&state);
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(thug)));
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { .. })
+    ));
+    let decline = Action::FinishEffectSelection;
+    assert_eq!(restore_error(&state, &decline), None);
+    let mut snapshot = serde_json::to_value(&state).unwrap();
+    let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+    let offer = history
+        .iter()
+        .position(|row| row.get("ResolutionDrawChoiceOfferedV1").is_some())
+        .expect("a released first Dredge retains its original offer");
+    let marker = generator_for_draw_offer(&history[offer]);
+    history.push(marker.clone());
+    let late = serde_json::from_value(snapshot.clone()).unwrap();
+    assert!(restore_error(&late, &decline)
+        .unwrap()
+        .contains("generator follows its first attempt"));
+
+    let history = snapshot["engine"]["event_history"].as_array_mut().unwrap();
+    history.pop();
+    history.insert(offer + 1, marker);
+    let early = serde_json::from_value(snapshot).unwrap();
+    assert!(restore_error(&early, &decline)
+        .unwrap()
+        .contains("generator conflicts with its retained replacement offer"));
 }
 
 pub(super) fn without_draw_journal(state: &GameState) -> GameState {
@@ -1345,6 +1430,219 @@ fn temporary_lockdown_exiles_small_nonland_permanents_until_it_leaves() {
 
 // ---- Cast limits and prohibitions ----------------------------------------------------
 
+fn restricted_main(actor: PlayerId, restriction: &str) -> GameState {
+    let mut state = islands();
+    state.active_player = actor;
+    state.priority_player = actor;
+    put(&mut state, actor.opponent(), restriction, Zone::Battlefield);
+    state
+}
+
+#[test]
+fn deafening_silence_counts_stomp_before_it_enters_and_after_reload() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let opponent = actor.opponent();
+        let silence = put(&mut state, opponent, "Deafening Silence", Zone::Hand);
+        let giant = put(&mut state, actor, "Bonecrusher Giant", Zone::Hand);
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        cast_mode(&mut state, giant, 1, &[Target::Player(opponent)]);
+        settled(&mut state);
+        assert_eq!(life(&state, opponent), 18);
+        assert_eq!(zone(&state, giant), Zone::Exile);
+        mtg_kernel::event::propose_and_commit(
+            &mut state,
+            mtg_kernel::event::ProposedEvent::zone_change(silence, Zone::Battlefield),
+        );
+        pool(&mut state, actor, &[ManaColor::R], 2);
+        let mut restored: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for game in [&mut state, &mut restored] {
+            assert!(!castable(game, bolt));
+            cast(game, giant, &[]);
+            settled(game);
+            assert_eq!(zone(game, giant), Zone::Battlefield);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
+fn deafening_silence_after_bolt_leaves_only_the_creature_form() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        let giant = put(&mut state, actor, "Bonecrusher Giant", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        assert!(!castable(&mut state, giant), "only Stomp is affordable");
+        pool(&mut state, actor, &[], 1);
+        cast(&mut state, giant, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, giant), Zone::Battlefield);
+        assert_eq!(life(&state, actor.opponent()), 17);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    }
+}
+
+fn breach_spell(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    mtg_kernel::rl::enable_public_shroud_v1(state);
+    put(state, actor, "Underworld Breach", Zone::Battlefield);
+    let spell = put(state, actor, name, Zone::Graveyard);
+    for fuel in ["Island", "Swamp", "Forest"] {
+        put(state, actor, fuel, Zone::Graveyard);
+    }
+    spell
+}
+
+#[test]
+fn deafening_silence_checks_the_adventure_quoted_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let giant = breach_spell(&mut state, actor, "Bonecrusher Giant");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 1);
+        assert!(castable(&mut state, giant), "only Stomp is affordable");
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        assert!(!castable(&mut state, giant));
+        assert_eq!(zone(&state, giant), Zone::Graveyard);
+        assert!(state.exile.is_empty());
+    }
+}
+
+#[test]
+fn grist_is_a_creature_spell_for_silence_and_lavinia() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        settled(&mut state);
+        // The caster has used their noncreature spell and controls no lands.
+        put(
+            &mut state,
+            actor.opponent(),
+            "Lavinia, Azorius Renegade",
+            Zone::Battlefield,
+        );
+        let grist = put(&mut state, actor, "Grist, the Hunger Tide", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B, ManaColor::G], 1);
+        cast(&mut state, grist, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, grist), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn deafening_silence_stops_madness_before_targets_or_payment() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let temper = put(&mut state, actor, "Fiery Temper", Zone::Hand);
+        let looting = put(&mut state, actor, "Faithless Looting", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R, ManaColor::R], 0);
+        cast(&mut state, looting, &[]);
+        let mut offered = false;
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::Discard { count, choices, .. } => {
+                assert_eq!(count, 2);
+                assert!(choices.contains(&temper));
+                let other = choices.into_iter().find(|&id| id != temper).unwrap();
+                Action::Discard(vec![temper, other])
+            }
+            Decision::ChooseMadnessCast { card, .. } => {
+                assert_eq!(card, temper);
+                offered = true;
+                Action::ChooseMadnessCast(true)
+            }
+            Decision::ChooseTargets { .. } => panic!("Fiery Temper cannot be cast"),
+            other => first_answer(other),
+        });
+        assert!(offered);
+        assert_eq!(zone(&state, temper), Zone::Graveyard);
+        assert_eq!(mana(&state, actor, ManaColor::R), 1);
+        assert_eq!(life(&state, actor.opponent()), 20);
+    }
+}
+
+#[test]
+fn gaddock_teeg_allows_only_the_inexpensive_half_or_door() {
+    for actor in [P0, P1] {
+        for (name, color, value) in [
+            ("Rough // Tumble", ManaColor::R, 2),
+            ("Unholy Annex // Ritual Chamber", ManaColor::B, 3),
+        ] {
+            let mut state = restricted_main(actor, "Gaddock Teeg");
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            // Both halves are affordable. Only the first is legal, so
+            // casting it must not stop at a choice between the halves.
+            pool(&mut state, actor, &[color; 6], 0);
+            cast(&mut state, spell, &[]);
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(engine::object_mana_value(&state, spell), value);
+            settled(&mut state);
+            assert_eq!(u16::from(mana(&state, actor, color)), 6 - value);
+        }
+    }
+}
+
+#[test]
+fn bestow_with_x_counts_for_silence_and_teeg_allows_only_the_creature() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Deafening Silence");
+        let host = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hydra = put(&mut state, actor, "Nyxborn Hydra", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        cast_mode(&mut state, hydra, 1, &[Target::Object(host)]);
+        announce_x(&mut state, 2);
+        settled(&mut state);
+        assert_eq!(
+            state.objects.get(hydra).v4.attached_to.unwrap().object,
+            host
+        );
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        assert!(!castable(&mut state, bolt));
+
+        let mut state = restricted_main(actor, "Gaddock Teeg");
+        let hydra = put(&mut state, actor, "Nyxborn Hydra", Zone::Hand);
+        // Teeg himself is a legal host. Even X = 0 cannot be bestowed.
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        cast(&mut state, hydra, &[]);
+        announce_x(&mut state, 3);
+        settled(&mut state);
+        assert_eq!(zone(&state, hydra), Zone::Battlefield);
+        assert_eq!(state.objects.get(hydra).counters.plus1_plus1, 3);
+        assert!(state.objects.get(hydra).v4.attached_to.is_none());
+    }
+}
+
+#[test]
+fn gaddock_teeg_uses_printed_mana_value_for_overload() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Gaddock Teeg");
+        let ring = put(&mut state, actor.opponent(), "Sol Ring", Zone::Battlefield);
+        let blast = put(&mut state, actor, "Vandalblast", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 4);
+        cast_mode(&mut state, blast, 1, &[]);
+        assert_eq!(engine::object_mana_value(&state, blast), 1);
+        settled(&mut state);
+        assert_eq!(zone(&state, ring), Zone::Graveyard);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    }
+}
+
 #[test]
 fn deafening_silence_allows_one_noncreature_spell_per_player_each_turn() {
     let mut state = islands();
@@ -1633,6 +1931,178 @@ fn paid_meddling_against(actor: PlayerId, name: &str, library: &[&str]) -> GameS
     state.priority_player = actor;
     state.engine.priority_passes = [false; 2];
     state
+}
+
+fn check_breach_refused(state: &mut GameState, spell: ObjectId) {
+    assert!(!castable(state, spell));
+    let before = state.state_hash();
+    assert!(engine::step(state, Action::CastSpell(spell)).is_err());
+    assert_eq!(state.state_hash(), before);
+    assert_eq!(zone(state, spell), Zone::Graveyard);
+    assert!(state.exile.is_empty());
+}
+
+// A single legal form skips the mode menu. Its escape payment and origin
+// survive even when the finalized spell is an Adventure, Omen or split half.
+fn cast_only_breach_form(
+    state: &mut GameState,
+    spell: ObjectId,
+    targets: &[Target],
+    method: CastMethodV4,
+) {
+    cast(state, spell, targets);
+    // The last card is selected automatically if it is the only one left.
+    for _ in 0..3 {
+        let Decision::ChooseCostTargets {
+            cost_kind: engine::CostKind::ExileFromGraveyard,
+            candidates,
+            ..
+        } = next(state)
+        else {
+            break;
+        };
+        act(state, Action::ChooseCostTarget(candidates[0]));
+    }
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    let item = state.stack.last().unwrap();
+    assert_eq!(item.source, spell);
+    assert_eq!(item.v4.cast_method, Some(method));
+    assert_eq!(state.players[item.controller.index()].mana_pool, [0; 6]);
+    assert_eq!(
+        state.objects.get(spell).v4.spell_cast_origin.unwrap().route,
+        mtg_kernel::state::SpellCastRouteV4::GraveyardEscape
+    );
+    assert_eq!(state.exile.len(), 3);
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    settle_first(state);
+    settle_first(&mut restored);
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+// Only the second form is affordable. Naming it prevents even starting
+// the cast. Naming the first form must still let the second one resolve.
+fn breach_against_mage(
+    actor: PlayerId,
+    printing: &str,
+    first: &str,
+    second: &str,
+    color: ManaColor,
+    generic: u8,
+) -> (GameState, ObjectId) {
+    let prepare = |name| {
+        let mut state = paid_meddling_against(actor, name, &["Island"; 20]);
+        let spell = breach_spell(&mut state, actor, printing);
+        pool(&mut state, actor, &[color], generic);
+        (state, spell)
+    };
+    let (mut blocked, spell) = prepare(second);
+    check_breach_refused(&mut blocked, spell);
+    prepare(first)
+}
+
+#[test]
+fn meddling_mage_checks_stomp_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let giant = "Bonecrusher Giant";
+        let (mut state, spell) = breach_against_mage(actor, giant, giant, "Stomp", ManaColor::R, 1);
+        let target = Target::Player(actor.opponent());
+        cast_only_breach_form(&mut state, spell, &[target], CastMethodV4::Omen);
+        assert_eq!(life(&state, actor.opponent()), 18);
+        assert_eq!(zone(&state, spell), Zone::Exile);
+        assert!(state.objects.get(spell).v4.on_adventure);
+    }
+}
+
+#[test]
+fn meddling_mage_checks_ice_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let (mut state, spell) =
+            breach_against_mage(actor, "Fire // Ice", "Fire", "Ice", ManaColor::U, 1);
+        let mage = state.players[actor.opponent().index()].battlefield[0];
+        let before = state.players[actor.index()].hand.len();
+        cast_only_breach_form(
+            &mut state,
+            spell,
+            &[Target::Object(mage)],
+            CastMethodV4::Omen,
+        );
+        assert!(state.objects.get(mage).tapped);
+        assert_eq!(state.players[actor.index()].hand.len(), before + 1);
+        assert_eq!(zone(&state, spell), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn ice_through_breach_gets_only_the_blue_discount_and_skips_chill() {
+    for actor in [P0, P1] {
+        for (name, discounted) in [("Thornscape Familiar", false), ("Sunscape Familiar", true)] {
+            let mut state = restricted_main(actor, "Chill");
+            let familiar = put(&mut state, actor, name, Zone::Battlefield);
+            let spell = breach_spell(&mut state, actor, "Fire // Ice");
+            pool(&mut state, actor, &[ManaColor::U], 0);
+            if !discounted {
+                check_breach_refused(&mut state, spell);
+                pool(&mut state, actor, &[], 1);
+            }
+            cast_only_breach_form(
+                &mut state,
+                spell,
+                &[Target::Object(familiar)],
+                CastMethodV4::Omen,
+            );
+            assert!(state.objects.get(familiar).tapped);
+            assert_eq!(zone(&state, spell), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn meddling_mage_checks_roost_seek_by_name_through_breach() {
+    for actor in [P0, P1] {
+        let wildling = "Sagu Wildling";
+        let (mut state, spell) =
+            breach_against_mage(actor, wildling, wildling, "Roost Seek", ManaColor::G, 0);
+        cast_only_breach_form(&mut state, spell, &[], CastMethodV4::Omen);
+        assert_eq!(zone(&state, spell), Zone::Library);
+    }
+}
+
+fn check_only_giant_escapes(state: &mut GameState, actor: PlayerId) {
+    let giant = breach_spell(state, actor, "Bonecrusher Giant");
+    pool(state, actor, &[ManaColor::R], 1);
+    check_breach_refused(state, giant);
+    // Now both forms are affordable, but only the creature is legal.
+    pool(state, actor, &[], 1);
+    cast_only_breach_form(state, giant, &[], CastMethodV4::Escape);
+    assert_eq!(zone(state, giant), Zone::Battlefield);
+}
+
+#[test]
+fn abeyance_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let abeyance = put(&mut state, actor, "Abeyance", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, abeyance, &[Target::Player(actor)]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn ranger_captain_bars_stomp_but_leaves_the_giant_through_breach() {
+    for actor in [P0, P1] {
+        let mut state = restricted_main(actor, "Ranger-Captain of Eos");
+        let captain = state.players[actor.opponent().index()].battlefield[0];
+        act(&mut state, Action::Pass);
+        activate(&mut state, captain, 0, &[]);
+        settled(&mut state);
+        check_only_giant_escapes(&mut state, actor);
+    }
 }
 
 #[test]
@@ -2321,6 +2791,67 @@ fn show_and_tell_noncast_metamorph_copies_only_preexisting_mind_stone() {
 }
 
 #[test]
+fn copied_cavern_keeps_the_choosers_back_face_menu_and_gamma_answer_across_reload() {
+    use mtg_kernel::card_def::Subtype;
+
+    for actor in [P0, P1] {
+        let mut state = islands();
+        state.active_player = actor;
+        state.priority_player = actor;
+        state.public_shroud_v1 = true;
+        let donor = put(&mut state, actor, "Cavern of Souls", Zone::Battlefield);
+        settle_first(&mut state);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        activate(&mut state, coating, 0, &[Target::Object(donor)]);
+        settled(&mut state);
+        put(&mut state, actor, "Jennifer Walters", Zone::Hand);
+        put(&mut state, actor.opponent(), "Lunarch Veteran", Zone::Hand);
+        // The opponent owns Metamorph. The player reanimating it chooses
+        // from their own types, with Hero shared by both castable faces.
+        let metamorph = reanimate_copy(&mut state, actor);
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        assert!(matches!(next(&mut state),
+            Decision::ChooseEffectOption { player, source, option_count: 4, .. }
+                if player == actor && source == metamorph));
+        let options = [
+            Subtype::Hero,
+            Subtype::Human,
+            Subtype::Advisor,
+            Subtype::Gamma,
+        ]
+        .map(|ty| serde_json::json!({"CreatureType": ty.stable_id()}));
+        assert_eq!(
+            shroud_copy_menu(&state, actor)["options"],
+            serde_json::json!(options)
+        );
+        assert!(shroud_copy_menu(&state, actor.opponent())
+            .get("options")
+            .is_none());
+
+        let saved = serde_json::to_vec(&state).unwrap();
+        let mut restored: GameState = serde_json::from_slice(&saved).unwrap();
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectOption(3));
+            settled(game);
+            let copy = game.objects.get(metamorph);
+            assert_eq!(copy.zone, Zone::Battlefield);
+            assert_eq!(copy.card_def, id("Cavern of Souls"));
+            let e3 = game.eternal_v1.as_ref().unwrap().e3.as_ref().unwrap();
+            assert!(e3
+                .cavern_types
+                .iter()
+                .any(|(host, ty)| host.object == metamorph
+                    && host.zone_change_count == copy.zone_change_count
+                    && *ty == Subtype::Gamma));
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
 fn copied_entry_requirements_are_answered_before_reanimate_moves_the_card() {
     for actor in [P0, P1] {
         for (name, step) in [
@@ -2773,13 +3304,23 @@ fn reanimated_metamorph_chooses_painter_color_before_lethal_life_loss_both_seats
 
 #[test]
 fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
+    // The debug build overflows libtest's default stack during this paid
+    // copy and restore sequence, even with separate snapshot helpers.
+    let worker = std::thread::Builder::new()
+        .name("meddling-mage-metamorph".into())
+        .stack_size(8 << 20)
+        .spawn(check_paid_metamorph_mage_entry)
+        .expect("spawn paid copy fixture");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn check_paid_metamorph_mage_entry() {
     use mtg_kernel::card_def::CardType;
     use mtg_kernel::event::CommittedEvent;
 
-    for actor in [P0, P1] {
-        let mut state = paid_meddling_against(actor, "Lava Dart", &["Island"; 20]);
-        let donor = state.players[actor.opponent().index()].battlefield[0];
-        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    fn check_suppressed(state: &GameState, actor: PlayerId, metamorph: ObjectId) {
         let mut suppressed = state.clone();
         let dress = put(&mut suppressed, actor, "Dress Down", Zone::Hand);
         pool(&mut suppressed, actor, &[ManaColor::U, ManaColor::U], 4);
@@ -2804,6 +3345,13 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
             suppressed.eternal_v1.as_ref().unwrap().s1b.mage_names.len(),
             1
         );
+    }
+
+    for actor in [P0, P1] {
+        let mut state = paid_meddling_against(actor, "Lava Dart", &["Island"; 20]);
+        let donor = state.players[actor.opponent().index()].battlefield[0];
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        check_suppressed(&state, actor, metamorph);
 
         pool(&mut state, actor, &[ManaColor::U], 3);
         cast(&mut state, metamorph, &[]);
@@ -2829,8 +3377,7 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
         assert!(!state.engine.event_history.iter().any(|event| matches!(event,
             CommittedEvent::ZoneChange { object, to: Zone::Battlefield, .. } if *object == metamorph)));
 
-        let snapshot = serde_json::to_vec(&state).unwrap();
-        state = serde_json::from_slice(&snapshot).unwrap();
+        state = roundtrip_snapshot(&state);
         choose_mage_name(&mut state, actor, "Lightning Bolt");
         settled(&mut state);
         assert_eq!(zone(&state, metamorph), Zone::Battlefield);
@@ -2875,8 +3422,7 @@ fn meddling_mage_name_precedes_paid_metamorph_copy_entry_both_seats() {
             }
         }
         assert_eq!(edits, 2);
-        let mut forged: GameState = serde_json::from_value(forged).unwrap();
-        assert!(engine::step(&mut forged, Action::Pass).is_err());
+        assert_copy_restore_refused(forged, Action::Pass);
 
         let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
         let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
@@ -3623,6 +4169,682 @@ fn meddling_mage_manifest_does_not_expose_hidden_printing_as_a_name_choice() {
             assert_eq!(live.v4.ward_generic, 0);
             assert_eq!(power_toughness(&state, chosen), (2, 2));
         }
+    }
+}
+
+mod anonymous_metamorph {
+    use super::*;
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::{observe_policy_v5, ObservationV5};
+
+    fn observe(state: &GameState, viewer: PlayerId) -> ObservationV5 {
+        observe_policy_v5(state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1).unwrap()
+    }
+
+    // The non-looker casts Metamorph after the opponent's Oculus manifests
+    // the chosen printing on their upkeep. Suplex is the game 142806 case.
+    fn paid_choice(actor: PlayerId, hidden: &str) -> (GameState, ObjectId, ObjectId) {
+        let owner = actor.opponent();
+        let mut state = islands();
+        state.public_shroud_v1 = true;
+        state.active_player = owner;
+        state.priority_player = owner;
+        let oculus = put(&mut state, owner, "Abhorrent Oculus", Zone::Hand);
+        for _ in 0..6 {
+            put(&mut state, owner, "Island", Zone::Graveyard);
+        }
+        let donor = put(&mut state, owner, hidden, Zone::Library);
+        pool(&mut state, owner, &[ManaColor::U], 2);
+        cast(&mut state, oculus, &[]);
+        settle_first(&mut state);
+        run_until(
+            &mut state,
+            |s| s.active_player == actor && s.step == Step::Main1,
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    ..
+                } if *player == owner && legal_targets.contains(&Target::Object(donor)) => {
+                    Some(Action::ChooseEffectTarget(Target::Object(donor)))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(zone(&state, donor), Zone::Battlefield);
+        assert_eq!(
+            state.objects.get(donor).v4.face_down_v1.unwrap().lookers,
+            1 << owner.index()
+        );
+        let copy = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, copy, &[]);
+        assert!(matches!(settle(&mut state),
+            Some(Decision::ChooseEffectTargets { player, legal_targets, .. })
+            if player == actor && legal_targets.contains(&Target::Object(donor))));
+        assert_eq!(zone(&state, copy), Zone::Stack);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        (state, copy, donor)
+    }
+
+    #[test]
+    fn declining_a_manifested_donor_keeps_the_original_metamorph() {
+        let (mut state, copy, _) = paid_choice(P0, "Suplex");
+        act(&mut state, Action::FinishEffectSelection);
+        settled(&mut state);
+        assert_eq!(zone(&state, copy), Zone::Graveyard);
+        assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+    }
+
+    #[test]
+    #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
+    fn frozen_catalog_refuses_before_copying_any_hidden_printing() {
+        for actor in [P0, P1] {
+            let mut previous = None;
+            for hidden in ["Suplex", "Meddling Mage"] {
+                let (mut state, copy, donor) = paid_choice(actor, hidden);
+                let observation = observe(&state, actor);
+                assert!(observation.known_face_down_cards.is_empty());
+                if let Some(other) = previous.replace(observation.clone()) {
+                    assert_eq!(other, observation);
+                }
+                act(
+                    &mut state,
+                    Action::ChooseEffectTarget(Target::Object(donor)),
+                );
+                assert!(matches!(engine::advance_until_decision(&mut state),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
+                        source,
+                    } if source == copy));
+                assert_eq!(zone(&state, copy), Zone::Stack);
+                assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+                assert!(state.eternal_v1.as_ref().unwrap().vintage.copies.is_empty());
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn assert_anonymous(state: &GameState, object: ObjectId) {
+        let live = state.objects.get(object);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.card_def, id("Nameless Metamorph Copy"));
+        assert!(!live.v4.is_token);
+        assert!(live.v4.face_down_v1.is_none());
+        assert!(engine::effective_names(state, object).is_empty());
+        assert_eq!(live.v4.effective_color_mask, 0);
+        assert_eq!(live.v4.ward_generic, 0);
+        assert_eq!(power_toughness(state, object), (2, 2));
+        assert!(engine::object_has_type(state, object, CardType::Artifact));
+        assert!(engine::object_has_type(state, object, CardType::Creature));
+        for viewer in [P0, P1] {
+            let obs = observe(state, viewer);
+            let row = obs.projection.surface.battlefield[live.controller.index()]
+                .iter()
+                .find(|row| row.stable.arena_id == object.0)
+                .unwrap();
+            assert_eq!(row.stable.card_db_id, live.card_def);
+            assert!(row.card_name.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn paid_copy_is_face_up_nameless_and_independent_of_the_hidden_printing() {
+        for actor in [P0, P1] {
+            let mut previous = None;
+            for hidden in ["Suplex", "Meddling Mage"] {
+                let (mut state, copy, donor) = paid_choice(actor, hidden);
+                let mut restored = roundtrip_snapshot(&state);
+                for branch in [&mut state, &mut restored] {
+                    act(branch, Action::ChooseEffectTarget(Target::Object(donor)));
+                    settled(branch);
+                    assert_anonymous(branch, copy);
+                }
+                assert_eq!(state.state_hash(), restored.state_hash());
+                assert!(state.objects.get(copy).v4.effective_subtype_ids.is_empty());
+                assert!(state
+                    .eternal_v1
+                    .as_ref()
+                    .unwrap()
+                    .c7a
+                    .pending_metamorph_copy
+                    .is_none());
+                let owner = observe(&state, actor.opponent());
+                assert_eq!(owner.known_face_down_cards.len(), 1);
+                assert_eq!(owner.known_face_down_cards[0].card_db_id, id(hidden));
+                let obs = observe(&state, actor);
+                assert!(obs.known_face_down_cards.is_empty());
+                if let Some(other) = previous.replace(obs.clone()) {
+                    assert_eq!(other, obs);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn physical_anonymous_copies() -> (GameState, ObjectId, ObjectId, ObjectId) {
+        let (mut state, copy, donor) = paid_choice(P0, "Suplex");
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        settled(&mut state);
+        let image = put(&mut state, P0, "Phantasmal Image", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        // The Metamorph is P0's first creature. Option zero declines.
+        settle_option(&mut state, 1);
+        let state = roundtrip_snapshot(&state);
+        assert_anonymous(&state, copy);
+        assert_anonymous(&state, image);
+        (state, copy, image, donor)
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn crew(state: &mut GameState, chariot: ObjectId, members: &[ObjectId]) {
+        activate(state, chariot, 0, &[]);
+        for &member in members {
+            act(state, Action::ChooseEffectTarget(Target::Object(member)));
+        }
+        act(state, Action::FinishEffectSelection);
+        settled(state);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn crew_chariot_on_next_turn(state: &mut GameState) -> (ObjectId, Vec<ObjectId>) {
+        let chariot = put(state, P0, "Esika's Chariot", Zone::Hand);
+        pool(state, P0, &[ManaColor::G], 3);
+        cast(state, chariot, &[]);
+        settled(state);
+        let cats = named(state, P0, "Green Cat Token");
+        assert_eq!(cats.len(), 2);
+        assert!(cats.iter().all(|&cat| state.objects.get(cat).v4.is_token));
+
+        // Let the Vehicle start a turn under its controller, then crew it.
+        pass_until(state, |s| s.active_player == P1);
+        pass_until(state, |s| s.active_player == P0 && s.step == Step::Main1);
+        crew(state, chariot, &cats);
+        (chariot, cats)
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_without_tokens_never_targets_the_physical_image() {
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
+        let chariot = put(&mut state, P0, "Esika's Chariot", Zone::Battlefield);
+        crew(&mut state, chariot, &[metamorph, image]);
+        attack_with(&mut state, vec![chariot], |_, decision| {
+            assert!(!matches!(decision, Decision::ChooseTargets { .. }));
+            None
+        });
+        assert_anonymous(&state, metamorph);
+        assert_anonymous(&state, image);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_can_copy_its_cats_but_neither_physical_anonymous_copy() {
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
+        let (chariot, cats) = crew_chariot_on_next_turn(&mut state);
+        let mut offered = false;
+        attack_with(&mut state, vec![chariot], |s, decision| match decision {
+            Decision::ChooseTargets {
+                player: P0,
+                legal_targets,
+                ..
+            } => {
+                assert!(!offered);
+                offered = true;
+                for card in [metamorph, image] {
+                    assert_eq!(zone(s, card), Zone::Battlefield);
+                    assert!(!legal_targets.contains(&Target::Object(card)));
+                }
+                assert_eq!(legal_targets.len(), 2);
+                assert!(cats
+                    .iter()
+                    .all(|&cat| legal_targets.contains(&Target::Object(cat))));
+                Some(Action::ChooseTarget(Target::Object(cats[0])))
+            }
+            _ => None,
+        });
+        assert!(offered);
+        assert_eq!(named(&state, P0, "Green Cat Token").len(), 3);
+        assert_anonymous(&state, metamorph);
+        assert_anonymous(&state, image);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn assert_donor_after_restore(mut state: GameState, donor: ObjectId, token: ObjectId) {
+        let host = put(&mut state, P0, "Phyrexian Metamorph", Zone::Graveyard);
+        let spell = put(&mut state, P0, "Reanimate", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, spell, &[Target::Object(host)]);
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+            source, legal_targets, ..
+        }) if source == host && legal_targets.contains(&Target::Object(donor)))
+        );
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(donor)),
+        );
+        settled(&mut state);
+        let mut restored = roundtrip_snapshot(&state);
+        assert!(matches!(
+            next(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_anonymous(&restored, host);
+
+        if donor != token {
+            assert_anonymous(&restored, donor);
+            let mut changed = serde_json::to_value(&state).unwrap();
+            let entry = changed["engine"]["event_history"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter_map(|row| row.get_mut("CopyEntryProvenanceV1"))
+                .filter_map(|row| row.get_mut("journal")?.get_mut("EntryCopyApplied"))
+                .find(|row| row["host"]["object"] == donor.0)
+                .unwrap();
+            assert_eq!(entry["donor"]["object"], token.0);
+            assert_eq!(entry["values"]["mods"]["illusion_sacrifice"], true);
+            assert!(entry["values"]["mods"].get("added_artifact").is_none());
+            entry["donor"]["zone_change_count"] = 1.into();
+            assert_copy_restore_refused(changed, Action::Pass);
+        }
+
+        // The second token has no separate artifact modifier. Its creation
+        // must still identify the same form, even through an intervening Image.
+        let mut changed = serde_json::to_value(&state).unwrap();
+        let creation = changed["engine"]["event_history"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|row| row.get_mut("CreateToken"))
+            .find(|row| row["object"] == token.0)
+            .unwrap();
+        creation["token_def"] = id("Green Cat Token").into();
+        assert_copy_restore_refused(changed, Action::Pass);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn image_of_chariot_token(mut state: GameState, token: ObjectId) {
+        let image = put(&mut state, P0, "Phantasmal Image", Zone::Hand);
+        let index = [P0, P1]
+            .into_iter()
+            .flat_map(|p| state.players[p.index()].battlefield.iter().copied())
+            .filter(|&object| engine::object_has_type(&state, object, CardType::Creature))
+            .position(|object| object == token)
+            .unwrap();
+        pool(&mut state, P0, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        settle_option(&mut state, u16::try_from(index + 1).unwrap());
+        assert_anonymous(&state, image);
+        assert_donor_after_restore(roundtrip_snapshot(&state), image, token);
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn anonymous_tokens(state: &GameState) -> Vec<ObjectId> {
+        named(state, P0, "Nameless Metamorph Copy")
+            .into_iter()
+            .filter(|&obj| state.objects.get(obj).v4.is_token)
+            .collect()
+    }
+
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn nantuko_copy() -> (GameState, ObjectId, ObjectId, ObjectId) {
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
+        let nantuko = put(&mut state, P0, "Springheart Nantuko", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::G], 1);
+        cast_mode(&mut state, nantuko, 1, &[Target::Object(metamorph)]);
+        settled(&mut state);
+        pool(&mut state, P0, &[ManaColor::G], 1);
+        let land = put(&mut state, P0, "Forest", Zone::Hand);
+        act(&mut state, Action::PlayLand(land));
+        settle_option(&mut state, 0);
+        let [donor]: [ObjectId; 1] = anonymous_tokens(&state).try_into().unwrap();
+        assert!(engine::object_has_type(&state, donor, CardType::Artifact));
+        (state, metamorph, image, donor)
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn chariot_copy_of_nantukos_anonymous_token_still_pays_an_artifact_cost() {
+        let (mut state, metamorph, image, donor) = nantuko_copy();
+        let (chariot, _) = crew_chariot_on_next_turn(&mut state);
+        attack_with(&mut state, vec![chariot], |_, decision| match decision {
+            Decision::ChooseTargets {
+                player: P0,
+                legal_targets,
+                ..
+            } => {
+                assert!(legal_targets.contains(&Target::Object(donor)));
+                assert!(!legal_targets.contains(&Target::Object(metamorph)));
+                assert!(!legal_targets.contains(&Target::Object(image)));
+                Some(Action::ChooseTarget(Target::Object(donor)))
+            }
+            _ => None,
+        });
+        let mut state = roundtrip_snapshot(&state);
+        let after = anonymous_tokens(&state);
+        assert_eq!(after.len(), 2);
+        let second = *after.iter().find(|&&obj| obj != donor).unwrap();
+        for &obj in &after {
+            assert!(engine::object_has_type(&state, obj, CardType::Artifact));
+            assert!(engine::effective_names(&state, obj).is_empty());
+            assert_eq!(power_toughness(&state, obj), (2, 2));
+        }
+        assert_donor_after_restore(state.clone(), second, second);
+        image_of_chariot_token(state.clone(), second);
+        let demand = put(&mut state, P0, "Demand Answers", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 1);
+        cast_mode(&mut state, demand, 0, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&donor) && candidates.contains(&second))
+        );
+        act(&mut state, Action::ChooseCostTarget(second));
+        settled(&mut state);
+        assert_eq!(anonymous_tokens(&state), [donor]);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn only_physical_anonymous_copies_are_exiled_by_will_or_voidwalker() {
+        use mtg_kernel::eternal_e9b_v1::has_void_counter;
+        use mtg_kernel::event::CommittedEvent;
+
+        for void in [false, true] {
+            let (mut state, metamorph, image, token) = nantuko_copy();
+            if void {
+                put(&mut state, P1, "Dauthi Voidwalker", Zone::Battlefield);
+            } else {
+                let will = put(&mut state, P0, "Yawgmoth's Will", Zone::Hand);
+                pool(&mut state, P0, &[ManaColor::B], 2);
+                cast(&mut state, will, &[]);
+                settled(&mut state);
+            }
+            // Destroy the token first, while the otherwise identical physical
+            // copy and its attached Nantuko are both still on the battlefield.
+            for (target, destination) in [(token, Zone::Graveyard), (metamorph, Zone::Exile)] {
+                let spell = put(&mut state, P0, "Disenchant", Zone::Hand);
+                pool(&mut state, P0, &[ManaColor::W], 1);
+                cast(&mut state, spell, &[Target::Object(target)]);
+                settled(&mut state);
+                assert!(state
+                    .engine
+                    .event_history
+                    .iter()
+                    .any(|event| matches!(event,
+                    CommittedEvent::ZoneChange { object, from: Zone::Battlefield, to, .. }
+                    if *object == target && *to == destination)));
+                assert_eq!(
+                    has_void_counter(&state, target),
+                    void && target == metamorph
+                );
+                assert!(!state
+                    .descended_v1
+                    .is_some_and(|d| d.turn.turn == state.turn && d.players[P0.index()]));
+            }
+            let state = roundtrip_snapshot(&state);
+            assert_eq!(zone(&state, metamorph), Zone::Exile);
+            assert_eq!(
+                state.objects.get(metamorph).card_def,
+                id("Phyrexian Metamorph")
+            );
+            assert_eq!(has_void_counter(&state, metamorph), void);
+            assert_anonymous(&state, image);
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "eternal-anonymous-copy-fixtures",
+        feature = "popular-202612-fixtures"
+    ))]
+    fn ketramose_sees_the_exiled_anonymous_card_but_not_its_token() {
+        let (mut state, metamorph, _, token) = nantuko_copy();
+        put(&mut state, P0, "Ketramose, the New Dawn", Zone::Battlefield);
+        for (target, draws) in [(token, 0), (metamorph, 1)] {
+            let swords = put(&mut state, P0, "Swords to Plowshares", Zone::Hand);
+            let library = state.players[0].library.len();
+            let life = state.players[0].life;
+            let power = engine::effective_power(&state, target);
+            pool(&mut state, P0, &[ManaColor::W], 0);
+            cast(&mut state, swords, &[Target::Object(target)]);
+            settled(&mut state);
+            assert_eq!(state.players[0].library.len(), library - draws);
+            assert_eq!(state.players[0].life, life + power - draws as i32);
+        }
+        assert_eq!(zone(&state, metamorph), Zone::Exile);
+        assert_eq!(
+            state.objects.get(metamorph).card_def,
+            id("Phyrexian Metamorph")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn physical_anonymous_copies_die_in_owner_chosen_order_and_count_for_descend() {
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
+        state.engine.runtime_rules = engine::RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1;
+        assert!(state.players[0].graveyard.is_empty());
+        assert!(!state.descended_v1.is_some_and(|d| d.players[P0.index()]));
+        let pyroclasm = put(&mut state, P0, "Pyroclasm", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 1);
+        cast(&mut state, pyroclasm, &[]);
+
+        let order = settle(&mut state).expect("order both physical cards after lethal damage");
+        assert!(matches!(&order, Decision::ChooseEffectTargets {
+            player: P0, min_targets: 2, max_targets: 2, can_finish: false, legal_targets, ..
+        } if legal_targets.len() == 2
+            && legal_targets.contains(&Target::Object(metamorph))
+            && legal_targets.contains(&Target::Object(image))));
+        // The owner orders actual arrivals. Both deaths and descend are
+        // already visible at this checkpoint, before the order is chosen.
+        assert_eq!(zone(&state, metamorph), Zone::Graveyard);
+        assert_eq!(zone(&state, image), Zone::Graveyard);
+        let arrived = state.descended_v1.expect("permanent cards arrived");
+        assert_eq!(arrived.turn.active_player, P0);
+        assert_eq!(arrived.turn.turn, state.turn);
+        assert!(arrived.players[P0.index()]);
+        let mut restored = roundtrip_snapshot(&state);
+        assert_eq!(next(&mut restored), order);
+        for [first, second] in [[image, metamorph], [metamorph, image]] {
+            let mut live = state.clone();
+            let mut loaded = restored.clone();
+            for branch in [&mut live, &mut loaded] {
+                act(branch, Action::ChooseEffectTarget(Target::Object(first)));
+                settled(branch);
+                assert_eq!(branch.players[0].graveyard, [pyroclasm, first, second]);
+                for (card, name) in [
+                    (image, "Phantasmal Image"),
+                    (metamorph, "Phyrexian Metamorph"),
+                ] {
+                    assert_eq!(zone(branch, card), Zone::Graveyard);
+                    assert_eq!(branch.objects.get(card).card_def, id(name));
+                }
+                assert_eq!(branch.descended_v1, Some(arrived));
+            }
+            assert_eq!(live.state_hash(), loaded.state_hash());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn absorbing_man_copying_a_nameless_metamorph_can_pay_bargain() {
+        let (mut state, metamorph, _, _) = physical_anonymous_copies();
+        let man = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
+        let turn = state.turn;
+        pass_until(&mut state, |s| {
+            s.turn > turn && s.active_player == P0 && s.step == Step::Main1
+        });
+        settle_target(&mut state, Target::Object(metamorph));
+
+        let mut state = roundtrip_snapshot(&state);
+        assert_eq!(
+            state.objects.get(man).card_def,
+            id("Nameless Metamorph Copy")
+        );
+        assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+        assert!(!state.objects.get(man).v4.is_token);
+        assert!(engine::object_has_type(&state, man, CardType::Artifact));
+
+        let beseech = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B; 3], 1);
+        cast(&mut state, beseech, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut state, Action::ChooseEffectOption(1));
+        assert!(
+            matches!(next(&mut state), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&man))
+        );
+        act(&mut state, Action::ChooseCostTarget(man));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(zone(&state, beseech), Zone::Stack);
+        assert_eq!(zone(&state, man), Zone::Graveyard);
+        assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        settle_first(&mut state);
+        assert_eq!(zone(&state, beseech), Zone::Graveyard);
+        assert_anonymous(&state, metamorph);
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn saheeli_anonymous_vaultborn_token_can_pay_bargain_after_restore() {
+        let (mut state, metamorph, image, _) = physical_anonymous_copies();
+        let tyrant = put(&mut state, P0, "Vaultborn Tyrant", Zone::Battlefield);
+        let grasp = put(&mut state, P0, "Infernal Grasp", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 1);
+        cast(&mut state, grasp, &[Target::Object(tyrant)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, tyrant), Zone::Graveyard);
+        let [token]: [ObjectId; 1] = named(&state, P0, "Vaultborn Tyrant").try_into().unwrap();
+        assert!(state.objects.get(token).v4.is_token);
+        assert!(engine::object_has_type(&state, token, CardType::Artifact));
+
+        let saheeli = put(&mut state, P0, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U; 2], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        activate(
+            &mut state,
+            saheeli,
+            0,
+            &[Target::Object(token), Target::Object(metamorph)],
+        );
+        settled(&mut state);
+
+        let beseech = put(&mut state, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B; 3], 1);
+        cast(&mut state, beseech, &[]);
+        assert!(
+            matches!(next(&mut state), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut state, Action::ChooseEffectOption(1));
+        let mut restored = roundtrip_snapshot(&state);
+        for branch in [&mut state, &mut restored] {
+            assert_eq!(
+                branch.objects.get(token).card_def,
+                id("Nameless Metamorph Copy")
+            );
+            assert!(branch.objects.get(token).v4.is_token);
+            assert!(
+                matches!(next(branch), Decision::ChooseCostTargets { candidates, .. }
+                if [token, metamorph, image].iter().all(|id| candidates.contains(id)))
+            );
+            act(branch, Action::ChooseCostTarget(token));
+            next(branch);
+            assert_ne!(zone(branch, token), Zone::Battlefield);
+            assert_anonymous(branch, metamorph);
+            assert_anonymous(branch, image);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+
+    #[test]
+    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
+    fn image_keeps_the_anonymous_artifact_after_metamorph_leaves() {
+        let (mut state, copy, image, donor) = physical_anonymous_copies();
+        assert!(!engine::objects_share_name(&state, copy, image));
+        assert!(engine::has_effective_subtype(
+            &state,
+            image,
+            mtg_kernel::card_def::Subtype::Illusion
+        ));
+
+        let mut bargain = state.clone();
+        let beseech = put(&mut bargain, P0, "Beseech the Mirror", Zone::Hand);
+        pool(&mut bargain, P0, &[ManaColor::B; 3], 1);
+        cast(&mut bargain, beseech, &[]);
+        assert!(
+            matches!(next(&mut bargain), Decision::ChooseEffectOption { source, .. } if source == beseech)
+        );
+        act(&mut bargain, Action::ChooseEffectOption(1));
+        assert!(
+            matches!(next(&mut bargain), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&copy) && candidates.contains(&image))
+        );
+
+        let disenchant = put(&mut state, P0, "Disenchant", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::W], 1);
+        cast(&mut state, disenchant, &[Target::Object(copy)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, copy), Zone::Graveyard);
+        assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
+        assert_anonymous(&state, image);
+
+        // The donor for Reanimate is now the face-up Image. The original
+        // manifest still cannot be chosen directly by a noncast Metamorph.
+        let mascot = put(&mut state, P0, "Spirit Mascot", Zone::Battlefield);
+        let reanimate = put(&mut state, P0, "Reanimate", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(copy)]);
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets {
+            source, legal_targets, ..
+        }) if source == copy && legal_targets.contains(&Target::Object(image)))
+        );
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(image)),
+        );
+        settled(&mut state);
+        let mut state = roundtrip_snapshot(&state);
+        assert_eq!(state.objects.get(mascot).counters.plus1_plus1, 1);
+        assert_anonymous(&state, copy);
+        assert!(engine::has_effective_subtype(
+            &state,
+            copy,
+            mtg_kernel::card_def::Subtype::Illusion
+        ));
+        let mut changed = serde_json::to_value(&state).unwrap();
+        let receipt = changed["engine"]["event_history"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|row| {
+                row.get_mut("MeddlingMageEntryV1")?
+                    .get_mut("journal")?
+                    .get_mut("MetamorphCopied")
+            })
+            .unwrap();
+        receipt["copy"]["values"]["mods"]["added_artifact"] = false.into();
+        assert_copy_restore_refused(changed, Action::Pass);
+
+        // One damage cannot kill the 2/2. Being targeted sacrifices the Image.
+        let dart = put(&mut state, P0, "Lava Dart", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::R], 0);
+        cast(&mut state, dart, &[Target::Object(image)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, image), Zone::Graveyard);
+        assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+        assert_anonymous(&state, copy);
+        assert!(state.objects.get(donor).v4.face_down_v1.is_some());
     }
 }
 
@@ -9332,4 +10554,1351 @@ fn phase1b_simultaneous_batch_mox_diamond_copy_and_restore() {
         let mut restored = roundtrip_snapshot(&mid);
         act(&mut restored, Action::Pass);
     }
+}
+
+/// Containment Priest exiles the creature that Exhume returns beside a Metamorph, while the
+/// Metamorph enters as Mox Diamond. The game goes on, also after a reload (#1703).
+#[test]
+fn exhume_goes_on_when_containment_priest_exiles_the_creature_beside_a_mox_diamond_copy() {
+    for caster in [P0, P1] {
+        for owner in [P0, P1] {
+            let mut state = islands();
+            state.active_player = caster;
+            state.priority_player = caster;
+            put(&mut state, caster, "Containment Priest", Zone::Battlefield);
+            let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+            let metamorph = put(&mut state, owner, "Phyrexian Metamorph", Zone::Graveyard);
+            let other = owner.opponent();
+            let wall = put(&mut state, other, "Wall of Blossoms", Zone::Graveyard);
+            let land = put(&mut state, owner, "Island", Zone::Hand);
+            let exhume = put(&mut state, caster, "Exhume", Zone::Hand);
+            pool(&mut state, caster, &[ManaColor::B], 1);
+            cast(&mut state, exhume, &[]);
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { player, source, .. })
+                if player == owner && source == metamorph
+            ));
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(mox)));
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectOption { player, .. }) if player == owner
+            ));
+            act(&mut state, Action::ChooseEffectOption(1));
+            settled(&mut state);
+            assert_eq!(zone(&state, wall), Zone::Exile);
+            assert_eq!(zone(&state, land), Zone::Graveyard);
+            assert_eq!(zone(&state, metamorph), Zone::Battlefield);
+            assert_eq!(state.objects.get(metamorph).card_def, id("Mox Diamond"));
+
+            // The live game and the saved one go on alike into the other player's turn.
+            let mut loaded = roundtrip_snapshot(&state);
+            for game in [&mut state, &mut loaded] {
+                pass_until(game, |game| {
+                    game.active_player != caster && game.step == Step::Main1
+                });
+                assert_eq!(zone(game, metamorph), Zone::Battlefield);
+                assert_eq!(game.objects.get(metamorph).card_def, id("Mox Diamond"));
+            }
+            assert_eq!(loaded.state_hash(), state.state_hash());
+        }
+    }
+}
+
+// ---- Copy-producer receipts across native movement -------------------------
+
+fn copy_receipts(state: &GameState) -> usize {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                mtg_kernel::event::CommittedEvent::CopyProducerAbilityPublishedV1 { .. }
+            )
+        })
+        .count()
+}
+
+/// P0's Animate Dead returns P1's Gurmag Angler, publishing its entry
+/// trigger's copy-producer receipt at its battlefield incarnation. Lurrus
+/// lets P0 cast it from the graveyard later. Returns the state, the Aura, the
+/// creature and the receipt's battlefield incarnation.
+fn animate_dead_receipt() -> (GameState, ObjectId, ObjectId, u32) {
+    let mut state = islands();
+    put(&mut state, P0, "Lurrus of the Dream-Den", Zone::Battlefield);
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 1, "the entry trigger's receipt");
+    let entered = state.objects.get(animate).zone_change_count;
+    (state, animate, angler, entered)
+}
+
+/// The same, after the Aura leaves for the graveyard.
+fn animate_dead_receipt_then_graveyard() -> (GameState, ObjectId, ObjectId, u32) {
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    (state, animate, angler, entered)
+}
+
+/// A real uncast entry on a second creature, followed by a separate
+/// departure. The second entry trigger publishes a receipt without a cast.
+fn animate_dead_flickered() -> (GameState, ObjectId) {
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let before = state.engine.event_history.len();
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[elves]);
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
+    settled(&mut state);
+    let aura = state.objects.get(animate);
+    assert_eq!(aura.zone_change_count, entered + 2);
+    assert!(aura.tapped);
+    assert_eq!(aura.v4.attached_to.unwrap().object, elves);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(zone(&state, elves), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 2);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, elves), Zone::Graveyard);
+    let moves = state
+        .engine
+        .event_history
+        .iter()
+        .skip(before)
+        .filter_map(|event| match event {
+            mtg_kernel::event::CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } if *object == animate => Some((*from, *to)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        moves,
+        [
+            (Zone::Battlefield, Zone::Exile),
+            (Zone::Exile, Zone::Battlefield),
+            (Zone::Battlefield, Zone::Graveyard),
+        ],
+        "exiled, returned without a cast, then put into the graveyard"
+    );
+    assert_eq!(
+        copy_receipts(&state),
+        2,
+        "the uncast entry publishes its own"
+    );
+    (state, animate)
+}
+
+fn cast_confluence_flicker(state: &mut GameState, target: ObjectId) {
+    let confluence = put(state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(state, confluence, 8, &[Target::Object(target)]); // Flicker, Scion, Scion.
+}
+
+fn expect_aura_choice(state: &mut GameState, owner: PlayerId, hosts: &[ObjectId]) {
+    let Some(Decision::ChooseEffectTargets {
+        player,
+        selected_count: 0,
+        min_targets: 1,
+        max_targets: 1,
+        can_finish: false,
+        legal_targets,
+        ..
+    }) = settle(state)
+    else {
+        panic!("expected a mandatory choice of an Aura attachment");
+    };
+    assert_eq!(player, owner);
+    assert_eq!(
+        legal_targets,
+        hosts
+            .iter()
+            .copied()
+            .map(Target::Object)
+            .collect::<Vec<_>>()
+    );
+}
+
+fn scions(state: &GameState, player: PlayerId) -> usize {
+    state.players[player.index()]
+        .battlefield
+        .iter()
+        .filter(|&&object| state.objects.get(object).card_def == id("Eldrazi Scion Token"))
+        .count()
+}
+
+#[test]
+fn animate_dead_flicker_without_a_host_stays_exiled_and_finishes_confluence() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let before = state.engine.event_history.len();
+    cast_confluence_flicker(&mut state, animate);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 1);
+    assert_eq!(copy_receipts(&state), 1);
+    assert_eq!(scions(&state, P0), 2);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    let mut moves = Vec::new();
+    let mut sacrificed = Vec::new();
+    for event in state.engine.event_history.iter().skip(before) {
+        match event {
+            CommittedEvent::ZoneChange {
+                object, from, to, ..
+            } if *object == animate => moves.push((*from, *to)),
+            CommittedEvent::Sacrificed { object, .. } => sacrificed.push(*object),
+            _ => {}
+        }
+    }
+    assert_eq!(moves, [(Zone::Battlefield, Zone::Exile)]);
+    assert_eq!(sacrificed, [angler]);
+}
+
+#[test]
+fn animate_dead_without_a_host_keeps_the_sacrifice_when_another_creature_dies() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    let before = state.engine.event_history.len();
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        spell,
+        4,
+        &[Target::Object(elves), Target::Object(animate)],
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(zone(&state, elves), Zone::Graveyard);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(scions(&state, P0), 1);
+    let sacrificed: Vec<_> = state
+        .engine
+        .event_history
+        .iter()
+        .skip(before)
+        .filter_map(|event| match event {
+            CommittedEvent::Sacrificed { object, .. } => Some(*object),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sacrificed, [angler]);
+}
+
+/// P1 casts Confluence, but P0 owns the Aura. Each graveyard has a legal
+/// card. The second card has already changed zones before Confluence.
+#[test]
+fn animate_dead_flicker_owner_chooses_either_graveyard_without_targeting() {
+    use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(other, Zone::Graveyard),
+    );
+    assert_eq!(state.objects.get(other).zone_change_count, 1);
+    put(&mut state, P1, "Island", Zone::Graveyard);
+    let confluence = put(&mut state, P1, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::C, ManaColor::C], 2);
+    act(&mut state, Action::Pass);
+    cast_mode(&mut state, confluence, 8, &[Target::Object(animate)]);
+    expect_aura_choice(&mut state, P0, &[elves, other]);
+    assert_eq!(zone(&state, animate), Zone::Exile);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(scions(&state, P1), 0);
+    assert_eq!(copy_receipts(&state), 1);
+
+    for (card, untouched) in [(elves, other), (other, elves)] {
+        let original = state.objects.get(card).zone_change_count;
+        let mut live = state.clone();
+        let mut restored = roundtrip_snapshot(&state);
+        for game in [&mut live, &mut restored] {
+            act(game, Action::ChooseEffectTarget(Target::Object(card)));
+            assert!(game
+                .engine
+                .pending_effect
+                .as_ref()
+                .unwrap()
+                .choice
+                .is_none());
+        }
+        let mut answered = roundtrip_snapshot(&restored);
+        for game in [&mut live, &mut restored, &mut answered] {
+            assert!(matches!(
+                next(game),
+                Decision::OrderTriggers { .. } | Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(scions(game, P1), 2);
+            assert_eq!(scions(game, P0), 0);
+            let aura = game.objects.get(animate);
+            assert_eq!(
+                (aura.zone, aura.controller, aura.zone_change_count),
+                (Zone::Battlefield, P0, entered + 2)
+            );
+            assert!(aura.tapped);
+            let waiting = &game.eternal_v1.as_ref().unwrap().e7a.animating;
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(
+                (waiting[0].0.object, waiting[0].0.zone_change_count),
+                (animate, entered + 2)
+            );
+            assert_eq!(
+                (waiting[0].1.object, waiting[0].1.zone_change_count),
+                (card, original)
+            );
+            settled(game);
+            let attached = game.objects.get(animate).v4.attached_to.unwrap();
+            assert_eq!(
+                (attached.object, attached.zone_change_count),
+                (card, original + 1)
+            );
+            assert_eq!(game.objects.get(card).controller, P0);
+            assert_eq!(zone(game, card), Zone::Battlefield);
+            assert_eq!(zone(game, angler), Zone::Graveyard);
+            assert_eq!(game.objects.get(untouched), state.objects.get(untouched));
+            assert_eq!(copy_receipts(game), 2);
+            assert!(!game.engine.event_history.iter().any(|event| matches!(
+                event, CommittedEvent::Targeted { target, .. } if *target == card
+            )));
+        }
+        assert_eq!(live.state_hash(), restored.state_hash());
+        assert_eq!(live.state_hash(), answered.state_hash());
+    }
+}
+
+#[test]
+fn animate_dead_flicker_rejects_stale_or_substituted_choices_on_restore() {
+    use mtg_kernel::effect::{
+        validate_pending_effect_choice, EffectAnsweredChoiceGuard, EffectFrame,
+        EffectTargetSelectionPurpose, PendingEffectChoice,
+    };
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let other = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[elves, other]);
+    validate_pending_effect_choice(&state).unwrap();
+    for card in [animate, elves, other] {
+        let mut stale = roundtrip_snapshot(&state);
+        stale.objects.get_mut(card).zone_change_count += 1;
+        assert!(validate_pending_effect_choice(&stale).is_err());
+    }
+    for change_actor in [false, true] {
+        let mut forged = roundtrip_snapshot(&state);
+        let pending = forged.engine.pending_effect.as_mut().unwrap();
+        let Some(PendingEffectChoice::SelectTargets {
+            player,
+            legal,
+            purpose: EffectTargetSelectionPurpose::EternalV1 { choice },
+            ..
+        }) = pending.choice.as_mut()
+        else {
+            panic!("expected Aura menu")
+        };
+        if change_actor {
+            *player = P1;
+            choice.player = P1;
+        } else {
+            legal.reverse();
+            choice.candidates.reverse();
+            choice.bindings.reverse();
+        }
+        assert!(validate_pending_effect_choice(&forged).is_err());
+    }
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
+    let mut forged = roundtrip_snapshot(&state);
+    validate_pending_effect_choice(&forged).unwrap();
+    let pending = forged.engine.pending_effect.as_mut().unwrap();
+    let [frame] = pending.frames.as_mut_slice() else {
+        panic!("expected one answer")
+    };
+    let EffectFrame::EternalSelectionV1 { selected, .. } = frame else {
+        panic!("expected Aura answer")
+    };
+    selected[0] = Target::Object(angler);
+    pending.answered_choice_guard = Some(EffectAnsweredChoiceGuard::StandardSelection {
+        frame: Box::new(frame.clone()),
+    });
+    assert!(validate_pending_effect_choice(&forged).is_err());
+}
+
+#[test]
+fn animate_dead_flicker_continues_at_the_second_flicker_then_makes_one_scion() {
+    for creature_first in [false, true] {
+        check_confluence_flicker_order(creature_first);
+    }
+}
+
+fn check_confluence_flicker_order(creature_first: bool) {
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let old = state.objects.get(angler).zone_change_count;
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    let mut targets = [Target::Object(animate), Target::Object(angler)];
+    if creature_first {
+        targets.reverse();
+    }
+    cast_mode(&mut state, confluence, 7, &targets);
+    expect_aura_choice(&mut state, P0, &[host]);
+    let public = mtg_kernel::eternal_actor_public_v1::capture_v1(&state).unwrap();
+    assert_eq!(
+        public.animate_dead_attached.len(),
+        usize::from(!creature_first)
+    );
+    assert!(public.animate_dead_waiting.is_empty());
+    assert_eq!(
+        state.objects.get(angler).zone_change_count,
+        if creature_first { old + 2 } else { old }
+    );
+    assert_eq!(scions(&state, P0), 0);
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        act(game, Action::ChooseEffectTarget(Target::Object(host)));
+        settled(game);
+        assert_eq!(game.objects.get(animate).zone_change_count, entered + 2);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+        assert_eq!(zone(game, angler), Zone::Battlefield);
+        assert_eq!(game.objects.get(angler).zone_change_count, old + 2);
+        assert_eq!(game.objects.get(angler).controller, P1);
+        assert!(game.objects.get(angler).tapped);
+        assert_eq!(scions(game, P0), 1);
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn confluence_flicker_binds_both_seer_triggers_in_one_unsuspended_batch() {
+    use mtg_kernel::trigger::{triggers_for, TriggerCondition};
+    let mut state = islands();
+    let seer = put(&mut state, P0, "Thought-Knot Seer", Zone::Battlefield);
+    let before = state.objects.get(seer).zone_change_count;
+    cast_confluence_flicker(&mut state, seer);
+    run_until(
+        &mut state,
+        |s| s.stack.iter().filter(|item| item.source == seer).count() == 2,
+        |_, _| None,
+    );
+    assert_eq!(state.objects.get(seer).zone_change_count, before + 2);
+    for (condition, generation) in [
+        (TriggerCondition::LeftBattlefield, before),
+        (TriggerCondition::Etb, before + 2),
+    ] {
+        let printed = triggers_for(id("Thought-Knot Seer"))
+            .iter()
+            .find(|def| def.condition == condition)
+            .unwrap();
+        let item = state
+            .stack
+            .iter()
+            .find(|item| item.source == seer && item.inline_effect == Some((printed.effect)()))
+            .unwrap();
+        let source = item.v4.ability_source_contract.unwrap();
+        assert_eq!(
+            (source.zone, source.zone_change_count),
+            (Zone::Battlefield, generation)
+        );
+    }
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        settle_first(game);
+        assert_eq!(game.players[P1.index()].hand.len(), 1);
+        assert_eq!(scions(game, P0), 2);
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn animate_dead_flicker_waits_for_the_mox_discard_before_choosing_a_host() {
+    for discard in [false, true] {
+        let (mut state, animate, angler, _) = animate_dead_receipt();
+        let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+        let host = if discard {
+            put(&mut state, P0, "Dryad Arbor", Zone::Hand)
+        } else {
+            put(&mut state, P0, "Llanowar Elves", Zone::Graveyard)
+        };
+        let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+        cast_mode(
+            &mut state,
+            spell,
+            7,
+            &[Target::Object(mox), Target::Object(animate)],
+        );
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+            player: P0, source, option_count
+        }) if source == mox && option_count == 1 + u16::from(discard))
+        );
+        assert_eq!(zone(&state, animate), Zone::Battlefield);
+        let mut restored = roundtrip_snapshot(&state);
+        for game in [&mut state, &mut restored] {
+            act(game, Action::ChooseEffectOption(u16::from(discard)));
+            let mut answered = roundtrip_snapshot(game);
+            expect_aura_choice(game, P0, &[host]);
+            expect_aura_choice(&mut answered, P0, &[host]);
+            assert_eq!(answered.state_hash(), game.state_hash());
+            assert_eq!(
+                zone(game, mox),
+                if discard {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                }
+            );
+            assert_eq!(zone(game, animate), Zone::Exile);
+            assert_eq!(zone(game, angler), Zone::Battlefield);
+            assert_eq!(scions(game, P0), 0);
+            act(game, Action::ChooseEffectTarget(Target::Object(host)));
+            settled(game);
+            assert_eq!(zone(game, angler), Zone::Graveyard);
+            assert_eq!(zone(game, host), Zone::Battlefield);
+            assert_eq!(
+                game.objects.get(animate).v4.attached_to.unwrap().object,
+                host
+            );
+            assert_eq!(scions(game, P0), 1);
+        }
+        assert_eq!(state.state_hash(), restored.state_hash());
+    }
+}
+
+#[test]
+fn confluence_mox_can_discard_an_earlier_target_returned_to_hand() {
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let arbor = put(&mut state, P0, "Dryad Arbor", Zone::Battlefield);
+    let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    let bounce = put(&mut state, P1, "Stern Dismissal", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    pool(&mut state, P1, &[ManaColor::U], 0);
+    cast_mode(
+        &mut state,
+        spell,
+        3,
+        &[
+            Target::Object(arbor),
+            Target::Object(mox),
+            Target::Object(animate),
+        ],
+    );
+    act(&mut state, Action::Pass);
+    cast(&mut state, bounce, &[Target::Object(arbor)]);
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+        player: P0, source, option_count: 2
+    }) if source == mox)
+    );
+    assert_eq!(zone(&state, arbor), Zone::Hand);
+    act(&mut state, Action::ChooseEffectOption(1));
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        expect_aura_choice(game, P0, &[arbor]);
+        act(game, Action::ChooseEffectTarget(Target::Object(arbor)));
+        settled(game);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert_eq!(zone(game, arbor), Zone::Battlefield);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            arbor
+        );
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn confluence_three_flickers_finish_aura_needle_then_mox_in_order() {
+    let (mut state, animate, angler, _) = animate_dead_receipt();
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let needle = put(&mut state, P0, "Pithing Needle", Zone::Battlefield);
+    settle_first(&mut state);
+    let mox = put(&mut state, P0, "Mox Diamond", Zone::Battlefield);
+    let spell = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        spell,
+        6,
+        &[
+            Target::Object(animate),
+            Target::Object(needle),
+            Target::Object(mox),
+        ],
+    );
+    expect_aura_choice(&mut state, P0, &[host]);
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(host)));
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+        player: P0, source, ..
+    }) if source == needle)
+    );
+    assert_eq!(state.objects.get(mox).zone_change_count, 0);
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        act(game, Action::ChooseEffectOption(0));
+        assert!(matches!(settle(game), Some(Decision::ChooseEffectOption {
+            player: P0, source, option_count: 1
+        }) if source == mox));
+        act(game, Action::ChooseEffectOption(0));
+        settled(game);
+        assert_eq!(zone(game, mox), Zone::Graveyard);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn animate_dead_flicker_survives_an_intervening_needle_name() {
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let needle = put(&mut state, P0, "Pithing Needle", Zone::Battlefield);
+    settle_first(&mut state);
+    let confluence = put(&mut state, P0, "Eldrazi Confluence", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::C, ManaColor::C], 2);
+    cast_mode(
+        &mut state,
+        confluence,
+        7,
+        &[Target::Object(needle), Target::Object(animate)],
+    );
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+        player: P0, source, option_count: 1..,
+    }) if source == needle)
+    );
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        assert_eq!(zone(game, animate), Zone::Battlefield);
+        act(game, Action::ChooseEffectOption(0));
+        expect_aura_choice(game, P0, &[host]);
+        assert_eq!(zone(game, animate), Zone::Exile);
+        assert_eq!(zone(game, angler), Zone::Battlefield);
+        assert_eq!(scions(game, P0), 0);
+        let links = mtg_kernel::eternal_actor_public_v1::capture_v1(game).unwrap();
+        assert_eq!(links.animate_dead_attached.len(), 1);
+        assert_eq!(
+            links.animate_dead_attached[0].source.zone_change_count,
+            entered
+        );
+        act(game, Action::ChooseEffectTarget(Target::Object(host)));
+        settled(game);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+        assert_eq!(game.objects.get(needle).zone_change_count, 2);
+        assert_eq!(scions(game, P0), 1);
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+#[test]
+fn animate_dead_flicker_before_its_first_entry_trigger_retires_the_old_link() {
+    let mut state = islands();
+    let host = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    let original = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(original)]);
+    act(&mut state, Action::Pass);
+    act(&mut state, Action::Pass);
+    priority(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, original), Zone::Graveyard);
+    let links = mtg_kernel::eternal_actor_public_v1::capture_v1(&state).unwrap();
+    assert_eq!(links.animate_dead_waiting.len(), 1);
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[host, original]);
+    let links = mtg_kernel::eternal_actor_public_v1::capture_v1(&state).unwrap();
+    assert!(links.animate_dead_waiting.is_empty());
+    assert!(links.animate_dead_attached.is_empty());
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        act(game, Action::ChooseEffectTarget(Target::Object(host)));
+        settled(game);
+        assert_eq!(
+            game.objects.get(animate).v4.attached_to.unwrap().object,
+            host
+        );
+        assert_eq!(zone(game, original), Zone::Graveyard);
+        assert_eq!(zone(game, host), Zone::Battlefield);
+        assert_eq!(scions(game, P0), 2);
+    }
+    assert_eq!(state.state_hash(), restored.state_hash());
+}
+
+/// P1 has taken control of the Aura alone. Its original leave trigger goes
+/// above P0's triggers in APNAP order, even though the Aura returns to P0.
+fn animate_dead_flicker_leave_on_stack() -> (GameState, ObjectId, u32) {
+    use mtg_kernel::state::StackItemKind;
+    use mtg_kernel::trigger::{triggers_for, TriggerCondition};
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt();
+    let generation = state.objects.get(angler).zone_change_count;
+    let elves = put(&mut state, P0, "Llanowar Elves", Zone::Graveyard);
+    state.players[0].battlefield.retain(|&id| id != animate);
+    state.players[1].battlefield.push(animate);
+    state.objects.get_mut(animate).controller = P1;
+
+    cast_confluence_flicker(&mut state, animate);
+    expect_aura_choice(&mut state, P0, &[elves]);
+    let public = mtg_kernel::eternal_actor_public_v1::capture_v1(&state).unwrap();
+    assert_eq!(public.animate_dead_attached.len(), 1);
+    let departed = &public.animate_dead_attached[0].source;
+    assert_eq!(departed.zone_change_count, entered);
+    assert_eq!(departed.controller, mtg_kernel::rl::PlayerSeatV1::from(P1));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(elves)),
+    );
+    if let Decision::OrderTriggers { pending, .. } = next(&mut state) {
+        act(
+            &mut state,
+            Action::OrderTriggers((0..pending.len()).collect()),
+        );
+    }
+    priority(&mut state);
+    assert_eq!(state.stack.len(), 2);
+    let entry = &state.stack[0];
+    assert_eq!((entry.source, entry.controller), (animate, P0));
+    assert_eq!(
+        entry.v4.ability_source_contract.unwrap().zone_change_count,
+        entered + 2
+    );
+    assert!(state.objects.get(animate).tapped);
+    let leave = state
+        .stack
+        .last()
+        .expect("original Animate Dead leave trigger");
+    let printed = triggers_for(id("Animate Dead"))
+        .iter()
+        .find(|def| def.condition == TriggerCondition::LeftBattlefield)
+        .unwrap();
+    assert_eq!(leave.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(leave.inline_effect, Some((printed.effect)()));
+    assert_eq!((leave.source, leave.controller), (animate, P1));
+    let source = leave.v4.ability_source_contract.unwrap();
+    assert_eq!((source.source, source.controller), (animate, P1));
+    assert_eq!(
+        (source.zone, source.zone_change_count),
+        (Zone::Battlefield, entered)
+    );
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(state.objects.get(angler).controller, P0);
+    assert_eq!(state.objects.get(angler).zone_change_count, generation);
+    (state, angler, generation)
+}
+
+#[test]
+fn animate_dead_flicker_sacrifices_the_reanimated_creature_once() {
+    let (mut state, angler, generation) = animate_dead_flicker_leave_on_stack();
+    let mut restored = roundtrip_snapshot(&state);
+    for game in [&mut state, &mut restored] {
+        // Resolve just the original leave trigger before any later incarnation's abilities.
+        act(game, Action::Pass);
+        act(game, Action::Pass);
+        priority(game);
+        assert_eq!(zone(game, angler), Zone::Graveyard);
+        assert!(game.players[1].graveyard.contains(&angler));
+        settled(game);
+        assert_eq!(game.objects.get(angler).zone_change_count, generation + 1);
+        let sacrifices = game
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                mtg_kernel::event::CommittedEvent::Sacrificed {
+                    object,
+                    controller_before,
+                    ..
+                } => Some((*object, *controller_before)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sacrifices, [(angler, P0)]);
+    }
+    assert_eq!(restored.state_hash(), state.state_hash());
+}
+
+#[test]
+fn animate_dead_flicker_spares_a_creature_flickered_in_response() {
+    let (mut state, angler, generation) = animate_dead_flicker_leave_on_stack();
+    cast_confluence_flicker(&mut state, angler);
+    settled(&mut state);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(state.objects.get(angler).zone_change_count, generation + 2);
+    assert_eq!(state.objects.get(angler).controller, P1);
+    assert!(!state
+        .engine
+        .event_history
+        .iter()
+        .any(|event| matches!(event, mtg_kernel::event::CommittedEvent::Sacrificed { .. })));
+}
+
+/// `state` as a snapshot whose first copy-producer receipt claims `by`
+/// generations earlier than its evidenced entry.
+fn earlier_receipt(state: &GameState, by: u64) -> serde_json::Value {
+    let mut mismatched = serde_json::to_value(state).unwrap();
+    let history = mismatched["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap();
+    let at = history
+        .iter()
+        .position(|event| event.get("CopyProducerAbilityPublishedV1").is_some())
+        .unwrap();
+    let counted = &mut history[at]["CopyProducerAbilityPublishedV1"]["publication"]["source"]
+        ["zone_change_count"];
+    *counted = serde_json::json!(counted.as_u64().unwrap() - by);
+    mismatched
+}
+
+/// Every action the next priority decision offers applies.
+fn every_priority_action_applies(state: &mut GameState) {
+    let Decision::CastSpellOrPass {
+        castable_spells,
+        land_drops,
+        activatable_abilities,
+        ..
+    } = next(state)
+    else {
+        panic!("expected priority");
+    };
+    let actions = std::iter::once(Action::Pass)
+        .chain(castable_spells.iter().copied().map(Action::CastSpell))
+        .chain(land_drops.iter().copied().map(Action::PlayLand))
+        .chain(
+            activatable_abilities
+                .iter()
+                .map(|&(source, index)| Action::ActivateAbility(source, index)),
+        );
+    for action in actions {
+        let mut fork = state.clone();
+        if let Err(error) = engine::step(&mut fork, action.clone()) {
+            panic!("{action:?}: {error}");
+        }
+    }
+}
+
+#[test]
+fn animate_dead_flicker_cannot_reuse_the_first_entry_for_its_second_receipt() {
+    let (state, _) = animate_dead_flickered();
+    let mut snapshot = serde_json::to_value(&state).unwrap();
+    let mut genuine: GameState = serde_json::from_value(snapshot.clone()).unwrap();
+    every_priority_action_applies(&mut genuine);
+
+    let mut publications = snapshot["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(|event| event.get_mut("CopyProducerAbilityPublishedV1"))
+        .map(|receipt| &mut receipt["publication"]);
+    let first = publications.next().unwrap();
+    let second = publications.next().unwrap();
+    assert!(publications.next().is_none());
+    assert_ne!(first["item"], second["item"]);
+    assert_ne!(first["evidence_at"], second["evidence_at"]);
+    assert_ne!(
+        first["source"]["zone_change_count"],
+        second["source"]["zone_change_count"]
+    );
+    second["evidence_at"] = first["evidence_at"].clone();
+    second["source"]["zone_change_count"] = first["source"]["zone_change_count"].clone();
+    assert_copy_restore_refused(snapshot, Action::Pass);
+}
+
+/// The T13 technical stops: the receipt counts the Aura's ZoneChange moves,
+/// but drawing it again also bumps its incarnation, with a Draw event.
+#[test]
+fn animate_dead_receipt_survives_its_aura_being_drawn_again() {
+    let (mut state, animate, angler, entered) = animate_dead_receipt_then_graveyard();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.players[0].library[0], animate, "on top");
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert_eq!(zone(&state, animate), Zone::Hand);
+    assert_eq!(
+        state.objects.get(animate).zone_change_count,
+        entered + 3,
+        "two zone changes and a draw"
+    );
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    every_priority_action_applies(&mut state);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 2);
+}
+
+/// The T13 halt: casting the Aura from the graveyard moves it to the stack
+/// at announcement, with no event until the cast is finalized.
+#[test]
+fn animate_dead_receipt_survives_recasting_its_aura_from_the_graveyard() {
+    let (mut state, animate, angler, entered) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    assert!(castable(&mut state, animate), "Lurrus allows it");
+    act(&mut state, Action::CastSpell(animate));
+    assert_eq!(zone(&state, animate), Zone::Stack);
+    assert_eq!(
+        state.objects.get(animate).zone_change_count,
+        entered + 2,
+        "announced: a zone change and the move to the stack"
+    );
+    choose_target(&mut state, Target::Object(angler));
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 2, "the new entry publishes its own");
+    every_priority_action_applies(&mut state);
+}
+
+#[test]
+fn animate_dead_receipt_survives_an_aborted_graveyard_cast_and_a_funded_retry() {
+    use mtg_kernel::event::CommittedEvent;
+
+    let (mut state, animate, angler, entered) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    assert_eq!(zone(&state, animate), Zone::Stack);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 2);
+
+    // The public driver has accepted the final target. Stage a shortfall
+    // before it computes payment, so the real cast rollback runs.
+    state.players[P0.index()].mana_pool[ManaColor::B.pool_index()] = 0;
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 3);
+    assert_eq!(zone(&state, angler), Zone::Graveyard);
+    assert_eq!(copy_receipts(&state), 1);
+    let mut markers = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+                if restored.object == animate =>
+            {
+                Some((at, *restored))
+            }
+            _ => None,
+        });
+    let (at, restored) = markers.next().unwrap();
+    assert!(markers.next().is_none());
+    assert_eq!(restored.expected_zone, Zone::Graveyard);
+    assert_eq!(restored.expected_zone_change_count, entered + 3);
+    let snapshot = serde_json::to_value(&state).unwrap();
+    for mutation in 0..4 {
+        let mut altered = snapshot.clone();
+        let history = altered["engine"]["event_history"].as_array_mut().unwrap();
+        match mutation {
+            0 => {
+                history.remove(at);
+            }
+            1 => history.insert(at, history[at].clone()),
+            2 => {
+                history[at]["PaidCostCardCastAbortedV1"]["restored"]["expected_zone_change_count"] =
+                    serde_json::json!(entered + 2)
+            }
+            _ => {
+                history[at]["PaidCostCardCastAbortedV1"]["restored"]["expected_zone"] =
+                    serde_json::json!(Zone::Hand)
+            }
+        }
+        assert_copy_restore_refused(altered, Action::Pass);
+    }
+
+    let mut retry = roundtrip_snapshot(&state);
+    every_priority_action_applies(&mut retry);
+    pool(&mut retry, P0, &[ManaColor::B], 0);
+    every_priority_action_applies(&mut retry);
+    cast(&mut retry, animate, &[Target::Object(angler)]);
+    settled(&mut retry);
+    assert_eq!(zone(&retry, animate), Zone::Battlefield);
+    assert_eq!(zone(&retry, angler), Zone::Battlefield);
+    assert_eq!(retry.objects.get(animate).zone_change_count, entered + 5);
+    assert_eq!(copy_receipts(&retry), 2);
+    every_priority_action_applies(&mut roundtrip_snapshot(&retry));
+}
+
+/// Control: a first cast from the graveyard has no earlier receipt.
+#[test]
+fn a_first_animate_dead_cast_from_the_graveyard_publishes_one_receipt() {
+    let mut state = islands();
+    put(&mut state, P0, "Lurrus of the Dream-Den", Zone::Battlefield);
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Graveyard);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, angler), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 1);
+    every_priority_action_applies(&mut state);
+}
+
+/// The receipt names the incarnation its entry's cast created: a receipt
+/// claiming an earlier one is refused, alone or with an invented draw or
+/// abort after the Aura left, and so are an extra draw with no matching
+/// incarnation change and an unevidenced incarnation change while the Aura is
+/// still on the battlefield.
+#[test]
+fn animate_dead_receipts_refuse_mismatched_or_unevidenced_incarnations() {
+    let (state, animate, _, _) = animate_dead_receipt_then_graveyard();
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
+
+    let invented_draw = || {
+        let mut drawn = state.clone();
+        let _ = drawn
+            .engine
+            .event_history
+            .push(mtg_kernel::event::CommittedEvent::Draw {
+                player: P0,
+                object: Some(animate),
+            });
+        drawn
+    };
+    assert_copy_restore_refused(serde_json::to_value(invented_draw()).unwrap(), Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&invented_draw(), 1), Action::Pass);
+
+    // An invented abort that keeps the Aura's actual graveyard zone and
+    // generation, with a receipt two generations early.
+    let mut aborted = state.clone();
+    let live = aborted.objects.get(animate);
+    let restored = mtg_kernel::effect::EffectObjectBinding {
+        object: animate,
+        expected_zone: live.zone,
+        expected_zone_change_count: live.zone_change_count,
+    };
+    let _ = aborted
+        .engine
+        .event_history
+        .push(mtg_kernel::event::CommittedEvent::PaidCostCardCastAbortedV1 { restored });
+    assert_copy_restore_refused(earlier_receipt(&aborted, 2), Action::Pass);
+
+    // Before the Aura leaves, it must still have the receipt's incarnation.
+    let (mut bumped, aura, _, _) = animate_dead_receipt();
+    bumped.objects.get_mut(aura).zone_change_count += 1;
+    let before = bumped.state_hash();
+    assert!(engine::step(&mut bumped, Action::Pass).is_err());
+    assert_eq!(before, bumped.state_hash());
+}
+
+/// The Aura phases out with the creature it returned (702.26g). It takes the
+/// command-zone marker with no zone change and keeps its incarnation, so the
+/// receipt holds while it is phased out and after it phases back in.
+#[test]
+fn animate_dead_receipt_survives_its_aura_phasing_out_and_in() {
+    let mut state = islands();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(angler).attachments, vec![animate]);
+    assert_eq!(copy_receipts(&state), 1);
+    let entered = state.objects.get(animate).zone_change_count;
+    let phased_out = |state: &GameState| mtg_kernel::state::object_is_phased_out(state, animate);
+
+    // Talon Gates of Madara, put onto the battlefield from hand, phases the
+    // creature out with its entry trigger.
+    let gates = put(&mut state, P0, "Talon Gates of Madara", Zone::Hand);
+    pool(&mut state, P0, &[], 4);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    act(&mut state, Action::ActivateAbility(gates, 0));
+    run_until(&mut state, phased_out, |_, decision| match decision {
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(angler))),
+        _ => None,
+    });
+    settled(&mut state);
+    assert!(phased_out(&state), "phased out indirectly");
+    assert_eq!(zone(&state, animate), Zone::Command);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered);
+    every_priority_action_applies(&mut state);
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::Pass);
+    assert_copy_restore_refused(earlier_receipt(&state, 1), Action::Pass);
+
+    // Both phase in during P0's next untap step.
+    pass_until(&mut state, |state| state.active_player == P1);
+    pass_until(&mut state, |state| {
+        state.active_player == P0 && state.step == Step::Main1 && state.stack.is_empty()
+    });
+    assert!(!phased_out(&state));
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(state.objects.get(animate).zone_change_count, entered);
+    every_priority_action_applies(&mut state);
+}
+
+/// The entry generation is bound to the entry's own cast identity, which
+/// names the stack incarnation directly before it. A receipt claiming an
+/// earlier entry is refused even when invented moves make up the
+/// difference, and so is an entry claiming an origin its preceding cast
+/// contradicts.
+#[test]
+fn animate_dead_receipts_refuse_an_early_entry_that_invented_moves_explain() {
+    let (mut state, animate, _, entered) = animate_dead_receipt_then_graveyard();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.objects.get(animate).zone_change_count, entered + 2);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let invented = |moves: Vec<mtg_kernel::event::CommittedEvent>| {
+        let mut changed = state.clone();
+        for event in moves {
+            let _ = changed.engine.event_history.push(event);
+        }
+        changed
+    };
+    let zone_change = |from: Zone, to: Zone| mtg_kernel::event::CommittedEvent::ZoneChange {
+        object: animate,
+        from,
+        to,
+        controller_before: P0,
+    };
+    // An owner draw and a return to the library: two more generations.
+    let drawn_and_returned = invented(vec![
+        mtg_kernel::event::CommittedEvent::Draw {
+            player: P0,
+            object: Some(animate),
+        },
+        zone_change(Zone::Hand, Zone::Library),
+    ]);
+    assert_copy_restore_refused(earlier_receipt(&drawn_and_returned, 2), Action::Pass);
+    // The same with the entry claiming to come from hand, which the cast
+    // directly before it contradicts.
+    let mut from_hand = earlier_receipt(&drawn_and_returned, 2);
+    let history = from_hand["engine"]["event_history"].as_array_mut().unwrap();
+    let evidence_at = history
+        .iter()
+        .find_map(|event| {
+            event["CopyProducerAbilityPublishedV1"]["publication"]["evidence_at"].as_u64()
+        })
+        .unwrap() as usize;
+    assert_eq!(
+        history[evidence_at]["ZoneChange"]["from"],
+        serde_json::to_value(Zone::Stack).unwrap()
+    );
+    history[evidence_at]["ZoneChange"]["from"] = serde_json::to_value(Zone::Hand).unwrap();
+    assert_copy_restore_refused(from_hand, Action::Pass);
+    // A move that stays in the library: one more generation.
+    let stayed = invented(vec![zone_change(Zone::Library, Zone::Library)]);
+    assert_copy_restore_refused(earlier_receipt(&stayed, 1), Action::Pass);
+}
+
+/// An entry's cast binds the receipt only if the engine's own cast identity
+/// validator accepts its published identity: one with no stack item does not.
+#[test]
+fn animate_dead_receipts_refuse_a_cast_identity_with_no_stack_item() {
+    let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let mut malformed = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let identity = malformed["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find(|event| event["PublishedCastIdentityV1"]["receipt"]["spell"] == object)
+        .unwrap();
+    identity["PublishedCastIdentityV1"]["receipt"]["stack_item_id"] =
+        serde_json::to_value(mtg_kernel::ids::StackItemId::default()).unwrap();
+    assert_copy_restore_refused(malformed, Action::Pass);
+}
+
+/// The card's first event after its entry must leave the battlefield: a
+/// zone change from the battlefield to the battlefield is refused, whether
+/// or not the live incarnation moved with it.
+#[test]
+fn animate_dead_receipts_refuse_a_battlefield_to_battlefield_first_move() {
+    let (state, animate, _, _) = animate_dead_receipt();
+    let in_place = mtg_kernel::event::CommittedEvent::ZoneChange {
+        object: animate,
+        from: Zone::Battlefield,
+        to: Zone::Battlefield,
+        controller_before: P0,
+    };
+    let mut balanced = state.clone();
+    let _ = balanced.engine.event_history.push(in_place.clone());
+    balanced.objects.get_mut(animate).zone_change_count += 1;
+    assert_copy_restore_refused(serde_json::to_value(&balanced).unwrap(), Action::Pass);
+    let mut unchanged = state.clone();
+    let _ = unchanged.engine.event_history.push(in_place);
+    assert_copy_restore_refused(serde_json::to_value(&unchanged).unwrap(), Action::Pass);
+}
+
+/// After a genuine departure, a cast identity and a receipt moved one
+/// generation earlier together still agree with each other, but the card's
+/// live incarnation counts one more move than the history holds. The Aura is
+/// drawn before its cast, so its cast origin generation is above zero.
+#[test]
+fn animate_dead_receipts_refuse_a_cast_identity_shifted_with_its_receipt() {
+    let mut state = islands();
+    let angler = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    let animate = put(&mut state, P0, "Animate Dead", Zone::Hand);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.players[0].library[0], animate, "on top");
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert_eq!(zone(&state, animate), Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    cast(&mut state, animate, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 1);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Graveyard);
+    let mut genuine = roundtrip_snapshot(&state);
+    act(&mut genuine, Action::Pass);
+
+    let mut shifted = earlier_receipt(&state, 1);
+    let object = serde_json::to_value(animate).unwrap();
+    let identity = shifted["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|event| event["PublishedCastIdentityV1"]["receipt"]["spell"] == object)
+        .unwrap();
+    for field in ["origin_zone_change_count", "stack_zone_change_count"] {
+        let generation = &mut identity["PublishedCastIdentityV1"]["receipt"][field];
+        let earlier = generation.as_u64().and_then(|value| value.checked_sub(1));
+        *generation = serde_json::json!(earlier.expect("a positive cast generation"));
+    }
+    assert_copy_restore_refused(shifted, Action::Pass);
+}
+
+/// An entry that no cast binds: the flickered Aura returns to the library and
+/// is drawn. Both receipts count the draw.
+#[test]
+fn animate_dead_receipt_survives_an_uncast_entry_and_a_later_draw() {
+    let (mut state, animate) = animate_dead_flickered();
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(animate, Zone::Library),
+    );
+    assert_eq!(state.players[0].library[0], animate, "on top");
+    mtg_kernel::event::propose_and_commit(&mut state, mtg_kernel::event::ProposedEvent::draw(P0));
+    assert_eq!(zone(&state, animate), Zone::Hand);
+    every_priority_action_applies(&mut state);
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::Pass);
+}
+
+/// An entry that no cast binds: the flickered Aura is recast from the
+/// graveyard with Lurrus, targeting a creature card in a graveyard. At the
+/// target decision the cast is announced and not finalized, and a restored
+/// snapshot continues from there.
+#[test]
+fn animate_dead_receipt_survives_an_uncast_entry_recast_from_the_graveyard() {
+    let (mut state, animate) = animate_dead_flickered();
+    let corpse = put(&mut state, P1, "Gurmag Angler", Zone::Graveyard);
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    assert!(castable(&mut state, animate), "Lurrus allows it");
+    act(&mut state, Action::CastSpell(animate));
+    assert_eq!(zone(&state, animate), Zone::Stack);
+    assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+    let mut restored = roundtrip_snapshot(&state);
+    act(&mut restored, Action::ChooseTarget(Target::Object(corpse)));
+    choose_target(&mut state, Target::Object(corpse));
+    settled(&mut state);
+    assert_eq!(zone(&state, animate), Zone::Battlefield);
+    assert_eq!(zone(&state, corpse), Zone::Battlefield);
+    assert_eq!(copy_receipts(&state), 3);
+    every_priority_action_applies(&mut state);
+}
+
+/// With no later event naming the card, the live card must still have the
+/// receipt's incarnation, even when a pending cast of it would balance the
+/// count. The receipt and its entry's cast identity are moved one generation
+/// later together, so only that rule disagrees.
+#[test]
+fn animate_dead_receipts_refuse_a_pending_cast_with_no_recorded_departure() {
+    let (mut state, animate, angler, _) = animate_dead_receipt_then_graveyard();
+    pool(&mut state, P0, &[ManaColor::B], 1);
+    act(&mut state, Action::CastSpell(animate));
+    assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+
+    let mut moved = serde_json::to_value(&state).unwrap();
+    let object = serde_json::to_value(animate).unwrap();
+    let battlefield = serde_json::to_value(Zone::Battlefield).unwrap();
+    let history = moved["engine"]["event_history"].as_array_mut().unwrap();
+    for event in history.iter_mut() {
+        if let Some(publication) = event
+            .get_mut("CopyProducerAbilityPublishedV1")
+            .map(|receipt| &mut receipt["publication"]["source"]["zone_change_count"])
+        {
+            *publication = serde_json::json!(publication.as_u64().unwrap() + 1);
+        }
+        if event["PublishedCastIdentityV1"]["receipt"]["spell"] == object {
+            for field in ["origin_zone_change_count", "stack_zone_change_count"] {
+                let generation = &mut event["PublishedCastIdentityV1"]["receipt"][field];
+                *generation = serde_json::json!(generation.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let departure = history
+        .iter()
+        .position(|event| {
+            event["ZoneChange"]["object"] == object && event["ZoneChange"]["from"] == battlefield
+        })
+        .unwrap();
+    history.remove(departure);
+    assert_copy_restore_refused(moved, Action::ChooseTarget(Target::Object(angler)));
 }

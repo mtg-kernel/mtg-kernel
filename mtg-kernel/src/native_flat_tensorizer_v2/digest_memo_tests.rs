@@ -89,6 +89,96 @@ fn digest_memo_matches_unmemoized_digests() {
 }
 
 #[test]
+fn memo_hits_survive_eviction_and_duplicate_misses_keep_fifo_order() {
+    const N: usize = ACTION_HASH_BLOCK_COUNT_V1;
+    const BUDGET: usize = 2 * (DIGEST_MEMO_ENTRY_OVERHEAD_V1 + 1);
+    fn row(state: u8, actions: &[u8]) -> DigestSlotV1 {
+        DigestSlotV1 {
+            state_json: vec![state],
+            action_json: actions.to_vec(),
+            action_ranges: (0..actions.len()).map(|i| (i, i + 1)).collect(),
+            ..DigestSlotV1::default()
+        }
+    }
+    fn digest(namespace: &[u8], message: &[u8]) -> [[u8; 64]; N] {
+        std::array::from_fn(|counter| {
+            Sha512::new()
+                .chain_update(namespace)
+                .chain_update((counter as u32).to_le_bytes())
+                .chain_update(message)
+                .finalize()
+                .into()
+        })
+    }
+    let state = |message: &[u8]| digest(STATE_HASH_NAMESPACE_V2, message);
+    let action = |message: &[u8]| digest(ACTION_HASH_NAMESPACE_V1, message);
+    let mut memo = DigestMemoV1::default();
+    let mut batch = DigestBatchV1::default();
+    let take_counts = || DIGEST_MEMO_COUNTS_V1.with(|counts| counts.replace((0, 0)));
+    let previous = take_counts();
+    // Warm both namespaces with the same bytes. The first two misses
+    // evict both entries, but the whole batch must still see both hits.
+    hash_prepared_slots_memoized_v2(&[row(b'a', b"a")], &mut batch, &mut memo, BUDGET);
+    assert_eq!(take_counts(), (0, 2));
+    let slots = [
+        row(b'b', b"ac"),
+        row(b'a', b""),
+        row(b'd', b"c"),
+        DigestSlotV1 {
+            state_digest_off: true,
+            ..row(b'a', b"a")
+        },
+        DigestSlotV1 {
+            state_digest_off: true,
+            action_digest_off: true,
+            ..row(b'b', b"c")
+        },
+        row(b'b', b""),
+    ];
+    let offsets = hash_prepared_slots_memoized_v2(&slots, &mut batch, &mut memo, BUDGET);
+    assert_eq!(offsets, [0, 18, 24, 36, 48, 60, 66]);
+    assert_eq!(take_counts(), (3, 5));
+    let expected = [
+        state(b"b"),
+        action(b"a"),
+        action(b"c"),
+        state(b"a"),
+        state(b"d"),
+        action(b"c"),
+        state(b""),
+        action(b"a"),
+        state(b""),
+        [[0; 64]; N],
+        state(b"b"),
+    ];
+    assert_eq!(batch.blocks, expected.as_flattened());
+    // The miss stream is B, c, D, c, B. The second c is still resident,
+    // but the second B has to be reinserted. Hits must not refresh FIFO.
+    let fifo = |memo: &DigestMemoV1| {
+        memo.order
+            .iter()
+            .map(|&(_, i)| {
+                let entry = memo.entries[i].as_ref().unwrap();
+                (entry.namespace, entry.message[0])
+            })
+            .collect::<Vec<_>>()
+    };
+    let remaining = [
+        (STATE_HASH_NAMESPACE_V2, b'd'),
+        (STATE_HASH_NAMESPACE_V2, b'b'),
+    ];
+    assert_eq!(memo.bytes, BUDGET);
+    assert_eq!(fifo(&memo), remaining);
+    let shorter = [row(b'b', b""), row(b'd', b"")];
+    let offsets = hash_prepared_slots_memoized_v2(&shorter, &mut batch, &mut memo, BUDGET);
+    assert_eq!(offsets, [0, 6, 12]);
+    assert_eq!(take_counts(), (2, 0));
+    assert_eq!(batch.blocks, [state(b"b"), state(b"d")].as_flattened());
+    assert_eq!(fifo(&memo), remaining);
+    DIGEST_MEMO_COUNTS_V1.with(|counts| counts.set(previous));
+}
+
+#[test]
 fn digest_memo_separates_namespaces() {
     let mut memo = DigestMemoV1::default();
     let message = b"same bytes";
@@ -146,4 +236,140 @@ fn suppression_turns_off_only_a_program_default_digest_memo() {
         assert!(suppressed());
     }
     assert!(!suppressed());
+}
+
+// Feed actual checkpoint lists to an isolated ring, including fully resumed
+// calls with no new checkpoints. Compare every result with a fresh scalar job.
+fn cache_state(
+    cache: &mut StatePrefixCacheV1,
+    capacity: usize,
+    key: u64,
+    json: &[u8],
+    resume: Option<StatePrefixResumeV1>,
+) {
+    const N: usize = ACTION_HASH_BLOCK_COUNT_V1;
+    let fresh = |counter| Sha512JobV1::new(STATE_HASH_NAMESPACE_V2, counter as u32, json);
+    let jobs: [_; N] = std::array::from_fn(|i| match &resume {
+        Some(hit) => fresh(i).resumed(hit.blocks, hit.states[i]),
+        None => fresh(i),
+    });
+    let mut out = [[0; 64]; N];
+    let mut produced = Sha512CheckpointsV1 {
+        every: STATE_CHECKPOINT_EVERY_V1,
+        states: Vec::new(),
+    };
+    sha512_jobs_grouped_v1(
+        &jobs,
+        std::slice::from_ref(&(0..N)),
+        &mut out,
+        Some(&mut produced),
+    );
+    for (i, block) in out.iter().enumerate() {
+        assert_eq!(
+            *block,
+            crate::sha512_multi_v1::sha512_job_scalar_v1(&fresh(i))
+        );
+    }
+    cache.insert(capacity, key, json, resume, &produced.states);
+}
+
+#[test]
+fn prefix_lookup_matches_full_messages_at_checkpoint_boundaries() {
+    let mut cache = StatePrefixCacheV1::default();
+    let stride = 128 * STATE_CHECKPOINT_EVERY_V1;
+    let first = stride - STATE_HEADER_BYTES_V1;
+    let second = first + stride;
+    let third = second + stride;
+    let base = vec![b'a'; third + 111];
+    // Force a bucket collision at byte zero. The two later entries tie at
+    // depth two, but the last one wins if the query includes all of span three.
+    let mut entries = [base.clone(), base.clone(), base.clone()];
+    entries[0][0] = b'b';
+    entries[1][second] = b'c';
+    for json in &entries {
+        cache_state(&mut cache, entries.len(), 7, json, None);
+    }
+    assert!(cache.lookup(8, &base, false).is_none());
+    let boundaries = [
+        0,
+        first - 1,
+        first,
+        first + 1,
+        second - 1,
+        second,
+        third - 1,
+        third,
+        base.len(),
+    ];
+    for cut in boundaries {
+        for changed in boundaries {
+            let mut query = base[..cut].to_vec();
+            if let Some(byte) = query.get_mut(changed) {
+                *byte = b'x';
+            }
+            // Reference the full, untrimmed messages. Reverse iteration
+            // makes max_by_key retain the first slot on equal depth.
+            let expected = entries
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(slot, full)| {
+                    let bytes = full.iter().zip(&query).take_while(|(a, b)| a == b).count();
+                    (slot, (bytes + STATE_HEADER_BYTES_V1) / stride)
+                })
+                .max_by_key(|&(_, count)| count)
+                .filter(|&(_, count)| count != 0);
+            let hit = cache.lookup(7, &query, false);
+            assert_eq!(
+                hit.as_ref().map(|h| (h.slot_index, h.position + 1)),
+                expected,
+                "length {cut}, changed {changed}"
+            );
+            if let Some(hit) = hit {
+                let (blocks, states) = cache.entries[hit.slot_index].checkpoints[hit.position];
+                assert_eq!(hit.blocks, blocks);
+                assert_eq!(hit.states, states);
+                assert!(hit.copied_prefix.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_ring_keeps_inherited_checkpoints_after_overwrite() {
+    let mut cache = StatePrefixCacheV1::default();
+    let first = STATE_CACHE_KEY_BYTES_V1;
+    let second = first + 128 * STATE_CHECKPOINT_EVERY_V1;
+    let mut json = vec![b'a'; second + 111];
+    cache_state(&mut cache, 1, 7, &json, None);
+    assert_eq!(cache.entries[0].json, &json[..second]);
+    json[second] = b'b';
+    let same_slot = cache.lookup(7, &json, false).unwrap();
+    assert_eq!(same_slot.blocks, 2 * STATE_CHECKPOINT_EVERY_V1);
+    cache_state(&mut cache, 1, 7, &json, Some(same_slot));
+    assert_eq!(cache.entries[0].json, &json[..second]);
+
+    // Both lookups precede insertion in a multi-slot batch. Overwrite the
+    // matched slot before inserting the second message's inherited prefix.
+    json.push(b'x');
+    let snapshot = cache.lookup(7, &json, true).unwrap();
+    let previous = cache.entries[0].checkpoints.clone();
+    let clipped = cache.lookup(7, &json[..second - 1], true).unwrap();
+    assert_eq!(clipped.copied_prefix.as_deref(), Some(&previous[..1]));
+    let other = vec![b'z'; first];
+    cache_state(&mut cache, 1, 8, &other, None);
+    assert_eq!(snapshot.copied_prefix.as_ref(), Some(&previous));
+    cache_state(&mut cache, 1, 7, &json, Some(snapshot));
+    assert_eq!(cache.entries[0].checkpoints, previous);
+    assert_eq!(cache.entries[0].json, &json[..second]);
+
+    let shorter = cache.lookup(7, &json[..second - 1], false).unwrap();
+    assert_eq!(shorter.blocks, STATE_CHECKPOINT_EVERY_V1);
+    assert_eq!(
+        cache.lookup(7, &json[..second], false).unwrap().blocks,
+        2 * STATE_CHECKPOINT_EVERY_V1
+    );
+    cache_state(&mut cache, 1, 7, &json[..second - 1], Some(shorter));
+    assert_eq!(cache.entries[0].json, &json[..first]);
+    assert_eq!(cache.entries[0].checkpoints, &previous[..1]);
 }

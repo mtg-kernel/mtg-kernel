@@ -2,7 +2,10 @@
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
-use super::projection::{is_public, live_outside_pool_v1, project_v1, ProjectionV1, SpanV1};
+use super::projection::{
+    ceased_copy_v1, is_public, known_own_card_v1, live_outside_pool_v1, own_card_v1,
+    project_for_export, project_v1, ProjectionV1, SpanV1,
+};
 use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
 use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_V1};
 use crate::ids::{ObjectId, PlayerId};
@@ -16,6 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The seed every exported state's future random stream starts from.
 pub const INFOSET_RNG_SEED_V1: u64 = 0x5731_5f69_6e66_6f73;
+
+const OPTIONAL_COST_OFFER_V1: &str = "SpellResolutionOptionalCostOfferedV1";
 
 /// The isolated mutants of AC1 (design v7, section 13). Each changes
 /// exactly one rule; the harness runs them on both worlds.
@@ -112,12 +117,29 @@ pub(crate) const R1_SAME_NAME_BATCH_DETAIL: &str =
 pub(crate) const R1_SAME_NAME_HAND_DETAIL: &str =
     "a live reference names one of two same-name copies in the opponent's hand that V cannot tell apart";
 
+/// R1's detail for a delayed trigger that is due or waits, if a spell in its
+/// history rows has since been in a hidden zone (#1691).
+pub(crate) const R1_DELAYED_TRIGGER_DETAIL: &str =
+    "the history of a delayed trigger names a card that went to a hidden zone";
+
+/// R2's detail for Arcane Denial's trigger if it countered a spell copy. Its
+/// rows also name the copy's parent, and no export links that (#1691).
+pub(crate) const R2_DELAYED_TRIGGER_COPY_DETAIL: &str =
+    "the history of a delayed trigger names the parent of a spell copy";
+
 /// R1's detail when the reveal-triggered moves-without-events rule
 /// (amendment 43.8 sections 7 and 8) is the sole test refusing the unit:
 /// the wire subclass `same_name_hand_reveal`, ineligible by definition, not
 /// a C5 fault (lead ruling 19). Any other refusing test keeps the unit C5.
 pub(crate) const R1_SAME_NAME_HAND_REVEAL_DETAIL: &str =
     "a live reference names an earlier incarnation of a revealed name in the opponent's hand (reveal rule only)";
+
+/// R2's detail when an export of a game with a copy on a permanent, or with
+/// life paid for a spell ([`unseen_or_waiting_payment_v1`]), could tell two
+/// equal cards apart ([`lost_equal_card_v1`]).
+pub(crate) const R2_LOST_EQUAL_CARD_DETAIL: &str =
+    "one of two equal cards has left the viewer's sight in a game with a copy on a permanent \
+     or with life paid for a spell";
 
 fn refuse(code: RefusalCodeV1, detail: impl Into<String>) -> ExportErrorV1 {
     ExportErrorV1::refuse(code, detail)
@@ -397,6 +419,12 @@ fn record_count_v1(tagged: &Value) -> usize {
     log + records
 }
 
+/// The number of the copy records ([`COPY_RECORDS_V1`]) among the history-like
+/// records: after the paid-cost tombstones, so no other tombstone moves.
+fn copy_record_v1(tagged: &Value) -> usize {
+    record_count_v1(tagged) + 1
+}
+
 /// An unknown hidden slot (step 3).
 #[derive(Clone, Copy, Debug)]
 struct SlotV1 {
@@ -481,7 +509,7 @@ fn invariants(
                     && o.spell_copy_origin.is_none()
                     && projection.tracked(*id)
             })
-            .map(|(_, o)| o.card_def);
+            .map(|(id, _)| own_card_v1(state, id));
         let mut deck = multiset(decklists[owner.index()].iter().copied());
         if let Err(d) = subtract(&mut deck, observed) {
             return Err(fault(
@@ -756,7 +784,7 @@ impl SameNameHandV1<'_> {
 
 /// Amendment 43.8's reveal-triggered rule for one live reference to an
 /// opponent-owned object.
-fn reveal_rule_v1(projection: &ProjectionV1, r: &RefV1, name: &str) -> bool {
+fn reveal_rule_v1(state: &GameState, projection: &ProjectionV1, r: &RefV1) -> bool {
     // Moves without committed events (an aborted cast back to the hand)
     // put a copy's native epochs ahead of the walk's, so a reference to
     // an earlier incarnation of it cannot be placed by the spans. The
@@ -767,6 +795,7 @@ fn reveal_rule_v1(projection: &ProjectionV1, r: &RefV1, name: &str) -> bool {
     // before its current span (or with none) refuses alike (43.7's
     // desync rule, triggered from V's transcript; Sol design review 1,
     // finding 2).
+    let name = card_name(own_card_v1(state, r.object));
     !r.membership
         && projection.revealed.iter().any(|d| card_name(*d) == name)
         && r.generations.iter().any(|&g| {
@@ -796,13 +825,7 @@ pub(crate) fn same_name_hand_v1<'a>(
     let opp_live =
         |r: &RefV1, region: &str| region == "live" && state.objects.get(r.object).owner == opp;
     for (r, region) in refs {
-        if opp_live(r, region)
-            && reveal_rule_v1(
-                projection,
-                r,
-                card_name(state.objects.get(r.object).card_def),
-            )
-        {
+        if opp_live(r, region) && reveal_rule_v1(state, projection, r) {
             out.reveal.push(r);
         }
     }
@@ -823,7 +846,7 @@ pub(crate) fn same_name_hand_v1<'a>(
         if !opp_live(r, region) || out.reveal_refuses(r) {
             continue;
         }
-        let name = card_name(state.objects.get(r.object).card_def);
+        let name = card_name(own_card_v1(state, r.object));
         // An epochless reference beside a reference to the same object at
         // an epoch V tracked, in the same item (a target and its target
         // contract), names that tracked incarnation: as that reference. The
@@ -844,6 +867,352 @@ pub(crate) fn same_name_hand_v1<'a>(
         }
     }
     out
+}
+
+/// A waiting Storm trigger already names both its source and the exact cast
+/// event. Preserve that public link across the observed stack departure, even
+/// though the move starts a new span. A lapse, another move or a finished
+/// trigger gives no such link. The cast's origin stays subject to the usual
+/// projection, including the hidden-hand receipt placeholder.
+fn live_storm_markers_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+) -> Result<BTreeSet<(usize, ObjectId)>, ExportErrorV1> {
+    let mut markers = BTreeSet::new();
+    for row in &state.stack {
+        let Some(crate::effect::EffectOp::CreateStormCopies { binding }) = &row.inline_effect
+        else {
+            continue;
+        };
+        let contract = binding.source_contract;
+        let spell = contract.source;
+        let at = binding.spell_cast_event_index as usize;
+        let Some(cast) = projection.tracked_at(spell, contract.zone_change_count) else {
+            continue;
+        };
+        let Some(end) = cast.end else {
+            continue;
+        };
+        if end.split
+            && end.from == Zone::Stack
+            && projection
+                .current_span(spell)
+                .is_some_and(|s| s.start_item == end.item)
+            && projection
+                .event_observed
+                .get(at)
+                .is_some_and(|seen| seen.contains(&spell))
+            && state.engine.event_history.get(at)
+                == Some(&crate::event::CommittedEvent::SpellCast {
+                    spell,
+                    controller: contract.controller,
+                })
+        {
+            markers.insert((at, spell));
+        }
+    }
+    if !markers.is_empty() {
+        crate::engine::validate_storm_cast_receipts_v1(state)
+            .map_err(stack_continuation_refusal_v1)?;
+    }
+    Ok(markers)
+}
+
+/// The rows on the stack and the one that resolves.
+fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
+    let resolving = state.engine.pending_effect.iter();
+    state
+        .stack
+        .iter()
+        .chain(resolving.map(|p| &p.resolving_item))
+}
+
+/// The effects of triggers on the stack, resolving, or waiting to go there. A
+/// trigger can also wait behind another choice, such as one of the legend rule.
+fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
+    waiting_rows_v1(state)
+        .filter_map(|row| row.inline_effect.as_ref())
+        .chain(crate::engine::queued_triggers_v1(state).map(|t| &t.effect))
+}
+
+/// The waiting ability of a Bonder's Ornament is checked against its payment
+/// and its tap, and both name the Ornament. It may have left since. The waiting
+/// ability already shows everything these links show.
+fn live_ornament_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::eternal_cards_v1::owned_draws_v1::bonder::payment_rows;
+    waiting_rows_v1(state)
+        .filter_map(|row| payment_rows(state, row))
+        .flat_map(|(rows, ornament)| rows.map(|at| (at, ornament)))
+}
+
+/// A waiting Arcane Denial is checked against its last history row, and both
+/// name its target. The target may have left since. The waiting spell already
+/// shows everything these links show. If the viewer didn't follow the card when
+/// the row was written, there is no link. It was back in a hidden hand, and a
+/// link would show whether that card or an equal one was cast from there.
+fn live_denial_markers_v1<'a>(
+    state: &'a GameState,
+    projection: &'a ProjectionV1,
+) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+    use crate::eternal_cards_v1::owned_draws_v1::denial::target_rows;
+    waiting_rows_v1(state)
+        .flat_map(|row| target_rows(state, row))
+        .filter(|&(at, id)| projection.tracked_across(id, at))
+}
+
+/// A waiting trigger of the monarch or the initiative names both its source and
+/// its exact history row, and that row holds the same binding once more. The
+/// source may have left since. Keep it in the row, or the two no longer agree
+/// after an import. The waiting trigger already shows everything this link shows.
+/// A binding could also name what its source is attached to, but no card makes
+/// a player the monarch from an attached permanent. The sources are creatures,
+/// Forth Eorlingas! and combat damage.
+fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
+    use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};
+    let history = &state.engine.event_history;
+    waiting_effects_v1(state).filter_map(move |effect| {
+        let (at, source, row) = match *effect {
+            ResolveMonarchTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                MonarchTrigger { binding },
+            ),
+            ResolveInitiativeTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                InitiativeTrigger { binding },
+            ),
+            _ => return None,
+        };
+        let at = at as usize;
+        (history.get(at) == Some(&row)).then_some((at, source.source))
+    })
+}
+
+/// A card named by a history row that a delayed trigger is checked against.
+pub(crate) struct TriggerRowV1 {
+    at: usize,
+    object: ObjectId,
+    /// The card's generation on the stack. `None` if the waiting trigger names
+    /// the card itself.
+    spell: Option<u32>,
+}
+
+/// The history rows that the triggers of Portent, Arcane Denial and Standstill
+/// are checked against, from the moment a trigger is due until it is done. The
+/// rules compare the cards in these rows with each other and with the trigger.
+/// Refuses if they don't agree in this game: an export must not repair that.
+pub(crate) fn delayed_trigger_rows_v1(
+    state: &GameState,
+) -> Result<Vec<TriggerRowV1>, ExportErrorV1> {
+    use crate::eternal_cards_v1::owned_draws_v1::{denial, portent, standstill, JournalV1};
+    use crate::event::CommittedEvent as E;
+    use denial::JournalV1 as D;
+    use portent::JournalV1 as P;
+    use JournalV1::{DenialV1, PortentV1, StandstillV1};
+    let history = &state.engine.event_history;
+    let journal = |at: usize| match history.get(at) {
+        Some(E::EternalOwnedDrawV1 { journal }) => Some(&**journal),
+        _ => None,
+    };
+    let rows: Vec<(usize, &JournalV1)> = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+        .filter_map(|(at, _)| journal(at).map(|row| (at, row)))
+        .collect();
+    let published = |queued: usize| {
+        rows.iter().any(|(_, row)| {
+            matches!(row,
+                PortentV1(P::Published { queued_at, .. }) | DenialV1(D::Published { queued_at, .. })
+                    if *queued_at == queued)
+        })
+    };
+    let waits = |queued: usize| {
+        waiting_effects_v1(state)
+            .any(|e| portent::bound(e).or_else(|| denial::bound(e)) == Some(queued))
+    };
+    // A scheduled trigger is due until the next upkeep queued it and each of
+    // its abilities has left the stack.
+    let due = |scheduled: usize| {
+        let mut queued = rows
+            .iter()
+            .filter(|(_, row)| {
+                matches!(row,
+                    PortentV1(P::Queued { scheduled_at, .. }) | DenialV1(D::Queued { scheduled_at, .. })
+                        if *scheduled_at == scheduled)
+            })
+            .map(|(at, _)| *at)
+            .peekable();
+        queued.peek().is_none() || queued.any(|at| !published(at) || waits(at))
+    };
+    let disagree = || {
+        refuse(
+            RefusalCodeV1::R2,
+            "the history rows of a delayed trigger disagree",
+        )
+    };
+    let spell = |at: usize, source: &crate::state::StackSourceContractV4| TriggerRowV1 {
+        at,
+        object: source.source,
+        spell: Some(source.zone_change_count),
+    };
+    let mut out = Vec::new();
+    for &(at, row) in &rows {
+        match row {
+            PortentV1(P::Scheduled {
+                paid_at, source, ..
+            }) if due(at) => {
+                match journal(*paid_at) {
+                    Some(PortentV1(P::Paid { source: paid, .. })) if paid == source => {}
+                    _ => return Err(disagree()),
+                }
+                out.extend([spell(at, source), spell(*paid_at, source)]);
+            }
+            DenialV1(D::Scheduled {
+                paid_at,
+                target_at,
+                source,
+                ..
+            }) if due(at) => {
+                let (root, paid, target) = match journal(*paid_at) {
+                    Some(DenialV1(D::Paid { source, target, .. })) => (paid_at, source, target),
+                    Some(DenialV1(D::Rebound {
+                        paid_at: root,
+                        source,
+                        target,
+                        ..
+                    })) => (root, source, target),
+                    _ => return Err(disagree()),
+                };
+                let Some(DenialV1(D::Target {
+                    paid_at: chosen,
+                    source: countered,
+                    ..
+                })) = journal(*target_at)
+                else {
+                    return Err(disagree());
+                };
+                let same_target = matches!(target,
+                    crate::state::StackTargetContractV4::Object { object, zone_change_count, .. }
+                        if *object == countered.source
+                            && *zone_change_count == countered.zone_change_count);
+                if paid != source || chosen != paid_at || !same_target {
+                    return Err(disagree());
+                }
+                if countered.spell_copy_origin.is_some() {
+                    return Err(refuse(RefusalCodeV1::R2, R2_DELAYED_TRIGGER_COPY_DETAIL));
+                }
+                out.extend([
+                    spell(at, source),
+                    spell(*paid_at, countered),
+                    spell(*target_at, countered),
+                ]);
+                // The payment and every later change of the controller.
+                for &(at, row) in &rows {
+                    let bound = match row {
+                        DenialV1(D::Paid { source, .. }) if at == *root => source,
+                        DenialV1(D::Rebound {
+                            paid_at, source, ..
+                        }) if paid_at == root => source,
+                        _ => continue,
+                    };
+                    if (bound.source, bound.zone_change_count)
+                        != (source.source, source.zone_change_count)
+                    {
+                        return Err(disagree());
+                    }
+                    out.push(spell(at, source));
+                }
+            }
+            StandstillV1(standstill::JournalV1::Triggered {
+                cast_at,
+                cast,
+                source,
+            }) if waiting_effects_v1(state)
+                .any(|e| standstill::bound(e).is_some_and(|(bound, _)| bound == at)) =>
+            {
+                let receipt_at = cast_at.checked_sub(1).ok_or_else(disagree)?;
+                let agree = matches!(history.get(receipt_at),
+                    Some(E::PublishedCastIdentityV1 { receipt }) if receipt == cast)
+                    && matches!(history.get(*cast_at),
+                        Some(E::SpellCast { spell, .. }) if *spell == cast.spell);
+                if !agree {
+                    return Err(disagree());
+                }
+                // Both receipts then name Future Sight too, and no export links
+                // that. The import would stop at the trigger.
+                if cast.future_sight_overload.is_some() {
+                    return Err(refuse(
+                        RefusalCodeV1::R2,
+                        "the history of a delayed trigger names the Future Sight of an overload cast",
+                    ));
+                }
+                out.extend([at, receipt_at, *cast_at].map(|at| TriggerRowV1 {
+                    at,
+                    object: cast.spell,
+                    spell: Some(cast.stack_zone_change_count),
+                }));
+                out.push(TriggerRowV1 {
+                    at,
+                    object: source.source,
+                    spell: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// A spell cast by paying X life proves that payment again until it has
+/// resolved, so the payment and the receipt of the cast must name the spell.
+/// Both records come before the cast marker that starts the spell's span, and
+/// the usual rule links neither. Link those two records of that one cast, for
+/// as long as the span lasts. An earlier cast of the same card and a card
+/// that has left the stack get no link. Version 1 links nothing here and
+/// refuses the waiting spell.
+fn live_life_payments_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+) -> BTreeSet<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    let mut links = BTreeSet::new();
+    for (at, event) in history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::CastLifeXPaidV1])
+    {
+        let E::CastLifeXPaidV1 {
+            spell, stack_item, ..
+        } = event
+        else {
+            continue;
+        };
+        let Some(span) = projection.current_span(*spell) else {
+            continue;
+        };
+        let Some(receipt_at) = span.start_event.checked_sub(1) else {
+            continue;
+        };
+        let same_cast = matches!(history.get(receipt_at),
+            Some(E::PublishedCastIdentityV1 { receipt })
+                if receipt.spell == *spell && receipt.stack_item_id == *stack_item)
+            && matches!(history.get(span.start_event),
+                Some(E::SpellCast { spell: cast, .. }) if cast == spell);
+        if same_cast {
+            links.extend([(at, *spell), (receipt_at, *spell)]);
+        }
+    }
+    links
+}
+
+/// Whether X life was paid for a spell that still waits, or that the viewer
+/// had not seen before its cast.
+fn unseen_or_waiting_payment_v1(state: &GameState, projection: &ProjectionV1) -> bool {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::CastLifeXPaidV1];
+    let mut payments = state.engine.event_history.of_kinds_v2(&kinds);
+    payments.any(|(at, event)| {
+        matches!(event, E::CastLifeXPaidV1 { spell, .. } if !projection.tracked_across(*spell, at))
+    }) || !live_life_payments_v1(state, projection).is_empty()
 }
 
 /// The exported state of one viewer at one decision.
@@ -871,7 +1240,18 @@ pub fn export_v3(input: &ExportInputV1<'_>) -> Result<InfosetV1, ExportErrorV1> 
 /// transcript can supply hand minima. Old copy rows remain outside this mode's
 /// refill evidence and are never used to select the named hand occupants.
 pub fn export_reveal_v4(input: &ExportInputV1<'_>) -> Result<InfosetV1, ExportErrorV1> {
-    export_reveal_v4_from_journal(input, &input.state.reveal_meaning_v3)
+    export_versioned(
+        input,
+        ExportOptionsV1::default(),
+        true,
+        true,
+        Some(RevealSourceV4::State),
+    )
+}
+
+enum RevealSourceV4<'a> {
+    State,
+    Journal(&'a crate::reveal_meaning_v3::RevealJournalV3),
 }
 
 struct RevealEvidenceV4 {
@@ -893,7 +1273,23 @@ pub(crate) fn export_reveal_v4_from_journal(
     input: &ExportInputV1<'_>,
     journal: &crate::reveal_meaning_v3::RevealJournalV3,
 ) -> Result<InfosetV1, ExportErrorV1> {
-    require_curator_legacy_absence(input.state)?;
+    export_versioned(
+        input,
+        ExportOptionsV1::default(),
+        true,
+        true,
+        Some(RevealSourceV4::Journal(journal)),
+    )
+}
+
+fn reveal_evidence_v4(
+    input: &ExportInputV1<'_>,
+    source: RevealSourceV4<'_>,
+) -> Result<RevealEvidenceV4, ExportErrorV1> {
+    let journal = match source {
+        RevealSourceV4::State => &input.state.reveal_meaning_v3,
+        RevealSourceV4::Journal(journal) => journal,
+    };
     let transcript = journal
         .transcript(input.viewer)
         .ok_or_else(|| refuse(RefusalCodeV1::R8, "visible reveal transcript unavailable"))?;
@@ -902,16 +1298,10 @@ pub(crate) fn export_reveal_v4_from_journal(
         .absorb(&transcript)
         .map_err(|detail| refuse(RefusalCodeV1::R8, detail))?;
     let possible_eventless_moves = reducer.possible_eventless_moves(input.viewer.opponent());
-    export_versioned(
-        input,
-        ExportOptionsV1::default(),
-        true,
-        true,
-        Some(RevealEvidenceV4 {
-            knowledge: reducer.opponent_knowledge(input.viewer),
-            possible_eventless_moves,
-        }),
-    )
+    Ok(RevealEvidenceV4 {
+        knowledge: reducer.opponent_knowledge(input.viewer),
+        possible_eventless_moves,
+    })
 }
 
 /// The audited W1 pool has no persistent damage-identity custody consumer.
@@ -940,15 +1330,183 @@ fn damage_history_ready_v3(input: &ExportInputV1<'_>) -> bool {
         && state.engine.pending_triggers.is_empty()
 }
 
+/// Whether `span` begins with the record that created the spell copy `id`.
+fn copy_birth(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
+    span.start_gen == 0
+        && matches!(
+            state.engine.event_history.get(span.start_event),
+            Some(crate::event::CommittedEvent::SpellCopyCreatedV1 { copy, .. }) if *copy == id
+        )
+}
+
+/// Whether `span` is a spell copy's time on the stack that ended when the
+/// copy ceased to exist there. The copy moved to no other zone, so nothing
+/// that left the stack can be mistaken for it. A copy that became a token
+/// moved, and does not count.
+fn ceased_copy(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
+    let object = state.objects.get(id);
+    object.zone == Zone::Stack && object.zone_change_count == 0 && copy_birth(state, id, span)
+}
+
+/// Whether the spell copy `id`, or the token it became, ceased and nothing
+/// live names it. Its object still holds the link to the spell it copied,
+/// which must not count as a live reference to that card.
+fn forgotten_copy(state: &GameState, kept: &BTreeSet<ObjectId>, id: ObjectId) -> bool {
+    !kept.contains(&id) && ceased_copy_v1(state, id)
+}
+
+/// The tokens and spell copies that have ceased but that something live still
+/// names (#1692). `tagged` is the state the collect pass reads. The projection
+/// adds the copies they were copied from. Empty, without a walk, while no token
+/// or copy has ceased.
+pub(crate) fn named_gone_objects_v1(state: &GameState, tagged: &Value) -> BTreeSet<ObjectId> {
+    let mut kept = BTreeSet::new();
+    if !state
+        .objects
+        .iter()
+        .any(|(id, _)| ceased_copy_v1(state, id))
+    {
+        return kept;
+    }
+    // The history holds no live reference. Leave it out of the walk's copy.
+    let without = |value: &Value, keys: &[&str]| -> Value {
+        let fields = value.as_object().into_iter().flatten();
+        let fields = fields.filter(|(key, _)| !keys.contains(&key.as_str()));
+        Value::Object(fields.map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let mut live = without(tagged, &["engine"]);
+    live["engine"] = without(&tagged["engine"], &["event_history", "event_log"]);
+    let mut record = |r: RefV1, region: &'static str| {
+        let named = region == "live" && r.detached_paid_v4.is_none();
+        if named && ceased_copy_v1(state, r.object) {
+            kept.insert(r.object);
+        }
+    };
+    // The collect pass walks the same fields and reports their errors.
+    let _ = collect_refs(state, &BTreeSet::new(), &live, &mut record);
+    kept
+}
+
+/// A recorded creation distinguishes a virtual spell from the physical
+/// cast it names. It says nothing about two casts or unrelated departures.
+fn copy_of_cast(
+    state: &GameState,
+    copy: ObjectId,
+    birth: &SpanV1,
+    parent: ObjectId,
+    cast: &SpanV1,
+) -> bool {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    birth.start_gen == 0
+        && matches!(history.get(birth.start_event),
+            Some(E::SpellCopyCreatedV1 { copy: made, origin, .. })
+                if *made == copy && !origin.parent_was_copy && origin.parent == parent
+                && origin.parent_stack_zone_change_count == cast.start_gen)
+        && matches!(history.get(cast.start_event),
+            Some(E::SpellCast { spell, .. }) if *spell == parent)
+}
+
+/// Extra links justified by an exported row or token. Never extend a
+/// tracking span to the rest of the history of the same physical card.
+fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    let mut links = BTreeSet::new();
+    for (at, event) in
+        history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::SpellCopyCreatedV1])
+    {
+        let E::SpellCopyCreatedV1 { copy, origin, .. } = event else {
+            continue;
+        };
+        if !projection.tracked(*copy) || !projection.tracked(origin.parent) {
+            continue;
+        }
+        let Some(birth) = projection
+            .tracked_at(*copy, 0)
+            .filter(|span| span.start_event == at)
+        else {
+            continue;
+        };
+        // A resolved copy's entry starts a new span. Bind that single
+        // creation, and the entry, to the token while it exists, or while
+        // something live still names it. Never to a later hidden incarnation.
+        let object = state.objects.get(*copy);
+        if birth.end.is_some() {
+            let entry = projection
+                .public_path_from_stack(state, *copy, birth)
+                .and_then(|path| path.get(1));
+            let Some(entry) = entry.filter(|_| {
+                object.v4.is_token && !forgotten_copy(state, &projection.kept_copies, *copy)
+            }) else {
+                continue;
+            };
+            links.insert((at, *copy));
+            links.insert((entry.start_event, *copy));
+        }
+        if origin.parent_was_copy {
+            continue;
+        }
+        let parent = origin.parent;
+        let g = origin.parent_stack_zone_change_count;
+        let Some(span) = projection.tracked_at(parent, g) else {
+            continue;
+        };
+        // The live origin already discloses this stack incarnation. Follow
+        // it only through moves V saw from one public zone to another.
+        let Some(path) = projection.public_path_from_stack(state, parent, span) else {
+            continue;
+        };
+        links.insert((at, parent));
+        // Sage's target check reads both the receipt and its adjacent
+        // marker. A receipt names *two* epochs, including the pre-stack
+        // generation, so the normal current-span test cannot carry it. The
+        // finished export authenticates the receipt of the token's own
+        // parent cast (`stack_continuation_assertions`) and refuses another
+        // one. A copy that still waits needs none, and its export holds none.
+        if !object.v4.is_token {
+            continue;
+        }
+        // The engine takes a later cast of the same card without a receipt
+        // for a forged one, so each cast on the path keeps its own.
+        for cast in path {
+            let Some(receipt_at) = cast.start_event.checked_sub(1) else {
+                continue;
+            };
+            if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
+                if receipt.spell == parent && receipt.stack_zone_change_count == cast.start_gen {
+                    links.insert((receipt_at, parent));
+                    links.insert((cast.start_event, parent));
+                }
+            }
+        }
+    }
+    links
+}
+
+pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
+    "Limited history has no viewer-safe infoset projection";
+
 fn export_versioned(
     input: &ExportInputV1<'_>,
     options: ExportOptionsV1,
     visibility_v2: bool,
     recovery_v3: bool,
-    reveal_evidence_v4: Option<RevealEvidenceV4>,
+    reveal_source: Option<RevealSourceV4<'_>>,
 ) -> Result<InfosetV1, ExportErrorV1> {
+    // Limited departure records contain private object snapshots. Refuse by
+    // catalog before reading either the state or the viewer's reveal journal.
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        return Err(refuse(RefusalCodeV1::R2, R2_LIMITED_CATALOG_DETAIL));
+    }
     let state = input.state;
     require_curator_legacy_absence(state)?;
+    let reveal_evidence_v4 = reveal_source
+        .map(|source| reveal_evidence_v4(input, source))
+        .transpose()?;
     let v = input.viewer;
     let opp = v.opponent();
     let mutant = options.mutant;
@@ -967,6 +1525,8 @@ fn export_versioned(
             "Eternal opening actions are unavailable in this infoset export",
         ));
     }
+    // An entry's `original_sha256` covers the whole game, hidden cards
+    // included, and stays in the history. Blank it before lifting this refusal.
     if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state) {
         return Err(refuse(
             RefusalCodeV1::R3,
@@ -1039,12 +1599,50 @@ fn export_versioned(
                 ));
             }
         }
+    } else if let Some(field) = copy_record_field_v1(state) {
+        // Version 1 never had a rule for a copy on a permanent. It refuses
+        // before any check that reads a name, so that the refusal does not
+        // depend on a card the viewer can't see.
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            format!("an unregistered tuple holds an object and numbers under `{field}`"),
+        ));
     }
-    let mut projection = if visibility_v2 {
-        super::projection::project_v2(state, input.journal, v)
-    } else {
-        project_v1(state, input.journal, v)
+    if state
+        .objects
+        .iter()
+        .any(|(id, _)| known_own_card_v1(state, id).is_none())
+    {
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            "several copies on one permanent leave its own card open",
+        ));
+    }
+    // The state the reference walks read. An error here is reported at the
+    // collect pass, after the checks that come before it.
+    let prepared = || -> Result<_, ExportErrorV1> {
+        let mut tagged = tagged_value(state);
+        let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
+            .map_err(stack_continuation_refusal_v1)?;
+        if let Some(at) = live_offer {
+            // The offer kept an exact copy of the resolving spell's row. Map it
+            // only once, using the live row's links even when a discarded card
+            // or another cast reference has since changed zones.
+            tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
+        }
+        let detached_receipts = if reveal_evidence_v4.is_some() {
+            mark_detached_receipts_v4(state, &mut tagged, v)?
+        } else {
+            Vec::new()
+        };
+        Ok((tagged, live_offer, detached_receipts))
     };
+    let prepared = prepared();
+    let kept = prepared.as_ref().map_or_else(
+        |_| BTreeSet::new(),
+        |(tagged, ..)| named_gone_objects_v1(state, tagged),
+    );
+    let mut projection = project_for_export(state, input.journal, v, visibility_v2, kept);
     if let Some(evidence) = &reveal_evidence_v4 {
         // The old guard treated every reveal as a possible event-less move.
         // Search arrivals and continuously public non-stack transfers now
@@ -1053,6 +1651,14 @@ fn export_versioned(
         projection
             .revealed
             .clone_from(&evidence.possible_eventless_moves);
+    }
+    // Version 1 refuses all these games, with or without equal cards.
+    if visibility_v2
+        && (copy_record_field_v1(state).is_some()
+            || unseen_or_waiting_payment_v1(state, &projection))
+        && lost_equal_card_v1(state, &projection, input.decklists)
+    {
+        return Err(refuse(RefusalCodeV1::R2, R2_LOST_EQUAL_CARD_DETAIL));
     }
     // Step 1.
     invariants(state, &projection, input.decklists)?;
@@ -1225,16 +1831,11 @@ fn export_versioned(
     }
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
-    let mut tagged = tagged_value(state);
-    let detached_receipts = if reveal_evidence_v4.is_some() {
-        mark_detached_receipts_v4(state, &mut tagged, v)?
-    } else {
-        Vec::new()
-    };
+    let (mut tagged, live_offer, detached_receipts) = prepared?;
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        collect_refs(&tagged, &mut record)?;
+        collect_refs(state, &projection.kept_copies, &tagged, &mut record)?;
     }
 
     let pins_all = contract_pins(state);
@@ -1299,18 +1900,35 @@ fn export_versioned(
     // every other test still runs, on every reference it does not refuse,
     // and the export refuses with the reveal subclass only where it would
     // otherwise deliver (the end of this function).
-    let checked_refs = (!detached_receipts.is_empty()).then(|| {
-        refs.iter()
-            .filter(|(r, _)| detached_paid(r).is_none())
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    let hand = same_name_hand_v1(
-        state,
-        &projection,
-        checked_refs.as_deref().unwrap_or(&refs),
-        opp,
-    );
+    // The rows of a delayed trigger will name their spells like a live
+    // reference, so they take the same tests in the same order (#1691).
+    // Whether V followed the spells comes after all of these. An error in the
+    // rows is reported there too. The hand epoch in such a row is the spell's
+    // own cast, as in the receipt of a waiting spell, and a row without an
+    // epoch names the spell on the stack.
+    let trigger_rows = delayed_trigger_rows_v1(state);
+    let row_spells: BTreeMap<(usize, ObjectId), u32> = trigger_rows
+        .iter()
+        .flatten()
+        .filter_map(|row| Some(((row.at, row.object), row.spell?)))
+        .collect();
+    let checked_refs: Vec<(RefV1, &'static str)> = refs
+        .iter()
+        .filter_map(|(r, region)| {
+            let mut r = r.clone();
+            if let ClassV1::Event(e) = r.class {
+                let g = row_spells.get(&(e, r.object))?;
+                if r.generations.is_empty() {
+                    r.generations.push(*g);
+                }
+                r.cast_receipt = true;
+            } else if *region != "live" || detached_paid(&r).is_some() {
+                return None;
+            }
+            Some((r, "live"))
+        })
+        .collect();
+    let hand = same_name_hand_v1(state, &projection, &checked_refs, opp);
     if hand.seam.is_some() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_DETAIL));
     }
@@ -1325,11 +1943,7 @@ fn export_versioned(
         let hit = r.class == ClassV1::Live
             && (hand.reveal_refuses(r)
                 || (state.objects.get(r.object).owner == opp
-                    && reveal_rule_v1(
-                        &projection,
-                        r,
-                        card_name(state.objects.get(r.object).card_def),
-                    )));
+                    && reveal_rule_v1(state, &projection, r)));
         if hit {
             reveal_used.set(true);
         }
@@ -1337,20 +1951,16 @@ fn export_versioned(
     };
 
     let bounds = projection.batch_bounds(input.marks);
-    for (r, region) in &refs {
-        if *region == "live"
-            && detached_paid(r).is_none()
-            && !hand.reveal_refuses(r)
-            && batch_twin_v1(state, &projection, &bounds, r).is_some()
-        {
+    for (r, _) in &checked_refs {
+        if !hand.reveal_refuses(r) && batch_twin_v1(state, &projection, &bounds, r).is_some() {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
     }
 
     // R1b (a name-level, public-event predicate), then R1 and R2. A
     // reference the reveal-triggered rule refused takes none of them.
-    for (r, region) in &refs {
-        if *region != "live" || detached_paid(r).is_some() || hand.reveal_refuses(r) {
+    for (r, _) in &checked_refs {
+        if hand.reveal_refuses(r) {
             continue;
         }
         for &g in &r.generations {
@@ -1368,7 +1978,7 @@ fn export_versioned(
             // live reference across one links as 6.5 maps it.
             if let Some(end) = projection.lapse_after(r.object, span) {
                 let owner = state.objects.get(r.object).owner;
-                let def = state.objects.get(r.object).card_def;
+                let def = own_card_v1(state, r.object);
                 let joined = if is(MutantV1::L13) {
                     // v6: refuse only if the referenced copy itself is back.
                     projection.tracked(r.object)
@@ -1390,12 +2000,8 @@ fn export_versioned(
             }
         }
     }
-    for (r, region) in &refs {
-        if *region != "live"
-            || detached_paid(r).is_some()
-            || projection.tracked(r.object)
-            || hand.reveal_refuses(r)
-        {
+    for (r, _) in &checked_refs {
+        if projection.tracked(r.object) || hand.reveal_refuses(r) {
             continue;
         }
         if pinned_untracked.contains(&r.object) || paid_tomb(r) {
@@ -1406,6 +2012,18 @@ fn export_versioned(
         return Err(refuse(
             RefusalCodeV1::R1,
             "a live reference names an untracked object",
+        ));
+    }
+    // A token or spell copy is no card. Once it has ceased, it is in no
+    // hidden zone, though its waiting ability may still name it (#1692).
+    // Never let it take a slot there as a real card.
+    if pinned_untracked.iter().any(|id| {
+        let object = state.objects.get(*id);
+        object.v4.is_token || object.spell_copy_origin.is_some()
+    }) {
+        return Err(refuse(
+            RefusalCodeV1::R7,
+            "a gone token or spell copy cannot fill a hidden slot",
         ));
     }
     // Step 4: joint pinned allocation.
@@ -1429,7 +2047,7 @@ fn export_versioned(
                         || ((is(MutantV1::L8) || is(MutantV1::L14))
                             && opp_hand_tracked.contains(id)))
             })
-            .map(|(_, o)| o.card_def)
+            .map(|(id, _)| own_card_v1(state, id))
             .collect()
     };
     let pinned_defs = |owner: PlayerId| -> Vec<u16> {
@@ -1784,7 +2402,45 @@ fn export_versioned(
     } else {
         BTreeSet::new()
     };
+    let mut continuation = continuation_links(state, &projection);
+    // The rows of a delayed trigger keep a spell only if V followed it from the
+    // stack through public zones. The import would stop at any other row. A
+    // spell that the reveal rule refused has no span to follow: its rows stay
+    // unlinked, and the export is refused at its end.
+    let mut trigger_sources = Vec::new();
+    let mut trigger_spells = BTreeSet::new();
+    for TriggerRowV1 { at, object, spell } in trigger_rows? {
+        let Some(g) = spell else {
+            trigger_sources.push((at, object));
+            continue;
+        };
+        let row = ClassV1::Event(at);
+        let mut refused = hand.reveal.iter();
+        if refused.any(|r| r.class == row && r.object == object) {
+            continue;
+        }
+        let path = projection
+            .tracked_at(object, g)
+            .and_then(|span| projection.public_path_from_stack(state, object, span));
+        let Some(path) = path else {
+            return Err(refuse(RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL));
+        };
+        trigger_spells.insert((at, object));
+        // Chandra's trigger looks for the row in which the spell left the
+        // stack. That row may name a stand-in only if the cast receipt does.
+        let receipt = matches!(
+            state.engine.event_history[at],
+            crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
+        );
+        if let Some(left) = path.get(1).filter(|_| receipt) {
+            trigger_spells.insert((left.start_event, object));
+        }
+    }
+    continuation.extend(trigger_spells);
     let linkable = |r: &RefV1| -> bool {
+        if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
+            return true;
+        }
         if l8_bound.contains(&r.object) {
             let Some(span) = projection.last_span(r.object) else {
                 return false;
@@ -1847,6 +2503,14 @@ fn export_versioned(
         p0.get(&id).copied().unwrap_or(span_start)
     };
     let phi = |id: ObjectId, g: u32| -> Option<u32> {
+        // The producer created the virtual object at generation zero.
+        // Keep that epoch only while it is still the current stack span.
+        if projection
+            .current_span(id)
+            .is_some_and(|s| copy_birth(state, id, s))
+        {
+            return Some(g);
+        }
         let b = base(id);
         let g = if is(MutantV1::L10) {
             // v4: a reference's epoch is the object's epoch when the
@@ -1888,9 +2552,15 @@ fn export_versioned(
                 | crate::event::CommittedEvent::ZoneChange { .. }
                 | crate::event::CommittedEvent::SpellCast { .. }
                 | crate::event::CommittedEvent::CreateToken { .. }
+                // Ceased copies outside a live chain get history tombstones.
+                | crate::event::CommittedEvent::SpellCopyCreatedV1 { .. }
+                | crate::event::CommittedEvent::SpellCopyCeasedV1 { .. }
                 // The public cast announcement right before SpellCast; an
                 // unlinked reference in it becomes an unnamed tombstone.
                 | crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
+                // A finished spell's offer can name a card that went back
+                // into a library. Keep the history without linking that card.
+                | crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
         )
             // This marker precedes a face-down battlefield departure. It
             // carries only an object/epoch, so v2 can preserve it with an
@@ -1904,6 +2574,43 @@ fn export_versioned(
     };
     let mut timestamps: BTreeSet<u64> = BTreeSet::new();
     let pinned_set: BTreeSet<ObjectId> = pinned_untracked.iter().copied().collect();
+    // The origin and permission epochs a spell's live row and source object
+    // disclose. History records that refer to those same epochs use the
+    // live mapping for them.
+    // Each matching live reference already counts toward the base.
+    let live_cast_origins: BTreeSet<(ObjectId, Vec<u32>)> = refs
+        .iter()
+        .filter(|(r, region)| *region == "live" && r.cast_receipt)
+        .map(|(r, _)| (r.object, r.generations.clone()))
+        .collect();
+    let live_cast_origin = |r: &RefV1| {
+        r.cast_receipt
+            && r.class != ClassV1::Live
+            && live_cast_origins.contains(&(r.object, r.generations.clone()))
+    };
+    // A copy record of a permanent that has left keeps its link while a live
+    // reference names the same incarnation: an ability on the stack needs it.
+    let copy_record = copy_record_v1(&tagged);
+    let live_copy = |r: &RefV1| {
+        r.class == ClassV1::Record(copy_record)
+            && refs.iter().any(|(live, region)| {
+                *region == "live"
+                    && live.object == r.object
+                    && r.generations.iter().all(|g| live.generations.contains(g))
+                    && detached_paid(live).is_none()
+                    && !paid_tomb(live)
+            })
+    };
+    let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
+    waiting_markers.extend(live_designation_markers_v1(state));
+    waiting_markers.extend(live_ornament_markers_v1(state));
+    waiting_markers.extend(live_denial_markers_v1(state, &projection));
+    waiting_markers.extend(trigger_sources);
+    let life_payments = if visibility_v2 {
+        live_life_payments_v1(state, &projection)
+    } else {
+        BTreeSet::new()
+    };
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -1935,7 +2642,14 @@ fn export_versioned(
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
                 let pin = pinned_set.contains(&o);
-                if r.class == ClassV1::Live || linkable(&r) || (raw_history && !pin) {
+                if r.class == ClassV1::Live
+                    || linkable(&r)
+                    || live_cast_origin(&r)
+                    || live_copy(&r)
+                    || matches!(r.class, ClassV1::Event(e) if waiting_markers.contains(&(e, o)))
+                    || matches!(r.class, ClassV1::Event(e) if life_payments.contains(&(e, o)))
+                    || (raw_history && !pin)
+                {
                     let g = r
                         .generations
                         .iter()
@@ -1956,11 +2670,18 @@ fn export_versioned(
                 )),
                 ClassV1::Event(e) | ClassV1::Record(e) => {
                     if let ClassV1::Event(e) = r.class {
-                        let item = projection.event_items[e];
-                        let seen = projection.tracked_after(o, item)
-                            && item > 0
-                            && projection.tracked_after(o, item - 1);
-                        if !event_kind_ok(e) && !seen {
+                        let seen = projection.tracked_across(o, e);
+                        // The cast makes a spell that cost X life public right
+                        // after its payment. As in the cast receipt, a viewer
+                        // who had not seen the card gets an unnamed tombstone.
+                        // Version 1 keeps refusing.
+                        let paid_life = visibility_v2
+                            && matches!(
+                                &state.engine.event_history[e],
+                                crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
+                                    if *spell == o
+                            );
+                        if !event_kind_ok(e) && !seen && !paid_life {
                             return Err(refuse(
                                 RefusalCodeV1::R2,
                                 format!(
@@ -1973,6 +2694,18 @@ fn export_versioned(
                                         .unwrap_or_default()
                                 ),
                             ));
+                        }
+                        // In an archived offer, the cast origin and permission
+                        // inherit the source contract's object. For these
+                        // unlinked epochs the walker writes only the zeros and
+                        // ignores the returned id. No handle is needed.
+                        if r.cast_receipt
+                            && matches!(
+                                state.engine.event_history[e],
+                                crate::event::CommittedEvent::SpellResolutionOptionalCostOfferedV1 { .. }
+                            )
+                        {
+                            return Ok(Some((0, vec![0; r.generations.len()])));
                         }
                     }
                     let named = match r.class {
@@ -2007,7 +2740,7 @@ fn export_versioned(
                         _ => state.objects.get(o).owner,
                     };
                     let def = if named {
-                        state.objects.get(o).card_def
+                        own_card_v1(state, o)
                     } else {
                         unnamed_def(owner)
                     };
@@ -2029,7 +2762,11 @@ fn export_versioned(
             timestamps.insert(t);
             None
         };
-        rewrite_state(&mut tagged, &mut resolve, &mut ts)?;
+        rewrite_state(state, &mut tagged, &mut resolve, &mut ts)?;
+    }
+    if let Some(at) = live_offer {
+        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
+            tagged["stack"][state.stack.len() - 1].clone();
     }
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
@@ -2076,6 +2813,9 @@ fn export_versioned(
             let own = phi(*id, current)
                 .ok_or_else(|| refuse(RefusalCodeV1::R2, format!("current epoch of {}", id.0)))?;
             map.insert("zone_change_count".into(), Value::from(own));
+            if forgotten_copy(state, &projection.kept_copies, *id) {
+                map.insert("spell_copy_origin".into(), Value::Null);
+            }
             let mut walker = WalkerV1 {
                 resolve: &mut resolve,
                 timestamp: &mut ts,
@@ -2087,6 +2827,7 @@ fn export_versioned(
                 membership: false,
                 turn_scoped: false,
                 announcing: false,
+                in_cast_origin_route: false,
                 container_seq: None,
                 seq_next: 0,
             };
@@ -2257,6 +2998,8 @@ fn export_versioned(
     }
     let mut out: GameState = serde_json::from_value(tagged)
         .map_err(|e| refuse(RefusalCodeV1::R2, format!("the export does not load: {e}")))?;
+    crate::engine::ordinary_cleanup_v1::bind_exported_hand(state, &mut out)
+        .map_err(|detail| refuse(RefusalCodeV1::R2, detail))?;
     out.resample_future_randomness_for_search_v3(INFOSET_RNG_SEED_V1);
     let has_reveal_knowledge = reveal_evidence_v4.is_some();
     out.reveal_knowledge_v4 = reveal_evidence_v4.map(|evidence| {
@@ -2268,12 +3011,44 @@ fn export_versioned(
         out.hand_departures_by_name_v1 = false;
         out.hand_knowledge_by_name_v2 = false;
     }
+    // The pinned W1 pool audited for damage history also has no Searing
+    // Blaze or way to introduce it. Keep its released export bytes by
+    // dropping the unused override only on the canonical copy. The live
+    // game and exports for unrecognized lists retain both entry facts.
+    if out.land_entries_this_turn_v1.is_some()
+        && input.decklists.iter().all(|deck| !deck.is_empty())
+        && damage_pool_audited_v3(
+            input.decklists,
+            crate::runtime_decks::RUNTIME_DECK_CATALOG_FILE_SHA256,
+        )
+    {
+        out.land_entries_this_turn_v1 = None;
+    }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
+    crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1(state, &mut out)
+        .map_err(|error| refuse(RefusalCodeV1::R2, error))?;
     static_assertions(&out, &handles, v)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL));
+    }
+    // Only bytes this export delivers need the import's continuation check.
+    // A reveal refusal's state carries placeholder references, which that
+    // check would misread as a broken continuation.
+    stack_continuation_assertions(&out)?;
+    // Rebinding the hand can make a cleanup decision exportable even when
+    // a spell's earlier departure became two unrelated history handles.
+    // Advance checks that pair before it can offer the discard. Keep the
+    // visibility refusals above and never join the old and new spans here.
+    if out
+        .engine
+        .pending_discard
+        .as_ref()
+        .is_some_and(|pending| crate::engine::ordinary_cleanup_v1::owns_discard(&out, pending))
+    {
+        crate::controlled_creature_grants_v1::validate_color_history(&out)
+            .map_err(|_| refuse(RefusalCodeV1::R2, R2_CLEANUP_COLOR_HISTORY_DETAIL_V1))?;
     }
     let schema = if has_reveal_knowledge {
         super::INFOSET_SCHEMA_REVEAL_V4
@@ -2297,6 +3072,52 @@ fn export_versioned(
     })
 }
 
+/// The import authenticates every stack spell and resolution continuation
+/// before its first decision. Refuse any canonical state it would refuse, so
+/// every published payload loads (a detached input spell, or an optional cost
+/// whose resolving row is gone). Play then authenticates a resolved permanent
+/// spell copy (Sage of the Skies' token) whenever it is a target or an
+/// ability source: refuse a state whose copy would fail there too, so every
+/// published payload resumes.
+fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
+    let mut restored = out.clone();
+    restored.restored_cast_receipts_v1.0 = true;
+    crate::engine::restore_preflight_v1(&restored)
+        .map_err(|(_, error)| error)
+        .and_then(|()| crate::engine::validate_storm_cast_receipts_v1(&restored))
+        .and_then(|()| {
+            crate::engine::validate_restored_cast_receipts_v1(&mut restored)
+                .map_err(|(_, error)| error)
+        })
+        .map_err(stack_continuation_refusal_v1)?;
+    crate::engine::validate_resolved_permanent_copies_v1(&restored).map_err(|error| {
+        refuse(
+            RefusalCodeV1::R2,
+            format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
+        )
+    })?;
+    if let Some(pending) = &restored.engine.pending_spell_copy {
+        crate::engine::validate_pending_spell_copy(&restored, pending)
+            .map_err(stack_continuation_refusal_v1)?;
+    }
+    Ok(())
+}
+
+fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
+    refuse(
+        RefusalCodeV1::R2,
+        format!("the export's stack continuation does not authenticate: {error}"),
+    )
+}
+
+/// The R2 detail of an export whose resolved permanent spell copy would not
+/// authenticate as a target or an ability source after the import.
+pub(crate) const R2_RESOLVED_COPY_DETAIL_V1: &str =
+    "a resolved spell copy would not authenticate after the import";
+
+pub(crate) const R2_CLEANUP_COLOR_HISTORY_DETAIL_V1: &str =
+    "source color history would not authenticate before the cleanup discard";
+
 /// Lead ruling 7 (a), R1 `same_name_batch`: the first (epoch, ending span
 /// item, origin zone, twin) at which a live reference's object left a zone
 /// in the same batch of V's transcript as another object of its name and
@@ -2316,31 +3137,39 @@ pub(crate) fn batch_twin_v1(
 ) -> Option<(u32, usize, Zone, ObjectId)> {
     let track = projection.objects.get(r.object.0 as usize)?;
     let o = state.objects.get(r.object);
+    let name = card_name(own_card_v1(state, r.object));
     for &g in &r.generations {
         let from_span = projection.span_of(r.object, g).map(|s| s.start_item);
         let ends = track
             .spans
             .iter()
             .filter(|s| from_span.is_none_or(|start| s.start_item >= start))
-            .filter_map(|s| s.end)
-            .filter(|e| e.last_gen >= g);
+            .filter_map(|s| s.end.map(|end| (s, end)))
+            .filter(|(_, e)| e.last_gen >= g);
         let mut lapsed = false;
-        for end in ends {
+        for (span, end) in ends {
             if lapsed {
                 break;
             }
             lapsed = !end.split;
             let batch = projection.batch_of(bounds, end.item);
-            let twin =
-                projection.objects.iter().enumerate().find(|(i, other)| {
-                    let other_obj = state.objects.get(ObjectId(*i as u32));
-                    *i != r.object.0 as usize
-                        && other_obj.owner == o.owner
-                        && card_name(other_obj.card_def) == card_name(o.card_def)
-                        && other.spans.iter().filter_map(|s| s.end).any(|e| {
-                            e.from == end.from && projection.batch_of(bounds, e.item) == batch
+            let twin = projection.objects.iter().enumerate().find(|(i, other)| {
+                let id = ObjectId(*i as u32);
+                let other_obj = state.objects.get(id);
+                *i != r.object.0 as usize
+                    && other_obj.owner == o.owner
+                    && card_name(own_card_v1(state, id)) == name
+                    && other.spans.iter().any(|s| {
+                        s.end.is_some_and(|e| {
+                            e.from == end.from
+                                && projection.batch_of(bounds, e.item) == batch
+                                && !(end.from == Zone::Stack
+                                    && (ceased_copy(state, id, s)
+                                        || copy_of_cast(state, r.object, span, id, s)
+                                        || copy_of_cast(state, id, s, r.object, span)))
                         })
-                });
+                    })
+            });
             if let Some((i, _)) = twin {
                 return Some((g, end.item, end.from, ObjectId(i as u32)));
             }
@@ -2361,7 +3190,7 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(&tagged, &mut record).is_err() {
+        if collect_refs(state, &projection.kept_copies, &tagged, &mut record).is_err() {
             return json!({"error": "collect pass refused"});
         }
     }
@@ -2604,6 +3433,8 @@ pub(crate) fn r2_order_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
 
 /// Collect pass: every reference with its region.
 fn collect_refs(
+    state: &GameState,
+    kept: &BTreeSet<ObjectId>,
     tagged: &Value,
     record: &mut dyn FnMut(RefV1, &'static str),
 ) -> Result<(), ExportErrorV1> {
@@ -2618,7 +3449,7 @@ fn collect_refs(
         Ok(None)
     };
     let mut ts = |_t: u64| -> Option<u64> { None };
-    rewrite_state(&mut copy, &mut resolve, &mut ts)?;
+    rewrite_state(state, &mut copy, &mut resolve, &mut ts)?;
     // The arena's own references (attachments, links) are live.
     if let Some(items) = tagged["objects"]["items"].as_array() {
         let mut walker = WalkerV1 {
@@ -2632,6 +3463,7 @@ fn collect_refs(
             membership: false,
             turn_scoped: false,
             announcing: false,
+            in_cast_origin_route: false,
             container_seq: None,
             // Apart from the state walk's items.
             seq_next: 1 << 30,
@@ -2641,6 +3473,12 @@ fn collect_refs(
             walker.self_object = Some(ObjectId(i as u32));
             if let Some(m) = item.as_object_mut() {
                 m.remove("zone_change_count");
+                // The creation record of a ceased copy that nothing live
+                // names is the sole remaining reference to its parent, not
+                // a live link between two departed Chain Lightning copies.
+                if forgotten_copy(state, kept, ObjectId(i as u32)) {
+                    m.remove("spell_copy_origin");
+                }
                 for (k, f) in m.iter_mut() {
                     // Amendment 43.8: an object's attachment list names
                     // objects in their current incarnation (every zone
@@ -2668,14 +3506,101 @@ const HISTORY_RECORDS_V1: &[&str] = &[
     "creature_stats_lki_v1",
 ];
 
+/// Records of what a permanent was on the battlefield, inside state that is
+/// otherwise live. They stay when it leaves, so they are history-like too.
+/// So do the last two, the colors of mana spent on a Phyrexian Metamorph (it
+/// may copy a sunburst artifact) and on Engineered Explosives or a copy of
+/// it. A game without a copy keeps those two live. Version 1 refuses a game
+/// with a copy.
+const COPY_RECORDS_V1: [(&str, &str); 4] = [
+    ("/standard_v1/copied_card_defs", "copied_card_defs"),
+    ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
+    ("/eternal_v1/lurrus/colors_spent", "colors_spent"),
+    ("/eternal_v1/s1b/explosives", "explosives"),
+];
+
+/// The field that holds the first copy on a permanent, if the game has one.
+fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
+    let mut copies = state.standard_v1.as_ref()?.saved_copy_printings_v1();
+    let (_, aegis, _) = copies.next()?;
+    Some(if aegis.is_some() {
+        "aegis"
+    } else {
+        "copied_card_defs"
+    })
+}
+
+/// Whether the viewer has lost sight of a card that has an equal one in its
+/// owner's decklist. For some cards the game keeps an entry after they have
+/// left, such as the name chosen for Pithing Needle, but replaces it when the
+/// same card is played again. An export would then tell the viewer which of
+/// the two cards was played. A basic land has no such entry, unless it has
+/// been a copy. Then all lands of its name count, because a refusal for just
+/// that one land would tell it apart from the others.
+fn lost_equal_card_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+    decklists: [&[u16]; 2],
+) -> bool {
+    use crate::card_def::{Supertype, CARD_DEFS};
+    let saved = state.standard_v1.iter();
+    let copies = saved.flat_map(|saved| saved.saved_copy_printings_v1());
+    let were_copies: BTreeSet<&str> = copies
+        .map(|(host, ..)| card_name(own_card_v1(state, host)))
+        .collect();
+    state.objects.iter().any(|(id, object)| {
+        let spans = &projection.objects[id.0 as usize].spans;
+        if !spans.iter().any(|s| s.end.is_some_and(|end| !end.split)) {
+            return false;
+        }
+        let card = &CARD_DEFS[usize::from(own_card_v1(state, id))];
+        if card.supertypes.contains(&Supertype::Basic) && !were_copies.contains(card.name) {
+            return false;
+        }
+        let deck = decklists[object.owner.index()];
+        let equal = deck.iter().filter(|&&other| card_name(other) == card.name);
+        equal.count() > 1
+    })
+}
+
+/// The events in `event_log`, by their place, that made a permanent which is
+/// still on the battlefield. The engine hasn't read this log yet: Phantasmal
+/// Image's choice what to copy and "enters" abilities wait in it.
+fn unread_entries_v1(state: &GameState) -> BTreeSet<usize> {
+    use crate::event::CommittedEvent as E;
+    let mut last_move = BTreeMap::new();
+    for (at, event) in state.engine.event_log.iter().enumerate() {
+        if let E::ZoneChange { object, .. } | E::CreateToken { object, .. } = event {
+            last_move.insert(*object, at);
+        }
+    }
+    last_move
+        .into_iter()
+        .filter(|&(object, _)| state.objects.get(object).zone == Zone::Battlefield)
+        .map(|(_, at)| at)
+        .collect()
+}
+
 /// Fields rebuilt by the export instead of rewritten.
 const REBUILT_V1: &[&str] = &["objects", "library_knowledge", "hand_knowledge"];
 
 fn rewrite_state(
+    state: &GameState,
     tagged: &mut Value,
     resolve: &mut dyn FnMut(RefV1) -> Result<ResolvedV1, ExportErrorV1>,
     ts: &mut dyn FnMut(u64) -> Option<u64>,
 ) -> Result<(), ExportErrorV1> {
+    let copy_record = ClassV1::Record(copy_record_v1(tagged));
+    let copied = copy_record_field_v1(state).is_some();
+    let copies = COPY_RECORDS_V1
+        .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
+    // Both players see such a permanent, so the entry names it as it is now.
+    // A game without a copy keeps the placeholder there.
+    let entries = if copied {
+        unread_entries_v1(state)
+    } else {
+        BTreeSet::new()
+    };
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
@@ -2690,6 +3615,7 @@ fn rewrite_state(
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };
@@ -2722,6 +3648,12 @@ fn rewrite_state(
                 return Err(refuse(RefusalCodeV1::R2, "engine shape"));
             };
             for (ek, ef) in em.iter_mut() {
+                if ek == "ordinary_cleanup_v1" {
+                    // Like players[].hand, this exact-hand snapshot is rebuilt
+                    // from the exported slots. Walking it would pin hidden
+                    // cards and preserve the opponent's native hand order.
+                    ef["hand"] = json!([]);
+                }
                 if ek == "event_history" {
                     if let Some(events) = ef.as_array_mut() {
                         for (e, event) in events.iter_mut().enumerate() {
@@ -2731,9 +3663,17 @@ fn rewrite_state(
                     }
                 } else if ek == "event_log" {
                     if let Some(events) = ef.as_array_mut() {
-                        for event in events.iter_mut() {
+                        for (at, event) in events.iter_mut().enumerate() {
                             walker.slot = 0;
-                            walker.walk(event, ClassV1::Record(record), "event_log")?;
+                            walker.membership = entries.contains(&at);
+                            let class = if walker.membership {
+                                ClassV1::Live
+                            } else {
+                                ClassV1::Record(record)
+                            };
+                            let walked = walker.walk(event, class, "event_log");
+                            walker.membership = false;
+                            walked?;
                             record += 1;
                         }
                     }
@@ -2766,6 +3706,13 @@ fn rewrite_state(
         walker.membership = false;
         walked?;
     }
+    walker.slot = 0;
+    for ((path, name), rows) in COPY_RECORDS_V1.into_iter().zip(copies) {
+        if let (Some(at), Some(mut rows)) = (tagged.pointer_mut(path), rows) {
+            walker.walk(&mut rows, copy_record, name)?;
+            *at = rows;
+        }
+    }
     Ok(())
 }
 
@@ -2790,6 +3737,7 @@ fn rewrite_timestamps(value: &mut Value, rank: &BTreeMap<u64, u64>) -> Result<()
         membership: false,
         turn_scoped: false,
         announcing: false,
+        in_cast_origin_route: false,
         container_seq: None,
         seq_next: 0,
     };
@@ -2957,7 +3905,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(&tagged, &mut record).is_err() {
+        if collect_refs(state, &projection.kept_copies, &tagged, &mut record).is_err() {
             return vec!["collect refused".into()];
         }
     }
@@ -2992,7 +3940,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
         out.push(format!(
             "refused by {branch}: object {} {} gens {:?} paid {} container {:?}",
             r.object.0,
-            card_name(state.objects.get(r.object).card_def),
+            card_name(own_card_v1(state, r.object)),
             r.generations,
             r.paid_cost,
             r.container,
@@ -3008,7 +3956,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
         let Some(b) = seam_bound_v1(&projection, r) else {
             continue;
         };
-        let name = card_name(state.objects.get(r.object).card_def);
+        let name = card_name(own_card_v1(state, r.object));
         let seams: Vec<usize> = projection
             .seams
             .iter()

@@ -498,7 +498,8 @@ fn chosen_concealed_hand_cards_stay_unidentified_and_countered_entry_never_looks
         let (mut state, _, top) = private_look(actor, &library);
         native::partition(&mut state, &top[..2]);
         native::pile_prompt(&mut state, actor, 2, 3);
-        engine::step(&mut state, engine::Action::ChooseEffectBoolean(true)).unwrap();
+        engine::issue_and_step_for_test(&mut state, engine::Action::ChooseEffectBoolean(true))
+            .unwrap();
         native::finish(&mut state);
         let facts = public::capture(&state, actor.opponent()).unwrap();
         let StageV1::Resolved(outcome) = &facts.entries[0].stage else {

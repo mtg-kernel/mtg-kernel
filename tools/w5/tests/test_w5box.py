@@ -111,6 +111,116 @@ class LayoutTests(unittest.TestCase):
         self.assertNotEqual(w5box.detect_plan_layout(tampered, self.topology)["threads_per_core"], 1)
 
 
+class GrantLayoutTests(unittest.TestCase):
+    """`w5box.py layout --grant`: one box of an explicit SMT-complete CPU set, here across both L3 domains of the
+    synthetic two-CCD topology (0-7,16-23 and 8-15,24-31)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.sys_cpu = fake_sysfs(Path(self.tmp.name) / "sys")
+        self.topology = w5box.read_topology(self.sys_cpu)
+        self.assertEqual(len(self.topology["domains"]), 2)
+
+    def grant(self, text="2-13,18-29"):
+        return w5box.compute_grant_layout(self.topology, w5box.parse_grant(text))
+
+    def test_one_box_across_two_domains(self):
+        layout = self.grant()
+        self.assertEqual(len(layout["boxes"]), 1)
+        box = layout["boxes"][0]
+        self.assertEqual(box["slot"], 0)
+        self.assertEqual(box["cpus"], list(range(2, 14)) + list(range(18, 30)))
+        self.assertEqual(box["cores"], [[c, c + 16] for c in range(2, 14)])
+        self.assertTrue(any(c < 8 for c in range(2, 14)) and any(c >= 8 for c in range(2, 14)))  # both CCDs
+        self.assertEqual(layout["offbox_cpus"], [0, 1, 14, 15, 16, 17, 30, 31])
+        self.assertEqual(layout["cores_per_box"], 12)
+        self.assertEqual(layout["threads_per_core"], 2)
+        self.assertIsNone(layout["offbox_cores_per_domain"])
+        self.assertEqual(layout["grant"], "2-13,18-29")
+        self.assertEqual(layout["schema"], w5box.LAYOUT_SCHEMA)
+        # The grant's text form does not matter: the canonical list is the same layout.
+        self.assertEqual(self.grant("18-29,2-7,8-13"), layout)
+
+    def test_detect_plan_layout_rebuilds_the_grant_from_the_live_topology(self):
+        layout = self.grant()
+        frozen = json.loads(json.dumps(dict(layout, host_class="linux-zen5-9950x")))
+        again = w5box.read_topology(fake_sysfs(Path(self.tmp.name) / "other"))
+        detected = w5box.detect_plan_layout(frozen, again)
+        self.assertEqual(detected, layout)
+        self.assertEqual(w5box.layout_identity(frozen), w5box.layout_identity(detected))
+        # A host whose topology no longer holds the grant refuses (a CPU of it offline).
+        (self.sys_cpu / "online").write_text("0-12,14-31\n")
+        with self.assertRaisesRegex(w5box.Refusal, "not online"):
+            w5box.detect_plan_layout(frozen, w5box.read_topology(self.sys_cpu))
+
+    def test_grant_identity_differs_from_the_shape_layouts(self):
+        layout = self.grant()
+        shaped = w5box.compute_layout(self.topology, 6, 2)  # the same cores as two boxes, one per domain
+        self.assertNotEqual(w5box.layout_identity(layout), w5box.layout_identity(shaped))
+        self.assertNotEqual(layout["positions_sha256"], self.grant("2-7,18-23")["positions_sha256"])
+        # A layout without a grant is compared on LAYOUT_KEYS alone, exactly as before.
+        plain = w5box.compute_layout(self.topology, 2, 2)
+        self.assertNotIn("grant", plain)
+        self.assertEqual(w5box.layout_identity(plain), {k: plain[k] for k in w5box.LAYOUT_KEYS})
+        self.assertEqual(w5box.detect_plan_layout(plain, self.topology), plain)
+        # A plan whose grant was edited (or dropped) no longer matches the detected layout.
+        edited = dict(layout, grant="2-13,18-28")
+        self.assertNotEqual(w5box.layout_identity(edited), w5box.layout_identity(layout))
+        dropped = {k: v for k, v in layout.items() if k != "grant"}
+        self.assertNotEqual(w5box.layout_identity(dropped), w5box.layout_identity(layout))
+
+    def test_check_pins_accepts_the_grant_layout_and_refuses_another(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, config = Path(tmp) / "bin", Path(tmp) / "cfg.json"
+            binary.write_bytes(b"x")
+            config.write_bytes(b"{}")
+            bref = {"path": str(binary), "sha256": w5box.sha256_file(binary)}
+            cref = {"path": str(config), "sha256": w5box.sha256_file(config)}
+            layout = self.grant()
+            plan = {"host_class": "linux-zen5-9950x", "layout": json.loads(json.dumps(layout)),
+                    "state_root": tmp, "isolation": "none", "box_slots": [0],
+                    "filler": {"argv": [str(binary), "--config", str(config), "--seed", "{seed_root}"],
+                               "binary": bref, "config": cref, "memory_max_bytes": 1,
+                               "seed_root_template": "w5/filler{j}"}}
+            spec = {"box_slot": 0, "arm": "C", "seed_root": "w5/chain1", "binary": bref, "config": cref,
+                    "memory_max_bytes": 1, "argv": [str(binary), f"--config={config}", "--seed", "{seed_root}"]}
+            w5box.check_pins(plan, "c1", spec, w5box.detect_plan_layout(plan["layout"], self.topology),
+                             "linux-zen5-9950x")
+            with self.assertRaisesRegex(w5box.Refusal, "box layout differs"):
+                w5box.check_pins(plan, "c1", spec, self.grant("2-12,18-28"), "linux-zen5-9950x")
+            with self.assertRaisesRegex(w5box.Refusal, "box layout differs"):
+                w5box.check_pins(plan, "c1", spec, w5box.compute_layout(self.topology, 6, 2),
+                                 "linux-zen5-9950x")
+
+    def test_refusals(self):
+        for text, why in (("2-13", "splits physical cores"), ("2-13,18-28", "splits physical cores"),
+                          ("2-13,18-29,40", "not online"), ("", "Bad CPU list"), ("2-13;18-29", "Bad CPU list"),
+                          ("13-2", "Bad CPU range"), ("-1", "Bad CPU list"), ("2 - 13", "Bad CPU list")):
+            with self.subTest(text=text), self.assertRaisesRegex(w5box.Refusal, why):
+                self.grant(text)
+        hybrid = {"online": list(range(6)), "domains": [[[0, 1], [2, 3], [4], [5]]]}
+        with self.assertRaisesRegex(w5box.Refusal, "mix SMT and non-SMT"):
+            w5box.compute_grant_layout(hybrid, [2, 3, 4])
+
+    def test_layout_command(self):
+        out = Path(self.tmp.name) / "layout.json"
+        with patch.object(w5box, "read_topology", return_value=self.topology), \
+                patch.object(w5box, "host_class", return_value="linux-zen5-9950x"), \
+                patch("sys.stdout"):
+            self.assertEqual(w5box.main(["layout", "--grant", "2-13,18-29", "--out", str(out)]), 0)
+            doc = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(doc, dict(self.grant(), host_class="linux-zen5-9950x"))
+            with patch("sys.stderr"):
+                self.assertEqual(w5box.main(["layout", "--grant", "2-13,18-29", "--boxes", "1"]),
+                                 w5box.EXIT_REFUSED)
+            # Without --grant the defaults are as before (two-core boxes, two off-box cores per domain).
+            plain = Path(self.tmp.name) / "plain.json"
+            self.assertEqual(w5box.main(["layout", "--out", str(plain)]), 0)
+            self.assertEqual(json.loads(plain.read_text(encoding="utf-8")),
+                             dict(w5box.compute_layout(self.topology, 2, 2), host_class="linux-zen5-9950x"))
+
+
 class LedgerTests(unittest.TestCase):
     def test_closed_total_and_hash_chain(self):
         with tempfile.TemporaryDirectory() as tmp:

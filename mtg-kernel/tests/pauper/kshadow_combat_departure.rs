@@ -71,7 +71,7 @@ fn pass_until(state: &mut GameState, done: impl Fn(&GameState) -> bool) -> Decis
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while passing: {other:?}"),
         }
     }
@@ -92,7 +92,7 @@ fn activate_ninjutsu(state: &mut GameState, ninja: ObjectId, returned: ObjectId)
         activatable_abilities.contains(&(ninja, 0)),
         "ninjutsu of {ninja} is offered"
     );
-    engine::step(state, Action::ActivateAbility(ninja, 0)).unwrap();
+    crate::issue_v1::step(state, Action::ActivateAbility(ninja, 0)).unwrap();
     // A single legal attacker to return is paid without a choice.
     match engine::advance_until_decision(state) {
         Decision::ChooseCostTargets {
@@ -102,7 +102,7 @@ fn activate_ninjutsu(state: &mut GameState, ninja: ObjectId, returned: ObjectId)
         } => {
             assert_eq!(cost_kind, CostKind::ReturnPermanentsToHand);
             assert_eq!(candidates, vec![returned]);
-            engine::step(state, Action::ChooseCostTarget(returned)).unwrap();
+            crate::issue_v1::step(state, Action::ChooseCostTarget(returned)).unwrap();
         }
         Decision::CastSpellOrPass { .. } => {}
         other => panic!("ninjutsu return cost: {other:?}"),
@@ -261,10 +261,10 @@ fn a_blocker_is_not_blocking_after_the_end_of_combat_step() {
         activatable_abilities.contains(&(wall, 0))
     };
 
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     assert!(offers_wall(&mut state), "the Wall is blocking the Seer");
 
-    engine::step(&mut state, Action::Pass).unwrap();
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
     pass_until(&mut state, |state| {
         state.step == Step::Main2 && state.priority_player == PlayerId::P0
     });

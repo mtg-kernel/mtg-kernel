@@ -21,9 +21,14 @@
 //! Full cube cards whose colors lie inside that pair (colorless included) and
 //! that the other seat of the game does not hold; nonbasic lands are drawn
 //! from all Full cube lands; the rest are basics of the two colors.
+//!
+//! A deal is a function of `--seed` and the game's index. Neither may be a
+//! number reserved for the Cube survey, and one run has at most 100,000 games
+//! (`cube_seed_guard_v1`).
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
+use mtg_kernel::cube_seed_guard_v1::CUBE_SEED_LOCK_V1;
 use mtg_kernel::current_tree_learner_v2::ModelV2;
 use mtg_kernel::ids::PlayerId;
 use mtg_kernel::limited_session_v1::LimitedJsonlServerV1;
@@ -430,10 +435,16 @@ fn snapshot_mainboard(snapshot: &Value, archetype: &str) -> Vec<u16> {
 
 const ACTOR_DECKS: [&str; 3] = ["legacy-reanimator", "legacy-doomsday", "vintage-red-prison"];
 
+fn actor_deck_names(game: u64) -> [&'static str; 2] {
+    [
+        ACTOR_DECKS[(game % 3) as usize],
+        ACTOR_DECKS[((game / 3) % 3) as usize],
+    ]
+}
+
 fn play_actor60(snapshot: &Value, model: &ModelV2, seed: u64, game: u64, caps: &Caps) -> Value {
     let mut rng = SplitMix64::seed(mix(&[seed, game, 3]));
-    let first = ACTOR_DECKS[(game % 3) as usize];
-    let second = ACTOR_DECKS[((game / 3) % 3) as usize];
+    let [first, second] = actor_deck_names(game);
     let started = Instant::now();
     let reset = EternalActorSessionV1::reset_explicit_mainboards(
         game,
@@ -709,6 +720,38 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+fn game_receipt(
+    mode: &str,
+    game: u64,
+    play: impl FnOnce() -> Value,
+    deal: impl FnOnce(usize) -> [DealtDeck; 2],
+) -> Value {
+    let t0 = Instant::now();
+    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(play)) {
+        Ok(row) => return row,
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "panic".to_owned());
+    // The actor's ordered snapshot names are known even if reset never started.
+    let dealt = match mode {
+        "actor60" => None,
+        "jsonl40" => Some(deal(40)),
+        "fast60" => Some(deal(60)),
+        _ => unreachable!(),
+    };
+    let seconds = t0.elapsed().as_secs_f64();
+    let decks = match dealt {
+        None => json!(actor_deck_names(game)),
+        Some(pair) => json!([names(&pair[0].1), names(&pair[1].1)]),
+    };
+    json!({"mode": mode, "game": game, "end": {"end": "panic", "message": message},
+        "seconds": seconds, "decks": decks})
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = arg(&args, "--mode").expect("--mode");
@@ -718,6 +761,11 @@ fn main() {
     let first: u64 = arg(&args, "--first-game").map_or(0, |v| v.parse().unwrap());
     let seed: u64 = arg(&args, "--seed").map_or(20261119, |v| v.parse().unwrap());
     let workers: usize = arg(&args, "--workers").map_or(1, |v| v.parse().unwrap());
+    for (name, from, count) in [("--seed", seed, 1), ("--first-game", first, games.max(1))] {
+        if let Err(error) = CUBE_SEED_LOCK_V1.admit_open(from, count) {
+            panic!("{name}: {error}");
+        }
+    }
     let caps = Caps {
         max_decisions: arg(&args, "--max-decisions").map_or(8000, |v| v.parse().unwrap()),
         max_seconds: arg(&args, "--max-seconds").map_or(300.0, |v| v.parse().unwrap()),
@@ -778,38 +826,23 @@ fn main() {
                     if game >= last {
                         break;
                     }
-                    let t0 = Instant::now();
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            match mode.as_str() {
-                                "jsonl40" => play_jsonl40(pool, seed, game, caps),
-                                "fast60" => play_fast60(pool, seed, game, caps),
-                                "actor60" => play_actor60(
-                                    snapshot.as_ref().expect("--snapshot"),
-                                    model,
-                                    seed,
-                                    game,
-                                    caps,
-                                ),
-                                other => panic!("unknown mode {other}"),
-                            }
-                        }));
-                    let mut row = match result {
-                        Ok(row) => row,
-                        Err(payload) => {
-                            let message = payload
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                                .unwrap_or_else(|| "panic".to_owned());
-                            let size = if mode == "jsonl40" { 40 } else { 60 };
-                            let decks = deal_decks(pool, seed, game, size);
-                            json!({"mode": mode, "game": game,
-                                "end": {"end": "panic", "message": message},
-                                "seconds": t0.elapsed().as_secs_f64(),
-                                "decks": [names(&decks[0].1), names(&decks[1].1)]})
-                        }
-                    };
+                    let mut row = game_receipt(
+                        mode,
+                        game,
+                        || match mode.as_str() {
+                            "jsonl40" => play_jsonl40(pool, seed, game, caps),
+                            "fast60" => play_fast60(pool, seed, game, caps),
+                            "actor60" => play_actor60(
+                                snapshot.as_ref().expect("--snapshot"),
+                                model,
+                                seed,
+                                game,
+                                caps,
+                            ),
+                            other => panic!("unknown mode {other}"),
+                        },
+                        |size| deal_decks(pool, seed, game, size),
+                    );
                     row["worker"] = json!(worker);
                     // One write per receipt, so a worker that dies mid-run never leaves half a line.
                     let line = format!("{row}\n");
@@ -826,4 +859,76 @@ fn main() {
             "card_db_hash": format!("{:016x}", mtg_kernel::card_def::KERNEL_CARDDB_HASH),
             "out": out_path})
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actor_panics_report_the_selected_snapshot_names_without_dealing() {
+        for (second, b) in ACTOR_DECKS.iter().enumerate() {
+            for (first, a) in ACTOR_DECKS.iter().enumerate() {
+                for offset in [0, 9] {
+                    let game = (offset + 3 * second + first) as u64;
+                    let mut selected = None;
+                    let row = game_receipt(
+                        "actor60",
+                        game,
+                        || {
+                            let [left, right] = actor_deck_names(game);
+                            if offset == 0 {
+                                // A missing snapshot entry fails before either seat can reset.
+                                drop(snapshot_mainboard(&json!({"formats": {}}), left));
+                                return Value::Null;
+                            }
+                            // Stand in for a completed reset without playing a game.
+                            selected = Some([left, right]);
+                            panic!("after reset: {left} vs {right}");
+                        },
+                        |_| panic!("actor60 must not deal from the pool"),
+                    );
+                    assert_eq!(row["mode"], "actor60");
+                    assert_eq!(row["game"], game);
+                    assert_eq!(row["decks"], json!([a, b]));
+                    assert_eq!(row["end"]["end"], "panic");
+                    assert!(row["end"]["message"].is_string());
+                    assert_eq!(selected, (offset != 0).then_some([*a, *b]));
+                    if offset != 0 {
+                        assert_eq!(row["end"]["message"], format!("after reset: {a} vs {b}"));
+                    }
+                    assert!(row["seconds"].as_f64().unwrap() >= 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pool_panics_keep_deck_size_order_and_card_counts() {
+        for (mode, expected) in [("jsonl40", 40), ("fast60", 60)] {
+            let row = game_receipt(
+                mode,
+                7,
+                || panic!("pool"),
+                |size| {
+                    assert_eq!(size, expected);
+                    [
+                        (vec![], vec![("A".into(), 1), ("B".into(), 2)]),
+                        (vec![], vec![("C".into(), 3)]),
+                    ]
+                },
+            );
+            assert_eq!(row["decks"], json!([["A", "2 B"], ["3 C"]]));
+            assert_eq!(row["end"]["message"], "pool");
+        }
+    }
+
+    #[test]
+    fn ordinary_receipts_are_returned_unchanged() {
+        for mode in ["actor60", "jsonl40", "fast60"] {
+            let row = json!({"mode": mode, "end": {"end": "reset_error"}});
+            let result = game_receipt(mode, 2, || row.clone(), |_| panic!("unexpected deal"));
+            assert_eq!(result, row);
+        }
+    }
 }

@@ -341,10 +341,8 @@ fn grant(
 ) {
     let mut ctx = ExecCtx::no_targets(source, controller);
     ctx.targets.push(Target::Object(target));
-    ctx.target_contracts.push(StackTargetContractV4::capture(
-        state,
-        Target::Object(target),
-    ));
+    ctx.target_contracts
+        .push(StackTargetContractV4::try_capture(state, Target::Object(target)).unwrap());
     effect::execute(
         &EffectOp::GrantKeywordTargetUntilEndOfTurn {
             object: ObjectRef::Target(0),

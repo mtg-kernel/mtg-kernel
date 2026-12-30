@@ -84,12 +84,16 @@ fn actual_owned_pending_cost_and_unknown_opponent_hand_projection_are_bound_both
         let hidden = put(&mut state, actor.opponent(), "Lightning Bolt", Zone::Hand);
         state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 2;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-        crate::engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         assert!(matches!(
             crate::engine::advance_until_decision(&mut state),
             Decision::ChooseTargets { .. }
         ));
-        crate::engine::step(&mut state, Action::ChooseTarget(Target::Object(recipient))).unwrap();
+        crate::engine::issue_and_step_for_test(
+            &mut state,
+            Action::ChooseTarget(Target::Object(recipient)),
+        )
+        .unwrap();
         assert!(
             matches!(crate::engine::advance_until_decision(&mut state), Decision::ChooseEffectOption { source, option_count: 2, .. } if source == spell)
         );

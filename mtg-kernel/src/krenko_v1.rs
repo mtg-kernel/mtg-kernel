@@ -5,6 +5,8 @@ use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::StackItemId;
 use crate::state::{GameState, StackItem, StackItemKind, Zone};
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
 pub const COUNT: DynamicValueDef =
@@ -262,7 +264,8 @@ pub(crate) fn record_paid(
                 source: captured_source,
                 tap_history_index: *tap as u64,
             }),
-        });
+        })
+        .defer_crossing_v1();
     let p = PaidV1 {
         index: state.engine.event_history.len() as u64,
         input,
@@ -272,7 +275,8 @@ pub(crate) fn record_paid(
     state
         .engine
         .event_history
-        .push(CommittedEvent::KrenkoPaidV1 { paid: Box::new(p) });
+        .push(CommittedEvent::KrenkoPaidV1 { paid: Box::new(p) })
+        .defer_crossing_v1();
     Ok(())
 }
 pub(crate) fn tracked(state: &GameState, item: &StackItem) -> bool {
@@ -356,7 +360,8 @@ pub(crate) fn record_input(
         .event_history
         .push(CommittedEvent::KrenkoRemovalInputV1 {
             input: Box::new(input),
-        });
+        })
+        .defer_crossing_v1();
     Ok(())
 }
 fn original_input<'a>(
@@ -406,7 +411,8 @@ fn removed(state: &mut GameState, owner: &OwnerV1, kind: RemovalV1) -> Result<u6
                 kind,
                 input,
             }),
-        });
+        })
+        .defer_crossing_v1();
     Ok(index)
 }
 pub(crate) fn members(
@@ -460,14 +466,16 @@ pub(crate) fn resolve(state: &mut GameState, owner: OwnerV1, ctx: &ExecCtx) -> R
                 removed,
                 members: roster,
             }),
-        });
+        })
+        .defer_crossing_v1();
     let start = state.engine.event_history.len();
     crate::event::batch_without_linked_aura_v1(
         state,
         (0..count)
             .map(|_| ProposedEvent::create_token(token, owner.item.controller))
             .collect(),
-    );
+    )
+    .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Krenko entry batch halted".into());
     }
@@ -496,7 +504,8 @@ pub(crate) fn resolve(state: &mut GameState, owner: OwnerV1, ctx: &ExecCtx) -> R
                 sample: Some(sample),
                 token_history,
             }),
-        });
+        })
+        .defer_crossing_v1();
     validate_state(state)
 }
 pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result<(), String> {
@@ -515,7 +524,8 @@ pub(crate) fn countered(state: &mut GameState, owner: Option<OwnerV1>) -> Result
                 sample: None,
                 token_history: Vec::new(),
             }),
-        });
+        })
+        .defer_crossing_v1();
     validate_state(state)
 }
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {

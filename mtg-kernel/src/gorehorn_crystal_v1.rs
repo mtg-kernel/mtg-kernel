@@ -114,7 +114,8 @@ pub(crate) fn begin_owned(
         .event_history
         .push(CommittedEvent::GorehornCrystalBeginV1 {
             begin: Box::new(begin),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     begin_at(state, index)?;
     Ok(())
 }
@@ -159,7 +160,7 @@ pub(crate) fn prepare_owned(
         return Err("Gorehorn Crystal preparation replayed".into());
     }
     record_preparation(state, owner, ctx)?;
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 pub(crate) fn completed_count(state: &GameState, id: StackItemId) -> usize {
     state.engine.event_history.scan_for_v1(&[EventKindV1::GorehornCrystalCompletionV1]).iter().filter(|e| matches!(e,
@@ -237,7 +238,8 @@ pub(crate) fn finish_owned(
                 boundary,
                 item: Box::new(item.clone()),
             }),
-        });
+        })
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     validate(state)
 }
 pub(crate) fn validate(state: &GameState) -> Result<(), String> {
@@ -379,7 +381,7 @@ mod tests {
                 crate::engine::advance_until_decision(&mut state),
                 crate::engine::Decision::CastSpellOrPass { .. }
             ));
-            crate::engine::step(
+            crate::engine::issue_and_step_for_test(
                 &mut state,
                 crate::engine::Action::ActivateManaAbility(elves),
             )

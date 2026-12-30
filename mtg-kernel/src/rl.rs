@@ -7,6 +7,7 @@
 //! strength claim.
 
 pub(crate) mod heartfire_history_v1;
+pub(crate) mod scoring_extensions_v4;
 
 use crate::card_def::{
     preflight_fully_supported_deck, CardType, DeckPreflightError, Keywords, CARD_DEFS,
@@ -21,10 +22,10 @@ use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::policy_observation_v6::{
-    DecisionLocalLibraryV6, FinalizedChosenCreatureCostV6, HistoricalPublicSourceV6,
-    HistoricalSourceContextV6, ObservationV6, PendingCastObjectCostV6, PendingChosenCreatureCostV6,
-    PolicyObservationExtensionsV6, QueuedWardPaymentV6, WardPaymentV6,
-    OBSERVATION_SCHEMA_VERSION_V6,
+    DecisionLocalLibraryV6, EscapeGroupV1, EscapeStageV1, FinalizedChosenCreatureCostV6,
+    HistoricalPublicSourceV6, HistoricalSourceContextV6, ObservationV6, PendingCastObjectCostV6,
+    PendingChosenCreatureCostV6, PendingStagedEscapeV1, PolicyObservationExtensionsV6,
+    QueuedWardPaymentV6, WardPaymentV6, OBSERVATION_SCHEMA_VERSION_V6,
 };
 use crate::policy_surface_v5::{
     LimitedAppendixV1, PolicyActionV5, PolicyDecisionV5, PolicySurfaceContextIdsV5,
@@ -96,7 +97,7 @@ type Result<T> = std::result::Result<T, RlContractError>;
 /// A raw JSON value whose deserializer rejects duplicate object keys at every
 /// nesting level. `serde_json::Value` otherwise accepts duplicates using
 /// last-key-wins semantics, which is unsafe at the policy artifact boundary.
-struct StrictJsonValue(serde_json::Value);
+pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -1093,6 +1094,16 @@ pub struct PublicObservationProjectionV5 {
     pub meddling_mage_names: Option<Vec<PublicMeddlingMageNameV1>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_entry: Option<crate::copy_entry_v1::PublicMenuV1>,
+    /// In the December catalog, only the player choosing an exile
+    /// replacement receives the public outcome labels in action order.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exile_order: Option<crate::event::popular_exile_v1::PublicMenuV1>,
+    /// Public, generation-bound quest and keyword counters. The serialized
+    /// projection feeds the schema 5 hash without changing frozen CountersV1.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_counters: Vec<crate::popular_counters_v1::PublicCountersV1>,
     /// Live Layer-3 color-word replacements on battlefield permanents and stack
     /// spells under the public shroud contract (Limited schema 5): seat 0's
     /// battlefield then seat 1's in public battlefield order, then the stack
@@ -1135,9 +1146,8 @@ pub struct PublicObservationProjectionV5 {
     /// chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_escape: Option<PublicStagedEscapeV1>,
-    /// The phased-out permanents (702.26), under the public shroud contract
-    /// (Limited schema 5, and the registered Premodern ordered profile's
-    /// stable scene), in the order they phased out. A phased-out
+    /// Phased-out permanents (702.26) in phase order for Limited schema 5,
+    /// registered Premodern, Cube and Heartfire history. A phased-out
     /// permanent is in no `battlefield` list but keeps its battlefield
     /// incarnation (702.26d): every reference to it (a stack ability's source,
     /// a target, an attachment or linked-exile relation) names that
@@ -1167,11 +1177,20 @@ pub struct PublicPhasedOutPermanentV1 {
     pub phases_in_attached_to: Option<CardStableRefV1>,
 }
 
-/// Schema 5's phased-out permanents (`PublicObservationProjectionV5::phased_out`).
+/// Project held battlefield incarnations once for all public readers.
 fn public_phased_out_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
 ) -> Result<Option<Vec<PublicPhasedOutPermanentV1>>> {
+    if matches!(
+        text_mode,
+        ObservationTextModeV2::CubeFlatV1 | ObservationTextModeV2::FullArtifact
+    ) && !crate::eternal_e5a_v1::phasing::valid_for_projection(state)
+    {
+        return Err(RlContractError(
+            "invalid phased-out permanent inventory".into(),
+        ));
+    }
     let records = crate::eternal_e5a_v1::phasing::records(state);
     if records.is_empty() {
         return Ok(None);
@@ -1209,13 +1228,31 @@ fn public_phased_out_v1(
     Ok(Some(out))
 }
 
+#[cfg(feature = "popular-202612-fixtures")]
+fn refuse_unrepresented_named_counters(
+    state: &GameState,
+    text_mode: ObservationTextModeV2,
+) -> Result<()> {
+    if text_mode != ObservationTextModeV2::PublicShroudV5Artifact
+        && !crate::popular_counters_v1::public_counts(state).is_empty()
+    {
+        return Err(RlContractError(
+            "named counters require the December public session".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Every observation but those with the schema 5 public projection
-/// (`phased_out`: schema 5's and the registered Premodern ordered profile's)
+/// (including Cube and registered Premodern)
 /// refuses a phased-out permanent: it would read as though the permanent did
 /// not exist, so two states differing only in it (its counters) would read
 /// the same.
 fn refuse_unrepresented_phasing(state: &GameState, text_mode: ObservationTextModeV2) -> Result<()> {
-    if !text_mode.accepts_public_shroud() && crate::eternal_e5a_v1::phasing::any(state) {
+    if text_mode != ObservationTextModeV2::CubeFlatV1
+        && !text_mode.accepts_public_shroud()
+        && crate::eternal_e5a_v1::phasing::any(state)
+    {
         return Err(RlContractError(
             "phased-out permanents require the schema 5 public phasing record".into(),
         ));
@@ -1808,6 +1845,20 @@ pub enum ActionSemanticV1 {
         option_index: u16,
         option_count: u16,
     },
+    /// Tap for one mana when the source has a different ability producing
+    /// the same type of mana. No other payment or target is required.
+    ActivateLandTypeManaV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        mana_choice: ManaColor,
+    },
+    /// Choose an underlying ability when a replacement changes its mana.
+    ActivateReplacedManaAbilityV1 {
+        actor: PlayerSeatV1,
+        source: CardStableRefV1,
+        ability: engine::ReplacedManaAbilityV1,
+        cost_target: Option<CardStableRefV1>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2169,18 +2220,29 @@ pub(crate) fn deal_validated_deck_pair_v1(
     let mut shuffle_rng = SplitMix64::seed(seed);
     let lib0 = shuffled(p0_deck, &mut shuffle_rng);
     let lib1 = shuffled(p1_deck, &mut shuffle_rng);
-    let mut state = GameState::new_from_libraries_with_starting_player_v1(
+    let state = GameState::new_from_libraries_with_starting_player_v1(
         &lib0,
         &lib1,
         card_name,
         seed,
         starting_player,
     );
-    for _ in 0..7 {
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P1));
+    deal_opening_hands(state)
+}
+
+fn deal_opening_hands(mut state: GameState) -> GameState {
+    if let Err(crossed) = try_deal_opening_hands(&mut state) {
+        crossed.settle(&mut state);
     }
     state
+}
+
+fn try_deal_opening_hands(state: &mut GameState) -> crate::step_bound_v1::ChargeV1 {
+    for _ in 0..7 {
+        event::try_propose_and_commit(state, ProposedEvent::draw(PlayerId::P0))?;
+        event::try_propose_and_commit(state, ProposedEvent::draw(PlayerId::P1))?;
+    }
+    Ok(())
 }
 
 pub fn build_burn_mirror_state(seed: u64) -> GameState {
@@ -2283,18 +2345,14 @@ pub(crate) fn build_preflighted_deck_pair_environment_v2(
     .map_err(DeckPairBuildErrorV2::EnvironmentRandomization)?;
     let lib0 = env2::permutation_v2(p0_seed, p0_deck);
     let lib1 = env2::permutation_v2(p1_seed, p1_deck);
-    let mut state = GameState::new_from_libraries_environment_v2_with_starting_player_v1(
+    let state = GameState::new_from_libraries_environment_v2_with_starting_player_v1(
         &lib0,
         &lib1,
         card_name,
         pair_environment_seed,
         starting_player,
     );
-    for _ in 0..7 {
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P0));
-        event::propose_and_commit(&mut state, ProposedEvent::draw(PlayerId::P1));
-    }
-    Ok(state)
+    Ok(deal_opening_hands(state))
 }
 
 pub fn derive_env_seed(base_seed: u64, episode_id: u64) -> u64 {
@@ -2313,7 +2371,11 @@ fn derive_seed(base_seed: u64, episode_id: u64, stream: u64) -> u64 {
 
 pub fn card_name(card_id: u16) -> String {
     let def = &CARD_DEFS[card_id as usize];
-    if def.name == crate::self_reflection_v1::ANONYMOUS_BLUEPRINT {
+    if matches!(
+        def.name,
+        crate::self_reflection_v1::ANONYMOUS_BLUEPRINT
+            | crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+    ) {
         def.object_name.to_string()
     } else {
         def.name.to_string()
@@ -2579,6 +2641,8 @@ pub fn observe_v1(
     step_index: u64,
 ) -> Result<ObservationV1> {
     refuse_unrepresented_phasing(state, ObservationTextModeV2::FullArtifact)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, ObservationTextModeV2::FullArtifact)?;
     if crate::eternal_opening_v1::requires_successor(state) {
         return Err(RlContractError(
             "Eternal opening actions require their consumer successor".into(),
@@ -2853,6 +2917,10 @@ pub fn observe_premodern_ordered_registered_v1(
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, viewer),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -3192,12 +3260,25 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         ));
     }
     refuse_unrepresented_phasing(state, text_mode)?;
+    #[cfg(feature = "popular-202612-fixtures")]
+    refuse_unrepresented_named_counters(state, text_mode)?;
     // Only the schema 5 policy observation and the registered Premodern
     // ordered profile represent Meddling Mage's names (`meddling_mage_names`,
     // wave S1k). They never read a pending entry's saved world or answers, and
     // expose only the pending public copy menu or the viewer's own options.
     let mage_refused = if text_mode.accepts_public_shroud() {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_copy_successor(state)
+    } else if text_mode == ObservationTextModeV2::CubeFlatV1
+        && crate::flat_policy_v6::in_v9_scope_v1()
+    {
+        // FlatV9's copy entry (C/R addendum v3 B38): inside the V9 scope a
+        // physical Phyrexian Metamorph's copy or option step that
+        // `flat_policy_v6::copy_entry_admitted_v1` proves is admitted; every
+        // other checkpoint, Show and Tell's private hand stage included, and
+        // the history clause still refuse.
+        (crate::copy_entry_v1::flat_pending_requires_successor(state)
+            && !crate::flat_policy_v6::copy_entry_admitted_v1(state))
+            || crate::copy_entry_v1::flat_history_requires_successor(state)
     } else if matches!(
         text_mode,
         ObservationTextModeV2::FlatForbiddenElided | ObservationTextModeV2::CubeFlatV1
@@ -3205,6 +3286,19 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
         crate::copy_entry_v1::flat_requires_successor(state)
     } else {
         crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
+    };
+    // The opt-in exile decision shares the operation checkpoint but does
+    // not expose a name or copy menu. Only the public schema projects it.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let mage_refused = if crate::linked_aura_operation_v1::pending_exile_order(state).is_some() {
+        if text_mode != ObservationTextModeV2::PublicShroudV5Artifact {
+            return Err(RlContractError(
+                "exile order requires the December public session".into(),
+            ));
+        }
+        false
+    } else {
+        mage_refused
     };
     if mage_refused {
         return Err(RlContractError(
@@ -3874,6 +3968,10 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
                 .then(|| public_shroud_v1(state))
                 .transpose()?,
             copy_entry: pending_copy_entry_v1(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: crate::event::popular_exile_v1::public_menu(state, acting_player),
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: crate::popular_counters_v1::public_counts(state),
             meddling_mage_names: text_mode
                 .accepts_public_shroud()
                 .then(|| public_meddling_mage_names_v1(state))
@@ -4522,7 +4620,10 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
             },
             CUBE_ACCEPTED_PLANES_V1,
         ),
-        false,
+        // FlatV9 (design v8 B7): a life-payment Ward is accepted only inside
+        // the V9 scope, whose encode adds its records; every other consumer
+        // keeps the frozen refusal.
+        crate::flat_policy_v6::in_v9_scope_v1(),
         false,
         false,
         false,
@@ -4533,6 +4634,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
+    cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
     Ok(observation)
 }
 
@@ -5191,6 +5293,39 @@ pub(crate) enum CommonProjectionScopeV42 {
     KaitoV75,
 }
 
+impl CommonProjectionScopeV42 {
+    /// Whether the card families of one complete observation share its first
+    /// common build. No wildcard arm: a new scope has to choose, because one that
+    /// is left out repeats the whole build and state check for every family.
+    fn shares_common_build(self) -> bool {
+        match self {
+            Self::ExistingV40
+            | Self::FullAjaniV42
+            | Self::FullFaebloomV43
+            | Self::DivineV44
+            | Self::HunterV45
+            | Self::EatenV46
+            | Self::PandaV47
+            | Self::SeasonV48
+            | Self::ConquerorV49
+            | Self::FakeV50 => false,
+            Self::RavenousV51
+            | Self::PreparedV57
+            | Self::NextFiveV59
+            | Self::GraveyardReturnV61
+            | Self::CallV62
+            | Self::EndTurnV68
+            | Self::GenesisWaveV69
+            | Self::VivienV70
+            | Self::MuldrothaV71
+            | Self::TinybonesV72
+            | Self::LilianaV73
+            | Self::ChandraV74
+            | Self::KaitoV75 => true,
+        }
+    }
+}
+
 /// Classification of a caller-declared mainboard, never cast permission or a
 /// replacement for Full preflight. No hidden native zones are inspected here.
 pub(crate) fn require_declared_cards_for_scope(
@@ -5375,10 +5510,8 @@ impl<'a> BorrowedCommonObservationV42<'a> {
         physical: u64,
         substep: (u32, u32),
     ) -> bool {
-        matches!(
-            self.scope,
-            CommonProjectionScopeV42::RavenousV51 | CommonProjectionScopeV42::PreparedV57
-        ) && self.scope == request.0
+        self.scope.shares_common_build()
+            && self.scope == request.0
             && std::ptr::eq(self.state, request.1)
             && std::ptr::eq(self.surface, surface)
             && self.actor == actor
@@ -5447,6 +5580,8 @@ fn common_family_observation_storage_with_proof(
     substep: (u32, u32),
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
 ) -> Result<PolicyObservationStorageV6> {
+    #[cfg(test)]
+    TEST_COMMON_FAMILY_BUILDS.with(|builds| builds.set(builds.get().saturating_add(1)));
     let (scope, state) = request;
     if !matches!(
         scope,
@@ -5842,7 +5977,8 @@ fn genuine_paid_conqueror_projection_proof_keeps_original_state_rows_and_full_pr
         }
         for published in [false, true] {
             if published {
-                engine::step(&mut state, Action::OrderTriggers(vec![0, 1])).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0, 1]))
+                    .unwrap();
                 assert!(state.engine.pending_triggers.is_empty());
                 let proof = ValidatedStateV49::new(&state).unwrap();
                 let rows = state
@@ -6746,11 +6882,19 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             public_shroud,
             meddling_mage_names: None,
             copy_entry: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            exile_order: None,
+            #[cfg(feature = "popular-202612-fixtures")]
+            named_counters: Vec::new(),
             text_color_changes: None,
             turn_schedule,
             ward_payments: None,
             staged_escape: None,
-            phased_out: None,
+            phased_out: if cube_contract {
+                public_phased_out_v1(state, text_mode)?
+            } else {
+                None
+            },
         },
         own_hand: base.own_hand,
         known_library_cards: base.known_library_cards,
@@ -6862,12 +7006,60 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         state,
         acting_player,
         ObservationTextModeV2::CubeFlatV1,
-        false,
+        // FlatV9 (design v8 B7): only inside the V9 scope.
+        crate::flat_policy_v6::in_v9_scope_v1(),
         accept_fishing,
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
+    cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
     Ok(extensions)
+}
+
+/// FlatV9's copy entry (C/R addendum v3 A2 C, B38): an admitted copy
+/// entry's Tinker entrant that its chooser does not know is shown to the
+/// chooser alone as a one-card decision-local library, positionless, as a
+/// search card is, so no library depth reaches the encoding. Only inside the
+/// V9 scope, when no decision-local library was built, and when the entrant
+/// is in the chooser's own library with no known-library entry; a known
+/// entrant (Oath of Druids reveals it to both players) keeps its known row.
+fn cube_v9_copy_entry_library_v1(
+    state: &GameState,
+    acting_player: PlayerId,
+    extensions: &mut PolicyObservationExtensionsV6,
+) {
+    if !crate::flat_policy_v6::in_v9_scope_v1() || extensions.decision_local_library.is_some() {
+        return;
+    }
+    let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+        return;
+    };
+    let entrant = authority.entrant;
+    if entrant.zone != Zone::Library
+        || authority.chooser != acting_player
+        || entrant.owner != acting_player
+        || state.library_knowledge[acting_player.index()][acting_player.index()]
+            .iter()
+            .any(|entry| {
+                entry.object == entrant.source
+                    && entry.zone_change_count == entrant.zone_change_count
+            })
+    {
+        return;
+    }
+    let Ok(card) = private_card(
+        state,
+        entrant.source,
+        ObservationTextModeV2::FlatForbiddenElided,
+        LimitedAppendixV1::Legacy,
+    ) else {
+        return;
+    };
+    extensions.decision_local_library = Some(DecisionLocalLibraryV6 {
+        chooser: acting_player.into(),
+        library_owner: acting_player.into(),
+        cards: vec![card],
+    });
 }
 
 /// CubeV1 only: the decision-local library of a search the frozen builder
@@ -7115,6 +7307,21 @@ fn policy_observation_extensions_with_text_v6(
     policy_observation_extensions_common_v6(state, acting_player, text_mode, false)
 }
 
+/// The frozen builder of [`policy_observation_extensions_v6`] with a
+/// life-payment Ward accepted. Only the FlatV9 scorer's frozen comparison
+/// calls it, and only inside the V9 scope (design v8 B7).
+pub(crate) fn policy_observation_extensions_v6_accepting_life_ward(
+    state: &GameState,
+    acting_player: PlayerId,
+) -> Result<PolicyObservationExtensionsV6> {
+    policy_observation_extensions_common_v6(
+        state,
+        acting_player,
+        ObservationTextModeV2::FlatForbiddenElided,
+        true,
+    )
+}
+
 fn policy_observation_extensions_common_v6(
     state: &GameState,
     acting_player: PlayerId,
@@ -7200,6 +7407,21 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
     private_scope: LimitedAppendixV1,
 ) -> Result<PolicyObservationExtensionsV6> {
+    // Only the exact frozen V6 request can share the scorer's rows. All
+    // successors and proof-bearing calls run their own validation below.
+    let ordinary = text_mode == ObservationTextModeV2::FlatForbiddenElided
+        && !accept_life_ward
+        && !accept_fishing
+        && accepted_sources == (false, false, false, false)
+        && !accept_conqueror
+        && !accept_fake
+        && conqueror_proof.is_none()
+        && private_scope == LimitedAppendixV1::Legacy;
+    if ordinary {
+        if let Some(rows) = scoring_extensions_v4::lookup(state, acting_player) {
+            return Ok(rows);
+        }
+    }
     if let Some(proof) = conqueror_proof {
         proof.require_state(state)?;
     }
@@ -7343,66 +7565,8 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             "life-payment Ward requires its typed observation successor".into(),
         ));
     }
-    let pending_cast_object_cost = if let Some(pending) = &state.engine.pending_cast {
-        engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
-        if pending.source_contract.cast_method == CastMethodV4::Escape {
-            let definition = CARD_DEFS
-                .get(pending.source_contract.card_def as usize)
-                .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
-            let escape = if pending.source_contract.breach_escape() {
-                crate::eternal_lurrus_v1::granted_escape_cost(definition)
-            } else {
-                definition.escape.as_ref().map(|escape| escape.cost)
-            }
-            .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
-            let required_count = escape
-                .iter()
-                .find_map(|component| match component {
-                    crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
-                        Some(u32::from(*count))
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
-            let mut seen = HashSet::new();
-            let selected = pending
-                .sacrifice_chosen
-                .iter()
-                .map(|&id| {
-                    let reference = card_ref(state, id)?;
-                    if id == pending.spell
-                        || !seen.insert(id)
-                        || reference.owner != pending.controller.into()
-                        || reference.zone != Zone::Graveyard
-                        || !state.players[pending.controller.index()]
-                            .graveyard
-                            .contains(&id)
-                    {
-                        return Err(RlContractError("invalid Escape selection prefix".into()));
-                    }
-                    Ok(reference)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let selected_count = u32::try_from(selected.len())
-                .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
-            let remaining_count = required_count
-                .checked_sub(selected_count)
-                .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
-            Some(PendingCastObjectCostV6 {
-                source: card_ref(state, pending.spell)?,
-                controller: pending.controller.into(),
-                cast_method: CastMethodV4::Escape,
-                cost_kind: CostKind::ExileFromGraveyard,
-                required_count,
-                selected,
-                remaining_count,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let (pending_cast_object_cost, pending_staged_escape_v1) =
+        pending_cast_object_cost_v6(state, acting_player)?;
 
     let pending_chosen_creature_cost = state
         .engine
@@ -7620,6 +7784,19 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                     // The selected prefix is visible and distinguishes copies.
                     // Arena ids break ties inside indistinguishable classes
                     // for private authority; scorers must erase that tie-break.
+                    // FlatV9 (design v8 B20, the search tie rule): on a
+                    // decision only FlatV9 admits, a tied card the chooser
+                    // already knows comes first, by known position, so no
+                    // arena id orders a card the observation distinguishes.
+                    let tie_knowledge = if crate::flat_policy_v6::search_tie_rule_active_v1(
+                        state,
+                        acting_player,
+                        text_mode == ObservationTextModeV2::CubeFlatV1,
+                    ) {
+                        state.known_library_cards(acting_player, library_owner)
+                    } else {
+                        &[]
+                    };
                     cards.sort_by_key(|card| {
                         (
                             card.stable.card_db_id,
@@ -7632,6 +7809,13 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                                 Target::Object(id) if id.0 == card.stable.arena_id)
                                 })
                                 .unwrap_or(usize::MAX),
+                            tie_knowledge
+                                .iter()
+                                .find(|entry| {
+                                    entry.object.0 == card.stable.arena_id
+                                        && entry.zone_change_count == card.stable.zone_change_count
+                                })
+                                .map_or(u32::MAX, |entry| entry.position),
                             card.stable.arena_id,
                         )
                     });
@@ -7658,15 +7842,170 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
             stack_item_kind: StackItemKindV2::Spell,
         });
     }
-    Ok(PolicyObservationExtensionsV6 {
+    let rows = PolicyObservationExtensionsV6 {
         pending_cast_object_cost,
+        pending_staged_escape_v1,
         decision_local_library,
         historical_public_sources,
         pending_chosen_creature_cost,
         finalized_chosen_creature_costs,
         pending_ward_payment,
         queued_ward_payments,
+    };
+    if ordinary {
+        scoring_extensions_v4::remember(state, acting_player, &rows);
+    }
+    Ok(rows)
+}
+
+pub(crate) fn has_staged_escape_v1(state: &GameState) -> bool {
+    state.engine.pending_cast.as_ref().is_some_and(|p| {
+        p.source_contract.cast_method == CastMethodV4::Escape
+            && pending_cast_object_cost_v6(state, p.controller)
+                .is_ok_and(|(_, staged)| staged.is_some())
     })
+}
+
+fn pending_cast_object_cost_v6(
+    state: &GameState,
+    viewer: PlayerId,
+) -> Result<(
+    Option<PendingCastObjectCostV6>,
+    Option<PendingStagedEscapeV1>,
+)> {
+    let Some(pending) = &state.engine.pending_cast else {
+        return Ok((None, None));
+    };
+    engine::validate_pending_cast(state, pending).map_err(RlContractError)?;
+    if pending.source_contract.cast_method != CastMethodV4::Escape {
+        return Ok((None, None));
+    }
+    let definition = CARD_DEFS
+        .get(pending.source_contract.card_def as usize)
+        .ok_or_else(|| RlContractError("Escape source definition is absent".into()))?;
+    let escape = engine::pending_escape_cost_v1(definition, pending)
+        .ok_or_else(|| RlContractError("Escape cost definition is absent".into()))?;
+    let count = escape.iter().find_map(|component| match component {
+        crate::card_def::CostComponent::ExileOtherCardsFromOwnGraveyard(count) => {
+            Some(u32::from(*count))
+        }
+        _ => None,
+    });
+    // Preserve accepted route menus, including a provisional printed count.
+    if definition.escape.is_none() || count.is_none() {
+        if let Some(staged) = pending_staged_escape_v1(state, pending, viewer)? {
+            return Ok((None, Some(staged)));
+        }
+    }
+    let required_count =
+        count.ok_or_else(|| RlContractError("Escape exile cost is absent".into()))?;
+    let mut seen = HashSet::new();
+    let selected = pending
+        .sacrifice_chosen
+        .iter()
+        .map(|&id| {
+            let reference = card_ref(state, id)?;
+            if id == pending.spell
+                || !seen.insert(id)
+                || reference.owner != pending.controller.into()
+                || reference.zone != Zone::Graveyard
+                || !state.players[pending.controller.index()]
+                    .graveyard
+                    .contains(&id)
+            {
+                return Err(RlContractError("invalid Escape selection prefix".into()));
+            }
+            Ok(reference)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected_count = u32::try_from(selected.len())
+        .map_err(|_| RlContractError("Escape prefix exceeds u32".into()))?;
+    let remaining_count = required_count
+        .checked_sub(selected_count)
+        .ok_or_else(|| RlContractError("Escape prefix exceeds its cost".into()))?;
+    let fixed = PendingCastObjectCostV6 {
+        source: card_ref(state, pending.spell)?,
+        controller: pending.controller.into(),
+        cast_method: CastMethodV4::Escape,
+        cost_kind: CostKind::ExileFromGraveyard,
+        required_count,
+        selected,
+        remaining_count,
+    };
+    Ok((Some(fixed), None))
+}
+
+fn pending_staged_escape_v1(
+    state: &GameState,
+    pending: &engine::PendingCast,
+    viewer: PlayerId,
+) -> Result<Option<PendingStagedEscapeV1>> {
+    let staged = public_staged_escape_v1(state, pending)?;
+    let caster = pending.controller == viewer;
+    let stage = match staged.stage {
+        PublicStagedEscapeStageV1::ChoosingRoute { routes } => EscapeStageV1::ChoosingRoute {
+            routes: caster.then_some(routes),
+        },
+        PublicStagedEscapeStageV1::Paying {
+            breach_escape,
+            costs_chosen,
+            payment_order_chosen,
+            cost_groups,
+            x_options,
+        } => {
+            if matches!(cost_groups.as_slice(), [group] if group.escape && group.count.is_some()) {
+                return Ok(None);
+            }
+            let mut groups = Vec::with_capacity(cost_groups.len());
+            for group in cost_groups {
+                let covered_card_types = group.min_card_types.map(|_| {
+                    crate::eternal_cards_v1::card_type_count(state, &pending.sacrifice_chosen) as u8
+                });
+                if group.finished
+                    && group.min_card_types.is_some()
+                    && (covered_card_types < group.min_card_types
+                        || group.selected.len()
+                            == state.players[pending.controller.index()].graveyard.len())
+                {
+                    return Err(RlContractError(
+                        "Escape finished without a finish choice".into(),
+                    ));
+                }
+                let can_finish = group.count.is_none()
+                    && !group.finished
+                    && engine::escape_can_finish_v1(state, pending).map_err(RlContractError)?;
+                // An earlier discard can also fund the later exile. Its identity
+                // remains private in both groups until the payment commits.
+                let selected = group
+                    .selected
+                    .into_iter()
+                    .map(|card| (caster || card.zone != Zone::Hand).then_some(card))
+                    .collect();
+                groups.push(EscapeGroupV1 {
+                    kind: group.kind,
+                    escape: group.escape,
+                    count: group.count,
+                    min_card_types: group.min_card_types,
+                    selected,
+                    covered_card_types,
+                    can_finish,
+                    finished: group.finished,
+                });
+            }
+            EscapeStageV1::Paying {
+                breach: breach_escape,
+                costs_chosen,
+                order_chosen: payment_order_chosen,
+                groups,
+                x_options: if caster { x_options } else { None },
+            }
+        }
+    };
+    Ok(Some(PendingStagedEscapeV1 {
+        source: staged.source,
+        controller: staged.controller,
+        stage,
+    }))
 }
 
 /// V6 commits every field except the commitment field itself, using canonical
@@ -7811,7 +8150,7 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     {
         // On error the rows are left unchanged, as in the fast session. The
         // extension is CubeV1's, so the CubeV1 graveyard order applies.
-        let _ = canonical_effect_rows_v1(&mut core, &extension, true);
+        let _ = canonical_effect_rows_v1(&mut core, &extension, true, None);
     }
     legal_action_records_v5(core)
 }
@@ -7822,7 +8161,11 @@ fn feasible_core_policy_action_candidates_v5(
     state: &GameState,
 ) -> Result<Vec<CorePolicyActionCandidateV1>> {
     let mut core = core_policy_action_candidates_v5(decision, state)?;
-    if !matches!(decision, PolicyDecisionV5::Surface(_)) {
+    // An XMage combat decision's options are already exactly the feasible ones.
+    if matches!(
+        decision,
+        PolicyDecisionV5::AttackerInclusion { .. } | PolicyDecisionV5::BlockerInclusion { .. }
+    ) {
         let feasible = surface
             .feasible_scan_answers(state, decision)
             .map_err(RlContractError)?;
@@ -7831,7 +8174,7 @@ fn feasible_core_policy_action_candidates_v5(
             | PolicyActionV5::ChooseBlockerInclusion { include, .. } => {
                 feasible[usize::from(include)]
             }
-            PolicyActionV5::Surface(_) => true,
+            _ => true,
         });
     }
     Ok(core)
@@ -7867,12 +8210,76 @@ pub(crate) fn limited_trigger_order_candidates_v1(
     ordered_prefix: &[usize],
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
-    legal_action_records_v5(hunter_trigger_order_candidates_v45(
-        player,
-        pending,
-        ordered_prefix,
-        state,
-    )?)
+    let mut candidates =
+        hunter_trigger_order_candidates_v45(player, pending, ordered_prefix, state)?;
+    for candidate in &mut candidates {
+        bind_staged_trigger_order_wire_source_v1(state, &mut candidate.semantic)?;
+    }
+    legal_action_records_v5(candidates)
+}
+
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn staged_trigger_order_wire_source_v1(
+    state: &GameState,
+    trigger: &crate::trigger::PendingTrigger,
+) -> Result<CardStableRefV1> {
+    if crate::trigger::pending_trigger_frozen_source_v4(state, trigger) {
+        return crate::policy_observation_v7::frozen_pending_source_v7(state, trigger).ok_or_else(
+            || RlContractError("hidden staged trigger lacks a source contract".into()),
+        );
+    }
+    card_ref(state, trigger.source)
+}
+
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn bind_staged_trigger_order_wire_source_v1(
+    state: &GameState,
+    semantic: &mut ActionSemanticV1,
+) -> Result<()> {
+    let ActionSemanticV1::ChooseTriggerOrderNext {
+        actor,
+        source,
+        trigger_index,
+        ..
+    } = semantic
+    else {
+        return Err(RlContractError(
+            "expected a staged trigger-order action".into(),
+        ));
+    };
+    let trigger = state
+        .engine
+        .pending_triggers
+        .get(*trigger_index)
+        .filter(|trigger| {
+            PlayerSeatV1::from(trigger.controller) == *actor && trigger.source.0 == source.arena_id
+        })
+        .ok_or_else(|| RlContractError("staged trigger-order action lost its occurrence".into()))?;
+    *source = staged_trigger_order_wire_source_v1(state, trigger)?;
+    Ok(())
+}
+
+/// The Limited V5 wire has no historical-source extension. Its staged
+/// projection names the same occurrence sources as the action records.
+#[cfg(feature = "limited-fdn-fixtures")]
+pub(crate) fn bind_limited_staged_trigger_order_observation_v1(
+    state: &GameState,
+    pending: &[crate::trigger::PendingTrigger],
+    observation: &mut ObservationV5,
+) -> Result<()> {
+    let projected = &mut observation
+        .projection
+        .surface
+        .engine_context
+        .pending_triggers;
+    let projected = projected
+        .get_mut(..pending.len())
+        .ok_or_else(|| RlContractError("staged trigger-order observation lost its group".into()))?;
+    for (row, trigger) in projected.iter_mut().zip(pending) {
+        row.source = Some(staged_trigger_order_wire_source_v1(state, trigger)?);
+    }
+    observation.visible_projection_hash = visible_projection_hash_v5(observation)?;
+    Ok(())
 }
 #[cfg(feature = "limited-fdn-fixtures")]
 pub(crate) fn hunter_trigger_order_candidates_v45(
@@ -8227,6 +8634,90 @@ pub(crate) fn core_policy_action_candidates_next_five_scoped_v59(
                     }
                 })
                 .collect()
+        }
+        // XMage combat (`CombatDecisionsV1::Xmage`) reuses the inclusion
+        // semantics, so net-8's action rows keep their width, and every
+        // option of one decision gets a distinct row. No attack and an attack
+        // on the defending player are the attacker-inclusion pair; an attack
+        // on a planeswalker is the engine's attack-target semantic.
+        PolicyDecisionV5::AttackerTarget {
+            player,
+            attacker,
+            options,
+            ..
+        } => {
+            let actor = (*player).into();
+            let attacker_ref = card_ref(state, *attacker)?;
+            let defending_player = Target::Player(player.opponent());
+            options
+                .iter()
+                .map(|defender| {
+                    let semantic = match defender {
+                        None => ActionSemanticV1::ChooseAttackerInclusion {
+                            actor,
+                            attacker: attacker_ref.clone(),
+                            include: false,
+                        },
+                        Some(target) if *target == defending_player => {
+                            ActionSemanticV1::ChooseAttackerInclusion {
+                                actor,
+                                attacker: attacker_ref.clone(),
+                                include: true,
+                            }
+                        }
+                        Some(target) => ActionSemanticV1::ChooseAttackTarget {
+                            actor,
+                            attacker: attacker_ref.clone(),
+                            target: target_ref(state, *target)?,
+                        },
+                    };
+                    Ok(CorePolicyActionCandidateV1 {
+                        semantic,
+                        policy_action: PolicyActionV5::ChooseAttackerTarget {
+                            actor: *player,
+                            attacker: *attacker,
+                            defender: *defender,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        // "B blocks A" is the blocker-inclusion semantic (A, B, include).
+        // "B blocks nothing" is (B, B, exclude): the blocker fills its own
+        // attacker slot, which no inclusion decision presents (both refs stay
+        // required by the flat row), so the no-block row differs from every
+        // block row in its include flag and from any inclusion row in its
+        // attacker ref.
+        PolicyDecisionV5::BlockerTarget {
+            player,
+            blocker,
+            options,
+            ..
+        } => {
+            let actor = (*player).into();
+            let blocker_ref = card_ref(state, *blocker)?;
+            options
+                .iter()
+                .map(|attacker| {
+                    let (attacker_ref, include) = match attacker {
+                        Some(attacker) => (card_ref(state, *attacker)?, true),
+                        None => (blocker_ref.clone(), false),
+                    };
+                    Ok(CorePolicyActionCandidateV1 {
+                        semantic: ActionSemanticV1::ChooseBlockerInclusion {
+                            actor,
+                            attacker: attacker_ref,
+                            blocker: blocker_ref.clone(),
+                            include,
+                        },
+                        policy_action: PolicyActionV5::ChooseBlockerTarget {
+                            actor: *player,
+                            blocker: *blocker,
+                            attacker: *attacker,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         }
     };
     validate_core_policy_action_candidates_v5(&out)?;
@@ -8708,25 +9199,16 @@ fn core_surface_action_candidates_fake_scoped_v50(
                 }
                 if let Some(pending) = state.engine.pending_land_play.as_ref() {
                     engine::validate_pending_land_play(state, pending).map_err(RlContractError)?;
+                    let legal_colors = pending.legal_colors();
                     if pending.controller != *player
                         || pending.source.0 != source.arena_id
-                        || *option_count != 4
+                        || usize::from(*option_count) != legal_colors.len()
                     {
                         return Err(RlContractError(
                             "land color-choice decision disagrees with its staged source"
                                 .to_string(),
                         ));
                     }
-                    let legal_colors = [
-                        ManaColor::W,
-                        ManaColor::U,
-                        ManaColor::B,
-                        ManaColor::R,
-                        ManaColor::G,
-                    ]
-                    .into_iter()
-                    .filter(|color| *color != pending.excluded_color)
-                    .collect::<Vec<_>>();
                     for (option_index, color) in legal_colors.into_iter().enumerate() {
                         let option_index =
                             u16::try_from(option_index).expect("four colors fit u16");
@@ -11070,6 +11552,17 @@ fn player_status_v1(player: &crate::state::PlayerState) -> PlayerStatusV1 {
 }
 
 pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u32) -> u16 {
+    try_projected_card_def(state, id, generation).expect("face-down sentinel registered")
+}
+
+/// [`projected_card_def`], or `None` for a face-down card in a build whose
+/// catalog has no face-down printing. Only a saved game can place a
+/// face-down card in such a build.
+pub(crate) fn try_projected_card_def(
+    state: &GameState,
+    id: ObjectId,
+    generation: u32,
+) -> Option<u16> {
     let object = state.objects.get(id);
     if object.zone_change_count == generation {
         if let Some(face) = object.v4.face_down_v1 {
@@ -11077,11 +11570,10 @@ pub(crate) fn projected_card_def(state: &GameState, id: ObjectId, generation: u3
                 "Face-down creature"
             } else {
                 "Face-down card"
-            })
-            .expect("face-down sentinel registered");
+            });
         }
     }
-    object.card_def
+    Some(object.card_def)
 }
 fn known_face_down_cards_v1(
     state: &GameState,
@@ -11168,10 +11660,16 @@ fn effect_source_mut_v1(semantic: &mut ActionSemanticV1) -> Option<&mut CardStab
 /// outside that list sorts after the library cards in its raw, graveyard
 /// order (the sort is stable) instead of refusing. On error `candidates` is
 /// left unchanged.
+///
+/// `interposed_source` is the arena id of a menu source the caller proved to
+/// own the menu although another effect is suspended (FlatV9 interposed
+/// effect authority, design v8 B23); its rows keep their live source instead
+/// of mismatching the pending effect's. Every other caller passes None.
 pub(crate) fn canonical_effect_rows_v1(
     candidates: &mut Vec<CorePolicyActionCandidateV1>,
     extension: &PolicyObservationExtensionsV6,
     cube_v1: bool,
+    interposed_source: Option<u32>,
 ) -> std::result::Result<(), CanonicalEffectRowsErrorV1> {
     let pending_source = extension
         .historical_public_sources
@@ -11189,6 +11687,9 @@ pub(crate) fn canonical_effect_rows_v1(
         for candidate in normalized.iter_mut() {
             if let Some(source) = effect_source_mut_v1(&mut candidate.semantic) {
                 if source.arena_id != historical.source.arena_id {
+                    if interposed_source == Some(source.arena_id) {
+                        continue;
+                    }
                     return Err(CanonicalEffectRowsErrorV1::SourceMismatch);
                 }
                 *source = historical.source.clone();
@@ -11264,7 +11765,7 @@ pub(crate) fn card_ref(state: &GameState, id: ObjectId) -> Result<CardStableRefV
     // A phased-out permanent keeps its battlefield incarnation (702.26d).
     // Every public reference to it names that incarnation, as its stack
     // abilities, targets and relations do; schema 5 lists it in
-    // `phased_out`, and every other observation refuses the state.
+    // `phased_out`, as do Cube and history.
     let zone = if object.zone == Zone::Command && crate::state::object_is_phased_out(state, id) {
         Zone::Battlefield
     } else {
@@ -11535,10 +12036,9 @@ pub(crate) fn stack_item_target_ref(
     if !state.stack.iter().any(|item| item.v4.stack_item_id == id) {
         return Err(RlContractError("stack target no longer exists".into()));
     }
-    stack_item_target_ref_from_contract(
-        state,
-        crate::state::StackTargetContractV4::capture(state, Target::StackItem(id)),
-    )
+    let contract = crate::state::StackTargetContractV4::try_capture(state, Target::StackItem(id))
+        .ok_or_else(|| RlContractError("stack target records no source".into()))?;
+    stack_item_target_ref_from_contract(state, contract)
 }
 
 fn target_ref_visible(
@@ -13352,7 +13852,14 @@ fn exile_play_permissions_public_v2(
     acting_player: PlayerId,
 ) -> Result<Vec<ExilePlayPermissionPublicV2>> {
     let mut out = Vec::new();
+    // The Cube policy counts grants that survive to the next priority
+    // window. Pauper projects the entire board separately for scoring.
+    let after_cleanup = cfg!(feature = "standard-magezero-fixtures")
+        && crate::engine::ordinary_cleanup_v1::newly_staged_discard(state);
     for perm in &state.engine.exile_play_permissions {
+        if after_cleanup && !perm.survives_cleanup(state.active_player) {
+            continue;
+        }
         // Validate this grant's incarnation. Looking up any active grant for
         // the same holder/object can incorrectly revive an older grant when
         // the card leaves exile and later returns with a fresh permission.
@@ -13772,10 +14279,7 @@ fn engine_context_v2_conqueror_inner_v49_fake_v50(
                 choice: Some(PendingEffectChoiceSemanticV4::Color {
                     player: pending.controller.into(),
                     structural_path: Vec::new(),
-                    legal_colors: ManaColor::ALL
-                        .into_iter()
-                        .filter(|color| *color != pending.excluded_color && *color != ManaColor::C)
-                        .collect(),
+                    legal_colors: pending.legal_colors(),
                 }),
             })
         } else {
@@ -14296,8 +14800,14 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                     ) || matches!(
                         purpose,
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
-                            if choice.is_extraction_search()
+                            if choice.is_extraction_search() || choice.is_ugin_search()
                     )) && acting_player != *player;
+                    #[cfg(feature = "popular-202612-fixtures")]
+                    let redact_search_shape = redact_search_shape || (acting_player != *player && matches!(
+                        purpose,
+                        crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
+                            if crate::popular_w07_v1::cover_search(choice)
+                    ));
                     let visible_targets = |candidates: &[crate::effect::EffectTargetCandidate]| {
                         if chooser_private {
                             return Ok(Vec::new());
@@ -14747,7 +15257,8 @@ fn pending_discard_semantic_v2(
         // The resolving ability itself stays on the public stack.
         engine::DiscardResume::None
         | engine::DiscardResume::FinishAbilityResolution { .. }
-        | engine::DiscardResume::FinishEffectContinuation { .. } => {
+        | engine::DiscardResume::FinishEffectContinuation { .. }
+        | engine::DiscardResume::FinishResumedSpellDiscard { .. } => {
             (DiscardResumeSemanticV2::None, None)
         }
         engine::DiscardResume::FinishCast { .. } => (DiscardResumeSemanticV2::FinishCast, None),
@@ -15957,7 +16468,10 @@ pub(crate) fn dredge_waiting_triggers(
     }
 }
 
-fn frozen_stack_source_ref(state: &GameState, item: &StackItem) -> Result<CardStableRefV1> {
+pub(crate) fn frozen_stack_source_ref(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<CardStableRefV1> {
     let (card_def, owner, controller, zone, zone_change_count) = match item.kind {
         StackItemKind::Spell => return card_ref(state, item.source),
         StackItemKind::TriggeredAbility if item.v4.source_contract.is_some() => {
@@ -16244,8 +16758,26 @@ pub(crate) fn for_each_mana_action(
     source: ObjectId,
     mut emit: impl FnMut(ActionSemanticV1, Action) -> Result<()>,
 ) -> Result<()> {
-    let mut choices = engine::available_mana_ability_choices(player, source, state);
+    let (mut choices, replaced) = engine::mana_activation_choices_v1(player, source, state);
     let single_choice = choices.len() == 1;
+    // Tablet's one-color outputs differ in both amount and restriction.
+    #[cfg(feature = "popular-202612-fixtures")]
+    let single_choice = if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
+        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+            emit(
+                ActionSemanticV1::ActivateManaAbility {
+                    actor,
+                    source: card_ref(state, source)?,
+                    mana_choice: None,
+                    cost_target: None,
+                },
+                Action::ActivateManaAbility(source),
+            )?;
+        }
+        false
+    } else {
+        single_choice
+    };
     if let Some(candidates) = engine::two_object_mana_cost_candidates(state, player, source) {
         let pair_choices = engine::two_object_mana_cost_choices(state, player, source);
         for &choice in pair_choices.as_slice() {
@@ -16300,6 +16832,29 @@ pub(crate) fn for_each_mana_action(
                 )?;
             }
         }
+    }
+    for &mana_choice in
+        engine::available_land_type_mana_choices_v1(player, source, state).as_slice()
+    {
+        emit(
+            ActionSemanticV1::ActivateLandTypeManaV1 {
+                actor,
+                source: card_ref(state, source)?,
+                mana_choice,
+            },
+            Action::ActivateLandTypeManaV1(source, mana_choice),
+        )?;
+    }
+    for (ability, target) in replaced {
+        emit(
+            ActionSemanticV1::ActivateReplacedManaAbilityV1 {
+                actor,
+                source: card_ref(state, source)?,
+                ability,
+                cost_target: target.map(|id| card_ref(state, id)).transpose()?,
+            },
+            Action::ActivateReplacedManaAbilityV1(source, ability, target),
+        )?;
     }
     Ok(())
 }
@@ -16404,6 +16959,22 @@ thread_local! {
     static TEST_VISIBLE_PROJECTION_HASH_V5_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TEST_POLICY_V5_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TEST_POLICY_V5_STABLE_ACTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_COMMON_FAMILY_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `body` and counts the full common builds this thread made in it.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn test_counting_common_family_builds<T>(body: impl FnOnce() -> T) -> (T, u64) {
+    let before = TEST_COMMON_FAMILY_BUILDS.with(std::cell::Cell::get);
+    let value = body();
+    (
+        value,
+        TEST_COMMON_FAMILY_BUILDS.with(std::cell::Cell::get) - before,
+    )
 }
 
 #[cfg(test)]
@@ -16998,11 +17569,11 @@ mod glint_hawk_optional_cost_tests {
         put_object(&mut state, "Ichor Wellspring", Zone::Battlefield);
         state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
 
-        engine::step(&mut state, Action::CastSpell(hawk)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
         let decision = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 other => break other,
             }
@@ -17046,7 +17617,7 @@ mod glint_hawk_optional_cost_tests {
                 panic!("expected a direct Action candidate");
             };
             let mut applied = state.clone();
-            engine::step(&mut applied, action)
+            engine::issue_and_step_for_test(&mut applied, action)
                 .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         }
     }
@@ -17101,7 +17672,7 @@ mod delver_of_secrets_reveal_tests {
         let decision = loop {
             match engine::advance_until_decision(&mut state) {
                 Decision::CastSpellOrPass { .. } => {
-                    engine::step(&mut state, Action::Pass).unwrap();
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 }
                 other => break other,
             }
@@ -17137,7 +17708,7 @@ mod delver_of_secrets_reveal_tests {
                 panic!("expected a direct Action candidate");
             };
             let mut applied = state.clone();
-            engine::step(&mut applied, action)
+            engine::issue_and_step_for_test(&mut applied, action)
                 .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         }
     }
@@ -17221,7 +17792,7 @@ mod adventure_and_monarch_rl_tests {
             panic!("expected a direct Action candidate");
         };
         let mut applied = state.clone();
-        engine::step(&mut applied, action)
+        engine::issue_and_step_for_test(&mut applied, action)
             .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         assert!(
             applied.stack.iter().any(|item| item.source == fang_dragon),
@@ -17250,7 +17821,7 @@ mod adventure_and_monarch_rl_tests {
             panic!("expected a direct Action candidate");
         };
         let mut applied = state.clone();
-        engine::step(&mut applied, action)
+        engine::issue_and_step_for_test(&mut applied, action)
             .unwrap_or_else(|error| panic!("candidate action failed to apply: {error}"));
         assert!(
             applied.stack.iter().any(|item| item.source == fang_dragon),
@@ -17288,6 +17859,7 @@ mod adventure_and_monarch_rl_tests {
             zone_change_count: 0,
             visible_to_mask: 3,
             power_lki: Some(2),
+            face_down_v1: Default::default(),
         };
         let sentinel = card_id_by_name("Face-down creature").unwrap();
         for actor in [PlayerId::P0, PlayerId::P1] {
@@ -17401,10 +17973,14 @@ mod adventure_and_monarch_rl_tests {
         fn cast_disguised_bloom(state: &mut GameState) -> ObjectId {
             let bloom = put_object(state, PlayerId::P0, "Flourishing Bloom-Kin", Zone::Hand);
             state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
-            engine::step(state, Action::CastSpell(bloom)).unwrap();
+            engine::issue_and_step_for_test(state, Action::CastSpell(bloom)).unwrap();
             let decision = next(state);
             if matches!(decision, Decision::ChooseCastMode { .. }) {
-                engine::step(state, Action::ChooseCastMode(CastMode::Alternative)).unwrap();
+                engine::issue_and_step_for_test(
+                    state,
+                    Action::ChooseCastMode(CastMode::Alternative),
+                )
+                .unwrap();
                 assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
             } else {
                 assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
@@ -17430,7 +18006,7 @@ mod adventure_and_monarch_rl_tests {
             let physical = state.objects.get(bloom).card_def;
             let generation = state.objects.get(bloom).zone_change_count;
             let sentinel = card_id_by_name("Face-down creature").unwrap();
-            engine::step(&mut state, Action::Pass).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             assert!(matches!(
                 next(&mut state),
                 Decision::CastSpellOrPass {
@@ -17442,16 +18018,17 @@ mod adventure_and_monarch_rl_tests {
             state.players[1].mana_pool[ManaColor::U.pool_index()] = 1;
             state.players[1].mana_pool[ManaColor::B.pool_index()] = 1;
             state.players[1].mana_pool[ManaColor::C.pool_index()] = 2;
-            engine::step(&mut state, Action::CastSpell(ertai)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(ertai)).unwrap();
             let mut chose_counter_mode = false;
             for _ in 0..8 {
                 match next(&mut state) {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     Decision::ChooseTriggerMode { legal_modes, .. } => {
                         assert!(legal_modes.contains(&0));
-                        engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+                        engine::issue_and_step_for_test(&mut state, Action::ChooseTriggerMode(0))
+                            .unwrap();
                         chose_counter_mode = true;
                         break;
                     }
@@ -17484,7 +18061,7 @@ mod adventure_and_monarch_rl_tests {
             assert!(!serde_json::to_string(&candidate.record)
                 .unwrap()
                 .contains("Flourishing Bloom-Kin"));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseTarget(Target::StackItem(bloom_stack_id)),
             )
@@ -17531,7 +18108,7 @@ mod adventure_and_monarch_rl_tests {
                 Target::StackItem(state.stack.last().unwrap().v4.stack_item_id),
             );
             for _ in 0..2 {
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
                 assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             }
             assert!(state.stack.is_empty());
@@ -17553,12 +18130,13 @@ mod adventure_and_monarch_rl_tests {
                 ProposedEvent::zone_change(vehicle, Zone::Battlefield),
             );
             next(&mut state);
-            engine::step(&mut state, Action::ActivateAbility(vehicle, 1)).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(vehicle, 1))
+                .unwrap();
             assert!(matches!(
                 next(&mut state),
                 Decision::ChooseEffectTargets { .. }
             ));
-            engine::step(
+            engine::issue_and_step_for_test(
                 &mut state,
                 Action::ChooseEffectTarget(Target::Object(bloom)),
             )
@@ -17570,7 +18148,7 @@ mod adventure_and_monarch_rl_tests {
                     ..
                 }
             ));
-            engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert!(state.objects.get(bloom).tapped);
             let paid = state.stack.last().unwrap().v4.paid_cost_refs[0];
@@ -17632,8 +18210,12 @@ mod crystal_resolving_source_ref_native84_tests {
             });
             let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
             state.players[caster.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
-            engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-            engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+            engine::issue_and_step_for_test(
+                &mut state,
+                Action::ChooseTarget(Target::Object(target)),
+            )
+            .unwrap();
             let _ = engine::advance_until_decision(&mut state);
             for _ in 0..12 {
                 let d = engine::advance_until_decision(&mut state);
@@ -17641,7 +18223,7 @@ mod crystal_resolving_source_ref_native84_tests {
                     break;
                 }
                 assert!(matches!(d, Decision::CastSpellOrPass { .. }), "{d:?}");
-                engine::step(&mut state, Action::Pass).unwrap();
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
             assert!(
                 matches!(engine::advance_until_decision(&mut state), Decision::ChooseEffectOption { player, .. } if player == receiver)
@@ -17783,6 +18365,22 @@ fn neutral_face_down_projection_does_not_select_hidden_tutelage_or_aberration() 
 mod borrowed_common_observation_v42_tests {
     use super::*;
 
+    const SHARING_SCOPES: [CommonProjectionScopeV42; 13] = [
+        CommonProjectionScopeV42::PreparedV57,
+        CommonProjectionScopeV42::RavenousV51,
+        CommonProjectionScopeV42::NextFiveV59,
+        CommonProjectionScopeV42::GraveyardReturnV61,
+        CommonProjectionScopeV42::CallV62,
+        CommonProjectionScopeV42::EndTurnV68,
+        CommonProjectionScopeV42::GenesisWaveV69,
+        CommonProjectionScopeV42::VivienV70,
+        CommonProjectionScopeV42::MuldrothaV71,
+        CommonProjectionScopeV42::TinybonesV72,
+        CommonProjectionScopeV42::LilianaV73,
+        CommonProjectionScopeV42::ChandraV74,
+        CommonProjectionScopeV42::KaitoV75,
+    ];
+
     fn same_result(
         left: Result<PolicyObservationStorageV6>,
         right: Result<PolicyObservationStorageV6>,
@@ -17839,10 +18437,8 @@ mod borrowed_common_observation_v42_tests {
                     (0, 1),
                 ),
             );
-            for scope in [
-                CommonProjectionScopeV42::PreparedV57,
-                CommonProjectionScopeV42::RavenousV51,
-            ] {
+            for scope in SHARING_SCOPES {
+                assert!(scope.shares_common_build());
                 let frame = BorrowedCommonObservationV42::build(
                     (scope, &state),
                     &surface,
@@ -17921,8 +18517,66 @@ mod borrowed_common_observation_v42_tests {
                         ),
                     );
                 }
+                // Two valid requests that differ only in the substep index.
+                let first_of_two = BorrowedCommonObservationV42::build(
+                    (scope, &state),
+                    &surface,
+                    actor,
+                    3,
+                    7,
+                    (0, 2),
+                )
+                .unwrap();
+                for (substep, reused) in [((0, 2), true), ((1, 2), false)] {
+                    assert_eq!(
+                        first_of_two.matches((scope, &state), &surface, actor, 3, 7, substep),
+                        reused
+                    );
+                    same_result(
+                        common_family_observation_storage_from_borrowed(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                            Some(&first_of_two),
+                        ),
+                        common_family_observation_storage_scoped(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                        ),
+                    );
+                }
                 assert_eq!(original, serde_json::to_vec(&state).unwrap());
             }
         }
     }
+
+    #[test]
+    fn one_complete_assembly_builds_the_common_view_once_in_every_sharing_scope_both_seats() {
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let state = crate::extra_turn_v1::tests::ready(actor);
+            let surface = PolicySurfaceV5::new();
+            for scope in SHARING_SCOPES {
+                crate::akroma_family_public_v40::assert_shared_build_equals_full_rebuild(
+                    &state,
+                    &surface,
+                    actor,
+                    3,
+                    7,
+                    (0, 1),
+                    scope,
+                );
+            }
+        }
+    }
 }
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "rl/opening_deal_bound_tests.rs"]
+mod opening_bound_tests;

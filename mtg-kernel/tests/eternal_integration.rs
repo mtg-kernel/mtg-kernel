@@ -1,5 +1,10 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+mtg_kernel::fast_global_allocator!();
+
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "eternal/card_semantics_e1_cube_v1.rs"]
 mod card_semantics_e1_cube_v1;
 #[path = "eternal/cube_b_census_v1.rs"]
@@ -154,6 +159,8 @@ mod eternal_premodern_p3i_v1;
 mod eternal_public_extra_turns_v1;
 #[path = "eternal/eternal_public_shroud_v1.rs"]
 mod eternal_public_shroud_v1;
+#[path = "eternal/eternal_scion_mana_v1.rs"]
+mod eternal_scion_mana_v1;
 #[path = "eternal/eternal_sideboard_s1a_v1.rs"]
 mod eternal_sideboard_s1a_v1;
 #[path = "eternal/eternal_sideboard_s1b_v1.rs"]
@@ -215,5 +222,30 @@ mod knowledge_owned_draws_v1;
 #[path = "eternal/denial_owned_draws_v1.rs"]
 mod denial_owned_draws_v1;
 
+#[path = "eternal/older_save_replay_v1.rs"]
+mod older_save_replay_v1;
 #[path = "eternal/text_color_change_v1.rs"]
 mod text_color_change_v1;
+
+#[path = "eternal/popular_decks_v1.rs"]
+mod popular_decks_v1;
+#[path = "eternal/popular_ultima_older_saves_v1.rs"]
+mod popular_ultima_older_saves_v1;
+#[path = "eternal/popular_w01_v1.rs"]
+mod popular_w01_v1;
+#[path = "eternal/popular_w02_v1.rs"]
+mod popular_w02_v1;
+#[path = "eternal/popular_w03_v1.rs"]
+mod popular_w03_v1;
+#[path = "eternal/popular_w04_v1.rs"]
+mod popular_w04_v1;
+#[path = "eternal/popular_w05_v1.rs"]
+mod popular_w05_v1;
+#[path = "eternal/popular_w06_v1.rs"]
+mod popular_w06_v1;
+#[path = "eternal/popular_w07_v1.rs"]
+mod popular_w07_v1;
+#[path = "eternal/popular_w08_v1.rs"]
+mod popular_w08_v1;
+#[path = "eternal/popular_w09_v1.rs"]
+mod popular_w09_v1;

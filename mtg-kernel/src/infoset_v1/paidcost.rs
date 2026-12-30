@@ -211,6 +211,10 @@ fn export_state(s: &FastActorSessionV1, state: &GameState) -> Result<InfosetV1, 
 /// record names a tombstone: Lembas's name, owner, generation 0, in no
 /// zone; the record keeps its own zone (the graveyard it was paid to).
 /// The exported state resolves the ability to the true public outcome.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn paid_cost_unread_becomes_a_tombstone() {
     let s = at_the_wait(OutletV1::Shaman, false);
@@ -267,6 +271,10 @@ fn paid_cost_unread_becomes_a_tombstone() {
 /// Amendment 43.5, second branch: when a pending resolution reads the paid
 /// object (its characteristics, or its last-known power), the reference
 /// keeps R1. State-only edits of the same decision.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn paid_cost_read_by_a_resolution_stays_r1() {
     use crate::effect::{EffectOp, PlayerRef};
@@ -331,6 +339,10 @@ fn paid_object(st: &GameState, i: usize) -> ObjectId {
 /// decision. With Krark-Clan Shaman the waiting decisions export through
 /// 43.5's tombstone; with Lembas's own Food ability the contract pins the
 /// Lembas (6.3) and they export through the pin.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn lembas_paid_cost_fixture_in_both_worlds() {
     let v = PlayerId::P0;
@@ -379,6 +391,10 @@ fn lembas_paid_cost_fixture_in_both_worlds() {
 /// Lembas, the paid copy A or another copy B. V's records agree, so P must
 /// agree: R1b refuses in both (a later Lembas of V's may be the paid copy),
 /// before tracking decides whether the reference is a tombstone.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn drawing_the_paid_lembas_or_its_twin_exports_alike() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -412,7 +428,15 @@ fn drawing_the_paid_lembas_or_its_twin_exports_alike() {
     assert_eq!(pa, Err("R1b".to_string()), "R1b refuses in both worlds");
 }
 
-#[test]
+// This fixture is also the sole caller of the test worker adapter. Keep
+// that interface type-checked even when there is no payload to exercise.
+#[cfg_attr(
+    any(
+        not(feature = "limited-fdn-fixtures"),
+        feature = "standard-magezero-fixtures"
+    ),
+    test
+)]
 fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
     use crate::event::{propose_and_commit, ProposedEvent};
 
@@ -463,6 +487,25 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         };
         let old = wire_outcome(export_v1(&input, ExportOptionsV1::default()));
         assert_eq!(reason(&old).as_deref(), Some("R1:same_name_hand_reveal"));
+        // Eternal builds also keep the mana record of the last Lembas cast.
+        // Its name was revealed, so V4 refuses too. That alone would not show
+        // whether V4 detached the payment, so check the same position again
+        // without the record. Only the payment then refers to an old Lembas.
+        let mut unrecorded = state.clone();
+        if cfg!(feature = "eternal-fixtures") {
+            assert_eq!(wire_outcome(super::export_reveal_v4(&input)), old);
+            let eternal = unrecorded.eternal_v1.as_mut().unwrap();
+            let casts = std::mem::take(&mut eternal.vintage.cast_mana);
+            assert_eq!(casts.len(), 1, "one spell's mana is still recorded");
+            let spell = casts[0].spell.object;
+            assert_eq!(unrecorded.objects.get(spell).card_def, lembas);
+        }
+        let input = ExportInputV1 {
+            state: &unrecorded,
+            ..input
+        };
+        let old = wire_outcome(export_v1(&input, ExportOptionsV1::default()));
+        assert_eq!(reason(&old).as_deref(), Some("R1:same_name_hand_reveal"));
         let v4 = super::export_reveal_v4(&input).unwrap();
         let exported = &v4.state.stack[waiting(&v4.state, OutletV1::Shaman).unwrap()];
         let receipt = &exported.v4.paid_cost_refs[0];
@@ -484,6 +527,11 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         .paid_cost_refs[0];
         assert_eq!(restored.card_def, receipt.card_def);
         assert_eq!(restored.owner, receipt.owner);
+        if cfg!(feature = "eternal-fixtures") {
+            // The search worker is checked in the other builds. No Eternal
+            // run has shown yet that it can search this position.
+            return (state.reveal_meaning_v3.transcript(viewer), v4.bytes);
+        }
         let request = serde_json::json!({"root_id":"recovered-public-payment",
             "tree":0, "units":8, "payload":payload, "path":[]})
         .to_string();
@@ -639,6 +687,10 @@ fn opponent_payment() -> FastActorSessionV1 {
 /// whichever copy went, so P must agree: R1 in both (`same_name_batch`,
 /// read before tracking decides the tombstone), never an export in the
 /// world where A went to the library (untracked, 43.5-eligible).
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_paid_copy_and_its_twin_leaving_in_one_batch_refuse_alike() {
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -809,6 +861,10 @@ enum HandSecondV1 {
 
 /// Amendment 43.6's pair (equal-key copies, either one discarded), kept
 /// under 43.7: the producer no longer emits `same_name_hand`; P agrees.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn same_name_hand_refuses_in_both_orders() {
     let (pa, pb) = (
@@ -829,6 +885,10 @@ fn same_name_hand_refuses_in_both_orders() {
 /// copies apart). Under 43.7 no hand copy is tracked, so the departing
 /// Lembas is an arrival from the hand in either world and the paid-cost
 /// record (made before A entered the hand) refuses R1b in both: P agrees.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn different_hand_keys_still_export() {
     let (pa, pb) = (
@@ -843,8 +903,33 @@ fn different_hand_keys_still_export() {
 /// historical reference export in both orders (current zone membership is
 /// no reference across the hand), and a reference made fresh at the
 /// discarded copy's graveyard epoch exports.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn same_name_hand_controls_export() {
+    if cfg!(feature = "eternal-fixtures") {
+        // Eternal builds keep one more reference: the mana record of the last
+        // Lembas cast. Its name was revealed, so each control refuses by the
+        // reveal rule, the same way whichever copy was discarded.
+        let refused = |discard_a, reference| {
+            hand_world_with(HandSecondV1::FromGraveyard, discard_a, reference)
+                .expect_err("the mana record refuses")
+        };
+        let (a, b) = (
+            refused(true, HandRefV1::None),
+            refused(false, HandRefV1::None),
+        );
+        assert_eq!(a, b, "the refusal agrees whichever copy left");
+        for e in [a, refused(true, HandRefV1::Fresh)] {
+            assert!(
+                e.contains(super::export::R1_SAME_NAME_HAND_REVEAL_DETAIL),
+                "{e}"
+            );
+        }
+        return;
+    }
     for discard_a in [true, false] {
         let p = hand_world_with(HandSecondV1::FromGraveyard, discard_a, HandRefV1::None);
         assert!(
@@ -984,6 +1069,10 @@ fn mixed_hand_world_full(discard_bound: bool, again: bool, taint: bool) -> Resul
 /// Lead ruling 11 (R2): discarding the unbound copy or the bound fourth
 /// copy gives equal P (amendment 43.7). Prints the first
 /// byte difference when the exports differ.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn mixed_bound_and_count_hand_facts_agree() {
     let (unbound, bound) = (mixed_hand_world(false), mixed_hand_world(true));
@@ -1019,6 +1108,10 @@ fn mixed_bound_and_count_hand_facts_agree() {
 /// Sol round 1 on ruling 11 (R2), finding 2: after the mixed departure, the
 /// discarded copy returns and the fourth copy is discarded again. One world
 /// ends the marked bound fact, the other a fresh one; both must refuse.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn mixed_hand_mark_survives_a_second_departure() {
     let (a, b) = (
@@ -1037,6 +1130,10 @@ fn mixed_hand_mark_survives_a_second_departure() {
 /// tainted survivor node. Discarding the bound fourth copy or the unbound
 /// copy must end the same kind of fact: before the repair the bound world
 /// kept the tainted node (R8b) and the unbound world pruned it (exported).
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_tainted_mixed_hand_departure_agrees() {
     let (unbound, bound) = (
@@ -1166,6 +1263,10 @@ fn repeat_reveal_world(world1: bool) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 #[ignore = "the Lembas fixture has no name with six copies outside the hand; the reduced construction below runs (repeat_reveal_small_world)"]
 fn a_repeat_reveal_after_a_departure_agrees() {
@@ -1239,6 +1340,10 @@ fn repeat_reveal_small_world(world1: bool) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_repeat_reveal_after_a_departure_agrees_small() {
     let (w1, w2) = (
@@ -1322,6 +1427,10 @@ fn reveal_after_unseen_world(search: bool, shown_new: bool) -> Result<Vec<u8>, S
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reveal_after_an_unseen_draw_or_search_agrees() {
     for search in [false, true] {
@@ -1547,6 +1656,10 @@ fn genless_world(d_left: bool) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reference_without_an_epoch_across_the_hand_agrees() {
     let (d, c) = (genless_world(true), genless_world(false));
@@ -1560,6 +1673,10 @@ fn a_reference_without_an_epoch_across_the_hand_agrees() {
     );
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn an_out_of_step_copy_and_its_twin_agree() {
     let (dx, cx) = (
@@ -1586,6 +1703,10 @@ fn an_out_of_step_copy_and_its_twin_agree() {
 /// reveal-triggered rule is the only test that refuses (the seam test and
 /// every span test skip the reference it refuses), so both worlds refuse
 /// with the same reason, the reveal subclass, ineligible by definition.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn reveal_only_units_refuse_with_one_reason_in_both_worlds() {
     let (d, c) = (
@@ -1605,6 +1726,10 @@ fn reveal_only_units_refuse_with_one_reason_in_both_worlds() {
 /// Lead ruling 19: a unit with a second refusing test stays C5. The same
 /// worlds, with a further live reference to a card V never saw: the seam
 /// test refuses it, so neither world refuses with the reveal subclass.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_second_refusing_test_keeps_a_reveal_unit_c5() {
     let (d, c) = (
@@ -1638,6 +1763,10 @@ fn untracked() -> ExtraV1 {
 /// reference the reveal rule refuses is flagged before any seam test, so
 /// the D world (where the companion's epoch was public) and the C world
 /// (where it was an unseen draw) refuse with the same reason.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_companion_is_flagged_before_the_seam_test() {
     let extra = ExtraV1 {
@@ -1664,6 +1793,10 @@ fn a_companion_is_flagged_before_the_seam_test() {
 /// epoch, while D is discarded in one world and stays hidden in the hand in
 /// the other. The arena rewrite takes the same reveal placeholder as the
 /// state walk, so both worlds refuse with the same reason.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn an_arena_reference_to_a_revealed_name_refuses_alike() {
     let extra = ExtraV1 {
@@ -1764,6 +1897,10 @@ fn bound_and_unknown_world(discard_bound: bool) -> Result<Vec<u8>, String> {
 /// Before the repair both exported, 99,865 against 100,474 bytes (D kept as
 /// `C:16` when C was discarded). The projection now follows the adapter: the
 /// departure ends D's fact in both worlds, so P agrees.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn bound_and_unknown_hand_copies_agree() {
     let (unknown, bound) = (
@@ -1982,6 +2119,10 @@ fn reference_world_to(
 
 /// Finding 2: a reference from before D entered the hand refuses
 /// `same_name_hand` whichever copy was discarded.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reference_from_before_the_hand_refuses_alike() {
     let (a, b) = (reference_world(true, true), reference_world(true, false));
@@ -1991,6 +2132,10 @@ fn a_reference_from_before_the_hand_refuses_alike() {
 
 /// Finding 1: a reference to the discarded copy at its hand epoch (as a
 /// cast receipt names its origin) gives equal P whichever copy it was.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reference_at_the_hand_epoch_agrees() {
     let (a, b) = (reference_world(false, true), reference_world(false, false));
@@ -2017,6 +2162,10 @@ fn a_reference_at_the_hand_epoch_agrees() {
 
 /// Sol round 3 on ruling 11, finding 1: the record names D at its hand
 /// epoch whichever copy was discarded. Equal P.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_reference_to_d_at_its_hand_epoch_agrees() {
     let run = |discard_d| reference_world_with(false, discard_d, HandRefAtV1::D, false);
@@ -2032,6 +2181,10 @@ fn a_reference_to_d_at_its_hand_epoch_agrees() {
 /// world where D left linked the record to D's new span (its cover epoch is
 /// the hand epoch), while the world where C left refused R1b. A reference at
 /// an opponent-hand epoch never links: both worlds refuse `same_name_hand`.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_hand_epoch_reference_and_a_ninjutsu_departure_agree() {
     let run =
@@ -2074,6 +2227,10 @@ fn a_hand_epoch_reference_and_a_ninjutsu_departure_agree() {
 /// Sol round 3 on ruling 11, finding 2: equal-key bound D and B, unseen C;
 /// D or C is discarded and the record names the discarded copy at its hand
 /// epoch. Equal P.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn equal_keys_and_an_unseen_copy_agree() {
     let run = |discard_d| reference_world_with(false, discard_d, HandRefAtV1::Gone, true);
@@ -2154,6 +2311,10 @@ fn stale_lapse_world(reveal_a: bool) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("{e:?}"))
 }
 
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_stale_lapse_exempts_nothing() {
     let (a, b) = (stale_lapse_world(true), stale_lapse_world(false));
@@ -2271,6 +2432,10 @@ fn hand_lapse_world(first: bool, exile_with: bool) -> Result<Vec<u8>, String> {
 
 /// Sol round 5 finding 1: A or D discarded, the record names A at its hand
 /// epoch. Equal P.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_lapsed_hand_copy_or_a_returned_copy_agree() {
     let (a, b) = (
@@ -2283,6 +2448,10 @@ fn a_lapsed_hand_copy_or_a_returned_copy_agree() {
 
 /// Sol round 5 finding 2: A or B discarded and later exiled with a
 /// graveyard Lembas in one batch. Equal P.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
 #[test]
 fn a_stale_hand_lapse_does_not_stop_the_batch_scan() {
     let (a, b) = (hand_lapse_world(true, true), hand_lapse_world(false, true));

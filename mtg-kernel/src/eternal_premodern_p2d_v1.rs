@@ -41,6 +41,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -243,7 +244,7 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 
 // ---- Effect leaves ------------------------------------------------------------------
 
-pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     match op {
         P2dOpV1::NovaClericV1 => {
             let enchantments = battlefield(state)
@@ -254,7 +255,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P2dOpV1::EarthquakeV1 => {
             let amount = i32::from(ctx.x_value);
             if amount <= 0 {
-                return;
+                return Ok(());
             }
             let mut damage = battlefield(state)
                 .filter(|&object| {
@@ -275,7 +276,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P2dOpV1::PillageV1 => {
             let spec = TargetSpec::StandardV1(StandardTargetV1::ArtifactOrLandV1);
             let Some(object) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
             // "It can't be regenerated" matters to an artifact creature.
             let record = (live_link(state, object), TurnV1::now(state));
@@ -284,7 +285,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if added {
                 forbid_regeneration(state, object);
             }
-            destroy(ctx, state, object);
+            destroy(ctx, state, object)?;
             if added {
                 crate::eternal_premodern_p1a_v1::p1a_state(state)
                     .no_regeneration
@@ -294,7 +295,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         P2dOpV1::CaretakerV1 => {
             let spec = TargetSpec::StandardV1(StandardTargetV1::ControlledPermanentV1);
             let Some(object) = legal_object_target(ctx, state, 0, spec) else {
-                return;
+                return Ok(());
             };
             let record = (live_link(state, object), TurnV1::now(state));
             let records = &mut p2d_state(state).spell_protection;
@@ -304,7 +305,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         P2dOpV1::RidersDestroyV1 => {
             if let Some(land) = legal_object_target(ctx, state, 0, TargetSpec::Land) {
-                destroy(ctx, state, land);
+                destroy(ctx, state, land)?;
             }
         }
         P2dOpV1::EchoPayV1 => {
@@ -343,6 +344,7 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) {
             pay_or_sacrifice(ctx, state, cost);
         }
     }
+    crossed_v1(state)
 }
 
 fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaColor], u8)>) {
@@ -350,7 +352,11 @@ fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaCo
         halt(state, ctx.source);
         return;
     };
-    if !crate::engine::pay_effect_mana(ctx.controller, colors, generic, state) {
+    // A crossing in the payment sacrifices nothing (it stays latched).
+    if matches!(
+        crate::engine::pay_effect_mana(ctx.controller, colors, generic, state),
+        Ok(false)
+    ) {
         echo_sacrifice(ctx, state);
     }
 }

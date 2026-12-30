@@ -67,7 +67,7 @@ fn priority(state: &mut GameState, player: PlayerId) {
         panic!("priority decision absent");
     };
     if chooser != player {
-        engine::step(state, Action::Pass).unwrap();
+        crate::issue_v1::step(state, Action::Pass).unwrap();
         assert!(
             matches!(next(state), Decision::CastSpellOrPass { player: chooser, .. } if chooser == player)
         );
@@ -78,16 +78,17 @@ fn cast(state: &mut GameState, spell: ObjectId, target: Option<Target>) {
     assert!(
         matches!(next(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&spell))
     );
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
     for _ in 0..16 {
         match next(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 let target = target.expect("fixture target");
                 assert!(legal_targets.contains(&target));
-                engine::step(state, Action::ChooseTarget(target)).unwrap();
+                crate::issue_v1::step(state, Action::ChooseTarget(target)).unwrap();
             }
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap();
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap();
             }
             Decision::CastSpellOrPass { .. } if state.engine.pending_cast.is_none() => return,
             choice => panic!("unexpected cast decision {choice:?}"),
@@ -105,9 +106,10 @@ fn settle(state: &mut GameState) -> Decision {
             {
                 return choice
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::OrderTriggers { ref pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap();
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap();
             }
             _ => return choice,
         }
@@ -203,7 +205,8 @@ fn each_real_mana_color_taps_and_immediately_removes_hexproof_after_restore() {
             ));
             let mut replay = restored(&state);
             for current in [&mut state, &mut replay] {
-                engine::step(current, Action::ActivateManaAbilityChoice(source, color)).unwrap();
+                crate::issue_v1::step(current, Action::ActivateManaAbilityChoice(source, color))
+                    .unwrap();
                 assert!(current.objects.get(source).tapped);
                 assert_eq!(
                     current.players[player.index()].mana_pool[color.pool_index()],
@@ -237,7 +240,7 @@ fn opponent_targeting_excludes_untapped_source_and_own_targeting_remains_legal()
         state.players[player.opponent().index()].mana_pool[2] = 1;
         state.players[player.opponent().index()].mana_pool[5] = 1;
         priority(&mut state, player.opponent());
-        engine::step(&mut state, Action::CastSpell(removal)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(removal)).unwrap();
         let Decision::ChooseTargets { legal_targets, .. } = next(&mut state) else {
             panic!("target prompt")
         };
@@ -248,7 +251,7 @@ fn opponent_targeting_excludes_untapped_source_and_own_targeting_remains_legal()
         assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         let mut replay = restored(&state);
         for current in [&mut state, &mut replay] {
-            engine::step(current, Action::ChooseTarget(Target::Object(other))).unwrap();
+            crate::issue_v1::step(current, Action::ChooseTarget(Target::Object(other))).unwrap();
             settle(current);
             assert_eq!(current.objects.get(other).zone, Zone::Graveyard);
             assert_eq!(current.objects.get(source).zone, Zone::Battlefield);
@@ -347,7 +350,7 @@ fn witness_protection_suppresses_both_printed_abilities_and_removal_restores_the
                 source,
                 Keywords::HEXPROOF
             ));
-            engine::step(
+            crate::issue_v1::step(
                 current,
                 Action::ActivateManaAbilityChoice(source, ManaColor::G),
             )

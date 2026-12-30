@@ -163,7 +163,7 @@ fn assert_stays_drawn(state: &GameState) {
         crate::engine::advance_until_decision(&mut state),
         Decision::GameOver { winner: None }
     );
-    assert!(crate::engine::step(&mut state, Action::Pass).is_err());
+    assert!(crate::engine::issue_and_step_for_test(&mut state, Action::Pass).is_err());
     let json = serde_json::to_string(&state).unwrap();
     assert!(json.contains(r#""mandatory_loop_draw_v1":{"period":4}"#));
     let mut restored: GameState = serde_json::from_str(&json).unwrap();

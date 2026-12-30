@@ -14,7 +14,7 @@ use crate::cube_seat_v1::{SeatBuilder, SeatPicker, UniformFourStepBuilder, Unifo
 use crate::cube_training_driver_v1::{load_checkpoint_read_only_bytes_v1, CheckpointMetadata};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub const SEAT_PACKAGE_SCHEMA_V1: &str = "mtg-kernel-cube-seat-package/v1";
@@ -327,7 +327,9 @@ fn read_verified(path: &Path, expected_sha256: &str, field: &str) -> Result<Vec<
     if !is_sha256_hex(expected_sha256) {
         return Err(format!("{field}: invalid SHA-256 pin"));
     }
-    let bytes = fs::read(path).map_err(|e| format!("{field}: {}: {e}", path.display()))?;
+    // PR4 round B4: the one read path (a regular file by its own metadata).
+    let bytes = crate::cube_training_driver_v1::read_regular_file_v1(path)
+        .map_err(|e| format!("{field}: {}: {e}", path.display()))?;
     check_pin(field, expected_sha256, &sha256_hex(&bytes))?;
     Ok(bytes)
 }
@@ -346,6 +348,7 @@ pub(crate) mod tests {
     use crate::cube_draft_build_v1::card_index::TABLE_SCHEMA_V1;
     use crate::cube_draft_v1::{POOL_CARDS, SEATS};
     use serde_json::{json, Value};
+    use std::fs;
 
     fn write_pinned(directory: &Path, name: &str, bytes: &[u8]) -> Value {
         fs::write(directory.join(name), bytes).unwrap();

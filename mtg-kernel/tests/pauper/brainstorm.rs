@@ -91,7 +91,7 @@ fn ready_brainstorm(
 }
 
 fn cast_brainstorm(state: &mut GameState, brainstorm: ObjectId) {
-    engine::step(state, Action::CastSpell(brainstorm)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(brainstorm)).unwrap();
     assert_eq!(state.objects.get(brainstorm).zone, Zone::Stack);
     assert!(state.stack.iter().any(|item| item.source == brainstorm));
 }
@@ -107,7 +107,7 @@ fn advance_brainstorm(state: &mut GameState, brainstorm: ObjectId) -> Decision {
                 if state.objects.get(brainstorm).zone == Zone::Stack
                     && state.engine.pending_effect.is_none() =>
             {
-                engine::step(state, Action::Pass).unwrap();
+                crate::issue_v1::step(state, Action::Pass).unwrap();
             }
             other => return other,
         }
@@ -167,7 +167,7 @@ fn hand_choice_actions(state: &GameState, decision: &Decision) -> Vec<(ObjectId,
 }
 
 fn answer_hand_choice(state: &mut GameState, object: ObjectId) {
-    engine::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
 }
 
 #[test]
@@ -1100,7 +1100,7 @@ fn a_countered_brainstorm_does_not_draw_or_create_private_choices() {
                 ..
             } if !counter_announced => {
                 assert!(castable_spells.contains(&counterspell));
-                engine::step(&mut state, Action::CastSpell(counterspell)).unwrap();
+                crate::issue_v1::step(&mut state, Action::CastSpell(counterspell)).unwrap();
                 counter_announced = true;
             }
             Decision::ChooseTargets {
@@ -1110,9 +1110,12 @@ fn a_countered_brainstorm_does_not_draw_or_create_private_choices() {
                 ..
             } if spell == counterspell => {
                 assert!(legal_targets.contains(&Target::Object(brainstorm)));
-                engine::step(&mut state, Action::ChooseTarget(Target::Object(brainstorm))).unwrap();
+                crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(brainstorm)))
+                    .unwrap();
             }
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected Counterspell decision: {other:?}"),
         }
     }

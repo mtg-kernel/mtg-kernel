@@ -30,6 +30,7 @@ use crate::eternal_premodern_p1a_v1::{destroy, forbid_regeneration, legal_object
 use crate::event::{self, ProposedEvent};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{GameState, Zone};
+use crate::step_bound_v1::{crossed_v1, ChargeV1};
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -128,23 +129,23 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
 
 // ---- Effect leaves ------------------------------------------------------------------
 
-pub(crate) fn execute(op: &P3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &P3cOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
     match op {
         P3cOpV1::DominateV1 => {
             let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
-                return;
+                return Ok(());
             };
             // "With mana value X or less" belongs to the target, so it is
             // checked again on resolution (608.2b).
             if crate::engine::object_mana_value(state, creature) > ctx.x_value {
-                return;
+                return Ok(());
             }
-            crate::standard_cards_v1::gain_control(state, creature, ctx.controller);
+            crate::standard_cards_v1::try_gain_control(state, creature, ctx.controller)?;
         }
         P3cOpV1::CrumbleV1 => {
             let Some(artifact) = legal_object_target(ctx, state, 0, TargetSpec::ArtifactPermanent)
             else {
-                return;
+                return Ok(());
             };
             // "That artifact's controller" and "its mana value" as it is
             // destroyed, read first. An artifact that survives (indestructible)
@@ -159,7 +160,7 @@ pub(crate) fn execute(op: &P3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if added {
                 forbid_regeneration(state, artifact);
             }
-            destroy(ctx, state, artifact);
+            destroy(ctx, state, artifact)?;
             if added {
                 crate::eternal_premodern_p1a_v1::p1a_state(state)
                     .no_regeneration
@@ -173,4 +174,5 @@ pub(crate) fn execute(op: &P3cOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    crossed_v1(state)
 }

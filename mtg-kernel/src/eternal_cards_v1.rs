@@ -26,6 +26,7 @@ use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTriggerV1,
 };
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::{self, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -454,6 +455,73 @@ pub struct EternalStateV1 {
         skip_serializing_if = "crate::eternal_pauper_pf2c_v1::Pf2cStateV1::is_empty"
     )]
     pub pf2c: crate::eternal_pauper_pf2c_v1::Pf2cStateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_counters_v1::StateV1::is_empty"
+    )]
+    pub popular_counters: crate::popular_counters_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w07_v1::StateV1::is_empty"
+    )]
+    pub popular_w07: crate::popular_w07_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w04_v1::StateV1::is_empty"
+    )]
+    pub popular_w04: crate::popular_w04_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w08_v1::StateV1::is_empty"
+    )]
+    pub popular_w08: crate::popular_w08_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w03_v1::StateV1::is_empty"
+    )]
+    pub popular_w03: crate::popular_w03_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w06_v1::StateV1::is_empty"
+    )]
+    pub popular_w06: crate::popular_w06_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w10_v1::StateV1::is_empty"
+    )]
+    pub popular_w10: crate::popular_w10_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w05_v1::StateV1::is_empty"
+    )]
+    pub popular_w05: crate::popular_w05_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w01_v1::StateV1::is_empty"
+    )]
+    pub popular_w01: crate::popular_w01_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_w02_v1::StateV1::is_empty"
+    )]
+    pub popular_w02: crate::popular_w02_v1::StateV1,
+    /// Which copy effect came first, for permanents with two or more
+    /// (`copy_order_v1`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_order_v1::CopyOrderV1::is_empty"
+    )]
+    pub copy_order: crate::copy_order_v1::CopyOrderV1,
 }
 
 fn is_no_emblem(emblems: &[bool; 2]) -> bool {
@@ -547,6 +615,14 @@ pub enum EternalTriggerV1 {
     C8cV1(crate::eternal_cube_c8c_v1::C8cTriggerV1),
     /// Pauper field wave Pf2a's Spirit Mascot graveyard-departure condition.
     Pf2aV1(crate::eternal_pauper_pf2a_v1::Pf2aTriggerV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW01V1(crate::popular_w01_v1::TriggerV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW05V1(crate::popular_w05_v1::TriggerV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW03V1(crate::popular_w03_v1::TriggerV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW08V1(crate::popular_w08_v1::TriggerV1),
 }
 
 /// Effect leaves owned by this module, carried as
@@ -862,6 +938,26 @@ pub enum EternalOpV1 {
     /// A leaf owned by Premodern wave P3i's module (Alter Reality). Appended
     /// to preserve existing stack and continuation hash discriminants.
     P3iV1(crate::eternal_premodern_p3i_v1::P3iOpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW02V1(crate::popular_w02_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW01V1(crate::popular_w01_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW05V1(crate::popular_w05_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW09V1(crate::popular_w09_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW10V1(crate::popular_w10_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW06V1(crate::popular_w06_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW03V1(crate::popular_w03_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW08V1(crate::popular_w08_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW04V1(crate::popular_w04_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularW07V1(crate::popular_w07_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -986,13 +1082,29 @@ impl EternalOpV1 {
             EternalOpV1::Pf2bV1(op) => op.contains_player_choice(),
             EternalOpV1::Pf2cV1(op) => op.contains_player_choice(),
             EternalOpV1::P3iV1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW07V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW04V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW08V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW06V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW10V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW09V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularW02V1(op) => op.contains_player_choice(),
             _ => e3::contains_player_choice(self),
         }
     }
 
     /// Whether the resumable interpreter runs this leaf through its own
-    /// driver: a leaf with a player decision or a draw with a replacement
-    /// choice.
+    /// driver: a leaf with a player decision, a draw with a replacement
+    /// choice, or a wave E5a departure (Kozilek's Command's exiles after
+    /// its draw, Flash's payment or sacrifice) that first matches the
+    /// resolution's earlier events. Those departures stage no decision.
     pub(crate) fn drives_in_resumable(&self) -> bool {
         self.contains_player_choice()
             || owned_draws_v1::recognizes(self)
@@ -1001,6 +1113,8 @@ impl EternalOpV1 {
                 EternalOpV1::E5aV1(
                     crate::eternal_e5a_v1::E5aOpV1::ExileGraveyardTargetsAfterDrawV1 { .. }
                         | crate::eternal_e5a_v1::E5aOpV1::ExileCreatureAfterDrawV1 { .. }
+                        | crate::eternal_e5a_v1::E5aOpV1::FlashPayV1 { .. }
+                        | crate::eternal_e5a_v1::E5aOpV1::FlashSacrificeV1 { .. }
                 )
             )
             || matches!(self, EternalOpV1::OwnedDrawCompletedV1 { .. } | EternalOpV1::EnterRoomV1 { .. })
@@ -1045,6 +1159,10 @@ pub(crate) fn pay_energy(state: &mut GameState, player: PlayerId, amount: u8) ->
 /// is announced like X and stored as the spell's X value; the spell's mana
 /// cost has no X, so its mana value is unchanged.
 pub fn replicate_cost(name: &str) -> Option<Cost> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(cost) = crate::popular_w03_v1::replicate_cost(name) {
+        return Some(cost);
+    }
     match name {
         "Lose Focus" | "Gigadrowse" => Some(Cost {
             pips: &[Pip::Colored(ManaColor::U)],
@@ -1296,6 +1414,55 @@ const ORCISH_BOWMASTERS_TRIGGERS: [TriggeredAbilityDef; 2] = [
 
 /// Triggered abilities of this module's cards.
 pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w07_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w04_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w08_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w03_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w05_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w01_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    {
+        let triggers = crate::popular_w09_v1::triggers_for(name);
+        if !triggers.is_empty() {
+            return triggers;
+        }
+    }
     // Premodern wave P2c's cards head the chain.
     let p2c = crate::eternal_premodern_p2c_v1::triggers_for(name);
     if !p2c.is_empty() {
@@ -1324,6 +1491,38 @@ pub(crate) fn triggers_for(name: &str) -> &'static [TriggeredAbilityDef] {
 
 /// Target specs of this module's triggered abilities, per ability.
 pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<TargetSpec> {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w07_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w04_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w08_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w03_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w10_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w05_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w01_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_w09_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
     // Sideboard wave S1a's cards fall through the other waves' trigger
     // tables, which would answer for them, so they answer first.
     if let Some(spec) = crate::eternal_sideboard_s1a_v1::trigger_target_spec(name, effect) {
@@ -1716,26 +1915,27 @@ pub fn campfire_shuffle_graveyard() -> EffectOp {
     ))
 }
 
-pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
+pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
+    step_bound_v1::crossed_v1(state)?;
     match op {
         EternalOpV1::VintageV1(op) => crate::eternal_vintage_v1::execute(op, ctx, state),
-        EternalOpV1::LurrusV1(op) => crate::eternal_lurrus_v1::execute(op, ctx, state),
+        EternalOpV1::LurrusV1(op) => return crate::eternal_lurrus_v1::execute(op, ctx, state),
         EternalOpV1::E5bV1(op) => crate::eternal_legacy_e5b_v1::execute(op, ctx, state),
         EternalOpV1::E6aV1(op) => crate::eternal_pauper_e6a_v1::execute(op, ctx, state),
         EternalOpV1::E5aV1(op) => crate::eternal_e5a_v1::execute(op, ctx, state),
         EternalOpV1::E6bV1(op) => crate::eternal_pauper_e6b_v1::execute(op, ctx, state),
         EternalOpV1::E7aV1(op) => crate::eternal_legacy_e7a_v1::execute(op, ctx, state),
-        EternalOpV1::E7bV1(op) => crate::eternal_vintage_e7b_v1::execute(op, ctx, state),
+        EternalOpV1::E7bV1(op) => return crate::eternal_vintage_e7b_v1::execute(op, ctx, state),
         EternalOpV1::E8bV1(op) => crate::eternal_pauper_e8b_v1::execute(op, ctx, state),
-        EternalOpV1::E8aV1(op) => crate::eternal_legacy_e8a_v1::execute(op, ctx, state),
+        EternalOpV1::E8aV1(op) => return crate::eternal_legacy_e8a_v1::execute(op, ctx, state),
         EternalOpV1::E9bV1(op) => crate::eternal_e9b_v1::execute(op, ctx, state),
         EternalOpV1::S1dV1(op) => crate::eternal_sideboard_s1d_v1::execute(op, ctx, state),
         EternalOpV1::S1bV1(op) => crate::eternal_sideboard_s1b_v1::execute(op, ctx, state),
         EternalOpV1::E9aV1(op) => crate::eternal_legacy_e9a_v1::execute(op, ctx, state),
         EternalOpV1::P1bV1(op) => crate::eternal_premodern_p1b_v1::execute(op, ctx, state),
         EternalOpV1::P2aV1(op) => crate::eternal_premodern_p2a_v1::execute(op, ctx, state),
-        EternalOpV1::P2cV1(op) => crate::eternal_premodern_p2c_v1::execute(op, ctx, state),
-        EternalOpV1::P2dV1(op) => crate::eternal_premodern_p2d_v1::execute(op, ctx, state),
+        EternalOpV1::P2cV1(op) => return crate::eternal_premodern_p2c_v1::execute(op, ctx, state),
+        EternalOpV1::P2dV1(op) => return crate::eternal_premodern_p2d_v1::execute(op, ctx, state),
         EternalOpV1::P1aV1(op) => crate::eternal_premodern_p1a_v1::execute(op, ctx, state),
         EternalOpV1::P2bV1(op) => crate::eternal_premodern_p2b_v1::execute(op, ctx, state),
         EternalOpV1::OutsideGameV1(op) => crate::eternal_outside_game_v1::execute(op, ctx, state),
@@ -1743,7 +1943,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         EternalOpV1::S1aV1(op) => crate::eternal_sideboard_s1a_v1::execute(op, ctx, state),
         EternalOpV1::P3aV1(op) => crate::eternal_premodern_p3a_v1::execute(op, ctx, state),
         EternalOpV1::P3bV1(op) => crate::eternal_premodern_p3b_v1::execute(op, ctx, state),
-        EternalOpV1::P3cV1(op) => crate::eternal_premodern_p3c_v1::execute(op, ctx, state),
+        EternalOpV1::P3cV1(op) => return crate::eternal_premodern_p3c_v1::execute(op, ctx, state),
         EternalOpV1::P3dV1(op) => crate::eternal_premodern_p3d_v1::execute(op, ctx, state),
         EternalOpV1::P3eV1(op) => crate::eternal_premodern_p3e_v1::execute(op, ctx, state),
         EternalOpV1::P3fV1(op) => crate::eternal_premodern_p3f_v1::execute(op, ctx, state),
@@ -1751,7 +1951,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         EternalOpV1::S1fV1(op) => crate::eternal_sideboard_s1f_v1::execute(op, ctx, state),
         EternalOpV1::S1gV1(op) => crate::eternal_sideboard_s1g_v1::execute(op, ctx, state),
         EternalOpV1::S1lV1(op) => crate::eternal_sideboard_s1l_v1::execute(op, ctx, state),
-        EternalOpV1::S1mV1(op) => crate::eternal_sideboard_s1m_v1::execute(op, ctx, state),
+        EternalOpV1::S1mV1(op) => crate::eternal_sideboard_s1m_v1::execute(op, ctx, state)?,
         EternalOpV1::P3hV1(op) => crate::eternal_premodern_p3h_v1::execute(op, ctx, state),
         EternalOpV1::S1nV1(op) => crate::eternal_sideboard_s1n_v1::execute(op, ctx, state),
         EternalOpV1::C1aV1(op) => crate::eternal_cube_c1a_v1::execute(op, ctx, state),
@@ -1791,6 +1991,26 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         EternalOpV1::Pf2bV1(op) => crate::eternal_pauper_pf2b_v1::execute(op, ctx, state),
         EternalOpV1::Pf2cV1(op) => crate::eternal_pauper_pf2c_v1::execute(op, ctx, state),
         EternalOpV1::P3iV1(op) => crate::eternal_premodern_p3i_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW07V1(op) => crate::popular_w07_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW04V1(op) => crate::popular_w04_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW08V1(op) => crate::popular_w08_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW03V1(op) => crate::popular_w03_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW06V1(op) => crate::popular_w06_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW10V1(op) => crate::popular_w10_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW09V1(op) => crate::popular_w09_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW05V1(op) => crate::popular_w05_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW01V1(op) => crate::popular_w01_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularW02V1(op) => crate::popular_w02_v1::execute(op, ctx, state),
         EternalOpV1::GainEnergy { amount } => {
             let eternal = state.eternal_v1.get_or_insert_with(Default::default);
             let counters = &mut eternal.energy[ctx.controller.index()];
@@ -1802,12 +2022,12 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .try_get(ctx.source)
                 .and_then(|source| CARD_DEFS.get(source.card_def as usize))
             else {
-                return;
+                return Ok(());
             };
             let spec = def.target_spec;
             for (index, &(power, toughness)) in pumps.iter().enumerate() {
                 let Ok(slot) = u8::try_from(index) else {
-                    return;
+                    return Ok(());
                 };
                 if !ctx.target_incarnation_matches(index, state)
                     || !crate::engine::effect_target_is_legal(
@@ -1854,13 +2074,13 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let player = ctx.controller;
             let cards = state.players[player.index()].graveyard.clone();
             if !cards.is_empty() {
-                event::propose_and_commit_batch(
+                event::try_propose_and_commit_batch(
                     state,
                     cards
                         .into_iter()
                         .map(|card| ProposedEvent::zone_change(card, Zone::Library))
                         .collect(),
-                );
+                )?;
             }
             if state.shuffle_library(player).is_err() {
                 state.engine.halted = Some((
@@ -1871,12 +2091,12 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::DestroyTargetCreatureManaValueAtMostRevoltV1 { normal, revolt } => {
             let Some(Target::Object(object)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             if !ctx.target_incarnation_matches(0, state)
                 || state.objects.get(object).zone != Zone::Battlefield
             {
-                return;
+                return Ok(());
             }
             let maximum = if permanent_left_battlefield_this_turn(state, ctx.controller) {
                 *revolt
@@ -1935,7 +2155,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::LookAtRandomCardInTargetHandV1 => {
             let Some(Target::Player(player)) = ctx.targets.first().copied() else {
-                return;
+                return Ok(());
             };
             match state.random_hand_card_v1(player) {
                 Ok(Some(card)) => {
@@ -1965,7 +2185,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state
                 .eternal_v1
@@ -1990,14 +2210,14 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 .iter()
                 .any(|&object| crate::engine::has_effective_subtype(state, object, Subtype::Army));
             if controls_army {
-                return;
+                return Ok(());
             }
             let Some(token_def) = card_id_by_name(ORC_ARMY_TOKEN) else {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             crate::effect::execute(
                 &EffectOp::CreateToken {
@@ -2014,10 +2234,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone != Zone::Battlefield
                 || live.zone_change_count != contract.zone_change_count
@@ -2026,16 +2246,16 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     .get(usize::from(live.card_def))
                     .is_none_or(|def| def.transform_face.is_none())
             {
-                return;
+                return Ok(());
             }
             let owner = live.owner;
             let Some(exile_generation) = live.zone_change_count.checked_add(1) else {
-                return;
+                return Ok(());
             };
-            event::propose_and_commit(
+            event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(contract.source, Zone::Exile),
-            );
+            )?;
             // Leaving the battlefield may clear a copied definition. Only this
             // exile incarnation, with a permanent back face, can return (712.11a).
             if state.engine.halted.is_none()
@@ -2050,10 +2270,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                             && event::battlefield_back_face_v1(exiled.card_def).is_some()
                     })
             {
-                event::propose_and_commit(
+                event::try_propose_and_commit(
                     state,
                     ProposedEvent::transformed_battlefield_return(contract.source, 1, owner),
-                );
+                )?;
             }
         }
         EternalOpV1::ShrinkAttackersUntilYourNextTurnV1 => {
@@ -2062,7 +2282,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
                 ));
-                return;
+                return Ok(());
             };
             state
                 .eternal_v1
@@ -2075,7 +2295,7 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         EternalOpV1::ShrinkAttackerV1 { attacker } => {
             let Some(live) = state.objects.try_get(attacker.object) else {
-                return;
+                return Ok(());
             };
             if live.zone == Zone::Battlefield
                 && live.zone_change_count == attacker.zone_change_count
@@ -2098,14 +2318,14 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let count = owned_draws_v1::half_library_count(
                 state.players[ctx.controller.index()].library.len(),
             );
-            crate::effect::execute(
+            crate::effect::try_execute_v1(
                 &EffectOp::DrawCards {
                     player: PlayerRef::Controller,
                     count,
                 },
                 ctx,
                 state,
-            );
+            )?;
             owned_draws_v1::remove_maximum_hand_size(state, ctx.controller);
         }
         EternalOpV1::OwnedDrawCompletedV1 { .. } => {
@@ -2137,10 +2357,10 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
         | EternalOpV1::AcererakAttacksV1 => e3::execute(op, ctx, state),
         EternalOpV1::RemoveMinusOneCounterFromSourceV1 => {
             let Some(contract) = ctx.ability_source_contract else {
-                return;
+                return Ok(());
             };
             let Some(live) = state.objects.try_get(contract.source) else {
-                return;
+                return Ok(());
             };
             if live.zone == Zone::Battlefield
                 && live.zone_change_count == contract.zone_change_count
@@ -2154,22 +2374,29 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
     }
+    step_bound_v1::crossed_v1(state)
 }
 
 /// The number of distinct card types among `cards` (delirium, Nethergoyf).
 /// Cards outside the stack have only their front-face characteristics.
 /// Kindred is a card type, so a Kindred Instant counts as two.
 pub fn card_type_count(state: &GameState, cards: &[ObjectId]) -> usize {
+    card_type_count_by_id(
+        cards
+            .iter()
+            .filter_map(|&id| state.objects.try_get(id).map(|o| o.card_def)),
+    )
+}
+
+pub(crate) fn card_type_count_by_id(cards: impl Iterator<Item = u16> + Clone) -> usize {
     CardType::ALL
         .iter()
-        .filter(|&&card_type| {
-            cards.iter().any(|&card| {
-                state.objects.try_get(card).is_some_and(|object| {
-                    CARD_DEFS.get(object.card_def as usize).is_some_and(|def| {
-                        def.has_type(card_type)
-                            || (card_type == CardType::Creature
-                                && crate::eternal_cube_c9c_v1::is_grist_card(def.name))
-                    })
+        .filter(|&&kind| {
+            cards.clone().any(|id| {
+                CARD_DEFS.get(usize::from(id)).is_some_and(|def| {
+                    def.has_type(kind)
+                        || (kind == CardType::Creature
+                            && crate::eternal_cube_c9c_v1::is_grist_card(def.name))
                 })
             })
         })
@@ -2596,8 +2823,17 @@ pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
 ) -> Vec<PendingTrigger> {
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
     let mut triggers = legacy_delayed_triggers(state, events);
-    triggers.extend(crate::eternal_vintage_v1::delayed_triggers(state, events));
+    let vintage = crate::eternal_vintage_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    step_bound_v1::late_writes_v1::note_if_crossed(state, "Eternal Vintage observer tail");
+    triggers.extend(vintage);
     triggers.extend(crate::eternal_lurrus_v1::delayed_triggers(state, events));
     triggers.extend(crate::eternal_legacy_e5b_v1::delayed_triggers(
         state, events,
@@ -2612,16 +2848,24 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_legacy_e7a_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_vintage_e7b_v1::delayed_triggers(
-        state, events,
-    ));
+    let e7b = crate::eternal_vintage_e7b_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    triggers.extend(e7b);
     triggers.extend(crate::eternal_pauper_e8b_v1::delayed_triggers(
         state, events,
     ));
     triggers.extend(crate::eternal_legacy_e8a_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_e9b_v1::delayed_triggers(state, events));
+    let e9b = crate::eternal_e9b_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Arcane Denial dispatch tail");
+    triggers.extend(e9b);
     triggers.extend(crate::eternal_sideboard_s1b_v1::delayed_triggers(
         state, events,
     ));
@@ -2630,9 +2874,13 @@ pub(crate) fn delayed_triggers(
     ));
     // Queues into wave P1a's queue, which is drained below.
     crate::eternal_premodern_p2c_v1::delayed_triggers(state, events);
-    triggers.extend(crate::eternal_premodern_p1b_v1::delayed_triggers(
-        state, events,
-    ));
+    let p1b = crate::eternal_premodern_p1b_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Standstill dispatch tail");
+    triggers.extend(p1b);
     triggers.extend(crate::eternal_premodern_p2a_v1::delayed_triggers(
         state, events,
     ));
@@ -2659,9 +2907,13 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_sideboard_s1g_v1::delayed_triggers(
         state, events,
     ));
-    triggers.extend(crate::eternal_premodern_p1a_v1::delayed_triggers(
-        state, events,
-    ));
+    let p1a = crate::eternal_premodern_p1a_v1::delayed_triggers(state, events);
+    if step_bound_v1::crossed_v1(state).is_err() {
+        return Vec::new();
+    }
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Portent dispatch tail");
+    triggers.extend(p1a);
     triggers.extend(crate::eternal_premodern_p2b_v1::delayed_triggers(
         state, events,
     ));
@@ -2701,6 +2953,14 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_pauper_pf2b_v1::delayed_triggers(
         state, events,
     ));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w10_v1::delayed_triggers(state, events));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w03_v1::delayed_triggers(state, events));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w08_v1::delayed_triggers(state, events));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_w07_v1::delayed_triggers(state));
     triggers
 }
 
@@ -2742,6 +3002,30 @@ fn legacy_delayed_triggers(
 
 /// Delayed triggers this module creates, owned by their source's card.
 pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w07_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w04_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w03_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w10_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w01_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
     // Abilities other permanents grant any creature (The Tabernacle at
     // Pendrell Vale), or that a Curie keeps as a copy of any creature.
     if crate::eternal_legacy_e7a_v1::granted_trigger_effect(effect)
@@ -2845,6 +3129,10 @@ pub(crate) fn note_attackers_declared(state: &mut GameState) {
 /// The beginning of `player`'s turn ends their "until your next turn"
 /// effects.
 pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w10_v1::begin_turn(state, player);
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w01_v1::begin_turn(state, player);
     crate::eternal_vintage_v1::begin_turn(state, player);
     crate::eternal_lurrus_v1::begin_turn(state, player);
     crate::eternal_legacy_e5b_v1::begin_turn(state, player);
@@ -3051,6 +3339,22 @@ pub(crate) fn trigger_matches(
         }
         EternalTriggerV1::C8cV1(condition) => {
             crate::eternal_cube_c8c_v1::trigger_matches(condition, events, index, source, state)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalTriggerV1::PopularW01V1(condition) => {
+            crate::popular_w01_v1::trigger_matches(condition, events, index, source, state)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalTriggerV1::PopularW05V1(condition) => {
+            crate::popular_w05_v1::trigger_matches(condition, events, index, source, state)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalTriggerV1::PopularW03V1(condition) => {
+            crate::popular_w03_v1::trigger_matches(condition, events, index, source, state)
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalTriggerV1::PopularW08V1(condition) => {
+            crate::popular_w08_v1::trigger_matches(condition, events, index, source, state)
         }
         EternalTriggerV1::Pf2aV1(condition) => {
             crate::eternal_pauper_pf2a_v1::trigger_matches(condition, events, index, source, state)

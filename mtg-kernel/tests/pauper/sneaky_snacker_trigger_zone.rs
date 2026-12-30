@@ -65,7 +65,7 @@ fn put_object(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -
 fn next_nonpriority(state: &mut GameState) -> Decision {
     for _ in 0..16 {
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { mechanic, source } => {
                 panic!("unexpected halt {mechanic:?} from {source}")
             }
@@ -99,7 +99,7 @@ fn resolve_stack(state: &mut GameState) {
             return;
         }
         match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while the stack resolves: {other:?}"),
         }
     }
@@ -134,14 +134,14 @@ fn cast_looting_and_discard(
     put_object(state, player, "Island", Zone::Library);
     let looting = put_object(state, player, "Faithless Looting", Zone::Hand);
     state.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(state, Action::CastSpell(looting)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(looting)).unwrap();
 
     let Decision::Discard { count, choices, .. } = next_nonpriority(state) else {
         panic!("Faithless Looting's discard")
     };
     assert_eq!(count, 2);
     assert_eq!(state.players[player.index()].draws_this_turn, 3);
-    engine::step(state, Action::Discard(pick(&choices))).unwrap();
+    crate::issue_v1::step(state, Action::Discard(pick(&choices))).unwrap();
     finish_resolution(state);
     assert_eq!(state.objects.get(looting).zone, Zone::Graveyard);
     looting
@@ -192,13 +192,13 @@ fn snacker_discarded_before_the_third_draw_returns_tapped() {
         put_object(&mut state, player, "Mountain", Zone::Hand);
         let robbery = put_object(&mut state, player, "Highway Robbery", Zone::Hand);
         state.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 2;
-        engine::step(&mut state, Action::CastSpell(robbery)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(robbery)).unwrap();
 
         assert!(matches!(
             next_nonpriority(&mut state),
             Decision::ChooseOptionalCost { .. }
         ));
-        engine::step(
+        crate::issue_v1::step(
             &mut state,
             Action::ChooseOptionalCost(OptionalCostChoice::Discard),
         )
@@ -207,7 +207,7 @@ fn snacker_discarded_before_the_third_draw_returns_tapped() {
             panic!("Highway Robbery's discard sub-cost")
         };
         assert!(choices.contains(&snacker));
-        engine::step(&mut state, Action::Discard(vec![snacker])).unwrap();
+        crate::issue_v1::step(&mut state, Action::Discard(vec![snacker])).unwrap();
         finish_resolution(&mut state);
         assert_eq!(state.players[player.index()].draws_this_turn, 3);
         assert_returned_tapped(&mut state, player, snacker);

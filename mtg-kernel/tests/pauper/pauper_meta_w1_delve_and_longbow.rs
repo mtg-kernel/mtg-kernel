@@ -108,7 +108,7 @@ fn resolve_until_idle(state: &mut GameState) {
             return;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision while resolving: {other:?}"),
         }
     }
@@ -206,7 +206,7 @@ fn gurmag_angler_castable_by_delving_all_six_graveyard_cards_for_one_swamp() {
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::CastSpell(gurmag)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gurmag)).unwrap();
     resolve_until_idle(&mut state);
 
     assert!(
@@ -270,7 +270,7 @@ fn gurmag_angler_castable_with_two_graveyard_cards_and_five_swamps_exiling_both(
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::CastSpell(gurmag)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gurmag)).unwrap();
     resolve_until_idle(&mut state);
 
     assert!(
@@ -335,7 +335,7 @@ fn gurmag_angler_prefers_paying_mana_over_delving_when_both_plans_are_legal() {
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::CastSpell(gurmag)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gurmag)).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(
@@ -369,7 +369,7 @@ fn delve_with_seven_graveyard_cards_and_seven_lands_never_exceeds_the_generic_ca
         .collect();
 
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(gurmag)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gurmag)).unwrap();
     resolve_until_idle(&mut state);
 
     let exiled = graveyard_cards
@@ -396,7 +396,7 @@ fn delve_caps_at_six_cards_even_when_mana_is_tight_enough_to_force_it() {
         .collect();
 
     engine::advance_until_decision(&mut state);
-    engine::step(&mut state, Action::CastSpell(gurmag)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(gurmag)).unwrap();
     resolve_until_idle(&mut state);
 
     let exiled = graveyard_cards
@@ -470,14 +470,14 @@ fn viridian_longbow_equips_for_three_and_grants_a_tap_ping() {
     }
 
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
-    engine::step(&mut state, Action::ActivateAbility(longbow, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(longbow, 0)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Object(elf)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
     resolve_until_idle(&mut state);
 
     assert_eq!(
@@ -503,14 +503,14 @@ fn viridian_longbow_equips_for_three_and_grants_a_tap_ping() {
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Player(PlayerId::P1)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -586,14 +586,14 @@ fn longbow_ping_resolves_after_the_longbow_is_destroyed_in_response() {
     state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
 
-    engine::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Player(PlayerId::P1)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -614,14 +614,14 @@ fn longbow_ping_resolves_after_the_longbow_is_destroyed_in_response() {
         }
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(ancient_grudge)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(ancient_grudge)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Object(longbow)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(longbow))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(longbow))).unwrap();
 
     resolve_until_idle(&mut state);
 
@@ -666,14 +666,14 @@ fn longbow_ping_resolves_after_the_equipped_creature_is_destroyed_in_response() 
     state.players[0].mana_pool[ManaColor::B.pool_index()] = 1;
     state.players[0].mana_pool[ManaColor::C.pool_index()] = 3;
 
-    engine::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(elf, 0)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Player(PlayerId::P1)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Player(PlayerId::P1)),
     )
@@ -693,14 +693,14 @@ fn longbow_ping_resolves_after_the_equipped_creature_is_destroyed_in_response() 
         }
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Object(elf)));
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(elf))).unwrap();
 
     resolve_until_idle(&mut state);
 

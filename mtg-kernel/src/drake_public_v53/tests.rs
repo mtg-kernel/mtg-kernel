@@ -13,13 +13,15 @@ fn restore(state: &GameState) -> GameState {
 fn finish(state: &mut GameState) {
     for _ in 0..64 {
         match engine::advance_until_decision(state) {
-            Decision::OrderTriggers { pending, .. } => engine::step(
+            Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
                 state,
                 Action::OrderTriggers((0..pending.len()).rev().collect()),
             )
             .unwrap(),
             Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+            }
             other => panic!("genuine V53 stack: {other:?}"),
         }
     }
@@ -50,7 +52,7 @@ fn paid(actor: PlayerId, hidden: bool) -> (GameState, ObjectId) {
     let drake = put(&mut state, actor, "Drake Hatcher", Zone::Hand);
     state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
     state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(drake)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(drake)).unwrap();
     finish(&mut state);
     assert_eq!(state.objects.get(drake).zone, Zone::Battlefield);
     assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -261,7 +263,7 @@ fn actual_paid_prowess_current_temporary_form_final_damage_activation_restore_an
         state.players[actor.index()].mana_pool[ManaColor::U.pool_index()] = 1;
         state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
         state.priority_player = actor;
-        engine::step(&mut state, Action::CastSpell(spell)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
         finish(&mut state);
         let facts = checked(&state);
         assert_eq!(
@@ -319,7 +321,7 @@ fn actual_paid_prowess_current_temporary_form_final_damage_activation_restore_an
             }
         );
         state.priority_player = actor;
-        engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         let paid = checked(&state);
         assert_eq!(paid.activations.len(), 1);
@@ -450,7 +452,7 @@ fn original_source_controller_and_new_incarnation_are_distinct_both_seats() {
         );
         assert_eq!(card(&facts, drake).counters.incubation, 3);
         state.priority_player = actor.opponent();
-        engine::step(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(drake, 0)).unwrap();
         let _ = engine::advance_until_decision(&mut state);
         crate::standard_cards_v1::gain_control(&mut state, drake, actor);
         finish(&mut state);
@@ -731,13 +733,17 @@ fn actual_combat_zero_prevention_block_suppression_and_strike_waves_both_seats()
                 }
                 match decision {
                     Decision::CastSpellOrPass { .. } => {
-                        engine::step(&mut state, Action::Pass).unwrap()
+                        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
                     }
                     Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut state, Action::DeclareAttackers(vec![drake])).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::DeclareAttackers(vec![drake]),
+                        )
+                        .unwrap();
                         attacked = true;
                     }
-                    Decision::DeclareBlockers { .. } => engine::step(
+                    Decision::DeclareBlockers { .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::DeclareBlockers(if mode == 1 {
                             vec![(blocker, drake)]
@@ -839,5 +845,44 @@ fn native_pt_prefix_refuses_overflow_and_uses_public_face_down_form_both_seats()
             views.push(serde_json::to_vec(&facts).unwrap());
         }
         assert_eq!(views[0], views[1]);
+    }
+}
+
+/// One battlefield lists the objects that can supply each kind of continuous
+/// effect once, instead of scanning every object for each card and keyword.
+#[test]
+fn one_battlefield_lists_each_continuous_source_once_both_seats() {
+    use crate::continuous_source_frame_v1::tallied;
+    let scope = crate::optional_trigger_public_v1::CounterScopeV61::Legacy;
+    let memorial = crate::controlled_creature_grants_v1::MEMORIAL.keywords.0;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _) = paid(actor, false);
+        for player in [actor, actor.opponent()] {
+            for _ in 0..3 {
+                put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            }
+        }
+        put(&mut state, actor, "Akroma's Memorial", Zone::Battlefield);
+        let (framed, tally) = tallied(|| battlefield(&state, scope).unwrap());
+        assert_eq!(tally.unframed, 0);
+        // Five kinds of source, one of them listed for each player.
+        assert!((1..=6).contains(&tally.collected), "{tally:?}");
+        let (scanned, scans) = tallied(|| battlefield_unframed(&state, scope).unwrap());
+        assert_eq!(framed, scanned);
+        assert!(scans.unframed > tally.collected, "{scans:?}");
+        for (seat, cards) in framed.iter().enumerate() {
+            for card in cards {
+                let id = ObjectId(card.reference.incarnation.object);
+                let one_by_one = (0..u32::BITS)
+                    .map(|bit| Keywords(1 << bit))
+                    .filter(|keyword| engine::has_effective_keyword(&state, id, *keyword))
+                    .fold(0, |bits, keyword| bits | keyword.0);
+                assert_eq!(card.form.keyword_bits, one_by_one);
+                assert_eq!(
+                    card.form.keyword_bits & memorial == memorial,
+                    seat == actor.index() && card.form.types.contains(&CardType::Creature)
+                );
+            }
+        }
     }
 }

@@ -79,7 +79,7 @@ fn settle(state: &mut GameState) {
             }
             other => panic!("unexpected resolution decision {other:?}"),
         };
-        engine::step(state, action).unwrap();
+        crate::issue_v1::step(state, action).unwrap();
     }
     panic!("resolution did not settle");
 }
@@ -155,7 +155,7 @@ fn ghalta_signed_power_reduction_preserves_green_payment_after_restore() {
             let mut resumed = copy(&state);
             for game in [&mut state, &mut resumed] {
                 assert!(offered(game, spell));
-                engine::step(game, Action::CastSpell(spell)).unwrap();
+                crate::issue_v1::step(game, Action::CastSpell(spell)).unwrap();
                 settle(game);
                 assert_eq!(game.objects.get(spell).zone, Zone::Battlefield);
                 assert_eq!(game.players[player.index()].mana_pool, [0; 6]);
@@ -255,7 +255,7 @@ fn archdruid_mana_counts_controlled_noncreature_elves_and_effective_subtypes() {
         let elf = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
         state.objects.get_mut(elf).v4.effective_subtype_ids = vec![Subtype::Goblin.stable_id()];
         let mut resumed = copy(&state);
-        engine::step(&mut resumed, Action::ActivateManaAbility(source)).unwrap();
+        crate::issue_v1::step(&mut resumed, Action::ActivateManaAbility(source)).unwrap();
         assert_eq!(resumed.players[player.index()].mana_pool[4], 2);
         assert_eq!(engine::effective_power(&resumed, land), 0);
         assert_eq!(engine::effective_power(&resumed, elf), 1);
@@ -271,18 +271,18 @@ fn witness_protection_suppresses_archdruid_lord_and_mana_then_restores_both() {
         let aura = put(&mut state, player, "Witness Protection", Zone::Hand);
         state.players[player.index()].mana_pool[1] = 1;
         assert!(offered(&mut state, aura));
-        engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
         assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
         let mut resumed = copy(&state);
         for game in [&mut state, &mut resumed] {
-            engine::step(game, Action::ChooseTarget(Target::Object(source))).unwrap();
+            crate::issue_v1::step(game, Action::ChooseTarget(Target::Object(source))).unwrap();
             settle(game);
             assert_eq!(engine::effective_power(game, source), 1);
             assert_eq!(engine::effective_power(game, elf), 1);
             assert!(engine::step(game, Action::ActivateManaAbility(source)).is_err());
             event::propose_and_commit(game, ProposedEvent::zone_change(aura, Zone::Graveyard));
             assert_eq!(engine::effective_power(game, elf), 2);
-            engine::step(game, Action::ActivateManaAbility(source)).unwrap();
+            crate::issue_v1::step(game, Action::ActivateManaAbility(source)).unwrap();
             assert_eq!(game.players[player.index()].mana_pool[4], 2);
         }
         assert_eq!(

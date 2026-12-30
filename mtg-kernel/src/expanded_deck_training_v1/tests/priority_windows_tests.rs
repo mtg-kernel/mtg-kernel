@@ -68,6 +68,7 @@ fn episode(
         max_physical_decisions: 100_000,
         max_policy_steps: 1_000_000,
         cube_flat_action_contract: false,
+        hand_knowledge_by_name_v2: false,
         flat_v9: false,
         max_stack_objects: None,
         runtime_rules: None,
@@ -344,6 +345,9 @@ fn a_present_field_gives_each_physical_seat_its_rule() {
                         ActionWindowsEndStepV1 => {
                             assert_eq!(s.game_state().step, Step::End, "{context}");
                             added_by_rule[1] += 1;
+                        }
+                        SeatPriorityWindowsV1::PauperFullV1(_) => {
+                            panic!("native full priority leaked into a legacy episode: {context}")
                         }
                         EngineWindowsV1 => {
                             panic!("engine-windows-v1 is not in this per-seat matrix: {context}")

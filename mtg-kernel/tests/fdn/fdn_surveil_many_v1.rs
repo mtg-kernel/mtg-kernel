@@ -66,14 +66,15 @@ fn settle(state: &mut GameState) -> Option<Decision> {
         let decision = engine::advance_until_decision(state);
         match decision {
             Decision::OrderTriggers { pending, .. } => {
-                engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
+                crate::issue_v1::step(state, Action::OrderTriggers((0..pending.len()).collect()))
+                    .unwrap()
             }
             Decision::CastSpellOrPass { .. }
                 if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
             {
                 return None
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::Halted { .. } => panic!("{decision:?}"),
             other => return Some(other),
         }
@@ -89,7 +90,7 @@ fn enter(state: &mut GameState, name: &str) -> ObjectId {
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&source))
     );
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    crate::issue_v1::step(state, Action::CastSpell(source)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -110,7 +111,7 @@ fn choose_order(state: &mut GameState, objects: &[ObjectId]) {
             assert_eq!(index + 1, objects.len());
             break;
         }
-        engine::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
+        crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(object))).unwrap();
     }
     if state
         .engine
@@ -118,7 +119,7 @@ fn choose_order(state: &mut GameState, objects: &[ObjectId]) {
         .as_ref()
         .is_some_and(|pending| pending.choice.is_some())
     {
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
     }
 }
 
@@ -410,7 +411,8 @@ fn nonchooser_public_and_typed_contexts_match_across_subsets_and_all_private_sta
             .filter(|id| !graveyard.contains(id))
             .collect::<Vec<_>>();
         for &card in &graveyard {
-            engine::step(&mut copy, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+            crate::issue_v1::step(&mut copy, Action::ChooseEffectTarget(Target::Object(card)))
+                .unwrap();
             check(&copy);
         }
         if copy
@@ -421,7 +423,7 @@ fn nonchooser_public_and_typed_contexts_match_across_subsets_and_all_private_sta
             .choice
             .is_some()
         {
-            engine::step(&mut copy, Action::FinishEffectSelection).unwrap();
+            crate::issue_v1::step(&mut copy, Action::FinishEffectSelection).unwrap();
         }
         check(&copy);
         if kept.len() >= 2 {
@@ -436,8 +438,11 @@ fn nonchooser_public_and_typed_contexts_match_across_subsets_and_all_private_sta
                     .choice
                     .is_some()
                 {
-                    engine::step(&mut copy, Action::ChooseEffectTarget(Target::Object(card)))
-                        .unwrap();
+                    crate::issue_v1::step(
+                        &mut copy,
+                        Action::ChooseEffectTarget(Target::Object(card)),
+                    )
+                    .unwrap();
                 } else {
                     assert_eq!(index + 1, kept.len());
                 }
@@ -602,12 +607,12 @@ fn witness_protection_removes_threshold_unblockable_and_prowess_is_bound_to_duo(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ));
-    engine::step(&mut state, Action::CastSpell(aura)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(aura)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::ChooseTargets { .. }
     ));
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(ink))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(ink))).unwrap();
     assert!(settle(&mut state).is_none());
     assert!(!engine::has_effective_keyword(
         &state,
@@ -648,7 +653,7 @@ fn count_one_keeps_the_existing_two_option_prompt_and_one_card_move() {
             ..
         })
     ));
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
     assert!(settle(&mut state).is_none());
     assert_eq!(state.players[0].graveyard, [top]);
     assert_eq!(state.players[0].library.len(), 4);

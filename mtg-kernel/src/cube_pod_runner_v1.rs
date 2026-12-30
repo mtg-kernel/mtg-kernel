@@ -20,10 +20,10 @@ use crate::cube_draft_v1::{
     CubePool, Deck, DraftRecord, GameCaps, GameEnd, SeedStream, DECK_CARDS, POD_GAMES, SEATS,
 };
 use crate::cube_seat_v1::{
-    canonical_deck, run_seat_draft, AttemptSpec, BuildRows, DecisionRow, GamePilot,
+    canonical_deck, run_seat_draft, AttemptSpec, BuildRows, DecisionRow, GamePilot, HandRule,
     PilotSampleCounts, SeatBuilder, SeatError, SeatPicker, StatedSeatBuilder,
     UniformFourStepBuilder, UniformSeatPicker, M4_INTERFACES_VERSION, M4_INTERFACES_VERSION_V3,
-    UNIFORM_SAMPLER_ID,
+    M4_INTERFACES_VERSION_V4, UNIFORM_SAMPLER_ID,
 };
 use crate::cube_worker_liveness_v1::observe_decisions;
 use crate::state::SplitMix64;
@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 pub const POD_RECORD_SCHEMA: &str = "mtg-kernel-cube-pod-record/v2";
 /// Additive M5 schema tag of [`PodRecord`] (`m4-interfaces/v3`).
 pub const POD_RECORD_SCHEMA_V3: &str = "mtg-kernel-cube-pod-record/v3";
+/// Reserved for the v3 layout played by name (#1342). Nothing writes it yet.
+pub const POD_RECORD_SCHEMA_V4: &str = "mtg-kernel-cube-pod-record/v4";
 /// Schema tag of the separately keyed training timing sidecar (`m4-interfaces/v3`).
 pub const TRAINING_TIMING_SCHEMA_V1: &str = "mtg-kernel-cube-timing/v1";
 /// Schema tag of the reproducible sampled pilot-path offered/chosen sidecar.
@@ -54,6 +56,10 @@ pub enum PodRecordVersion {
     #[default]
     V2,
     V3,
+    /// The v3 layout played by name (#1342), for the bot games of a human pod.
+    /// No pod record has it yet, and no input or file can name it.
+    #[serde(skip)]
+    V4,
 }
 
 impl PodRecordVersion {
@@ -61,6 +67,7 @@ impl PodRecordVersion {
         match self {
             Self::V2 => POD_RECORD_SCHEMA,
             Self::V3 => POD_RECORD_SCHEMA_V3,
+            Self::V4 => POD_RECORD_SCHEMA_V4,
         }
     }
 
@@ -68,12 +75,37 @@ impl PodRecordVersion {
         match self {
             Self::V2 => M4_INTERFACES_VERSION,
             Self::V3 => M4_INTERFACES_VERSION_V3,
+            Self::V4 => M4_INTERFACES_VERSION_V4,
         }
     }
 
-    pub const fn is_v3(self) -> bool {
-        matches!(self, Self::V3)
+    /// The hand rule that every game of this version is played by.
+    pub const fn hand_rule(self) -> HandRule {
+        match self {
+            Self::V2 | Self::V3 => HandRule::Legacy,
+            Self::V4 => HandRule::ByNameV2,
+        }
     }
+
+    /// Whether this version has the v3 layout.
+    pub const fn is_v3(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
+    }
+}
+
+/// Refuses by-name play in everything that makes, writes, continues or accepts
+/// a pod (#1342). `rules` are those of its record version and of its pilot,
+/// launcher or games.
+pub fn refuse_by_name_storage(
+    rules: impl IntoIterator<Item = HandRule>,
+) -> Result<(), PodRunnerError> {
+    if rules.into_iter().all(|rule| rule == HandRule::Legacy) {
+        return Ok(());
+    }
+    Err(PodRunnerError::InvalidPlan(
+        "by-name pods can't be stored yet, see #1342: use the old hand rule and record version v2 or v3"
+            .to_owned(),
+    ))
 }
 
 /// Deterministic logical-ID preselection for pilot-path offered/chosen counts
@@ -116,6 +148,30 @@ impl PodPilotSample {
         self.sampled_attempts = self.sampled_attempts.saturating_add(other.sampled_attempts);
         self.counts.merge_from(&other.counts);
     }
+
+    /// Adds one finalized logical game, in logical order: every game counts in
+    /// `total_games`, and a preselected game adds its own contribution (M5
+    /// ruling 5: a crash-finalized read pod's sidecar is the sum of its
+    /// finalized prefix, game by game).
+    pub fn add_game(&mut self, contribution: Option<&GameSampleContribution>) {
+        self.total_games = self.total_games.saturating_add(1);
+        if let Some(contribution) = contribution {
+            self.sampled_games = self.sampled_games.saturating_add(1);
+            self.sampled_attempts = self.sampled_attempts.saturating_add(contribution.attempts);
+            self.counts.merge_from(&contribution.counts);
+        }
+    }
+}
+
+/// One finalized game's pilot-path contribution: its sampled attempts and their
+/// counts. Only a preselected game (`is_pilot_sample_game`) has one. M5 ruling
+/// 5 journals it in the same append as the game, so a crash-finalized read pod
+/// rebuilds its sidecar from exactly its finalized prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameSampleContribution {
+    pub attempts: u64,
+    pub counts: PilotSampleCounts,
 }
 /// Reserved namespace for human-client pods (`m4-interfaces/v2` change 1).
 pub const CLIENT_NAMESPACE: &str = "client-pods";
@@ -886,6 +942,9 @@ pub struct PodGameRecord {
     pub episode: u64,
     pub attempts: Vec<AttemptRecord>,
     pub scores: Option<[i8; 2]>,
+    /// The hand rule this game was played by. It is never written.
+    #[serde(skip)]
+    pub hand_rule: HandRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,8 +1226,11 @@ pub(crate) struct GameTask {
     pub(crate) episode: u64,
 }
 
-pub(crate) type GameCompleteHook<'a> =
-    dyn Fn(&PodGameRecord, &[AttemptTiming]) -> Result<(), String> + Sync + 'a;
+/// Called once per finalized game, with its timings and, for a preselected
+/// pilot-path game, its sample contribution (M5 ruling 5).
+pub(crate) type GameCompleteHook<'a> = dyn Fn(&PodGameRecord, &[AttemptTiming], Option<&GameSampleContribution>) -> Result<(), String>
+    + Sync
+    + 'a;
 
 pub(crate) struct ExecOptions<'a, 'b> {
     pub(crate) namespace: &'a str,
@@ -1215,9 +1277,8 @@ struct ExecContext<'a, 'b> {
 struct GameExecOutput {
     record: PodGameRecord,
     timings: Vec<AttemptTiming>,
-    sampled: bool,
-    sample_attempts: u64,
-    sample_counts: PilotSampleCounts,
+    /// A preselected game's pilot-path contribution; `None` for any other game.
+    contribution: Option<GameSampleContribution>,
 }
 
 fn play_game_task(
@@ -1251,13 +1312,18 @@ fn play_game_task(
             action_seed,
         };
         let started = Instant::now();
-        let (outcome, stalled) = observe_decisions(ctx.watchdog, || {
-            if sampled {
-                ctx.pilot.play_sampled(&spec, &ctx.game_caps)
-            } else {
-                ctx.pilot.play(&spec, &ctx.game_caps)
-            }
-        });
+        // The game watchdog starts once the pilot is ready: a supervised
+        // pilot's worker startup has its own bound and typed failure.
+        let (outcome, stalled) = match ctx.pilot.prepare_attempt() {
+            Some(failure) => (failure, false),
+            None => observe_decisions(ctx.watchdog, || {
+                if sampled {
+                    ctx.pilot.play_sampled(&spec, &ctx.game_caps)
+                } else {
+                    ctx.pilot.play(&spec, &ctx.game_caps)
+                }
+            }),
+        };
         if let GameEnd::SessionError { code, message } = &outcome.end {
             if code == ATTEMPT_PROCESS_DEATH {
                 return Err(PodRunnerError::ProcessDeath {
@@ -1398,16 +1464,19 @@ fn play_game_task(
         episode: task.episode,
         attempts,
         scores: final_scores,
+        hand_rule: ctx.record_version.hand_rule(),
     };
+    let contribution = sampled.then_some(GameSampleContribution {
+        attempts: sample_attempts,
+        counts: sample_counts,
+    });
     if let Some(hook) = ctx.on_game_complete {
-        hook(&record, &timings).map_err(PodRunnerError::Io)?;
+        hook(&record, &timings, contribution.as_ref()).map_err(PodRunnerError::Io)?;
     }
     Ok(GameExecOutput {
         record,
         timings,
-        sampled,
-        sample_attempts,
-        sample_counts,
+        contribution,
     })
 }
 
@@ -1498,6 +1567,143 @@ pub(crate) fn execute_game_tasks_with_options(
     execute_game_tasks(tasks, built_decks, pilot, options, None)
 }
 
+/// One game of D12's calibration ring: the dealt decks of session players 0
+/// and 1 (indices into the ring's decks), the deal's game seed and episode,
+/// and an arm label per player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingGame {
+    pub game: u32,
+    pub decks: [u32; 2],
+    pub game_seed: u64,
+    pub episode: u64,
+    pub arms: [String; 2],
+}
+
+/// A finalized ring game: its record, timings and pilot-path contribution.
+pub type FinalizedRingGame = (
+    PodGameRecord,
+    Vec<AttemptTiming>,
+    Option<GameSampleContribution>,
+);
+
+/// How a ring execution ended (D12; M5 rulings, 2026-12-08 02:11Z item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingOutcome {
+    /// Every game that finalized, by its position in the ring's games.
+    pub finalized: Vec<Option<FinalizedRingGame>>,
+    /// With `stop_on_watchdog`: the first game whose attempt expired.
+    pub first_watchdog_stop: Option<usize>,
+    /// An attempt worker died: the game it was playing and its exit.
+    pub process_death: Option<(u32, String)>,
+}
+
+/// Plays D12's ring games with the pod runner's own attempt loop: read caps
+/// (A2.1, `max_replays` 0), the per-decision watchdog, `m4-interfaces/v3`
+/// attribution and pilot-path preselection of `(namespace, run, 0, game)`.
+/// Every game that finalizes is kept, so a worker death leaves exactly the
+/// games that ended before it; the death itself plays no further game.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_ring_games(
+    namespace: &str,
+    run: &str,
+    games: &[RingGame],
+    decks: &[Deck],
+    pilot: &(dyn GamePilot + Sync),
+    workers: usize,
+    host: &str,
+    stop_on_watchdog: bool,
+    pilot_sample_denom: u64,
+    watchdog_override: Option<Duration>,
+) -> Result<RingOutcome, PodRunnerError> {
+    let tasks: Vec<GameTask> = games
+        .iter()
+        .map(|game| GameTask {
+            game: game.game,
+            group: 0,
+            role: GameRole::Reference,
+            pairing: None,
+            decks: game.decks,
+            chairs: [None, None],
+            seats: [0, 1],
+            arms: game.arms.clone(),
+            seat_rule: SeatRule::Schedule,
+            game_seed: game.game_seed,
+            episode: game.episode,
+        })
+        .collect();
+    let position: BTreeMap<u32, usize> = games
+        .iter()
+        .enumerate()
+        .map(|(index, game)| (game.game, index))
+        .collect();
+    if position.len() != games.len() {
+        return Err(PodRunnerError::InvalidPlan(
+            "ring games must have distinct ids".to_owned(),
+        ));
+    }
+    // PR4 round A2 (advisory): a deck id outside the ring is a typed error,
+    // never an index.
+    if let Some(game) = games
+        .iter()
+        .find(|game| game.decks.iter().any(|&deck| deck as usize >= decks.len()))
+    {
+        return Err(PodRunnerError::InvalidPlan(format!(
+            "ring game {} names a deck outside the ring's {} decks",
+            game.game,
+            decks.len()
+        )));
+    }
+    let finalized: Mutex<Vec<Option<FinalizedRingGame>>> = Mutex::new(vec![None; games.len()]);
+    let hook = |record: &PodGameRecord,
+                timings: &[AttemptTiming],
+                sample: Option<&GameSampleContribution>|
+     -> Result<(), String> {
+        let index = position
+            .get(&record.game)
+            .copied()
+            .ok_or("a ring game finalized outside the ring")?;
+        finalized.lock().expect("ring results lock")[index] =
+            Some((record.clone(), timings.to_vec(), sample.cloned()));
+        Ok(())
+    };
+    let options = ExecOptions {
+        namespace,
+        run,
+        pod_index: 0,
+        caps: PodCaps::read_a2(),
+        watchdog_override,
+        workers,
+        host,
+        stop_on_watchdog,
+        record_version: PodRecordVersion::V3,
+        pilot_sample_denom,
+        on_game_complete: Some(&hook),
+    };
+    let result = execute_game_tasks_with_options(&tasks, decks, pilot, &options);
+    let mut finalized = finalized.into_inner().expect("ring results lock");
+    match result {
+        Ok(out) => {
+            if let Some(stop) = out.first_watchdog_stop {
+                // Games after the first expiry are not part of the execution.
+                for slot in finalized.iter_mut().skip(stop + 1) {
+                    *slot = None;
+                }
+            }
+            Ok(RingOutcome {
+                finalized,
+                first_watchdog_stop: out.first_watchdog_stop,
+                process_death: None,
+            })
+        }
+        Err(PodRunnerError::ProcessDeath { game, exit, .. }) => Ok(RingOutcome {
+            finalized,
+            first_watchdog_stop: None,
+            process_death: Some((game, exit)),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 fn execute_game_tasks(
     tasks: &[GameTask],
     built_decks: &[Deck],
@@ -1505,6 +1711,12 @@ fn execute_game_tasks(
     options: &ExecOptions<'_, '_>,
     pair: Option<(&TrainingPairSlots, TrainingPodSlot)>,
 ) -> Result<ExecOutput, PodRunnerError> {
+    let (rule, version) = (pilot.hand_rule(), options.record_version);
+    if rule != version.hand_rule() {
+        return Err(PodRunnerError::InvalidPlan(format!(
+            "a pilot of hand rule {rule:?} can't play {version:?} games, see #1342"
+        )));
+    }
     if tasks.is_empty() {
         return Ok(ExecOutput {
             games: Vec::new(),
@@ -1625,12 +1837,7 @@ fn execute_game_tasks(
                 PodRunnerError::Thread(format!("missing result for game {index} before watchdog"))
             })??;
             if let Some(agg) = pilot_sample.as_mut() {
-                agg.total_games += 1;
-                if out.sampled {
-                    agg.sampled_games += 1;
-                    agg.sampled_attempts += out.sample_attempts;
-                    agg.counts.merge_from(&out.sample_counts);
-                }
+                agg.add_game(out.contribution.as_ref());
             }
             games.push(out.record);
             timings.extend(out.timings);
@@ -1649,12 +1856,7 @@ fn execute_game_tasks(
         let out = slot
             .ok_or_else(|| PodRunnerError::Thread(format!("missing result for game {index}")))??;
         if let Some(agg) = pilot_sample.as_mut() {
-            agg.total_games += 1;
-            if out.sampled {
-                agg.sampled_games += 1;
-                agg.sampled_attempts += out.sample_attempts;
-                agg.counts.merge_from(&out.sample_counts);
-            }
+            agg.add_game(out.contribution.as_ref());
         }
         games.push(out.record);
         timings.extend(out.timings);
@@ -1911,6 +2113,7 @@ pub(crate) fn run_training_pod_with_options(
     options: &TrainingPodOptions<'_>,
     pair: Option<(&TrainingPairSlots, TrainingPodSlot)>,
 ) -> Result<TrainingPodOutput, PodRunnerError> {
+    refuse_by_name_storage([options.record_version.hand_rule(), pilot.hand_rule()])?;
     validate_training_pod_config(config.pod_use, &config.namespace, &config.run, config.caps)?;
 
     let (mut learning, mut older, mut fixture) = (0usize, 0usize, 0usize);
@@ -2170,6 +2373,7 @@ pub fn run_read_plan(
     pilot: &(dyn GamePilot + Sync),
     workers: usize,
 ) -> Result<PodRecord, PodRunnerError> {
+    refuse_by_name_storage([pilot.hand_rule()])?;
     validate_common_config(plan.pod_use, &plan.namespace, &plan.run, plan.caps)?;
     if plan.pod_use == PodUse::Client || plan.namespace == CLIENT_NAMESPACE {
         return Err(PodRunnerError::InvalidPlan(
@@ -2598,6 +2802,7 @@ pub(crate) enum OrderedJson {
 }
 
 pub(crate) struct JsonParser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2605,6 +2810,7 @@ pub(crate) struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
         JsonParser {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         }
@@ -2730,8 +2936,11 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                // Both views share valid UTF-8, so only the suffix boundary needs checking.
+                let rest = self
+                    .text
+                    .get(self.pos..)
+                    .ok_or("invalid UTF-8 in JSON string")?;
                 let ch = rest.chars().next().ok_or("unexpected end of string")?;
                 if (ch as u32) < 0x20 {
                     return Err(format!(
@@ -3742,6 +3951,44 @@ pub fn validate_pod_record_json(json_text: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod json_parser_tests {
+    use super::{JsonParser, OrderedJson};
+
+    #[test]
+    fn decodes_mixed_unicode_and_escapes() {
+        let input = r#""Aé水🦀\"\\\n\u03bb\uD83D\uDE80終""#;
+        assert_eq!(
+            JsonParser::new(input).parse_root(),
+            Ok(OrderedJson::Str("Aé水🦀\"\\\nλ🚀終".to_owned()))
+        );
+    }
+
+    #[test]
+    fn preserves_string_errors_and_byte_offsets() {
+        for (input, expected) in [
+            (r#""é\q""#, r"invalid escape '\q' at offset 5"),
+            (r#""é\u12x4""#, r"invalid hex escape \u12x4 at offset 5"),
+            (r#""é\u123é""#, "invalid UTF-8 in unicode escape"),
+            (r#""é\uD800""#, "unpaired high surrogate in string"),
+            (r#""é\uD800\u0041""#, "invalid low surrogate in string"),
+            (r#""é\uDC00""#, "invalid unicode scalar"),
+            ("\"水\n\"", "unescaped control character at offset 4"),
+            ("\"é\\", "truncated string escape"),
+            (r#""é\u12"#, "truncated unicode escape at offset 5"),
+            ("\"é", "unterminated JSON string"),
+            (r#"{"é":0,"\u00e9":1}"#, r#"duplicate JSON key "é""#),
+            (r#""🦀" x"#, "trailing bytes at offset 7"),
+        ] {
+            assert_eq!(
+                JsonParser::new(input).parse_root().unwrap_err(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

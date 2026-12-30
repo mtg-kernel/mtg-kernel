@@ -17,16 +17,20 @@ fn next(state: &mut GameState) -> Decision {
 }
 fn quiet(state: &mut GameState, decision: Decision) {
     match decision {
-        Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+        Decision::CastSpellOrPass { .. } => {
+            engine::issue_and_step_for_test(state, Action::Pass).unwrap()
+        }
         Decision::DeclareAttackers { .. } => {
-            engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap()
+            engine::issue_and_step_for_test(state, Action::DeclareAttackers(Vec::new())).unwrap()
         }
         Decision::DeclareBlockers { .. } => {
-            engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap()
+            engine::issue_and_step_for_test(state, Action::DeclareBlockers(Vec::new())).unwrap()
         }
-        Decision::OrderTriggers { pending, .. } => {
-            engine::step(state, Action::OrderTriggers((0..pending.len()).collect())).unwrap()
-        }
+        Decision::OrderTriggers { pending, .. } => engine::issue_and_step_for_test(
+            state,
+            Action::OrderTriggers((0..pending.len()).collect()),
+        )
+        .unwrap(),
         other => panic!("unexpected actual native choice: {other:?}"),
     }
 }
@@ -67,7 +71,7 @@ fn paid_in(mut state: GameState, actor: PlayerId) -> (GameState, ObjectId) {
         matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
     );
     for &land in &lands {
-        engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
     }
     assert_eq!(
         state.players[actor.index()].mana_pool[ManaColor::R.pool_index()],
@@ -77,7 +81,7 @@ fn paid_in(mut state: GameState, actor: PlayerId) -> (GameState, ObjectId) {
         matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
         if player == actor && castable_spells.contains(&source))
     );
-    engine::step(&mut state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
     assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
     let facts = capture(&state, actor).unwrap();
     assert_eq!(facts.casts.len(), 1);
@@ -108,7 +112,8 @@ fn attack(state: &mut GameState, source: ObjectId, actor: PlayerId) {
                     saw_sick_declaration = true;
                 } else if eligible.contains(&source) {
                     assert!(saw_sick_declaration);
-                    engine::step(state, Action::DeclareAttackers(vec![source])).unwrap();
+                    engine::issue_and_step_for_test(state, Action::DeclareAttackers(vec![source]))
+                        .unwrap();
                     assert_eq!(state.engine.combat.attackers.as_slice(), &[source]);
                     assert!(state.engine.event_history.iter().any(|event| matches!(event,
                         CommittedEvent::DeclaredAttacker { source: actual, source_zone_change_count, controller }
@@ -136,7 +141,7 @@ fn choose(state: &mut GameState, source: ObjectId, targets: &[Target]) {
             matches!(next(state), Decision::ChooseTargets { spell, legal_targets, can_finish, .. }
             if spell == source && legal_targets.contains(target) && can_finish == (index != 0))
         );
-        engine::step(state, Action::ChooseTarget(*target)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(*target)).unwrap();
     }
     if targets.len() < 3 {
         assert!(matches!(
@@ -146,7 +151,7 @@ fn choose(state: &mut GameState, source: ObjectId, targets: &[Target]) {
                 ..
             }
         ));
-        engine::step(state, Action::FinishEffectSelection).unwrap();
+        engine::issue_and_step_for_test(state, Action::FinishEffectSelection).unwrap();
     }
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     let row = state.stack.last().unwrap();
@@ -211,12 +216,12 @@ fn response(
         .iter()
         .filter(|id| s.objects.get(**id).tapped)
         .count();
-    engine::step(s, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(s, Action::CastSpell(spell)).unwrap();
     for target in targets {
         assert!(
             matches!(next(s),Decision::ChooseTargets{player,legal_targets,..}if player==actor&&legal_targets.contains(target))
         );
-        engine::step(s, Action::ChooseTarget(*target)).unwrap();
+        engine::issue_and_step_for_test(s, Action::ChooseTarget(*target)).unwrap();
     }
     assert!(matches!(next(s),Decision::CastSpellOrPass{player,..}if player==actor));
     assert!(s.engine.pending_cast.is_none());
@@ -292,7 +297,9 @@ fn genuine_paid_attack_zero_one_two_other_slots_and_every_target_restore_both_se
             assert!(!row.mandatory_target_selected && !row.placement_complete);
             assert_eq!(row.matching_native_declarations, 1);
             let before = s.clone();
-            assert!(engine::step(&mut s, Action::FinishEffectSelection).is_err());
+            assert!(
+                engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).is_err()
+            );
             assert_eq!(s, before);
             let targets = [
                 Target::Player(actor.opponent()),
@@ -301,8 +308,9 @@ fn genuine_paid_attack_zero_one_two_other_slots_and_every_target_restore_both_se
             ];
             for target in &targets[..count] {
                 let mut replay = restored(&s);
-                engine::step(&mut s, Action::ChooseTarget(*target)).unwrap();
-                engine::step(&mut replay, Action::ChooseTarget(*target)).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(*target)).unwrap();
+                engine::issue_and_step_for_test(&mut replay, Action::ChooseTarget(*target))
+                    .unwrap();
                 assert_eq!(s, replay);
                 restored(&s);
                 if s.engine
@@ -311,12 +319,15 @@ fn genuine_paid_attack_zero_one_two_other_slots_and_every_target_restore_both_se
                     .is_some_and(|p| p.targets.len() < 3)
                 {
                     let before = s.clone();
-                    assert!(engine::step(&mut s, Action::ChooseTarget(*target)).is_err());
+                    assert!(
+                        engine::issue_and_step_for_test(&mut s, Action::ChooseTarget(*target))
+                            .is_err()
+                    );
                     assert_eq!(s, before);
                 }
             }
             if count < 3 {
-                engine::step(&mut s, Action::FinishEffectSelection).unwrap();
+                engine::issue_and_step_for_test(&mut s, Action::FinishEffectSelection).unwrap();
             }
             assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
             let facts = capture(&s, actor).unwrap();
@@ -785,7 +796,11 @@ fn genuine_paid_mixed_combat_held_and_ordered_native_positions_restore_both_seat
             let d = next(&mut s);
             if matches!(&d,Decision::DeclareAttackers{player,eligible}if *player==actor&&s.turn_key_v1()!=cast_turn&&eligible.contains(&source)&&eligible.contains(&other))
             {
-                engine::step(&mut s, Action::DeclareAttackers(vec![source, other])).unwrap();
+                engine::issue_and_step_for_test(
+                    &mut s,
+                    Action::DeclareAttackers(vec![source, other]),
+                )
+                .unwrap();
                 declared = true;
                 break;
             }
@@ -811,7 +826,7 @@ fn genuine_paid_mixed_combat_held_and_ordered_native_positions_restore_both_seat
         let mut copy = restored(&s);
         let order = vec![position, 1 - position];
         for b in [&mut s, &mut copy] {
-            engine::step(b, Action::OrderTriggers(order.clone())).unwrap();
+            engine::issue_and_step_for_test(b, Action::OrderTriggers(order.clone())).unwrap();
             assert!(matches!(next(b),Decision::ChooseTargets{spell,..}if spell==source));
             let f = capture(b, actor).unwrap();
             let row = &f.triggers[0];

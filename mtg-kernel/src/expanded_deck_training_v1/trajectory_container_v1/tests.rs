@@ -166,6 +166,7 @@ fn end_to_end_binary_and_learner_only_trajectories_match_json_state_sha256_bit_f
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -261,4 +262,82 @@ fn end_to_end_binary_and_learner_only_trajectories_match_json_state_sha256_bit_f
         lo_bytes < zstd_bytes,
         "expected learner-only smaller than full BinaryZstd1: {lo_bytes} vs {zstd_bytes}"
     );
+}
+
+#[test]
+fn issue1342_json_and_binary_headers_keep_the_recorded_hand_profile() {
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (mut t, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1, 0, 1]);
+    t.episode.deck_format = Some(crate::sideboard::DeckFormatV1::Limited40V1);
+    t.episode.cube_flat_action_contract = true;
+    for enabled in [false, true] {
+        t.episode.hand_knowledge_by_name_v2 = enabled;
+        let json = serde_json::to_vec(&t).unwrap();
+        let fields = read_any_collection_fields_v1(&json, MAX_FILE_BYTES).unwrap();
+        assert_eq!(
+            fields.episode.get("hand_knowledge_by_name_v2"),
+            enabled.then_some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(decode_any_v1(&json, MAX_FILE_BYTES).unwrap(), t);
+        for format in [
+            TrajectoryRecordFormatV1::BinaryV1,
+            TrajectoryRecordFormatV1::BinaryZstd1,
+        ] {
+            let bytes = encode_v1(&t, format).unwrap();
+            assert_eq!(
+                read_any_collection_fields_v1(&bytes, MAX_FILE_BYTES).unwrap(),
+                fields
+            );
+            let restored = decode_any_v1(&bytes, MAX_FILE_BYTES).unwrap();
+            assert_eq!(restored, t);
+            assert_eq!(encode_v1(&restored, format).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn issue1342_header_only_reads_refuse_conflicting_episode_keys() {
+    for json in [
+        r#"{"episode":{"hand_knowledge_by_name_v2":false,"hand_knowledge_by_name_v2":true}}"#,
+        r#"{"episode":{},"episode":{"hand_knowledge_by_name_v2":true}}"#,
+        r#"{"episode":{"hand_knowledge_by_name_v2":true},"episode":{}}"#,
+    ] {
+        assert!(read_any_collection_fields_v1(json.as_bytes(), MAX_FILE_BYTES).is_err());
+    }
+}
+
+#[test]
+fn issue1342_standalone_update_rejects_mixed_json_and_binary_pins() {
+    use crate::expanded_deck_training_v1::read_trajectory_batch_v1;
+    let root = crate::test_temp_dir_v1::TempTestDir::new_v1("cube-hand-pins");
+    let mut policy = FrozenPlayPolicyV1::training_fixture_v3();
+    let (mut t, _, _) = replay_fixture(&mut policy, None, 0, &[0, 1]);
+    t.episode.deck_format = Some(crate::sideboard::DeckFormatV1::Limited40V1);
+    t.episode.cube_flat_action_contract = true;
+    let mut record = |name: &str, enabled, binary| {
+        t.episode.id = name.into();
+        t.episode.hand_knowledge_by_name_v2 = enabled;
+        let bytes = if binary {
+            encode_v1(&t, TrajectoryRecordFormatV1::BinaryV1).unwrap()
+        } else {
+            serde_json::to_vec(&t).unwrap()
+        };
+        let path = root.join(name);
+        fs::write(&path, &bytes).unwrap();
+        PinnedFileV1 {
+            path,
+            sha256: sha(&bytes),
+        }
+    };
+    let old = record("old", false, false);
+    let first = record("first", true, true);
+    let second = record("second", true, false);
+    for workers in [1, 2] {
+        let pins = [first.clone(), second.clone()];
+        assert_eq!(read_trajectory_batch_v1(&pins, workers).unwrap().len(), 2);
+        for mixed in [[old.clone(), first.clone()], [first.clone(), old.clone()]] {
+            let error = read_trajectory_batch_v1(&mixed, workers).unwrap_err();
+            assert!(error.contains("cannot mix Cube hand profiles"), "{error}");
+        }
+    }
 }

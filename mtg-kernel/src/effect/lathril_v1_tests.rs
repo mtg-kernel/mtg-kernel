@@ -1,6 +1,8 @@
 //! FDN242 native Partial. Paid printing/actions; explicit native primitives
 //! exercise replacement, suppression, control and storage boundaries separately.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::{self, CardCapability, Keywords, Subtype},
     engine::{self, Action, Decision},
@@ -42,7 +44,7 @@ fn respond(state: &mut GameState, decision: Decision) {
         }
         other => panic!("Lathril native decision {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none(), "{:?}", state.engine.halted);
 }
 pub(crate) fn finish(state: &mut GameState) {
@@ -88,12 +90,12 @@ fn cast(
     );
     let source = put(state, actor, name, Zone::Hand);
     let before = taps(state, actor);
-    engine::step(state, Action::CastSpell(source)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(source)).unwrap();
     if let Some(target) = target {
         assert!(
             matches!(engine::advance_until_decision(state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&target))
         );
-        engine::step(state, Action::ChooseTarget(target)).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
     }
     assert!(
         matches!(engine::advance_until_decision(state), Decision::CastSpellOrPass { player, .. } if player == actor)
@@ -233,7 +235,11 @@ fn paid_ten_other_elf_cost_selection_restore_and_readonly_forgeries_both_seats()
         assert!(sick_elves
             .iter()
             .all(|&elf| sick_source.objects.get(elf).summoning_sick));
-        assert!(engine::step(&mut sick_source, Action::ActivateAbility(source, 0)).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut sick_source,
+            Action::ActivateAbility(source, 0)
+        )
+        .is_err());
         advance_to_next_main_for(&mut state, actor);
         assert!(!state.objects.get(source).summoning_sick);
         let elves = create_elves(&mut state, actor);
@@ -244,15 +250,19 @@ fn paid_ten_other_elf_cost_selection_restore_and_readonly_forgeries_both_seats()
         assert!(!engine::has_effective_subtype(&state, other, Subtype::Elf));
         let mut tapped_source = state.clone();
         tapped_source.objects.get_mut(source).tapped = true; // explicit cost permission primitive
-        assert!(engine::step(&mut tapped_source, Action::ActivateAbility(source, 0)).is_err());
+        assert!(engine::issue_and_step_for_test(
+            &mut tapped_source,
+            Action::ActivateAbility(source, 0)
+        )
+        .is_err());
         let mut nine = state.clone();
         nine.objects.get_mut(elves[9]).tapped = true;
         nine.objects.get_mut(elves[10]).tapped = true;
         assert!(
-            engine::step(&mut nine, Action::ActivateAbility(source, 0)).is_err(),
+            engine::issue_and_step_for_test(&mut nine, Action::ActivateAbility(source, 0)).is_err(),
             "source plus nine cannot pay"
         );
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         let Decision::ChooseCostTargets {
             cost_kind,
             remaining,
@@ -267,9 +277,11 @@ fn paid_ten_other_elf_cost_selection_restore_and_readonly_forgeries_both_seats()
         assert_eq!(candidates, elves);
         assert!(!candidates.contains(&source) && !candidates.contains(&other));
         let unchanged = state.clone();
-        assert!(engine::step(&mut state, Action::ChooseCostTarget(source)).is_err());
+        assert!(
+            engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(source)).is_err()
+        );
         assert_eq!(state, unchanged);
-        engine::step(&mut state, Action::ChooseCostTarget(elves[0])).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseCostTarget(elves[0])).unwrap();
         engine::advance_until_decision(&mut state);
         engine::validate_pending_activation(
             &state,
@@ -330,7 +342,7 @@ fn paid_ten_other_elf_cost_selection_restore_and_readonly_forgeries_both_seats()
                 assert!(
                     matches!(engine::advance_until_decision(branch), Decision::ChooseCostTargets { ref candidates, .. } if candidates.contains(&elf))
                 );
-                engine::step(branch, Action::ChooseCostTarget(elf)).unwrap();
+                engine::issue_and_step_for_test(branch, Action::ChooseCostTarget(elf)).unwrap();
             }
             assert!(
                 matches!(engine::advance_until_decision(branch), Decision::CastSpellOrPass { player, .. } if player == actor)
@@ -398,11 +410,16 @@ fn paid_combat_capture_publication_restore_departure_and_single_consumption_both
             }
             match decision {
                 Decision::DeclareAttackers { .. } => {
-                    engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+                    engine::issue_and_step_for_test(
+                        &mut state,
+                        Action::DeclareAttackers(vec![source]),
+                    )
+                    .unwrap();
                     attacked = true;
                 }
                 Decision::DeclareBlockers { .. } => {
-                    engine::step(&mut state, Action::DeclareBlockers(vec![])).unwrap()
+                    engine::issue_and_step_for_test(&mut state, Action::DeclareBlockers(vec![]))
+                        .unwrap()
                 }
                 other => respond(&mut state, other),
             }
@@ -569,12 +586,13 @@ fn paid_capture_direct_api_and_readonly_history_row_forgeries_both_seats() {
         // even while this combat trigger and its original public row wait below it.
         let mut activated = state.clone();
         let elves = create_elves(&mut activated, actor); // explicit native token setup
-        engine::step(&mut activated, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut activated, Action::ActivateAbility(source, 0))
+            .unwrap();
         for &elf in &elves[..10] {
             assert!(
                 matches!(engine::advance_until_decision(&mut activated), Decision::ChooseCostTargets { ref candidates, .. } if candidates.contains(&elf))
             );
-            engine::step(&mut activated, Action::ChooseCostTarget(elf)).unwrap();
+            engine::issue_and_step_for_test(&mut activated, Action::ChooseCostTarget(elf)).unwrap();
         }
         engine::advance_until_decision(&mut activated);
         assert_eq!(
@@ -697,7 +715,11 @@ fn paid_capture_direct_api_and_readonly_history_row_forgeries_both_seats() {
                         })
                         .unwrap()
                         .clone();
-                    forged.engine.event_history.push(publication);
+                    forged
+                        .engine
+                        .event_history
+                        .push(publication)
+                        .defer_crossing_v1();
                 }
             }
             let unchanged = forged.clone();
@@ -746,11 +768,12 @@ fn paid_longbow_granted_other_row_above_combat_trigger_keeps_native_owner_both_s
         let equipment = cast(&mut state, actor, "Viridian Longbow", None, 1);
         finish(&mut state);
         let before = taps(&state, actor);
-        engine::step(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(equipment, 0)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(source))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(source)))
+            .unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -770,11 +793,11 @@ fn paid_longbow_granted_other_row_above_combat_trigger_keeps_native_owner_both_s
                 .len(),
             1
         );
-        engine::step(&mut state, Action::ActivateAbility(source, 1)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 1)).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state), Decision::ChooseTargets { ref legal_targets, .. } if legal_targets.contains(&Target::Player(actor.opponent())))
         );
-        engine::step(
+        engine::issue_and_step_for_test(
             &mut state,
             Action::ChooseTarget(Target::Player(actor.opponent())),
         )
@@ -1023,14 +1046,18 @@ fn paid_actual_menace_block_prevention_and_double_strike_combat_both_seats() {
                 }
                 match decision {
                     Decision::DeclareAttackers { .. } => {
-                        engine::step(&mut state, Action::DeclareAttackers(vec![source])).unwrap();
+                        engine::issue_and_step_for_test(
+                            &mut state,
+                            Action::DeclareAttackers(vec![source]),
+                        )
+                        .unwrap();
                         attacked = true;
                     }
                     Decision::DeclareBlockers { .. } => {
                         if mode == 0 {
                             let unchanged = state.clone();
                             assert!(
-                                engine::step(
+                                engine::issue_and_step_for_test(
                                     &mut state,
                                     Action::DeclareBlockers(vec![(blockers[0], source)])
                                 )
@@ -1039,7 +1066,7 @@ fn paid_actual_menace_block_prevention_and_double_strike_combat_both_seats() {
                             );
                             assert_eq!(state, unchanged);
                         }
-                        engine::step(
+                        engine::issue_and_step_for_test(
                             &mut state,
                             Action::DeclareBlockers(if mode == 0 {
                                 blockers.iter().map(|&b| (b, source)).collect()
@@ -1049,7 +1076,7 @@ fn paid_actual_menace_block_prevention_and_double_strike_combat_both_seats() {
                         )
                         .unwrap();
                     }
-                    Decision::ChooseCombatDamageRange { .. } => engine::step(
+                    Decision::ChooseCombatDamageRange { .. } => engine::issue_and_step_for_test(
                         &mut state,
                         Action::ChooseCombatDamageRange { upper_half: false },
                     )

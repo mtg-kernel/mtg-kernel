@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     card_def::CARD_DEFS,
     engine::{self, Action, Decision},
@@ -35,7 +37,7 @@ pub(crate) fn quiet(state: &mut GameState, decision: Decision) {
         } => Action::FinishEffectSelection,
         other => panic!("unexpected V61 fixture decision {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 pub(crate) fn settle(state: &mut GameState) {
@@ -78,7 +80,7 @@ pub(crate) fn announce(
         .iter()
         .filter(|&&id| state.objects.get(id).tapped)
         .count();
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         let mut choice = engine::advance_until_decision(state);
         if let Decision::ChooseSpellMode {
@@ -96,14 +98,15 @@ pub(crate) fn announce(
             );
             assert_eq!((*player, *pending, *mode_count), (actor, spell, 2));
             assert_eq!(legal_modes.as_slice(), &[0, 1]);
-            engine::step(state, Action::ChooseSpellMode(0)).unwrap();
+            engine::issue_and_step_for_test(state, Action::ChooseSpellMode(0)).unwrap();
             choice = engine::advance_until_decision(state);
         }
         assert!(
             matches!(&choice,Decision::ChooseTargets{player,spell:pending,legal_targets,..}if *player==actor && *pending==spell && legal_targets.contains(&Target::Object(target))),
             "expected the paid spell's original target choice: {choice:?}"
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
     }
     assert!(
         matches!(engine::advance_until_decision(state),Decision::CastSpellOrPass{player,..}if player==actor)
@@ -222,7 +225,7 @@ fn paid_two_familiars_expose_exact_death_schedule_and_delayed_native_stages_rest
         assert!(facts.nine_lives_schedules.is_empty());
         let mut restored = assert_restore(&state);
         for branch in [&mut state, &mut restored] {
-            engine::step(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::OrderTriggers(vec![1, 0])).unwrap();
             let facts = capture(branch, actor).unwrap();
             assert_eq!(
                 facts
@@ -270,7 +273,7 @@ fn paid_two_familiars_expose_exact_death_schedule_and_delayed_native_stages_rest
         assert!(validate(&state, actor, &bad).is_err());
         let mut replay = assert_restore(&state);
         for branch in [&mut state, &mut replay] {
-            engine::step(branch, Action::OrderTriggers(vec![0, 1])).unwrap();
+            engine::issue_and_step_for_test(branch, Action::OrderTriggers(vec![0, 1])).unwrap();
             settle(branch);
             assert_eq!(branch.objects.get(one).counters.revival, 7);
             assert_eq!(branch.objects.get(two).counters.revival, 7);
@@ -298,7 +301,7 @@ pub(crate) fn raid_ready_with_kill(
         }
         quiet(&mut state, d);
     }
-    engine::step(&mut state, Action::DeclareAttackers(vec![alesha])).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![alesha])).unwrap();
     settle(&mut state);
     assert_eq!(engine::effective_power(&state, alesha), 3);
     for _ in 0..240 {
@@ -319,16 +322,17 @@ fn paid_alesha_raid_binds_actual_current_then_departure_power_and_public_target_
         let facts = capture(&state, actor).unwrap();
         assert!(facts.triggers.iter().any(|r|matches!(&r.program,ProgramV61::AleshaRaid{power,..}if power.amount==3 && power.source==PowerSourceV61::CurrentOriginalIncarnation)));
         assert_restore(&state);
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
         let bolt = put(&mut state, actor.opponent(), "Abrade", Zone::Hand);
         announce(&mut state, actor.opponent(), bolt, Some(alesha));
         let first = engine::advance_until_decision(&mut state);
         assert!(matches!(first,Decision::CastSpellOrPass{player,..}if player==actor.opponent()));
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(
             matches!(engine::advance_until_decision(&mut state),Decision::CastSpellOrPass{player,..}if player==actor)
         );
-        engine::step(&mut state, Action::Pass).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         assert!(matches!(
             engine::advance_until_decision(&mut state),
             Decision::CastSpellOrPass { .. }
@@ -377,11 +381,19 @@ fn paid_alesha_raid_binds_actual_current_then_departure_power_and_public_target_
                 }
                 4 => {
                     let unrelated = changed.engine.event_history[departure].clone();
-                    changed.engine.event_history.insert(receipt, unrelated);
+                    changed
+                        .engine
+                        .event_history
+                        .insert(receipt, unrelated)
+                        .defer_crossing_v1();
                 }
                 5 => {
                     let duplicate = changed.engine.event_history[receipt].clone();
-                    changed.engine.event_history.push(duplicate);
+                    changed
+                        .engine
+                        .event_history
+                        .push(duplicate)
+                        .defer_crossing_v1();
                 }
                 6 => changed.engine.event_history.swap(departure + 1, receipt),
                 _ => {

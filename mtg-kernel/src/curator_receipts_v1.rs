@@ -1,4 +1,6 @@
 //! Native Curator pile reveal and actual replacement-aware departures.
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     effect::EffectObjectBinding,
     event::CommittedEvent as E,
@@ -116,9 +118,13 @@ fn rows(state: &GameState) -> impl Iterator<Item = (usize, &JournalV1)> {
 }
 
 fn record(state: &mut GameState, journal: JournalV1) {
-    state.engine.event_history.push(E::CuratorReceiptV1 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::CuratorReceiptV1 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 
 pub(crate) fn record_reveal(

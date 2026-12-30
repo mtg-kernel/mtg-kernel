@@ -1,5 +1,10 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+mtg_kernel::fast_global_allocator!();
+
+#[path = "common/issue_v1.rs"]
+mod issue_v1;
+
 #[path = "pauper/affinity_wildfire_value.rs"]
 mod affinity_wildfire_value;
 #[path = "pauper/artifact_control.rs"]
@@ -50,6 +55,8 @@ mod final_pool_initiative_v1;
 mod flat_policy_v1;
 #[path = "pauper/gut_shot_ichor_wellspring.rs"]
 mod gut_shot_ichor_wellspring;
+#[path = "pauper/issue_helper_v1.rs"]
+mod issue_helper_v1;
 #[path = "pauper/journey_token_exile_v1.rs"]
 mod journey_token_exile_v1;
 #[path = "pauper/kshadow_combat_departure.rs"]
@@ -148,3 +155,33 @@ mod wildfire_utility_future_v1;
 mod winding_way;
 #[path = "pauper/xmage_counter_reference_windows.rs"]
 mod xmage_counter_reference_windows;
+
+/// Install the publication pair for a hand-built finalized stack spell.
+fn publish_fixture_cast(state: &mut mtg_kernel::state::GameState) {
+    use mtg_kernel::event::CommittedEvent;
+    let item = state.stack.last().unwrap();
+    let contract = item.v4.source_contract.unwrap();
+    let origin = contract.spell_cast_origin.unwrap();
+    let receipt = serde_json::from_value(serde_json::json!({
+        "spell_cast_history_index": state.engine.event_history.len() + 1,
+        "spell": item.source,
+        "owner": contract.owner,
+        "controller": item.controller,
+        "origin_zone": origin.origin_zone,
+        "origin_zone_change_count": origin.origin_zone_change_count,
+        "stack_zone_change_count": contract.zone_change_count,
+        "stack_item_id": item.v4.stack_item_id,
+        "public_identity": { "Known": { "card_def": contract.card_def } }
+    }))
+    .unwrap();
+    let cast = CommittedEvent::SpellCast {
+        spell: item.source,
+        controller: item.controller,
+    };
+    state
+        .engine
+        .event_history
+        .push(CommittedEvent::PublishedCastIdentityV1 { receipt })
+        .unwrap();
+    state.engine.event_history.push(cast).unwrap();
+}

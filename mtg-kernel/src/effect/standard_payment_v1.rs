@@ -3,9 +3,7 @@ use super::*;
 /// A resolution-time payment, not part of casting a spell, so mana that
 /// can't be spent to cast nonartifact spells pays it too.
 fn plan(state: &GameState, player: PlayerId, amount: u32) -> Option<crate::mana::PaymentPlan> {
-    crate::mana::plan_noncast_payment_v1(state, player, |state| {
-        crate::mana::plan_spell_mana_total_v1(&[], amount, player, state, false, &[], 0)
-    })
+    crate::mana::plan_noncast_total_v1(&[], amount, player, state, &[])
 }
 fn maximum(state: &GameState, player: PlayerId) -> Result<u16, String> {
     #[cfg(feature = "standard-magezero-fixtures")]
@@ -28,7 +26,7 @@ fn maximum(state: &GameState, player: PlayerId) -> Result<u16, String> {
     Ok(low as u16)
 }
 fn options(maximum: u16) -> Vec<EffectOp> {
-    (0..=maximum)
+    crate::engine::x_choices::draw_amounts(maximum)
         .map(|n| EffectOp::DrawCards {
             player: PlayerRef::Controller,
             count: u32::from(n),
@@ -102,8 +100,9 @@ pub(super) fn pay_and_draw(
     let payment = plan(state, pending.ctx.controller, u32::from(amount))
         .ok_or("optional payment became unpayable")?;
     crate::engine::pay_plan(state, pending.ctx.controller, &payment);
+    crate::step_bound_v1::crossed_native_v1(state)?;
     // The completed payment fixes the count of a draw staged for replacements.
-    if super::standard_staged_draws_v1::stage_paid_draw(state, pending, amount, path) {
+    if super::standard_staged_draws_v1::stage_paid_draw(state, pending, amount, path)? {
         return Ok(());
     }
     execute(

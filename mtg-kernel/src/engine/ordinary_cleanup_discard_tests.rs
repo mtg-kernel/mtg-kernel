@@ -35,11 +35,11 @@ fn genuine_paid_employment_control_expires_after_issued_cleanup_discard_both_sea
         assert!(matches!(advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, castable_spells, .. }
                 if player == actor && castable_spells.contains(&employment)));
-        step(&mut state, Action::CastSpell(employment)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(employment)).unwrap();
         assert!(matches!(advance_until_decision(&mut state),
             Decision::ChooseTargets { player, legal_targets, .. }
                 if player == actor && legal_targets.contains(&Target::Object(archer))));
-        step(&mut state, Action::ChooseTarget(Target::Object(archer))).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(archer))).unwrap();
         assert!(matches!(advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player, .. } if player == actor));
         assert!(state.engine.pending_cast.is_none());
@@ -107,7 +107,7 @@ fn genuine_paid_employment_control_expires_after_issued_cleanup_discard_both_sea
         let discarded = choices[0];
         let generation = state.objects.get(discarded).zone_change_count;
         let before_discard = state.engine.event_history.len();
-        step(&mut state, Action::Discard(vec![discarded])).unwrap();
+        issue_and_step_for_test(&mut state, Action::Discard(vec![discarded])).unwrap();
         for _ in 0..32 {
             let decision = advance_until_decision(&mut state);
             if state.objects.get(archer).controller == actor.opponent() {
@@ -202,12 +202,12 @@ fn genuine_paid_cleanup_death_priority_new_growth_repeat_and_restored_origin_bot
         assert!(
             matches!(next(state),Decision::CastSpellOrPass{player,castable_spells,..} if player==actor && castable_spells.contains(&card))
         );
-        step(state, Action::CastSpell(card)).unwrap();
+        issue_and_step_for_test(state, Action::CastSpell(card)).unwrap();
         if let Some(target) = target {
             assert!(
                 matches!(next(state),Decision::ChooseTargets{legal_targets,..} if legal_targets.contains(&Target::Object(target)))
             );
-            step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target))).unwrap();
         }
         assert!(matches!(next(state),Decision::CastSpellOrPass{player,..} if player==actor));
         assert!(state.engine.pending_cast.is_none());

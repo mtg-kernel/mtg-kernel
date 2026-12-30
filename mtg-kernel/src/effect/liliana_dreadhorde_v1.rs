@@ -1,6 +1,8 @@
 //! FDN176 native Partial491 with exact black 2/2 Zombie Partial492.
 //! Registration follows the actual committed Tinybones490 prerequisite.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{event::CommittedEvent as E, ids::StackItemId, state::StackItemKind};
 use serde::{Deserialize, Serialize};
 #[path = "liliana_dreadhorde_public_v73.rs"]
@@ -275,9 +277,13 @@ fn rows(state: &GameState) -> impl DoubleEndedIterator<Item = (usize, &JournalV1
         })
 }
 fn append(state: &mut GameState, journal: JournalV1) {
-    state.engine.event_history.push(E::LilianaDreadhordeV1 {
-        journal: Box::new(journal),
-    });
+    state
+        .engine
+        .event_history
+        .push(E::LilianaDreadhordeV1 {
+            journal: Box::new(journal),
+        })
+        .defer_crossing_v1();
 }
 fn at(state: &GameState, index: u64) -> Result<&JournalV1, String> {
     match usize::try_from(index)
@@ -872,6 +878,7 @@ fn stage(
                 choice: Box::new(c.clone()),
             },
         );
+        crate::step_bound_v1::crossed_native_v1(state)?;
         let count = u16::try_from(count).map_err(|_| "Liliana native menu cardinality overflow")?;
         p.choice = Some(PendingEffectChoice::SelectTargets {
             player,
@@ -907,16 +914,23 @@ fn stage(
             sacrificed: sacrificed.clone(),
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Liliana sacrifice dispatch");
     for b in &sacrificed {
-        event::log_sacrifice(state, b.object);
+        event::log_sacrifice_owned(state, b.object, None)
+            .map_err(BoundCrossedV1::into_native_v1)?;
+        #[cfg(test)]
+        crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Liliana sacrifice follow-up");
     }
-    event::propose_and_commit_batch(
+    event::try_propose_and_commit_batch(
         state,
         destinations
             .iter()
             .map(|b| event::ProposedEvent::zone_change(b.object, Zone::Graveyard))
             .collect(),
-    );
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
     if state.engine.halted.is_some() {
         return Err("Liliana simultaneous native sacrifice batch halted".into());
     }
@@ -961,6 +975,7 @@ pub(super) fn start(
             choice: Box::new(c.clone()),
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     stage(state, p, c)
 }
 pub(super) fn advance(

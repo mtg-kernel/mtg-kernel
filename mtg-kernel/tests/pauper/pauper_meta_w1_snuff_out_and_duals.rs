@@ -83,7 +83,7 @@ fn pass_until_stack_len(state: &mut GameState, wanted: usize) -> Decision {
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::GameOver { .. } | Decision::Halted { .. } => return decision,
             other => panic!("unexpected decision while resolving the stack: {other:?}"),
         }
@@ -110,12 +110,12 @@ fn advance_to_players_next_main1(state: &mut GameState, player: PlayerId) {
             {
                 return;
             }
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             Decision::DeclareAttackers { .. } => {
-                engine::step(state, Action::DeclareAttackers(Vec::new())).unwrap();
+                crate::issue_v1::step(state, Action::DeclareAttackers(Vec::new())).unwrap();
             }
             Decision::DeclareBlockers { .. } => {
-                engine::step(state, Action::DeclareBlockers(Vec::new())).unwrap();
+                crate::issue_v1::step(state, Action::DeclareBlockers(Vec::new())).unwrap();
             }
             other => panic!("unexpected decision while advancing to the next Main1: {other:?}"),
         }
@@ -168,7 +168,7 @@ fn snuff_out_offers_the_life_payment_only_with_a_swamp() {
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
 
-    engine::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
     match engine::advance_until_decision(&mut state) {
         Decision::ChooseTargets { legal_targets, .. } => {
             assert!(legal_targets.contains(&Target::Object(victim)));
@@ -179,7 +179,7 @@ fn snuff_out_offers_the_life_payment_only_with_a_swamp() {
         }
         other => panic!("expected ChooseTargets, got {other:?}"),
     }
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
 
     // Only the alternative cost is payable (still not enough mana for the
     // printed cost), so `ChooseCastMode` auto-resolves without a decision --
@@ -227,8 +227,8 @@ fn snuff_out_still_casts_for_mana_without_a_swamp() {
         }
         other => panic!("expected CastSpellOrPass, got {other:?}"),
     }
-    engine::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(snuff_out)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(victim))).unwrap();
     // Only the printed cost is payable (no Swamp), so `ChooseCastMode`
     // auto-resolves to `CastMode::Normal`.
     pass_until_stack_empty(&mut state);
@@ -250,7 +250,7 @@ fn snuff_out_still_casts_for_mana_without_a_swamp() {
 fn contaminated_aquifer_enters_tapped_and_taps_for_u_or_b() {
     let mut state = ready_main1(&["Island"; 8], &["Island"; 8]);
     let land = put_object(&mut state, PlayerId::P0, "Contaminated Aquifer", Zone::Hand);
-    engine::step(&mut state, Action::PlayLand(land)).unwrap();
+    crate::issue_v1::step(&mut state, Action::PlayLand(land)).unwrap();
     assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
     assert!(
         state.objects.get(land).tapped,
@@ -263,7 +263,7 @@ fn contaminated_aquifer_enters_tapped_and_taps_for_u_or_b() {
         "untapped by P0's own next untap step"
     );
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(land, ManaColor::U),
     )
@@ -272,7 +272,7 @@ fn contaminated_aquifer_enters_tapped_and_taps_for_u_or_b() {
     assert_eq!(state.players[0].mana_pool[ManaColor::U.pool_index()], 1);
 
     state.objects.get_mut(land).tapped = false;
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ActivateManaAbilityChoice(land, ManaColor::B),
     )

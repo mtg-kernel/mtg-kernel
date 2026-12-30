@@ -1,6 +1,8 @@
 //! Actual paid native deaths. No receipt, trigger or continuation is installed
 //! by these fixtures; negative branches edit only copies of actual output.
 use super::*;
+#[allow(unused_imports)] // Some deferring sites are feature-gated.
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::{
     engine::{self, Action, Decision},
     ids::{ObjectId, PlayerId},
@@ -20,7 +22,7 @@ fn quiet(state: &mut GameState, decision: Decision) {
         Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
         other => panic!("unexpected paid death fixture decision: {other:?}"),
     };
-    engine::step(state, action).unwrap();
+    engine::issue_and_step_for_test(state, action).unwrap();
     assert!(state.engine.halted.is_none());
 }
 
@@ -63,14 +65,15 @@ fn cast(state: &mut GameState, actor: PlayerId, spell: ObjectId, target: Option<
     };
     let before = tapped(state);
     let mana_value = CARD_DEFS[usize::from(state.objects.get(spell).card_def)].mana_value;
-    engine::step(state, Action::CastSpell(spell)).unwrap();
+    engine::issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
     if let Some(target) = target {
         let decision = engine::advance_until_decision(state);
         assert!(
             matches!(decision, Decision::ChooseTargets { legal_targets, .. }
             if legal_targets.contains(&Target::Object(target)))
         );
-        engine::step(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        engine::issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(target)))
+            .unwrap();
     }
     assert!(matches!(engine::advance_until_decision(state),
         Decision::CastSpellOrPass { player, .. } if player == actor));
@@ -239,10 +242,14 @@ fn paid_alesha_death_keeps_spinner_hunter_lki_and_refuses_departure_receipt_tamp
                     history.remove(alesha_at);
                 }
                 2 => {
-                    history.insert(niv_at, history[niv_at].clone());
+                    history
+                        .insert(niv_at, history[niv_at].clone())
+                        .defer_crossing_v1();
                 }
                 3 => {
-                    history.insert(alesha_at, history[alesha_at].clone());
+                    history
+                        .insert(alesha_at, history[alesha_at].clone())
+                        .defer_crossing_v1();
                 }
                 4 => history.swap(niv_at, alesha_at),
                 5 => {
@@ -279,13 +286,15 @@ fn paid_alesha_death_keeps_spinner_hunter_lki_and_refuses_departure_receipt_tamp
                     }
                 }
                 9 => {
-                    history.insert(
-                        capture_at,
-                        CommittedEvent::LifeGain {
-                            player: actor,
-                            amount: 1,
-                        },
-                    );
+                    history
+                        .insert(
+                            capture_at,
+                            CommittedEvent::LifeGain {
+                                player: actor,
+                                amount: 1,
+                            },
+                        )
+                        .defer_crossing_v1();
                 }
                 10 => {
                     if let CommittedEvent::AleshaPowerLkiV1 {

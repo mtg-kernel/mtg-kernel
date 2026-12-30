@@ -7,6 +7,7 @@ use crate::policy_observation_v6::{
 };
 #[cfg(test)]
 use crate::state::GameState;
+use std::borrow::Cow;
 
 const COMMITMENT_DOMAIN_V3: &[u8] = b"mtg-kernel-flat-action-candidate-v3\0";
 
@@ -187,6 +188,13 @@ pub struct FlatActionDecisionSliceV3 {
     pub active_object_count: u16,
 }
 
+#[derive(Debug)]
+struct ValidatedV3Cache<'a> {
+    cache: &'a FlatActionDecisionCacheV2,
+    candidates: Cow<'a, [CorePolicyActionCandidateV1]>,
+    live_candidates: &'a [CorePolicyActionCandidateV1],
+}
+
 fn extensions(
     session: &FastActorSessionV1,
     current: &FastActorCurrentDecisionV1,
@@ -202,30 +210,82 @@ fn extensions(
     })
 }
 
-/// `pub(super)`, not private: `flat_action_v4.rs` reuses this unmodified to
-/// re-derive the same decision-local-library canonical reordering its own
-/// `current.candidates` must already satisfy (see that module's
-/// `validate_origin_decision_against_reordered_candidates_v4`). Nothing
-/// about this function's behavior changes for the V3 path.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CLONED_NORMALIZATION_ROWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Preparation and error diagnostics need the original rows on failure.
+/// Replace the caller's menu only after all checks and filters succeed.
 pub(super) fn normalize_candidates(
     candidates: &mut Vec<CorePolicyActionCandidateV1>,
     extension: &PolicyObservationExtensionsV6,
     session: &FastActorSessionV1,
     origin: &PolicyDecisionV5,
 ) -> Result<(), FlatActionDecisionSliceErrorV1> {
+    let working = candidates.clone();
+    #[cfg(test)]
+    CLONED_NORMALIZATION_ROWS.set(CLONED_NORMALIZATION_ROWS.get() + working.len());
+    *candidates = normalize_owned_candidates(working, extension, session, origin)?;
+    Ok(())
+}
+
+/// FlatV4 rebuilds a private raw menu for validation. Once its binding and
+/// origin are checked, that allocation can be used for normalization.
+pub(super) fn normalize_owned_candidates(
+    mut normalized: Vec<CorePolicyActionCandidateV1>,
+    extension: &PolicyObservationExtensionsV6,
+    session: &FastActorSessionV1,
+    origin: &PolicyDecisionV5,
+) -> Result<Vec<CorePolicyActionCandidateV1>, FlatActionDecisionSliceErrorV1> {
     use crate::rl::CanonicalEffectRowsErrorV1 as RowsError;
     let state = &session.state;
-    let mut normalized = candidates.clone();
     // Preserve the frozen error distinction as well as ordering.
     // CubeV1 also places a Doomsday pile's public graveyard cards after the
     // decision-local library cards (`rl::cube_v1_decision_local_library`).
-    crate::rl::canonical_effect_rows_v1(&mut normalized, extension, session.is_cube_v1()).map_err(
-        |error| match error {
+    // FlatV9 interposed effect authority (design v8 B23): inside the V9
+    // scope, a CubeV1 menu whose issuer the engine's own entry-choice chain
+    // proves keeps its live source while another effect is suspended.
+    let interposed = (session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1())
+        .then(|| crate::flat_policy_v6::interposed_source_v1(state, origin, &normalized))
+        .flatten()
+        .map(|source| source.0);
+    // FlatV9 copy entry (C/R addendum v3 B38): an admitted copy menu keeps
+    // its checkpoint's candidate order. Its decision-local library holds the
+    // Tinker entrant, the rows' Source, never their targets.
+    let copy_entry = session.is_cube_v1()
+        && crate::flat_policy_v6::in_v9_scope_v1()
+        && crate::flat_policy_v6::copy_entry_admitted_v1(state);
+    if !copy_entry {
+        crate::rl::canonical_effect_rows_v1(
+            &mut normalized,
+            extension,
+            session.is_cube_v1(),
+            interposed,
+        )
+        .map_err(|error| match error {
             RowsError::SourceMismatch => FlatActionDecisionSliceErrorV1::InvalidActionReference,
             RowsError::NonLibraryRow => FlatActionDecisionSliceErrorV1::InvalidDecisionRelation,
             RowsError::HiddenLibraryRow => FlatActionDecisionSliceErrorV1::HiddenActionReference,
-        },
-    )?;
+        })?;
+    }
+    // FlatV9 legend keep-one (design v8 B10): inside the V9 scope a CubeV1
+    // legend menu follows its members' public order, never the engine's
+    // arena-id member order.
+    if session.is_cube_v1()
+        && crate::flat_policy_v6::in_v9_scope_v1()
+        && !crate::flat_policy_v6::rule_h_v1::legend_order_disabled_v1()
+        && matches!(
+            origin,
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                Decision::ChooseLegendPermanent { .. }
+            ))
+        )
+    {
+        crate::flat_policy_v6::legend_public_order_v1(state, &mut normalized)
+            .map_err(|()| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?;
+    }
     // V5's original pair remains the private origin contract. V3 must not
     // offer an exclusion that makes the eventual declaration illegal. Apply
     // the engine's requirement at this creature's own prefix, before scoring.
@@ -303,11 +363,89 @@ pub(super) fn normalize_candidates(
     if normalized.is_empty() {
         return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
     }
-    *candidates = normalized;
-    Ok(())
+    Ok(normalized)
 }
 
 pub(super) fn prepare_and_build_v3(
+    session: &FastActorSessionV1,
+    current: &mut FastActorCurrentDecisionV1,
+) -> Result<FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1> {
+    if !session.is_cube_v1() {
+        return prepare_and_build_frozen_v3(session, current);
+    }
+    let (_, result, stored) = cube_preparation_v1(session, current);
+    current.candidates = stored;
+    result
+}
+
+/// CubeV1, V9-compatible preparation (design v8 B5) of `current`, whose
+/// candidates are the raw list: the frozen preparation's decision (its
+/// candidates prepared with the frozen extension and normalizer, or raw
+/// where either refuses) and V3 cache result, both exactly the base's, and
+/// the candidates B5 stores. Those follow the FlatV9 normalizer (the V9
+/// scope: a life-payment Ward accepted, the interposed-authority rule, the
+/// public legend and search orders) wherever it can differ from the frozen
+/// one; everywhere else they are the frozen preparation's, as before.
+fn cube_preparation_v1(
+    session: &FastActorSessionV1,
+    current: &FastActorCurrentDecisionV1,
+) -> (
+    FastActorCurrentDecisionV1,
+    Result<FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1>,
+    Vec<crate::rl::CorePolicyActionCandidateV1>,
+) {
+    let mut frozen = current.clone();
+    let result = prepare_and_build_frozen_v3(session, &mut frozen);
+    let mut candidates = frozen.candidates.clone();
+    if result.is_err()
+        || crate::flat_policy_v6::v9_preparation_reorders_v1(
+            session.game_state(),
+            &current.origin_decision,
+        )
+    {
+        let _scope = crate::flat_policy_v6::v9_scope_v1();
+        if let Ok(extension) =
+            crate::rl::policy_observation_extensions_cube_v1(&session.state, current.actor)
+        {
+            let mut normalized = current.candidates.clone();
+            if normalize_candidates(
+                &mut normalized,
+                &extension,
+                session,
+                &current.origin_decision,
+            )
+            .is_ok()
+            {
+                candidates = normalized;
+            }
+        }
+    }
+    (frozen, result, candidates)
+}
+
+/// `current` with the candidates base stored for a CubeV1 decision (design
+/// v8 B3, B5): the raw candidates, rebuilt from the origin decision,
+/// prepared with the frozen extension and normalizer, or raw where either
+/// refuses. Only when the live list is exactly the list B5 stores for those
+/// raw candidates; None otherwise, and when the raw list cannot be rebuilt.
+/// Outside the V9 scope the V4 slice reads the returned candidates instead
+/// of the V9-compatible order B5 may store, so FlatV4, V7 and V8 scoring of
+/// a Cube session returns exactly base's result; any other live list is
+/// read as it is, so the V4 comparison checks the live rows as base checked
+/// its own.
+pub(super) fn frozen_prepared_current_v1(
+    session: &FastActorSessionV1,
+    current: &FastActorCurrentDecisionV1,
+) -> Option<FastActorCurrentDecisionV1> {
+    let raw = crate::rl::core_policy_action_candidates_v5(&current.origin_decision, &session.state)
+        .ok()?;
+    let mut fresh = current.clone();
+    fresh.candidates = raw;
+    let (frozen, _, stored) = cube_preparation_v1(session, &fresh);
+    (stored == current.candidates).then_some(frozen)
+}
+
+fn prepare_and_build_frozen_v3(
     session: &FastActorSessionV1,
     current: &mut FastActorCurrentDecisionV1,
 ) -> Result<FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1> {
@@ -421,18 +559,39 @@ fn build_with_extensions(
             current.actor.into(),
             ref_start,
             |role, order_index, associated_order, reference| {
-                let historical = if role == FlatActionRefRoleV1::Source {
-                    extension
-                        .historical_public_sources
-                        .iter()
-                        .enumerate()
-                        .find(|(_, row)| {
-                            row.context == HistoricalSourceContextV6::PendingEffect
-                                && row.source == *reference
-                        })
-                } else {
-                    None
-                };
+                let historical =
+                    if role == FlatActionRefRoleV1::Source {
+                        extension
+                            .historical_public_sources
+                            .iter()
+                            .enumerate()
+                            .find(|(_, row)| {
+                                row.context == HistoricalSourceContextV6::PendingEffect
+                                    && row.source == *reference
+                            })
+                    } else if let Some(stack_index) =
+                        crate::flat_policy_v6::stack_targets_v1::stack_target_record_index_v1(
+                            role,
+                            &candidate.semantic,
+                        )
+                    {
+                        // FlatV9 stack-item target (design v8 B17): a nonspell
+                        // entry resolves through its own Stack-context record,
+                        // keyed by the targeted index, never by its source.
+                        let record = extension.historical_public_sources.iter().enumerate().find(
+                            |(_, row)| {
+                                row.context == HistoricalSourceContextV6::Stack { stack_index }
+                            },
+                        );
+                        match record {
+                            Some((_, row)) if row.source != *reference => {
+                                return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
+                            }
+                            record => record,
+                        }
+                    } else {
+                        None
+                    };
                 let library = extension
                     .decision_local_library
                     .as_ref()
@@ -620,9 +779,21 @@ impl FastActorSessionV1 {
 
     #[cfg(test)]
     pub(crate) fn from_v3_fixture_state(state: GameState) -> Self {
+        Self::from_v3_fixture_state_with_combat_decisions(state, Default::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_v3_fixture_state_with_combat_decisions(
+        state: GameState,
+        combat_decisions: crate::policy_surface_v5::CombatDecisionsV1,
+    ) -> Self {
         let mut session = Self::reset_with_limits(23, 91, 10_000, 10_000);
         session.state = state;
         session.surface = PolicySurfaceV5::new_for_session();
+        session
+            .surface
+            .set_combat_decisions_v1(combat_decisions)
+            .unwrap();
         session.environment_revision = 0;
         session.policy_step_count = 0;
         session.physical_decision_count = 0;
@@ -652,6 +823,95 @@ impl FastActorSessionV1 {
     #[allow(dead_code)]
     pub(crate) fn from_cube_v1_fixture_state(state: GameState) -> Self {
         let mut session = Self::from_v3_fixture_state_without_advance(state);
+        session.flat_action_contract_mode = FlatActionContractModeV1::CubeV1;
+        session.advance_to_decision_or_terminal();
+        session
+    }
+
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn from_cube_v1_engine_windows_fixture_state(state: GameState) -> Self {
+        let mut session = Self::from_v3_fixture_state_without_advance(state);
+        session.surface = PolicySurfaceV5::new_with_priority_mode_v1(
+            crate::surface_v2::PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Off,
+        );
+        session.flat_action_contract_mode = FlatActionContractModeV1::CubeV1;
+        session.advance_to_decision_or_terminal();
+        session
+    }
+
+    /// The live decision's origin and stored candidates, for the FlatV9
+    /// interposed-authority marker (design v8 B24). None without a decision.
+    pub(crate) fn current_origin_and_candidates_v9(
+        &self,
+    ) -> Option<(&PolicyDecisionV5, &[CorePolicyActionCandidateV1])> {
+        let current = self.current.as_ref()?;
+        Some((&current.origin_decision, &current.candidates))
+    }
+
+    /// Test-only alteration of the live decision's origin and stored candidates
+    /// (design v8 B10, B15, B28 negatives): every cache is dropped, so the
+    /// next encode validates the altered menu from scratch.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn alter_current_v9(
+        &mut self,
+        alter: impl FnOnce(&mut PolicyDecisionV5, &mut Vec<CorePolicyActionCandidateV1>),
+    ) {
+        let current = self.current.as_mut().expect("a live decision");
+        alter(&mut current.origin_decision, &mut current.candidates);
+        current.flat_action_cache = None;
+        current.flat_action_cache_error = None;
+        current.flat_action_cache_v2 = None;
+        current.flat_action_cache_error_v2 = None;
+    }
+
+    /// The action object of each reference of the decision's V4 action slice,
+    /// in reference order: one per scorer reference, which the scorer
+    /// converts one to one and in order (FlatV9 rule H, design v8 B20 slot
+    /// 7). Recomputed from the session, read only.
+    pub(crate) fn v4_action_slice_objects_v9(
+        &self,
+        expected: FastActorDecisionV1,
+    ) -> Result<Vec<FlatActionObjectV2>, crate::flat_policy_v2::FlatDecisionErrorV2> {
+        use crate::flat_policy_v2::FlatDecisionErrorV2;
+        let count = usize::try_from(expected.legal_action_count)
+            .map_err(|_| FlatDecisionErrorV2::CheckedIntegerRange)?;
+        let capacity = count
+            .checked_mul(FLAT_ACTION_MAX_TRIGGER_ORDER_REFS_V1)
+            .ok_or(FlatDecisionErrorV2::CheckedIntegerRange)?;
+        let mut actions = vec![FlatActionCoreV1::default(); count];
+        let mut refs = vec![FlatActionRefV2::default(); capacity];
+        let mut objects = vec![FlatActionObjectV2::default(); capacity];
+        let slice = self
+            .encode_current_flat_action_slice_v4(
+                expected,
+                &mut FlatActionDecisionSliceBuffersV2 {
+                    actions: &mut actions,
+                    refs: &mut refs,
+                    objects: &mut objects,
+                },
+            )
+            .map_err(|_| FlatDecisionErrorV2::InvalidReference)?;
+        let active = usize::try_from(slice.active_ref_count)
+            .map_err(|_| FlatDecisionErrorV2::CheckedIntegerRange)?;
+        refs.get(..active)
+            .ok_or(FlatDecisionErrorV2::CheckedIntegerRange)?
+            .iter()
+            .map(|reference| {
+                objects
+                    .get(usize::from(reference.object_index))
+                    .copied()
+                    .ok_or(FlatDecisionErrorV2::InvalidReference)
+            })
+            .collect()
+    }
+
+    /// As `from_cube_v1_fixture_state`, with the `limited40-v1` staged
+    /// trigger-order gate (#1036) that every real Cube session sets.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn from_cube_v1_limited40_fixture_state(state: GameState) -> Self {
+        let mut session = Self::from_v3_fixture_state_without_advance(state);
+        session.surface.set_limited40_trigger_order_next_v1();
         session.flat_action_contract_mode = FlatActionContractModeV1::CubeV1;
         session.advance_to_decision_or_terminal();
         session
@@ -760,6 +1020,7 @@ impl FastActorSessionV1 {
         starting_player: PlayerId,
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         Self::reset_explicit_decks_v2_with_contract_v1(
             episode_id,
@@ -772,7 +1033,63 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            hand_knowledge_by_name_v2,
+            |_| Ok(()),
         )
+        .map(|(session, ())| session)
+    }
+
+    /// Same order as the ordinary explicit V3 reset. Advance under V2,
+    /// then install V3. Only the trusted caller receives the opening hash.
+    pub(crate) fn reset_registered_opening_v1(
+        seed: u64,
+        max_physical_decisions: u64,
+        max_policy_steps: u64,
+        deck_ids: SessionDeckIdsV1,
+        mainboards: [Vec<u16>; 2],
+        starting_player: PlayerId,
+    ) -> Result<(Self, String), RlSessionError> {
+        let (session, receipt) = Self::reset_explicit_decks_v2_with_contract_v1(
+            1,
+            seed,
+            max_physical_decisions,
+            max_policy_steps,
+            deck_ids,
+            mainboards,
+            Some(starting_player),
+            [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
+            None,
+            FlatActionContractModeV1::V2,
+            false,
+            |state| {
+                if state.active_player != starting_player
+                    || state
+                        .players
+                        .iter()
+                        .any(|p| p.hand.len() != 7 || p.library.len() != 53)
+                {
+                    return Err(session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "unexpected registered opening",
+                    ));
+                }
+                let cards = state.players.each_ref().map(|p| {
+                    [&p.hand, &p.library].map(|zone| {
+                        zone.iter()
+                            .map(|&id| state.objects.get(id).card_def)
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let bytes = serde_json::to_vec(&cards).map_err(|_| {
+                    session_error(
+                        RlSessionErrorCode::EnvironmentRandomization,
+                        "opening serialization failed",
+                    )
+                })?;
+                Ok(format!("{:x}", Sha256::digest(bytes)))
+            },
+        )?;
+        Ok((session.into_flat_action_v3(), receipt))
     }
 
     pub fn reset_with_decks_and_limits_flat_action_v3(
@@ -795,11 +1112,21 @@ impl FastActorSessionV1 {
     fn validated_v3_cache(
         &self,
         expected: FastActorDecisionV1,
-    ) -> Result<&FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1> {
-        let current = self
+    ) -> Result<ValidatedV3Cache<'_>, FlatActionDecisionSliceErrorV1> {
+        let live = self
             .current
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::NoCurrentDecision)?;
+        // As the V4 slice does (design v8 B3): outside the V9 scope a CubeV1
+        // decision whose live list is exactly what B5 stores is checked with
+        // the candidates base stored. B5 may store the V9-compatible order
+        // (a search under the search tie rule, a legend menu), which these
+        // checks would otherwise refuse earlier and differently than base
+        // did. Any other live list is checked as it is.
+        let frozen = (self.is_cube_v1() && !crate::flat_policy_v6::in_v9_scope_v1())
+            .then(|| frozen_prepared_current_v1(self, live))
+            .flatten();
+        let current = frozen.as_ref().unwrap_or(live);
         flat_validate_expected_decision_v1(self, current, expected).inspect_err(|error| {
             capture_action_error_v3(self, current, "expected_decision_binding", error, None);
         })?;
@@ -813,14 +1140,23 @@ impl FastActorSessionV1 {
             capture_action_error_v3(self, current, "stored_prepare_error", &error, None);
             return Err(error);
         }
-        let cache = current
+        let cache = live
             .flat_action_cache_v2
             .as_ref()
             .ok_or(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
         validate_cache(self, current, cache).inspect_err(|error| {
             capture_action_error_v3(self, current, "cache_validation", error, None);
         })?;
-        Ok(cache)
+        let live_candidates = live.candidates.as_slice();
+        let candidates = match frozen {
+            Some(frozen) => Cow::Owned(frozen.candidates),
+            None => Cow::Borrowed(live_candidates),
+        };
+        Ok(ValidatedV3Cache {
+            cache,
+            candidates,
+            live_candidates,
+        })
     }
 
     pub fn encode_current_flat_action_slice_v3(
@@ -828,7 +1164,7 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         buffers: &mut FlatActionDecisionSliceBuffersV2<'_>,
     ) -> Result<FlatActionDecisionSliceV3, FlatActionDecisionSliceErrorV1> {
-        let cache = self.validated_v3_cache(expected)?;
+        let cache = self.validated_v3_cache(expected)?.cache;
         let (a, r, o) = (cache.actions.len(), cache.refs.len(), cache.objects.len());
         if buffers.actions.len() < a {
             return Err(FlatActionDecisionSliceErrorV1::InsufficientActionCapacity {
@@ -859,14 +1195,15 @@ impl FastActorSessionV1 {
         })
     }
 
-    /// The observation the FlatV3 scorer encodes: the raw observation below
-    /// with an unread per-turn attack count omitted
-    /// (`flat_action_v4::attack_count_v1`, #454).
+    /// Preserve the scorer's cleanup board (#1118) and omit the unread
+    /// per-turn attack count (`flat_action_v4::attack_count_v1`, #454).
     pub(crate) fn flat_policy_observation_v3(
         &self,
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
-        let mut observation = self.flat_policy_observation_raw_v3(expected)?;
+        self.validated_v3_cache(expected)?;
+        let mut observation =
+            self.observe_validated_flat_decision(self.current.as_ref().unwrap(), true)?;
         if self.is_cube_v1() && observation.projection.public_shroud.is_some() {
             return Err(FlatActionDecisionSliceErrorV1::UnsupportedActionSemantic);
         }
@@ -881,7 +1218,19 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
     ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
         self.validated_v3_cache(expected)?;
-        let current = self.current.as_ref().unwrap();
+        self.observe_validated_flat_decision(self.current.as_ref().unwrap(), false)
+    }
+
+    /// V3 and V4 validate different action bindings against the native
+    /// world. Only after that check may their scorers project the board.
+    pub(super) fn observe_validated_flat_decision(
+        &self,
+        current: &FastActorCurrentDecisionV1,
+        scoring: bool,
+    ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
+        if !self.is_cube_v1() && crate::eternal_e5a_v1::phasing::any(&self.state) {
+            return Err(FlatActionDecisionSliceErrorV1::UnsupportedPhasing);
+        }
         let observation = if self.is_cube_v1() {
             crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
                 &self.state,
@@ -893,8 +1242,13 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         } else {
+            let board = if scoring {
+                crate::engine::ordinary_cleanup_v1::pauper_scoring_view(&self.state)
+            } else {
+                None
+            };
             crate::rl::observe_policy_v6_unhashed_for_flat_policy(
-                &self.state,
+                board.as_deref().unwrap_or(&self.state),
                 &self.surface,
                 current.actor,
                 self.policy_step_count,
@@ -903,7 +1257,12 @@ impl FastActorSessionV1 {
                 current.substep_count,
             )
         };
-        observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)
+        let observation =
+            observation.map_err(|_| FlatActionDecisionSliceErrorV1::CorruptCurrentBinding)?;
+        if scoring {
+            crate::rl_session::check_flat_scoring_v1(&observation)?;
+        }
+        Ok(observation)
     }
 
     /// Private human-adapter input. All three values come from the same
@@ -921,7 +1280,7 @@ impl FastActorSessionV1 {
         ),
         FlatActionDecisionSliceErrorV1,
     > {
-        let cache = self.validated_v3_cache(expected)?;
+        let validated = self.validated_v3_cache(expected)?;
         let current = self
             .current
             .as_ref()
@@ -930,7 +1289,7 @@ impl FastActorSessionV1 {
             return Err(FlatActionDecisionSliceErrorV1::InvalidDecisionRelation);
         }
         let observation = self.flat_policy_observation_raw_v3(expected)?;
-        let actions = current
+        let actions = validated
             .candidates
             .iter()
             .map(|candidate| candidate.semantic.clone())
@@ -938,7 +1297,7 @@ impl FastActorSessionV1 {
         Ok((
             observation,
             actions,
-            FlatActionDecisionBindingV3(cache.binding),
+            FlatActionDecisionBindingV3(validated.cache.binding),
         ))
     }
 
@@ -947,10 +1306,19 @@ impl FastActorSessionV1 {
         expected: FastActorDecisionV1,
         binding: FlatActionDecisionBindingV3,
     ) -> Result<(), FlatActionDecisionSliceErrorV1> {
-        if self.validated_v3_cache(expected)?.binding != binding.0 {
+        self.validated_v3_binding(expected, binding).map(|_| ())
+    }
+
+    fn validated_v3_binding(
+        &self,
+        expected: FastActorDecisionV1,
+        binding: FlatActionDecisionBindingV3,
+    ) -> Result<ValidatedV3Cache<'_>, FlatActionDecisionSliceErrorV1> {
+        let validated = self.validated_v3_cache(expected)?;
+        if validated.cache.binding != binding.0 {
             return Err(FlatActionDecisionSliceErrorV1::CorruptCurrentBinding);
         }
-        Ok(())
+        Ok(validated)
     }
 
     pub fn consume_current_flat_action_slice_v3(
@@ -964,17 +1332,41 @@ impl FastActorSessionV1 {
                 "V3 result has no active decision",
             ));
         };
-        self.flat_policy_validate_cached_binding_v3(expected, binding)
-            .map_err(|_| {
-                session_error(
-                    RlSessionErrorCode::StaleEnvironmentBinding,
-                    "V3 result does not match the validated current decision",
-                )
-            })?;
+        let validated = self.validated_v3_binding(expected, binding).map_err(|_| {
+            session_error(
+                RlSessionErrorCode::StaleEnvironmentBinding,
+                "V3 result does not match the validated current decision",
+            )
+        })?;
+        let row = selected_index as usize;
+        let candidate = validated.candidates.get(row).ok_or_else(|| {
+            session_error(
+                RlSessionErrorCode::SelectedIndexOutOfRange,
+                "selected_index is outside the current legal action list",
+            )
+        })?;
+        // The cache can bind the frozen Cube order while step indexes the
+        // live one. Match the full candidate, including its policy action.
+        let live_index = if validated.live_candidates.get(row) == Some(candidate) {
+            selected_index
+        } else {
+            validated
+                .live_candidates
+                .iter()
+                .position(|live| live == candidate)
+                .map(|index| index as u32)
+                .ok_or_else(|| {
+                    session_error(
+                        RlSessionErrorCode::StaleEnvironmentBinding,
+                        "V3 result has no matching live candidate",
+                    )
+                })?
+        };
+        drop(validated);
         self.step(
             binding.0.episode_id,
             binding.0.bound_policy_step_count,
-            selected_index,
+            live_index,
         )
     }
 }
@@ -1205,8 +1597,8 @@ pub(crate) fn avenging_hunter_hidden_source_with_stack_historical_rows_state_v1(
     let bolt_target = put(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
     let bolt = put(&mut state, PlayerId::P0, "Lightning Bolt", Zone::Hand);
     state.players[PlayerId::P0.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    engine::step(&mut state, Action::CastSpell(bolt)).unwrap();
-    engine::step(
+    engine::issue_and_step_for_test(&mut state, Action::CastSpell(bolt)).unwrap();
+    engine::issue_and_step_for_test(
         &mut state,
         Action::ChooseTarget(Target::Object(bolt_target)),
     )
@@ -1279,20 +1671,25 @@ pub(crate) fn goaded_attacker_fixture_state_v3(
 
     let (mut state, _hunter, goaded, ordinary) =
         avenging_hunter_undercity_arena_choose_targets_state_v1(goad_first);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(goaded))).unwrap();
+    engine::issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(goaded)))
+        .unwrap();
     for _ in 0..48 {
         let decision = engine::advance_until_decision(&mut state);
         if !state.objects.get(goaded).v4.goaded_by.is_empty() {
             state.active_player = PlayerId::P1;
+            // This fixture jumps over untap. Start the new player's loss ledger too.
+            crate::life_loss_turn_v1::reset_at_untap(&mut state);
             state.priority_player = PlayerId::P1;
             state.step = Step::DeclareAttackers;
             state.engine.combat = Default::default();
             return (state, goaded, ordinary);
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             Decision::OrderTriggers { ref pending, .. } if pending.len() == 1 => {
-                engine::step(&mut state, Action::OrderTriggers(vec![0])).unwrap()
+                engine::issue_and_step_for_test(&mut state, Action::OrderTriggers(vec![0])).unwrap()
             }
             other => panic!("unexpected Arena goad fixture decision: {other:?}"),
         }
@@ -1313,6 +1710,73 @@ mod tests {
             FastActorResponseV1::Decision(decision) => decision,
             _ => panic!("fixture must have an active decision"),
         }
+    }
+
+    #[cfg(not(feature = "limited-fdn-fixtures"))]
+    #[test]
+    fn pauper_discard_keeps_live_damage_and_pump_but_scores_the_expired_board() {
+        use crate::engine::{self, Action, EffectDuration, Layers, UntilEndOfTurnEffect};
+        use crate::policy_observation_v6::tests::{advance_to_end_for, put, ready_state};
+        use crate::state::Step;
+        let mut state = ready_state();
+        let actor = PlayerId::P0;
+        let creature = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        for _ in 0..4 {
+            put(&mut state, actor, "Island", Zone::Hand);
+            put(&mut state, actor, "Snap", Zone::Hand);
+        }
+        state.players[0].lands_played_this_turn = 1;
+        state.objects.get_mut(creature).damage = 2;
+        let timestamp = engine::next_timestamp(&mut state);
+        state
+            .engine
+            .until_end_of_turn
+            .push(UntilEndOfTurnEffect::ResolvedSetEffect {
+                object_ids: vec![creature],
+                layer: Layers::POWER_TOUGHNESS,
+                timestamp,
+                duration: EffectDuration::EndOfTurn,
+                power: 3,
+                toughness: 3,
+                grant_haste: false,
+            });
+        advance_to_end_for(&mut state, actor);
+        for _ in 0..2 {
+            engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        }
+        let session = FastActorSessionV1::from_v3_fixture_state(state);
+        let decision = expected(&session);
+        assert_eq!(session.state.step, Step::Cleanup);
+        let before = session.state.clone();
+        let raw = session.flat_policy_observation_raw_v3(decision).unwrap();
+        assert_eq!(
+            raw,
+            session.flat_policy_observation_raw_v4(decision).unwrap()
+        );
+        let surface = &raw.projection.surface;
+        assert_eq!(surface.hand_counts[0], 8);
+        assert_eq!(surface.player_status[0].lands_played_this_turn, 1);
+        assert_eq!(surface.battlefield[0][0].damage, 2);
+        assert_eq!(
+            surface.battlefield[0][0].characteristics.effective_power,
+            Some(7)
+        );
+        assert!(!surface.continuous_effects.is_empty());
+        let scored = session.flat_policy_observation_v3(decision).unwrap();
+        assert_eq!(
+            scored,
+            session.flat_policy_observation_v4(decision).unwrap()
+        );
+        let surface = &scored.projection.surface;
+        assert_eq!(surface.hand_counts[0], 8);
+        assert_eq!(surface.player_status[0].lands_played_this_turn, 0);
+        assert_eq!(surface.battlefield[0][0].damage, 0);
+        assert_eq!(
+            surface.battlefield[0][0].characteristics.effective_power,
+            Some(4)
+        );
+        assert!(surface.continuous_effects.is_empty());
+        assert_eq!(session.state, before);
     }
 
     fn encoded(
@@ -1341,9 +1805,9 @@ mod tests {
         blocker_count: usize,
         earlier_attacker: bool,
     ) -> (GameState, ObjectId, Vec<ObjectId>, Option<ObjectId>) {
-        use crate::policy_observation_v6::tests::{put, ready_state};
-        let mut state = ready_state();
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
         let attacking_player = defender.opponent();
+        let mut state = ready_state_with_turn_authority(attacking_player);
         let earlier = earlier_attacker.then(|| {
             put(
                 &mut state,
@@ -1373,7 +1837,6 @@ mod tests {
         put(&mut state, attacking_player, "Lightning Bolt", Zone::Hand);
         state.players[attacking_player.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] =
             1;
-        state.active_player = attacking_player;
         state.priority_player = defender;
         state.step = crate::state::Step::DeclareBlockers;
         state.engine.combat.attackers_declared = true;
@@ -1525,6 +1988,87 @@ mod tests {
                     vec![(earlier, vec![blockers[0]])]
                 );
             }
+        }
+    }
+
+    /// XMage blocks through the training session's V3 flat contract: every
+    /// decision encodes, and walking every offered option reaches exactly the
+    /// engine's legal declarations, each by one path.
+    #[test]
+    fn v3_xmage_blocks_reach_exactly_the_legal_declarations_blocker_by_blocker() {
+        use std::collections::BTreeSet;
+        for defender in [PlayerId::P0, PlayerId::P1] {
+            let (state, attacker, mut blockers, earlier) =
+                blocker_prefix_fixture(2, defender, 3, true);
+            assert_eq!(state.active_player, defender.opponent());
+            crate::life_loss_turn_v1::validate(&state)
+                .expect("the Limited turn history must belong to the attacker");
+            blockers.sort_unstable();
+            let attackers = [earlier.unwrap(), attacker];
+            let mut oracle = BTreeSet::new();
+            for code in 0..27_usize {
+                let mut blocks: Vec<(ObjectId, ObjectId)> = blockers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| {
+                        let choice = code / 3_usize.pow(i as u32) % 3;
+                        (choice > 0).then(|| (*b, attackers[choice - 1]))
+                    })
+                    .collect();
+                if crate::engine::validate_declare_blockers(&state, &blocks).is_ok() {
+                    blocks.sort_unstable();
+                    oracle.insert(blocks);
+                }
+            }
+            let mut pending = vec![
+                FastActorSessionV1::from_v3_fixture_state_with_combat_decisions(
+                    state,
+                    crate::policy_surface_v5::CombatDecisionsV1::Xmage,
+                ),
+            ];
+            let mut actual = BTreeSet::new();
+            while let Some(session) = pending.pop() {
+                let decision = expected(&session);
+                assert_eq!(decision.acting_player, PlayerSeatV1::from(defender));
+                assert_eq!(
+                    decision.decision_kind,
+                    FastActorDecisionKindV1::BlockerInclusion
+                );
+                let current = session.current.as_ref().unwrap();
+                let PolicyDecisionV5::BlockerTarget {
+                    blocker, options, ..
+                } = &current.origin_decision
+                else {
+                    panic!("expected an XMage blocker decision");
+                };
+                let graph = session.xmage_graph_v1(false).unwrap();
+                assert_eq!(graph.candidates.len(), options.len());
+                let ordinal = blockers.binary_search(blocker).unwrap();
+                assert_eq!(current.substep_index as usize, ordinal);
+                assert_eq!(current.candidates.len(), options.len());
+                let (slice, _) = encoded(&session);
+                for index in 0..options.len() {
+                    let mut branch = session.clone();
+                    branch
+                        .consume_current_flat_action_slice_v3(slice.binding, index as u32)
+                        .unwrap();
+                    if branch.state.engine.combat.blockers_declared {
+                        let mut blocks: Vec<(ObjectId, ObjectId)> = branch
+                            .state
+                            .engine
+                            .combat
+                            .blocked_by
+                            .iter()
+                            .flat_map(|(a, bs)| bs.iter().map(move |b| (*b, *a)))
+                            .collect();
+                        blocks.sort_unstable();
+                        assert!(actual.insert(blocks), "each declaration has one path");
+                    } else {
+                        pending.push(branch);
+                    }
+                }
+            }
+            assert_eq!(actual, oracle);
         }
     }
 
@@ -1799,10 +2343,12 @@ mod tests {
         state.players[0].library = library.iter().map(|&index| ids[index]).collect();
         state.players[0].library.extend(others);
         state.players[0].mana_pool[ManaColor::G.pool_index()] = 1;
-        engine::step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
         for _ in 0..16 {
             match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } => engine::step(&mut state, Action::Pass).unwrap(),
+                Decision::CastSpellOrPass { .. } => {
+                    engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+                }
                 Decision::ChooseEffectTargets { .. } => return state,
                 other => panic!("expected forest search, got {other:?}"),
             }
@@ -2374,6 +2920,26 @@ mod tests {
     }
 
     #[test]
+    fn v3_rejected_empty_menu_preserves_the_raw_exclusion() {
+        let (state, _, _) = goaded_attacker_fixture_state_v3(true);
+        let mut session = FastActorSessionV1::from_v3_fixture_state(state);
+        let mut current = session.current.take().unwrap();
+        let mut raw =
+            core_policy_action_candidates_v5(&current.origin_decision, &session.state).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(current.candidates, raw[1..]);
+        // Removing the only legal answer makes the required-attacker filter
+        // empty the working menu before the final check refuses it.
+        raw.truncate(1);
+        current.candidates = raw.clone();
+        assert_eq!(
+            prepare_and_build_v3(&session, &mut current).unwrap_err(),
+            FlatActionDecisionSliceErrorV1::InvalidDecisionRelation
+        );
+        assert_eq!(current.candidates, raw);
+    }
+
+    #[test]
     fn v3_active_goad_is_include_only_at_every_prefix_and_v2_pair_is_unchanged() {
         for goad_first in [true, false] {
             let (state, goaded, ordinary) = goaded_attacker_fixture_state_v3(goad_first);
@@ -2430,6 +2996,7 @@ mod tests {
     fn v3_expired_goad_keeps_optional_pair_and_ineligible_creatures_are_not_offered() {
         let (mut expired, goaded, _) = goaded_attacker_fixture_state_v3(true);
         expired.turn = expired.objects.get(goaded).v4.goaded_by[0].expires_at_turn + 1;
+        crate::life_loss_turn_v1::reset_at_untap(&mut expired);
         let session = FastActorSessionV1::from_v3_fixture_state(expired);
         assert_eq!(expected(&session).legal_action_count, 2);
         assert!(matches!(

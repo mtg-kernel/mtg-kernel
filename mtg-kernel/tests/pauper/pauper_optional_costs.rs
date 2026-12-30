@@ -86,7 +86,7 @@ where
             return decision;
         }
         match decision {
-            Decision::CastSpellOrPass { .. } => engine::step(state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => crate::issue_v1::step(state, Action::Pass).unwrap(),
             other => panic!("unexpected decision during bounded resolution: {other:?}"),
         }
     }
@@ -103,7 +103,7 @@ fn choose_cast_optional_cost(state: &mut GameState, pay: bool) {
             ..
         }
     ));
-    engine::step(state, Action::ChooseEffectOption(u16::from(pay))).unwrap();
+    crate::issue_v1::step(state, Action::ChooseEffectOption(u16::from(pay))).unwrap();
 }
 
 fn finish_collect_evidence_with(state: &mut GameState, cards: &[ObjectId]) {
@@ -114,7 +114,7 @@ fn finish_collect_evidence_with(state: &mut GameState, cards: &[ObjectId]) {
             panic!("Collect Evidence must expose its exact graveyard candidates")
         };
         if legal_targets.contains(&Target::Object(card)) {
-            engine::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+            crate::issue_v1::step(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
         } else {
             assert!(state
                 .engine
@@ -132,7 +132,7 @@ fn finish_collect_evidence_with(state: &mut GameState, cards: &[ObjectId]) {
     else {
         panic!("Collect Evidence must require an explicit finish once its sum is sufficient")
     };
-    engine::step(state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(state, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(state),
         Decision::CastSpellOrPass { .. }
@@ -239,7 +239,7 @@ fn extract_declined_lets_opponent_choose_any_creature() {
     let small = put_object(&mut state, PlayerId::P1, "Elvish Mystic", Zone::Battlefield);
     let greatest = put_object(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(extract)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(extract)).unwrap();
     choose_cast_optional_cost(&mut state, false);
     let sacrifice = pass_until(&mut state, |_, decision| {
         matches!(
@@ -257,7 +257,7 @@ fn extract_declined_lets_opponent_choose_any_creature() {
         legal_targets,
         vec![Target::Object(small), Target::Object(greatest)]
     );
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(small)),
     )
@@ -290,7 +290,7 @@ fn collect_evidence_is_exact_owned_sum_bound_and_extract_uses_greatest_power() {
     let greatest = put_object(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
     let greatest_tie = put_object(&mut state, PlayerId::P1, "Myr Enforcer", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(extract)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(extract)).unwrap();
     let offer = engine::advance_until_decision(&mut state);
     let actions = legal_action_candidates_v1(&SurfaceDecision::Decision(offer.clone()), &state)
         .expect("existing generic option grammar projects the cast choice");
@@ -302,7 +302,7 @@ fn collect_evidence_is_exact_owned_sum_bound_and_extract_uses_greatest_power() {
             ..
         }
     )));
-    engine::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
 
     let Decision::ChooseEffectTargets {
         legal_targets,
@@ -319,7 +319,7 @@ fn collect_evidence_is_exact_owned_sum_bound_and_extract_uses_greatest_power() {
     );
     assert!(!legal_targets.contains(&Target::Object(own_token)));
     assert!(!legal_targets.contains(&Target::Object(opposing)));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(evidence)),
     )
@@ -363,7 +363,7 @@ fn collect_evidence_is_exact_owned_sum_bound_and_extract_uses_greatest_power() {
         .get("optional_additional_cost_selection_finished")
         .is_none());
 
-    engine::step(&mut state, Action::FinishEffectSelection).unwrap();
+    crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -399,7 +399,7 @@ fn collect_evidence_is_exact_owned_sum_bound_and_extract_uses_greatest_power() {
         vec![Target::Object(greatest), Target::Object(greatest_tie)]
     );
     assert!(!legal_targets.contains(&Target::Object(small)));
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(greatest)),
     )
@@ -425,9 +425,9 @@ fn collect_evidence_rejects_insufficient_opponent_stale_and_tampered_picks_atomi
     let opponent = put_object(&mut state, PlayerId::P1, "Fireblast", Zone::Graveyard);
     put_object(&mut state, PlayerId::P1, "Elvish Mystic", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(extract)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(extract)).unwrap();
     choose_cast_optional_cost(&mut state, true);
-    engine::step(&mut state, Action::ChooseEffectTarget(Target::Object(two))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectTarget(Target::Object(two))).unwrap();
 
     let insufficient = state.clone();
     assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
@@ -484,7 +484,7 @@ fn bargain_accepts_only_controlled_artifact_enchantment_or_token_and_ouphe_exile
     let opponent_artifact =
         put_object(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
     choose_cast_optional_cost(&mut state, true);
     let Decision::ChooseCostTargets {
         cost_kind,
@@ -499,7 +499,7 @@ fn bargain_accepts_only_controlled_artifact_enchantment_or_token_and_ouphe_exile
     assert_eq!(candidates, vec![artifact, token, enchantment]);
     assert!(!candidates.contains(&ordinary));
     assert!(!candidates.contains(&opponent_artifact));
-    engine::step(&mut state, Action::ChooseCostTarget(token)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseCostTarget(token)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
@@ -522,7 +522,7 @@ fn bargain_accepts_only_controlled_artifact_enchantment_or_token_and_ouphe_exile
         unreachable!()
     };
     assert_eq!(legal_targets, vec![Target::Object(opponent_artifact)]);
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseTarget(Target::Object(opponent_artifact)),
     )
@@ -569,7 +569,7 @@ fn bargain_intervening_if_is_checked_at_trigger_time_and_resolution() {
         "Great Furnace",
         Zone::Battlefield,
     );
-    engine::step(&mut unpaid, Action::CastSpell(ouphe)).unwrap();
+    crate::issue_v1::step(&mut unpaid, Action::CastSpell(ouphe)).unwrap();
     choose_cast_optional_cost(&mut unpaid, false);
     pass_until(&mut unpaid, |state, _| state.stack.is_empty());
     assert_eq!(unpaid.objects.get(target).zone, Zone::Battlefield);
@@ -586,18 +586,18 @@ fn bargain_intervening_if_is_checked_at_trigger_time_and_resolution() {
         Zone::Battlefield,
     );
     let target = put_object(&mut paid, PlayerId::P1, "Great Furnace", Zone::Battlefield);
-    engine::step(&mut paid, Action::CastSpell(ouphe)).unwrap();
+    crate::issue_v1::step(&mut paid, Action::CastSpell(ouphe)).unwrap();
     choose_cast_optional_cost(&mut paid, true);
     let Decision::ChooseCostTargets { .. } = engine::advance_until_decision(&mut paid) else {
         panic!("Bargain selection")
     };
-    engine::step(&mut paid, Action::ChooseCostTarget(token)).unwrap();
+    crate::issue_v1::step(&mut paid, Action::ChooseCostTarget(token)).unwrap();
     let target_decision = pass_until(
         &mut paid,
         |_, decision| matches!(decision, Decision::ChooseTargets { spell, .. } if *spell == ouphe),
     );
     assert!(matches!(target_decision, Decision::ChooseTargets { .. }));
-    engine::step(&mut paid, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut paid, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut paid),
         Decision::CastSpellOrPass { .. }
@@ -637,14 +637,14 @@ fn masked_vandal_targets_first_then_pays_exact_creature_card_exile() {
     let opposing_creature = put_object(&mut state, PlayerId::P1, "Elvish Mystic", Zone::Graveyard);
     let target = put_object(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
 
-    engine::step(&mut state, Action::CastSpell(vandal)).unwrap();
+    crate::issue_v1::step(&mut state, Action::CastSpell(vandal)).unwrap();
     let target_choice = pass_until(
         &mut state,
         |_, decision| matches!(decision, Decision::ChooseTargets { spell, .. } if *spell == vandal),
     );
     assert!(matches!(target_choice, Decision::ChooseTargets { .. }));
     assert_eq!(state.objects.get(first).zone, Zone::Graveyard);
-    engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
 
     let pay = pass_until(&mut state, |_, decision| {
         matches!(decision, Decision::ChooseEffectBoolean { .. })
@@ -659,7 +659,7 @@ fn masked_vandal_targets_first_then_pays_exact_creature_card_exile() {
         projected[1].record.semantic,
         ActionSemanticV1::ChooseEffectBoolean { value: true, .. }
     ));
-    engine::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
 
     let selection = engine::advance_until_decision(&mut state);
     let Decision::ChooseEffectTargets { legal_targets, .. } = &selection else {
@@ -678,7 +678,7 @@ fn masked_vandal_targets_first_then_pays_exact_creature_card_exile() {
     assert_eq!(engine::advance_until_decision(&mut restored), selection);
     assert_eq!(restored, state);
 
-    engine::step(
+    crate::issue_v1::step(
         &mut state,
         Action::ChooseEffectTarget(Target::Object(second)),
     )
@@ -701,12 +701,12 @@ fn masked_vandal_decline_empty_stale_and_tampered_costs_do_not_exile_target() {
         let first = put_object(&mut state, PlayerId::P0, "Elvish Mystic", Zone::Graveyard);
         let second = put_object(&mut state, PlayerId::P0, "Myr Enforcer", Zone::Graveyard);
         let target = put_object(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
-        engine::step(&mut state, Action::CastSpell(vandal)).unwrap();
+        crate::issue_v1::step(&mut state, Action::CastSpell(vandal)).unwrap();
         pass_until(
             &mut state,
             |_, decision| matches!(decision, Decision::ChooseTargets { spell, .. } if *spell == vandal),
         );
-        engine::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
         pass_until(&mut state, |_, decision| {
             matches!(decision, Decision::ChooseEffectBoolean { .. })
         });
@@ -714,7 +714,7 @@ fn masked_vandal_decline_empty_stale_and_tampered_costs_do_not_exile_target() {
     };
 
     let (mut declined, _, first, _, target) = make_pending(0x4d41_534b_4544_0002);
-    engine::step(&mut declined, Action::ChooseEffectBoolean(false)).unwrap();
+    crate::issue_v1::step(&mut declined, Action::ChooseEffectBoolean(false)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut declined),
         Decision::CastSpellOrPass { .. }
@@ -723,7 +723,7 @@ fn masked_vandal_decline_empty_stale_and_tampered_costs_do_not_exile_target() {
     assert_eq!(declined.objects.get(target).zone, Zone::Battlefield);
 
     let (mut stale, _, first, _, target) = make_pending(0x4d41_534b_4544_0003);
-    engine::step(&mut stale, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut stale, Action::ChooseEffectBoolean(true)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut stale),
         Decision::ChooseEffectTargets { .. }
@@ -739,7 +739,7 @@ fn masked_vandal_decline_empty_stale_and_tampered_costs_do_not_exile_target() {
     assert_eq!(stale.objects.get(target).zone, Zone::Battlefield);
 
     let (mut tampered, _, _, _, target) = make_pending(0x4d41_534b_4544_0004);
-    engine::step(&mut tampered, Action::ChooseEffectBoolean(true)).unwrap();
+    crate::issue_v1::step(&mut tampered, Action::ChooseEffectBoolean(true)).unwrap();
     let choice = {
         let PendingEffectChoice::SelectTargets { legal, .. } = tampered
             .engine
@@ -769,12 +769,12 @@ fn masked_vandal_decline_empty_stale_and_tampered_costs_do_not_exile_target() {
     let vandal = put_object(&mut empty, PlayerId::P0, "Masked Vandal", Zone::Hand);
     put_object(&mut empty, PlayerId::P0, "Counterspell", Zone::Graveyard);
     let target = put_object(&mut empty, PlayerId::P1, "Great Furnace", Zone::Battlefield);
-    engine::step(&mut empty, Action::CastSpell(vandal)).unwrap();
+    crate::issue_v1::step(&mut empty, Action::CastSpell(vandal)).unwrap();
     pass_until(
         &mut empty,
         |_, decision| matches!(decision, Decision::ChooseTargets { spell, .. } if *spell == vandal),
     );
-    engine::step(&mut empty, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut empty, Action::ChooseTarget(Target::Object(target))).unwrap();
     pass_until(&mut empty, |state, _| state.stack.is_empty());
     assert_eq!(empty.objects.get(target).zone, Zone::Battlefield);
 }
@@ -786,7 +786,7 @@ fn inspector_only_targets_counters_and_gains_life_when_evidence_was_collected() 
     let inspector = put_object(&mut paid, PlayerId::P0, "Vitu-Ghazi Inspector", Zone::Hand);
     let evidence = put_object(&mut paid, PlayerId::P0, "Fireblast", Zone::Graveyard);
     let target = put_object(&mut paid, PlayerId::P0, "Elvish Mystic", Zone::Battlefield);
-    engine::step(&mut paid, Action::CastSpell(inspector)).unwrap();
+    crate::issue_v1::step(&mut paid, Action::CastSpell(inspector)).unwrap();
     choose_cast_optional_cost(&mut paid, true);
     finish_collect_evidence_with(&mut paid, &[evidence]);
 
@@ -799,7 +799,7 @@ fn inspector_only_targets_counters_and_gains_life_when_evidence_was_collected() 
     };
     assert!(legal_targets.contains(&Target::Object(target)));
     assert!(legal_targets.contains(&Target::Object(inspector)));
-    engine::step(&mut paid, Action::ChooseTarget(Target::Object(target))).unwrap();
+    crate::issue_v1::step(&mut paid, Action::ChooseTarget(Target::Object(target))).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut paid),
         Decision::CastSpellOrPass { .. }
@@ -844,7 +844,7 @@ fn inspector_only_targets_counters_and_gains_life_when_evidence_was_collected() 
         "Elvish Mystic",
         Zone::Battlefield,
     );
-    engine::step(&mut declined, Action::CastSpell(inspector)).unwrap();
+    crate::issue_v1::step(&mut declined, Action::CastSpell(inspector)).unwrap();
     choose_cast_optional_cost(&mut declined, false);
     pass_until(&mut declined, |state, _| state.stack.is_empty());
     assert_eq!(declined.objects.get(target).counters.plus1_plus1, 0);

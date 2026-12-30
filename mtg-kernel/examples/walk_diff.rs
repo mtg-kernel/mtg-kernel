@@ -2747,6 +2747,8 @@ mod tests {
         );
 
         let mut surface = HarnessSurfaceV2::new();
+        // As in the walk, the surface issues this decision before the answer.
+        assert_eq!(surface.next_decision(&mut state), decision);
         apply_by_indices(&mut surface, &mut state, &decision, &[1]).expect(
             "Decline must apply through the direct Action::ChooseOptionalCost bypass, not the \
              staged Action::ChooseOptionalCostStage (which surface.apply rejects for a raw, \

@@ -116,6 +116,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -145,6 +146,7 @@ CANONICAL_ROOT = "C:/mtg-node/host-lock" if os.name == "nt" else "/mnt/c/mtg-nod
 PRIORITIES = ("normal", "below_normal", "idle")
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
 MUTEX_TIMEOUT_SECONDS = 30.0
+FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
@@ -366,6 +368,8 @@ if os.name == "nt":
     _NtSuspendProcess = _fn(_ntdll, "NtSuspendProcess", ctypes.c_long, HANDLE)
     _TerminateProcess = _fn(_k32, "TerminateProcess", wintypes.BOOL, HANDLE, wintypes.UINT)
     _IsProcessInJob = _fn(_k32, "IsProcessInJob", wintypes.BOOL, HANDLE, HANDLE, ctypes.POINTER(wintypes.BOOL))
+    _QueryFullProcessImageNameW = _fn(_k32, "QueryFullProcessImageNameW", wintypes.BOOL, HANDLE, wintypes.DWORD,
+                                      wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     _NtResumeProcess = _fn(_ntdll, "NtResumeProcess", ctypes.c_long, HANDLE)
     _TerminateJobObject = _fn(_k32, "TerminateJobObject", wintypes.BOOL, HANDLE, wintypes.UINT)
     _GetProcessAffinityMask = _fn(_k32, "GetProcessAffinityMask", wintypes.BOOL, HANDLE,
@@ -441,6 +445,18 @@ if os.name == "nt":
             raise OSError(ctypes.get_last_error(), "QueryInformationJobObject failed")
         _, listed = struct.unpack_from("<II", buf, 0)
         return list(struct.unpack_from(f"<{listed}Q", buf, 8))
+
+    def _is_vctip(handle) -> bool:
+        image = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(image))
+        if not _QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+            return False
+        path = Path(image.value)
+        if path.name.lower() != "vctip.exe" or not path.is_absolute() or ".." in path.parts:
+            return False
+        # Includes standalone Build Tools installed under the Visual Studio root.
+        return any(path.is_relative_to(Path(root) / "Microsoft Visual Studio")
+                   for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432") if (root := os.environ.get(key)))
 
     def _suspend_pid(pid: int, suspend: bool) -> bool:
         handle = _OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
@@ -535,8 +551,103 @@ def host() -> str:
     return os.environ.get(HOST_ENV) or re.sub(r"[^A-Za-z0-9-]", "-", platform.node()).upper()
 
 
+def _linux_mount_id(path: Path) -> int | None:
+    """Identify even same-device bind mounts. A missing directory has no mount yet."""
+    try:
+        # Follow the root exactly as the scheduler will, even a final symlink.
+        # Host component symlinks are rejected separately.
+        fd = os.open(path, os.O_PATH)  # metadata only
+    except FileNotFoundError:
+        return None
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    finally:
+        os.close(fd)
+    ids = [line.partition(b":")[2].strip() for line in info.splitlines() if line.startswith(b"mnt_id:")]
+    if len(ids) != 1 or not ids[0].isdigit() or int(ids[0]) <= 0:
+        raise Refused("cannot verify the Linux mount identity of HOST_SLOTS_ROOT")
+    return int(ids[0])
+
+
+def _linux_registry_mount(path: Path, resolved: Path) -> int:
+    """A whole re-export can give the root and every child one new mount ID."""
+    # A new private registry inherits its nearest existing ancestor's mount.
+    while (mount := _linux_mount_id(path)) is None:
+        if (path.parent == path or path.name != resolved.name
+                or (path != resolved and _linux_mount_id(resolved) is not None)):
+            raise Refused("cannot identify the mount for HOST_SLOTS_ROOT")
+        path, resolved = path.parent, resolved.parent
+    if path != resolved and (_linux_mount_id(resolved) != mount or not path.samefile(resolved)):
+        raise Refused("HOST_SLOTS_ROOT resolves to a different registry")
+
+    # Match the descriptor's mount ID, not a path prefix or a device number.
+    prefix = f"{mount} ".encode("ascii")
+    rows = [row for row in Path("/proc/self/mountinfo").read_bytes().splitlines() if row.startswith(prefix)]
+    if len(rows) != 1:
+        raise Refused("cannot identify one mount for HOST_SLOTS_ROOT")
+    left, _, right = rows[0].partition(b" - ")
+    fields = right.split()
+    if len(left.split()) < 6 or len(fields) < 3:
+        raise Refused("cannot verify the filesystem for HOST_SLOTS_ROOT")
+    # A shared view can report its own device and inode numbers. Support
+    # known local filesystems only, including container and RAM scratch.
+    if fields[0] not in (b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"zfs",
+                         b"f2fs", b"tmpfs", b"ramfs", b"rootfs", b"overlay", b"squashfs"):
+        raise Refused("use a private Linux filesystem for HOST_SLOTS_ROOT. "
+                      "Windows reservations require the Windows scheduler")
+    return mount
+
+
 def root_dir() -> Path:
-    return Path(os.environ.get(ROOT_ENV) or CANONICAL_ROOT)
+    """Only the Windows scheduler can establish liveness in the Windows registry.
+
+    Even status reaps absent PIDs. Linux /proc cannot establish that a Windows
+    PID is absent, and silently moving the operation to a separate registry
+    would make an occupied host look free.
+    """
+    configured = os.environ.get(ROOT_ENV)
+    if os.name == "nt":
+        return Path(configured or CANONICAL_ROOT)
+    if sys.platform != "linux":
+        raise Refused("host slots require native Windows or Linux process accounting")
+    refusal = ("Windows host slots require the Windows scheduler, including status. "
+               "For an independent Linux host or test, set HOST_SLOTS_ROOT to its own directory.")
+    if (not configured or not configured.strip() or not configured.isprintable()
+            or re.match(r"^[A-Za-z]:", configured) or "\\" in configured):
+        raise Refused(refusal)
+    root = Path(configured)
+    windows = Path(CANONICAL_ROOT)
+    name = host()
+    if (not name.isprintable() or name in (".", "..") or not name.strip()
+            or any(c in name for c in "/\\:")):
+        raise Refused("HOST_SLOTS_HOST must be a single host name")
+    try:
+        # DrvFS accepts case variants. Compare path components, so a different
+        # directory with the same text prefix remains usable.
+        resolved = root.resolve()
+        for path, protected in ((Path(os.path.abspath(root)), windows), (resolved, windows.resolve())):
+            prefix = tuple(part.casefold() for part in protected.parts)
+            if tuple(part.casefold() for part in path.parts[:len(prefix)]) == prefix:
+                raise Refused(refusal)
+        # Magic links such as /proc/<pid>/root can cross namespaces. Inspect
+        # the actual lookup used for I/O, even if resolve() spells another path.
+        root_mount = _linux_registry_mount(root, resolved)
+        for suffix in ("", f"{name}.slots", f"{name}.util", f"{name}.lock"):
+            candidate, shared = root / suffix, windows / suffix
+            # An independent root may itself be a symlink. Its record directories
+            # must stay there, including when a link changes the host label.
+            if suffix and (candidate.is_symlink() or candidate.resolve() != resolved / suffix):
+                raise Refused(refusal)
+            if suffix and _linux_mount_id(candidate) not in (None, root_mount):
+                raise Refused(refusal)
+            try:
+                if candidate.samefile(shared):
+                    raise Refused(refusal)
+            except FileNotFoundError:
+                pass  # New private directories may not exist yet.
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise Refused("cannot verify that HOST_SLOTS_ROOT is separate from Windows") from exc
+    return root
 
 
 def lock_path() -> Path:
@@ -564,37 +675,56 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+_PAUSES = random.Random()  # its own, so that a program that imports this file keeps its random numbers
+
+
+def retry_pauses():
+    """The pauses between tries for a file that another process has open, about a second in all. Their
+    length varies, because equal pauses can stay in step with a process that polls the file at the same
+    interval. Then every try fails."""
+    left = FILE_RETRY_SECONDS
+    while left > 0:
+        pause = _PAUSES.uniform(0.01, 0.05)
+        left -= pause
+        yield pause
+
+
 def write_json(path: Path, value: dict) -> None:
     """Write through a temp file and a rename. On Windows a reader that has the file open
     briefly blocks the rename, so it is retried for up to a second."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    for attempt in range(20):
+    pauses = retry_pauses()
+    while True:
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == 19:
+            pause = next(pauses, None)
+            if pause is None:
                 os.remove(tmp)
                 raise
-            time.sleep(0.05)
+            time.sleep(pause)
 
 
 def read_json(path: Path) -> dict | None:
     """A JSON object, or None when the file is absent or not one. A read that a concurrent
     rename blocks is retried for up to a second."""
-    for attempt in range(20):
+    pauses = retry_pauses()
+    while True:
         try:
             value = json.loads(read_shared(path).decode("utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
-            time.sleep(0.05)
+            pause = next(pauses, None)
+            if pause is None:
+                return None
+            time.sleep(pause)
             continue
         except (OSError, ValueError):
             return None
         return value if isinstance(value, dict) else None
-    return None
 
 
 def load_config() -> dict:
@@ -1426,6 +1556,29 @@ class Tree:
             self.suspended = {self.child.pid} if suspend else set()
         return True
 
+    def end_idle_helpers(self, members: list[int]) -> list[str]:
+        """After command exit, verify the entire job before ending any helper. Keep the same handles throughout."""
+        handles = []
+        try:
+            for pid in members:
+                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if not handle:
+                    return []
+                handles.append(handle)
+                inside = wintypes.BOOL()
+                if not _IsProcessInJob(handle, self.job, ctypes.byref(inside)) or not inside.value:
+                    return []
+                if not _is_vctip(handle):
+                    return []
+            if set(self.members()) != set(members):
+                return []
+            return ["vctip.exe" for handle in handles if _TerminateProcess(handle, 0)]
+        except OSError:
+            return []  # A failed second snapshot leaves normal draining in control.
+        finally:
+            for handle in handles:
+                _CloseHandle(handle)
+
     def kill_members(self, timeout: float = 30.0) -> bool:
         """End every process of this claim's tree except this runner, so the runner survives to release the claim.
         Windows: each member listed by the job is opened by PID and ended only if that handle is still a process
@@ -1677,6 +1830,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         share = {"guaranteed": record["guaranteed"], "max_cores": cores_wanted, "pool": core_pool}
         cores = record["cores"]
     code = None
+    ended_helpers = []
     try:
         if on_claim is not None:
             on_claim({"id": claim_id, "cores": cores, **({"backfill": True} if backfill else {}),
@@ -1686,7 +1840,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         else:
             limit = None if max_seconds is None else {"deadline_mono": record["deadline_mono"], "action": on_overdue}
             code = _run_claimed(claim, cores, priority, command, cwd, claim_id, background=background, share=share,
-                                overdue=limit)
+                                overdue=limit, ended_helpers=ended_helpers)
         return code
     finally:
         with Mutex():
@@ -1696,7 +1850,8 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                 pass
             if shared:
                 _set_lending_marker(claim_id, False)
-            _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code)
+            extra = {"ended_helpers": ended_helpers, "ended_helper_count": len(ended_helpers)} if ended_helpers else {}
+            _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code, **extra)
 
 
 def _check_placement(core_pool, pool_reason, shared: bool, min_cores, background: bool, adopting: bool,
@@ -1894,7 +2049,7 @@ def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share
 
 def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str], cwd: str | None,
                  claim_id: str, *, background: bool = False, share: dict | None = None,
-                 overdue: dict | None = None) -> int:
+                 overdue: dict | None = None, ended_helpers: list[str] | None = None) -> int:
     tree = Tree(cores, priority)
     # A shared claim's command sees only its guarantee in HOST_SLOTS_CORES: the rest can be taken back any time.
     env = dict(os.environ, **{CLAIM_ENV: claim_id, CORES_ENV: format_cores(share["guaranteed"] if share else cores)})
@@ -1951,8 +2106,14 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 except subprocess.TimeoutExpired:
                     pass
             # A member seen in this snapshot could spawn another before exiting. Wait for an empty snapshot.
-            if code is not None and not tree.members():
-                break
+            if code is not None:
+                members = tree.members()
+                if not members:
+                    break
+                if os.name == "nt":
+                    ended = tree.end_idle_helpers(members)
+                    if ended_helpers is not None:
+                        ended_helpers.extend(ended)
             with Mutex():
                 if overdue is not None and code is None:
                     action = _overdue_step(tree, claim, claim_id, overdue, share)

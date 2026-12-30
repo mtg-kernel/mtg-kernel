@@ -42,6 +42,7 @@ pub fn collect(games: u32, audit: bool) -> Value {
         max_policy_steps: 1_000_000,
         cube_flat_action_contract: false,
         flat_v9: false,
+        hand_knowledge_by_name_v2: false,
         max_stack_objects: None,
         runtime_rules: None,
         reset: None,

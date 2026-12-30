@@ -4,7 +4,7 @@ use crate::{
     card_def::{card_id_by_name, CardCapability, Keywords},
     engine::{
         advance_until_decision, checked_effective_pt, has_effective_keyword,
-        normal_cast_reduction_count, step, Action, Decision,
+        issue_and_step_for_test, normal_cast_reduction_count, Action, Decision,
     },
     event::{self, ProposedEvent},
     mana,
@@ -69,9 +69,9 @@ fn next(state: &mut GameState) -> Decision {
 }
 fn quiet(state: &mut GameState) {
     match next(state) {
-        Decision::CastSpellOrPass { .. } => step(state, Action::Pass).unwrap(),
+        Decision::CastSpellOrPass { .. } => issue_and_step_for_test(state, Action::Pass).unwrap(),
         Decision::DeclareBlockers { .. } => {
-            step(state, Action::DeclareBlockers(Vec::new())).unwrap()
+            issue_and_step_for_test(state, Action::DeclareBlockers(Vec::new())).unwrap()
         }
         other => panic!("unexpected actual fixture choice: {other:?}"),
     }
@@ -102,7 +102,7 @@ fn current_attacker_cost_count_tracks_native_declaration_departure_control_and_c
         assert!(
             matches!(next(&mut state), Decision::DeclareAttackers { player, .. } if player == actor)
         );
-        step(&mut state, Action::DeclareAttackers(vec![first, second])).unwrap();
+        issue_and_step_for_test(&mut state, Action::DeclareAttackers(vec![first, second])).unwrap();
         assert_eq!(count(&state, actor), 2);
         assert_eq!(count(&state, actor.opponent()), 0);
         let declared = state.clone();
@@ -156,7 +156,7 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
                 next(&mut state),
                 Decision::DeclareAttackers { .. }
             ));
-            step(&mut state, Action::DeclareAttackers(attacking)).unwrap();
+            issue_and_step_for_test(&mut state, Action::DeclareAttackers(attacking)).unwrap();
             assert_eq!(count(&state, actor), attackers as u32);
             let def = &card_def::CARD_DEFS[usize::from(card_id_by_name("Embercleave").unwrap())];
             assert_eq!(card_id_by_name("Embercleave"), Some(462));
@@ -174,13 +174,13 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             );
             let due = usize::from(cost.generic) + 2;
             for land in &lands[..due] {
-                step(&mut state, Action::ActivateManaAbility(*land)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ActivateManaAbility(*land)).unwrap();
             }
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
                 if player == actor && castable_spells.contains(&source))
             );
-            step(&mut state, Action::CastSpell(source)).unwrap();
+            issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
             );
@@ -214,7 +214,8 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
                 serde_json::from_slice::<GameState>(&serde_json::to_vec(&waiting).unwrap())
                     .unwrap(),
             ] {
-                step(&mut replay, Action::ChooseTarget(Target::Object(host))).unwrap();
+                issue_and_step_for_test(&mut replay, Action::ChooseTarget(Target::Object(host)))
+                    .unwrap();
                 assert!(matches!(
                     next(&mut replay),
                     Decision::CastSpellOrPass { .. }
@@ -246,7 +247,8 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             // These are labelled zone/control event primitives on the
             // genuinely paid history, not claims of paid response spells.
             let mut replaced = waiting.clone();
-            step(&mut replaced, Action::ChooseTarget(Target::Object(host))).unwrap();
+            issue_and_step_for_test(&mut replaced, Action::ChooseTarget(Target::Object(host)))
+                .unwrap();
             assert!(matches!(
                 next(&mut replaced),
                 Decision::CastSpellOrPass { .. }
@@ -261,7 +263,8 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             // Returning that same physical Equipment creates a new source
             // incarnation; the published old trigger cannot attach it.
             let mut reentered = waiting.clone();
-            step(&mut reentered, Action::ChooseTarget(Target::Object(host))).unwrap();
+            issue_and_step_for_test(&mut reentered, Action::ChooseTarget(Target::Object(host)))
+                .unwrap();
             assert!(matches!(
                 next(&mut reentered),
                 Decision::CastSpellOrPass { .. }
@@ -278,7 +281,7 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             assert!(
                 matches!(next(&mut reentered), Decision::ChooseTargets { spell, .. } if spell == source)
             );
-            step(
+            issue_and_step_for_test(
                 &mut reentered,
                 Action::ChooseTarget(Target::Object(alternate)),
             )
@@ -291,7 +294,8 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             );
             for mode in 0..2 {
                 let mut changed = waiting.clone();
-                step(&mut changed, Action::ChooseTarget(Target::Object(host))).unwrap();
+                issue_and_step_for_test(&mut changed, Action::ChooseTarget(Target::Object(host)))
+                    .unwrap();
                 assert!(matches!(
                     next(&mut changed),
                     Decision::CastSpellOrPass { .. }
@@ -326,14 +330,15 @@ fn genuine_paid_flash_attach_equip_and_restore_both_seats() {
             assert_eq!(count(&state, actor), 0);
             assert_eq!(effective_normal_cast_cost(def, actor, &state).generic, 4);
             for land in &lands[6..9] {
-                step(&mut state, Action::ActivateManaAbility(*land)).unwrap();
+                issue_and_step_for_test(&mut state, Action::ActivateManaAbility(*land)).unwrap();
             }
-            step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
             assert!(
                 matches!(next(&mut state), Decision::ChooseTargets { spell, legal_targets, .. }
                 if spell == source && legal_targets.contains(&Target::Object(alternate)))
             );
-            step(&mut state, Action::ChooseTarget(Target::Object(alternate))).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(alternate)))
+                .unwrap();
             assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
             assert!(state.engine.pending_activation.is_none());
             assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
@@ -370,7 +375,7 @@ fn genuine_paid_flash_on_opponents_turn_and_targetless_entry_both_seats() {
             matches!(next(&mut state), Decision::CastSpellOrPass { player, .. }
             if player == actor.opponent())
         );
-        step(&mut state, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         // Independent native world: exactly one red source and five green
         // sources, with no spare untapped Mountain for automatic payment.
         let mut wrong_colors = crate::extra_turn_v1::tests::ready(actor.opponent());
@@ -383,11 +388,11 @@ fn genuine_paid_flash_on_opponents_turn_and_targetless_entry_both_seats() {
             matches!(next(&mut wrong_colors), Decision::CastSpellOrPass { player, .. }
             if player == actor.opponent())
         );
-        step(&mut wrong_colors, Action::Pass).unwrap();
+        issue_and_step_for_test(&mut wrong_colors, Action::Pass).unwrap();
         for land in forests {
-            step(&mut wrong_colors, Action::ActivateManaAbility(land)).unwrap();
+            issue_and_step_for_test(&mut wrong_colors, Action::ActivateManaAbility(land)).unwrap();
         }
-        step(&mut wrong_colors, Action::ActivateManaAbility(only_red)).unwrap();
+        issue_and_step_for_test(&mut wrong_colors, Action::ActivateManaAbility(only_red)).unwrap();
         assert_eq!(
             wrong_colors.players[actor.index()]
                 .mana_pool
@@ -409,13 +414,13 @@ fn genuine_paid_flash_on_opponents_turn_and_targetless_entry_both_seats() {
             if player == actor && !castable_spells.contains(&wrong_source))
         );
         for land in lands {
-            step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land)).unwrap();
         }
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
             if player == actor && castable_spells.contains(&source))
         );
-        step(&mut state, Action::CastSpell(source)).unwrap();
+        issue_and_step_for_test(&mut state, Action::CastSpell(source)).unwrap();
         assert!(
             matches!(next(&mut state), Decision::CastSpellOrPass { player, .. } if player == actor)
         );
@@ -464,7 +469,9 @@ pub(crate) fn waiting_from(
                     .any(|r| r.object == host.0));
                 return (state, source, host, alternate);
             }
-            Decision::CastSpellOrPass { .. } => step(&mut state, Action::Pass).unwrap(),
+            Decision::CastSpellOrPass { .. } => {
+                issue_and_step_for_test(&mut state, Action::Pass).unwrap()
+            }
             other => panic!("unexpected genuine Ember entry publication: {other:?}"),
         }
     }
@@ -481,7 +488,7 @@ fn waiting(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
     waiting_from(actor, state)
 }
 fn publish(state: &mut GameState, host: ObjectId) -> crate::ids::StackItemId {
-    step(state, Action::ChooseTarget(Target::Object(host))).unwrap();
+    issue_and_step_for_test(state, Action::ChooseTarget(Target::Object(host))).unwrap();
     assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
     let row = state.stack.last().unwrap();
     let id = row.v4.stack_item_id;
@@ -885,7 +892,7 @@ fn genuine_paid_witness_host_removal_and_later_equip_grants_follow_timestamps_bo
                 .iter()
                 .filter(|&&id| state.objects.get(id).tapped)
                 .count();
-            step(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
             assert!(matches!(next(&mut state),Decision::ChooseTargets{spell,..}if spell==source));
             let facts = capture(&state, actor).unwrap();
             let row = facts
@@ -896,7 +903,8 @@ fn genuine_paid_witness_host_removal_and_later_equip_grants_follow_timestamps_bo
             assert_eq!(row.stage, StageV65::PayingEquip);
             assert!(!row.payment_complete && !row.selection_complete);
             assert_projection(&state);
-            step(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
             assert!(
                 matches!(next(&mut state),Decision::CastSpellOrPass{player,..}if player==actor)
             );

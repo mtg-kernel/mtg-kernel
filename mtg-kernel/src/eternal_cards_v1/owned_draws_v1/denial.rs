@@ -1,4 +1,5 @@
 //! The original paid Arcane Denial owns both next-turn delayed instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     has_started, record, start_instruction, InstructionV1, JournalV1 as DrawJournal, SourceV1,
     StartedV1,
@@ -15,9 +16,10 @@ use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::standard_cards_v1::StandardOpV1;
 use crate::state::{
-    AbilitySourceContractV4, GameState, StackItem, StackItemKind, StackSourceContractV4,
-    StackStateV4, StackTargetContractV4, Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, SpellCastRouteV4, StackItem, StackItemKind,
+    StackSourceContractV4, StackStateV4, StackTargetContractV4, Target, Zone,
 };
+use crate::step_bound_v1::StopV1;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -164,6 +166,9 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     if !cfg!(feature = "eternal-fixtures") {
         return Ok(());
     }
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Denial cast dispatch");
     let row = state
         .stack
         .iter()
@@ -191,6 +196,46 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
             stack_sha256,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)
+}
+/// Only the last hash of a waiting Denial counts (`binding`), and that of a
+/// delayed trigger while it waits.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    at: usize,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Published, Rebound};
+    let (paid_at, item, stored) = match row {
+        Paid {
+            item, stack_sha256, ..
+        } => (Some(at), item, stack_sha256),
+        Rebound {
+            paid_at,
+            item,
+            stack_sha256,
+            ..
+        } => (Some(*paid_at), item, stack_sha256),
+        Published {
+            item, stack_sha256, ..
+        } => (None, item, stack_sha256),
+        _ => return Ok(()),
+    };
+    let (Paid { stack_sha256, .. } | Rebound { stack_sha256, .. } | Published { stack_sha256, .. }) =
+        new
+    else {
+        return Err("an export changed a Denial entry".into());
+    };
+    let counts = paid_at.is_none_or(|paid_at| {
+        let rebinds = rows(worlds.native)
+            .filter(|(_, row)| matches!(row, Rebound { paid_at: paid, .. } if *paid == paid_at));
+        rebinds.map(|(at, _)| at).last().unwrap_or(paid_at) == at
+    });
+    *stack_sha256 = match worlds.waiting(*item).filter(|_| counts) {
+        Some(waiting) => rebuilt(*stored, waiting.map(digest))?,
+        None => [0; 32],
+    };
     Ok(())
 }
 fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
@@ -242,6 +287,25 @@ fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
     (original == source && row.v4.target_contracts == [target] && digest(row) == Some(hash))
         .then_some((paid_at, current_at))
 }
+/// The target in the last history row of a waiting Denial, with that row's
+/// place. For a spell copy the row names its parent too. Empty unless the row
+/// agrees with the waiting Denial (`binding`).
+pub(crate) fn target_rows(state: &GameState, row: &StackItem) -> Vec<(usize, ObjectId)> {
+    let Some((_, at)) = binding(state, row) else {
+        return Vec::new();
+    };
+    let StackTargetContractV4::Object {
+        object,
+        spell_copy_origin,
+        ..
+    } = row.v4.target_contracts[0]
+    else {
+        return Vec::new();
+    };
+    let parent = spell_copy_origin.map(|origin| origin.parent);
+    let named = [Some(object), parent].into_iter().flatten();
+    named.map(|id| (at, id)).collect()
+}
 fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, StackSourceContractV4)> {
     let row = &pending.resolving_item;
     let source = cast_source(row)?;
@@ -255,7 +319,7 @@ fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, Stack
 }
 /// Only the native control and retarget mutation endpoints call this, with
 /// their pre-mutation row. A caller-authored continuation cannot renew payment.
-pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), String> {
+pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result<(), StopV1> {
     if before.is_copy || cast_source(before).is_none() {
         return Ok(());
     }
@@ -283,17 +347,17 @@ pub(crate) fn record_rebind(state: &mut GameState, before: &StackItem) -> Result
     let item = row.v4.stack_item_id;
     let target = row.v4.target_contracts[0];
     let stack_sha256 = digest(row).ok_or("Denial mutation could not bind its row")?;
-    note(
+    super::try_record(
         state,
-        JournalV1::Rebound {
+        DrawJournal::DenialV1(JournalV1::Rebound {
             paid_at,
             previous_at,
             item,
             source,
             target,
             stack_sha256,
-        },
-    );
+        }),
+    )?;
     Ok(())
 }
 fn target_matches(
@@ -336,11 +400,54 @@ fn target_matches(
         _ => false,
     }
 }
+
+/// Only the paid resolution below can lend its row during the counter.
+pub(crate) struct ResolvingDenial<'a>(&'a StackItem);
+
+impl<'a> ResolvingDenial<'a> {
+    /// The engine has authenticated the counter target's source. Require both
+    /// physical spells to still name each other's exact stack incarnation.
+    pub(crate) fn reciprocal_row(
+        self,
+        state: &GameState,
+        item: &StackItem,
+    ) -> Option<&'a StackItem> {
+        let denial = self.0;
+        let from_hand = |row: &StackItem| {
+            row.kind == StackItemKind::Spell
+                && !row.is_copy
+                && row
+                    .v4
+                    .source_contract
+                    .and_then(|source| source.spell_cast_origin)
+                    .is_some_and(|origin| origin.route == SpellCastRouteV4::Hand)
+        };
+        let targets = |row: &StackItem, other: &StackItem| {
+            row.targets == [Target::Object(other.source)]
+                && row.v4.target_contracts
+                    == [StackTargetContractV4::of_object(state, other.source)]
+        };
+        // A detached caller can present a previously paid row outside the
+        // resolution. The transient mark alone never establishes membership.
+        (state.engine.event_history.step_budget_v1().resolving_source == Some(denial.source)
+            && denial.v4.cast_method == Some(CastMethodV4::Normal)
+            && from_hand(denial)
+            && from_hand(item)
+            && CARD_DEFS
+                .get(usize::from(item.v4.source_contract?.card_def))?
+                .object_name
+                == "Misdirection"
+            && targets(denial, item)
+            && targets(item, denial))
+        .then_some(denial)
+    }
+}
+
 pub(crate) fn resolve(
     state: &mut GameState,
     pending: &EffectContinuation,
     path: &[u16],
-) -> Result<(), String> {
+) -> Result<(), StopV1> {
     if !path.is_empty()
         || !pending.frames.is_empty()
         || state
@@ -360,7 +467,7 @@ pub(crate) fn resolve(
         {
             return Err("Denial copy lacks its native source".into());
         }
-        e9b::resolve_denial_legacy(&pending.ctx, state);
+        e9b::resolve_denial_legacy(&pending.ctx, state)?;
         return Ok(());
     }
     let (paid_at, source) = paid(state, pending).ok_or("Denial lacks its actual paid spell")?;
@@ -403,8 +510,12 @@ pub(crate) fn resolve(
             turn,
         },
     );
-    crate::engine::counter_stack_item_by_id(state, target_item)?
-        .ok_or("Denial target disappeared before counter")?;
+    crate::engine::counter_paid_denial_target(
+        state,
+        target_item,
+        ResolvingDenial(&pending.resolving_item),
+    )?
+    .ok_or("Denial target disappeared before counter")?;
     note(
         state,
         JournalV1::Scheduled {
@@ -521,6 +632,9 @@ fn root(queued_at: usize, caster: PlayerId, drawer: PlayerId, optional: bool) ->
     }
 }
 pub(crate) fn queue_due(state: &mut GameState) -> Result<(), ObjectId> {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     let now = TurnV1::now(state);
     let due: Vec<_> = rows(state).filter_map(|(at, row)| match row {
         JournalV1::Scheduled { turn, source, .. } if turn != now && !rows(state).any(|(_, row)| matches!(row, JournalV1::Queued { scheduled_at, .. } if scheduled_at == at)) => Some((at, source.source)), _ => None,
@@ -541,6 +655,12 @@ pub(crate) fn queue_due(state: &mut GameState) -> Result<(), ObjectId> {
                     optional,
                 },
             );
+            if let Err(crossed) = crate::step_bound_v1::crossed_v1(state) {
+                crossed.settle_at(state, object);
+                return Err(object);
+            }
+            #[cfg(test)]
+            crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Arcane Denial queue");
             let transport = AbilitySourceContractV4 {
                 source: source.source,
                 card_def: source.card_def,
@@ -651,6 +771,9 @@ pub(crate) fn validate_trigger(
     Ok(())
 }
 pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), String> {
+    crate::step_bound_v1::crossed_native_v1(state)?;
+    #[cfg(test)]
+    crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Denial publication dispatch");
     let item = state
         .stack
         .iter()
@@ -669,7 +792,7 @@ pub(crate) fn publish(state: &mut GameState, id: StackItemId) -> Result<(), Stri
             stack_sha256,
         },
     );
-    Ok(())
+    crate::step_bound_v1::crossed_native_v1(state)
 }
 fn owns(state: &GameState, item: &StackItem, at: usize) -> bool {
     let mut matches = rows(state).filter_map(|(_, row)| match row {
@@ -858,6 +981,7 @@ pub(crate) fn begin_draw(
             count,
         },
     );
+    crate::step_bound_v1::crossed_native_v1(state)?;
     if count > 0 {
         let extra = crate::event::draw_instruction_extra(state, drawer, u32::from(count));
         start_instruction(
@@ -871,7 +995,8 @@ pub(crate) fn begin_draw(
             SourceV1::Spell(source),
             u32::from(count),
             extra,
-        );
+        )
+        .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
     }
     Ok(())
 }

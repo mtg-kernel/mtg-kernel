@@ -53,21 +53,18 @@ fn active_with_id<'a>(
 
 // ---- Untap steps and tapped entries -------------------------------------------------
 
-/// Stasis: "Players skip their untap steps." Whether the untap step is
-/// skipped as a whole, so nothing happens during it.
+/// Stasis: "Players skip their untap steps." Whether an untap step that would
+/// begin now is skipped as a whole, so nothing happens during it. Asked once
+/// for each step, before anything phases in.
 pub(crate) fn untap_step_skipped(state: &GameState) -> bool {
     active_with_id(state, static_ids().stasis, STASIS, None)
         .next()
         .is_some()
 }
 
-/// Stasis: "Players skip their untap steps." Forsaken City: "This land
-/// does not untap during your untap step." Whether `object` stays tapped
-/// through the untap step.
+/// Forsaken City: "This land does not untap during your untap step." Whether
+/// `object` stays tapped through an untap step that happens.
 pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
-    if untap_step_skipped(state) {
-        return true;
-    }
     state
         .objects
         .try_get(object)
@@ -272,22 +269,26 @@ pub(crate) fn turned_face_up(state: &mut GameState, id: ObjectId) {
     }
     let link = live_link(state, id);
     p2a_state(state).bane_x = Some(link);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::stage_eternal_entry_owner_v1(state);
 }
 
 /// The X still owed by a face-up Bane of the Living, as a decision for its
 /// controller.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
-    let link = read_state(state)?.bane_x?;
-    if !super::link_live_in(state, link, Zone::Battlefield) {
-        return None;
-    }
-    let controller = state.objects.get(link.object).controller;
+    let source = pending_entry_source_v1(state)?;
+    let controller = state.objects.get(source).controller;
     let maximum = payable_x(state, controller);
     Some(crate::engine::Decision::ChooseEffectOption {
         player: controller,
-        source: link.object,
+        source,
         option_count: u16::from(maximum) + 1,
     })
+}
+
+pub(crate) fn pending_entry_source_v1(state: &GameState) -> Option<ObjectId> {
+    let link = read_state(state)?.bane_x?;
+    super::link_live_in(state, link, Zone::Battlefield).then_some(link.object)
 }
 
 /// Answers the pending X: pays it and queues "When this creature is turned
