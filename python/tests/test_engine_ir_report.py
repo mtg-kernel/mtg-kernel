@@ -272,3 +272,44 @@ class EngineIrReportTests(unittest.TestCase):
         self.edit("meter-raw-1-0.json", change)
         with self.assertRaisesRegex(ValueError, "incremental raw region"):
             engine_ir_report.reduce(self.directory)
+
+    def test_disjoint_collector_scopes_must_fit_together(self):
+        def shrink(row):
+            metrics = row["metrics"]
+            regions = metrics["attribution"]["collector_regions"]
+            metrics["allocation"][0] = max(r[0] for r in regions)
+
+        self.edit("meter-collector-1-0.json", shrink)
+        with self.assertRaisesRegex(ValueError, "region allocation"):
+            engine_ir_report.reduce(self.directory)
+
+    def test_tensor_copy_must_fit_select_record(self):
+        def inflate(row):
+            regions = row["metrics"]["attribution"]["collector_regions"]
+            regions[2][0] = regions[0][0] + 1
+
+        self.edit("meter-collector-4-1.json", inflate)
+        with self.assertRaisesRegex(ValueError, "region allocation"):
+            engine_ir_report.reduce(self.directory)
+
+    def test_incremental_regions_require_consistent_allocation_pairs(self):
+        baseline = json.loads((self.directory / "meter-collector-1-0.json").read_text())
+        tensor = baseline["metrics"]["attribution"]["collector_regions"][2]
+
+        def change(row):
+            row["metrics"]["attribution"]["collector_regions"][2][0] = tensor[0]
+
+        self.edit("meter-collector-4-0.json", change)
+        with self.assertRaisesRegex(ValueError, "incremental collector region"):
+            engine_ir_report.reduce(self.directory)
+
+    def test_incremental_first_detaches_must_fit_added_shares(self):
+        def lower(row):
+            sites = row["metrics"]["attribution"]["sites"]
+            site = next(value for name, value in sites.items() if name.endswith(":2393"))
+            site["detaches"] -= 1
+            site["first_detaches"] -= 1
+
+        self.edit("meter-raw-1-0.json", lower)
+        with self.assertRaisesRegex(ValueError, "incremental raw clone attribution"):
+            engine_ir_report.reduce(self.directory)

@@ -30,7 +30,18 @@ def _allocation(values):
             and (reallocs == resized == 0 or 0 < reallocs <= resized))
 
 
-def _sites(sites, handles):
+def _region_allocations(regions, total):
+    """Select-and-record and step are disjoint. Nested regions overlap them."""
+    outer = [x + y for x, y in zip(regions[0][:4], regions[1][:4], strict=True)]
+    for counts in [outer, *(row[:4] for row in regions)]:
+        if any(counts) and not _allocation(counts):
+            return False
+        if any(x > y for x, y in zip(counts, total, strict=True)):
+            return False
+    return all(x <= y for x, y in zip(regions[2][:4], regions[0][:4], strict=True))
+
+
+def _sites(sites, handles, *, suffix=False):
     """One share can fund at most one first detach. Other clones may be untracked."""
     counts = ("clones", "objects_at_clone", "first_detaches",
               "ambiguous_original_writes", "detaches", "copied")
@@ -41,12 +52,13 @@ def _sites(sites, handles):
     for name, row in sites.items():
         if (not isinstance(row, dict) or set(row) != set(counts + times)
                 or not all(_uint(row[k]) for k in counts)
-                or not all(type(row[k]) is int and 0 <= row[k] < 2**128 for k in times)):
+                or (not suffix and not all(type(row[k]) is int and 0 <= row[k] < 2**128
+                                          for k in times))):
             return False
         if name == "unattributed:0":
             if any(row[k] for k in ("clones", "objects_at_clone", "clone_ns", "first_detaches")):
                 return False
-        elif (not row["clones"] or not re.fullmatch(r".+:[1-9][0-9]*", name)
+        elif ((not suffix and not row["clones"]) or not re.fullmatch(r".+:[1-9][0-9]*", name)
               or row["detaches"] != row["first_detaches"]):
             return False
         if not row["ambiguous_original_writes"] <= row["first_detaches"] <= row["clones"]:
@@ -103,13 +115,8 @@ def _receipt(path, mode, games, *, meter, audit, require_v4=False):
         raise ValueError(f"missing or invalid region counters in {path}")
     if not _sites(attribution.get("sites"), attribution.get("arena_handle_clones")):
         raise ValueError(f"invalid clone attribution in {path}")
-    # Collector scopes can be nested. Compare each scope with the process
-    # totals independently and avoid summing overlapping observations.
-    for region in regions:
-        if (any(region[:4]) and not _allocation(region[:4])) or any(
-            part > total for part, total in zip(region[:4], metrics["allocation"], strict=True)
-        ):
-            raise ValueError(f"invalid region allocation in {path}")
+    if not _region_allocations(regions, metrics["allocation"]):
+        raise ValueError(f"invalid region allocation in {path}")
     if mode == "collector":
         for name, values in zip(REGIONS, regions, strict=True):
             if name == "priority_menu" or (name == "observation" and not require_v4):
@@ -257,11 +264,11 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
         }
         # The prefix uses the same game seeds. Counts are cumulative, but
         # subtracting independent clock samples can yield negative durations.
-        if (summary["arena_handle_clones"] < sum(row["clones"] for row in rows.values())
-                or any(value < 0 for row in rows.values()
-                       for key, value in row.items() if not key.endswith("_ns"))):
+        if not _sites(rows, summary["arena_handle_clones"], suffix=True):
             raise ValueError(f"invalid incremental {mode} clone attribution")
-        if any(min(region[:5]) < 0 for region in summary["regions"].values()):
+        regions = list(summary["regions"].values())
+        if (not _region_allocations(regions, alloc)
+                or any(region[4] < 0 for region in regions)):
             raise ValueError(f"invalid incremental {mode} region counters")
         summary["wall_ns"] = {binary: load(binary, large, False)["wall_ns"]-load(binary, small, False)["wall_ns"]
                               for binary in ("clean","meter")}
