@@ -20,6 +20,41 @@ def _counts(values, size):
             and all(_uint(v) for v in values))
 
 
+def _allocation(values):
+    """Checks for the fixed Burn workloads, which allocate on every added game."""
+    if not _counts(values, 4):
+        return False
+    calls, requested, reallocs, resized = values
+    return (calls + reallocs > 0
+            and (calls == requested == 0 or 0 < calls <= requested)
+            and (reallocs == resized == 0 or 0 < reallocs <= resized))
+
+
+def _sites(sites, handles):
+    """One share can fund at most one first detach. Other clones may be untracked."""
+    counts = ("clones", "objects_at_clone", "first_detaches",
+              "ambiguous_original_writes", "detaches", "copied")
+    times = ("clone_ns", "detach_ns")
+    if not _uint(handles) or not isinstance(sites, dict):
+        return False
+    attributed = 0
+    for name, row in sites.items():
+        if (not isinstance(row, dict) or set(row) != set(counts + times)
+                or not all(_uint(row[k]) for k in counts)
+                or not all(type(row[k]) is int and 0 <= row[k] < 2**128 for k in times)):
+            return False
+        if name == "unattributed:0":
+            if any(row[k] for k in ("clones", "objects_at_clone", "clone_ns", "first_detaches")):
+                return False
+        elif (not row["clones"] or not re.fullmatch(r".+:[1-9][0-9]*", name)
+              or row["detaches"] != row["first_detaches"]):
+            return False
+        if not row["ambiguous_original_writes"] <= row["first_detaches"] <= row["clones"]:
+            return False
+        attributed += row["clones"]
+    return attributed <= handles
+
+
 def _digest(value, size=64):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % size, value) is not None
 
@@ -59,13 +94,22 @@ def _receipt(path, mode, games, *, meter, audit, require_v4=False):
             raise ValueError(f"unexpected instrumentation in {path}")
         return row
 
-    if not isinstance(metrics, dict) or not _counts(metrics.get("allocation"), 4):
+    if not isinstance(metrics, dict) or not _allocation(metrics.get("allocation")):
         raise ValueError(f"missing or invalid allocation counters in {path}")
     attribution = metrics.get("attribution")
     regions = attribution.get("collector_regions") if isinstance(attribution, dict) else None
     if (not isinstance(regions, list) or len(regions) != len(REGIONS)
             or not all(_counts(region, 6) for region in regions)):
         raise ValueError(f"missing or invalid region counters in {path}")
+    if not _sites(attribution.get("sites"), attribution.get("arena_handle_clones")):
+        raise ValueError(f"invalid clone attribution in {path}")
+    # Collector scopes can be nested. Compare each scope with the process
+    # totals independently and avoid summing overlapping observations.
+    for region in regions:
+        if (any(region[:4]) and not _allocation(region[:4])) or any(
+            part > total for part, total in zip(region[:4], metrics["allocation"], strict=True)
+        ):
+            raise ValueError(f"invalid region allocation in {path}")
     if mode == "collector":
         for name, values in zip(REGIONS, regions, strict=True):
             if name == "priority_menu" or (name == "observation" and not require_v4):
@@ -174,6 +218,8 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
         def difference(x, y):
             return [j-i for i,j in zip(x, y, strict=True)]
         alloc = difference(a["metrics"]["allocation"], b["metrics"]["allocation"])
+        if not _allocation(alloc):
+            raise ValueError(f"invalid incremental {mode} allocation")
         calls, requested = alloc[0]+alloc[2], alloc[1]+alloc[3]
         summary = {
             "work": delta, "allocation": alloc, "calls_per_game": calls/delta["games"],
@@ -209,6 +255,14 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
                 REGIONS, attrib[0]["collector_regions"], attrib[1]["collector_regions"], strict=True
             )
         }
+        # The prefix uses the same game seeds. Counts are cumulative, but
+        # subtracting independent clock samples can yield negative durations.
+        if (summary["arena_handle_clones"] < sum(row["clones"] for row in rows.values())
+                or any(value < 0 for row in rows.values()
+                       for key, value in row.items() if not key.endswith("_ns"))):
+            raise ValueError(f"invalid incremental {mode} clone attribution")
+        if any(min(region[:5]) < 0 for region in summary["regions"].values()):
+            raise ValueError(f"invalid incremental {mode} region counters")
         summary["wall_ns"] = {binary: load(binary, large, False)["wall_ns"]-load(binary, small, False)["wall_ns"]
                               for binary in ("clean","meter")}
         report[mode] = summary

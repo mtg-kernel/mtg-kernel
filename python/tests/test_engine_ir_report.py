@@ -186,3 +186,89 @@ class EngineIrReportTests(unittest.TestCase):
                 pin()
                 with self.assertRaisesRegex(ValueError, "ambiguous"):
                     engine_ir_report.reduce(self.directory)
+
+    def test_empty_or_impossible_allocation_profiles(self):
+        for mode in ("raw", "collector"):
+            for audit in (0, 1):
+                path = f"meter-{mode}-1-{audit}.json"
+                for values in ([0, 0, 0, 0], [42, 0, 1, 5], [0, 1, 0, 0]):
+                    with self.subTest(path=path, allocation=values):
+                        self.edit(path, lambda row: row["metrics"].update(allocation=values))
+                        with self.assertRaisesRegex(ValueError, "allocation"):
+                            engine_ir_report.reduce(self.directory)
+                        self.make_passes(self.original["raw_counts_and_scopes"])
+
+    def test_nonpositive_or_regressing_allocation_suffix(self):
+        for mode in ("raw", "collector"):
+            path = f"meter-{mode}-1-0.json"
+            large = json.loads((self.directory / f"meter-{mode}-4-0.json").read_text())
+            end = large["metrics"]["allocation"]
+            for index in (None, 0, 1, 2, 3):
+                with self.subTest(mode=mode, index=index):
+                    baseline = end.copy()
+                    if index is not None:
+                        baseline[index] += 1
+                    self.edit(path, lambda row: row["metrics"].update(allocation=baseline))
+                    with self.assertRaisesRegex(ValueError, "incremental .* allocation"):
+                        engine_ir_report.reduce(self.directory)
+            self.make_passes(self.original["raw_counts_and_scopes"])
+
+    def test_scope_cannot_exceed_its_allocation_total(self):
+        def inflate(row):
+            metrics = row["metrics"]
+            region = metrics["attribution"]["collector_regions"][0]
+            region[1] = metrics["allocation"][1] + 1
+
+        self.edit("meter-collector-4-1.json", inflate)
+        with self.assertRaisesRegex(ValueError, "region allocation"):
+            engine_ir_report.reduce(self.directory)
+
+    def test_attribution_requires_real_integer_counts_and_consistent_shares(self):
+        path = "meter-raw-1-1.json"
+
+        def change(row):
+            attribution = row["metrics"]["attribution"]
+            site = next(iter(attribution["sites"].values()))
+            if key == "arena_handle_clones":
+                attribution[key] -= 1
+            elif key == "first_detaches":
+                site[key] = site["clones"] + 1
+            elif key == "clone_ns":
+                del site[key]
+            else:
+                site[key] = True
+
+        for key in ("arena_handle_clones", "first_detaches", "clone_ns", "copied"):
+            with self.subTest(field=key):
+                self.edit(path, change)
+                with self.assertRaisesRegex(ValueError, "clone attribution"):
+                    engine_ir_report.reduce(self.directory)
+                self.make_passes(self.original["raw_counts_and_scopes"])
+
+    def test_attribution_suffix_excludes_clock_noise(self):
+        def alter(row):
+            attribution = row["metrics"]["attribution"]
+            site = next(iter(attribution["sites"].values()))
+            attribution["arena_handle_clones"] += 1
+            site["clone_ns"] = 2**64
+            site["copied"] += extra
+
+        path = "meter-raw-1-0.json"
+        extra = 0
+        self.edit(path, alter)
+        self.edit("meter-raw-4-0.json", lambda row: row["metrics"]["attribution"].update(
+            arena_handle_clones=row["metrics"]["attribution"]["arena_handle_clones"] + 2))
+        reduced = engine_ir_report.reduce(self.directory)
+        self.assertTrue(any(v["clone_ns"] < 0 for v in reduced["raw"]["sites"].values()))
+        extra = 10**6
+        self.edit(path, alter)
+        with self.assertRaisesRegex(ValueError, "incremental raw clone attribution"):
+            engine_ir_report.reduce(self.directory)
+
+    def test_regressing_region_counts(self):
+        def change(row):
+            row["metrics"]["attribution"]["collector_regions"][3][4] += 10**6
+
+        self.edit("meter-raw-1-0.json", change)
+        with self.assertRaisesRegex(ValueError, "incremental raw region"):
+            engine_ir_report.reduce(self.directory)
