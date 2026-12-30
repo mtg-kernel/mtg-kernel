@@ -3,7 +3,75 @@
 import argparse
 import hashlib
 import json
+import re
+from functools import cache
 from pathlib import Path
+
+
+REGIONS = ("select_record", "step", "tensor_copy", "priority_menu", "observation")
+
+
+def _uint(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _counts(values, size):
+    return (isinstance(values, list) and len(values) == size
+            and all(_uint(v) for v in values))
+
+
+def _digest(value, size=64):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{%d}" % size, value) is not None
+
+
+def _raw_game(game, seed):
+    return (
+        isinstance(game, dict) and _uint(game["seed"]) and game["seed"] == seed
+        and _uint(game["steps"]) and game["steps"] > 0
+        and (game["winner"] is None or (_uint(game["winner"]) and game["winner"] < 2))
+        and isinstance(game["rng"], dict) and _uint(game["rng"]["state"])
+        and _digest(game["canonical"], 16) and _digest(game["state_sha256"])
+        and _digest(game["trajectory_sha256"])
+    )
+
+
+def _receipt(path, mode, games, *, meter, audit, require_v4=False):
+    """Validate each individual pass before comparing traces or subtracting totals."""
+    row = json.loads(path.read_text())
+    result, metrics = row["result"], row["metrics"]
+    trace = result["audit" if mode == "raw" else "trajectory_sha256"]
+    if not isinstance(trace, list) or len(trace) != (games if audit else 0):
+        raise ValueError(f"wrong audit pass in {path}")
+    if not _uint(result["games"]) or result["games"] != games:
+        raise ValueError(f"wrong game count in {path}")
+    if mode == "raw":
+        if (not _uint(result["posed"]) or not _uint(result["forced"])
+                or result["forced"] > result["posed"]):
+            raise ValueError(f"invalid decision counters in {path}")
+        if audit and (not all(_raw_game(game, 2026091601 + i) for i, game in enumerate(trace))
+                      or sum(game["steps"] for game in trace) != result["posed"]):
+            raise ValueError(f"invalid raw trace in {path}")
+    elif not _uint(result["substeps"]) or not all(map(_digest, trace)):
+        raise ValueError(f"invalid collector trace in {path}")
+    if not meter:
+        if metrics is not None:
+            raise ValueError(f"unexpected instrumentation in {path}")
+        return row
+
+    if not isinstance(metrics, dict) or not _counts(metrics.get("allocation"), 4):
+        raise ValueError(f"missing or invalid allocation counters in {path}")
+    attribution = metrics.get("attribution")
+    regions = attribution.get("collector_regions") if isinstance(attribution, dict) else None
+    if (not isinstance(regions, list) or len(regions) != len(REGIONS)
+            or not all(_counts(region, 6) for region in regions)):
+        raise ValueError(f"missing or invalid region counters in {path}")
+    if mode == "collector":
+        for name, values in zip(REGIONS, regions, strict=True):
+            if name == "priority_menu" or (name == "observation" and not require_v4):
+                continue
+            if values[4] != result["substeps"]:
+                raise ValueError(f"{name} count differs from completed policy substeps in {path}")
+    return row
 
 
 def read_callgrind(path):
@@ -48,7 +116,7 @@ def read_callgrind_pair(directory, expected_counts):
     for count, counts in expected_counts.items():
         profile = f"callgrind.raw.{count}"
         output = f"{profile}.json"
-        result = json.loads((directory / output).read_text())["result"]
+        result = _receipt(directory / output, "raw", count, meter=False, audit=False)["result"]
         if {key: result[key] for key in counts} != counts:
             raise ValueError(f"Callgrind workload differs from reference at {count} games")
         runs[count] = {
@@ -65,9 +133,13 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
         raise ValueError("counts must satisfy 0 < N < M")
     report = {}
     for mode in ("raw", "collector"):
-        def load(binary, games, audit=False):
+        @cache
+        def load(binary, games, audit):
             path = directory / f"{binary}-{mode}-{games}-{int(audit)}.json"
-            return json.loads(path.read_text())
+            return _receipt(
+                path, mode, games, meter=binary == "meter", audit=audit,
+                require_v4=require_v4_observations,
+            )
 
         trace_key = "audit" if mode == "raw" else "trajectory_sha256"
         counters = ["games", "posed", "forced"] if mode == "raw" else ["games", "substeps"]
@@ -76,17 +148,17 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
             base = load("clean", games, True)["result"]
             instrumented = load("meter", games, True)["result"]
             trace = base[trace_key]
-            if (len(trace) != games or trace != instrumented[trace_key]
+            if (trace != instrumented[trace_key]
                     or trace[:len(previous)] != previous):
                 raise ValueError(f"{mode} parity/prefix failure at {games} games")
             for key in counters:
                 values = [load(binary, games, audit)["result"][key]
                           for binary in ("clean", "meter") for audit in (False, True)]
-                if len(set(values)) != 1 or (key == "games" and values[0] != games):
+                if len(set(values)) != 1:
                     raise ValueError(f"{mode} inconsistent {key} at {games} games")
             previous = trace
 
-        a, b = (load("meter", games) for games in (small, large))
+        a, b = (load("meter", games, False) for games in (small, large))
         delta = {key: b["result"][key] - a["result"][key] for key in counters}
         ndec = delta["posed" if mode == "raw" else "substeps"]
         def difference(x, y):
@@ -122,17 +194,12 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
             rows[site] = {k:last.get(k,0)-first.get(k,0) for k in last.keys() | first.keys()}
         summary["sites"] = rows
         summary["arena_handle_clones"] = attrib[1]["arena_handle_clones"]-attrib[0]["arena_handle_clones"]
-        names = ("select_record","step","tensor_copy","priority_menu","observation")
-        summary["regions"] = {name:difference(x,y) for name,x,y in
-                              zip(names,attrib[0]["collector_regions"],attrib[1]["collector_regions"],strict=True)}
-        if mode == "collector":
-            required = ["select_record", "step", "tensor_copy"]
-            if require_v4_observations:
-                required.append("observation")
-            for name in required:
-                if summary["regions"][name][4] != ndec:
-                    raise ValueError(f"{name} count differs from completed policy substeps")
-        summary["wall_ns"] = {binary: load(binary, large)["wall_ns"]-load(binary,small)["wall_ns"]
+        summary["regions"] = {
+            name: difference(x, y) for name, x, y in zip(
+                REGIONS, attrib[0]["collector_regions"], attrib[1]["collector_regions"], strict=True
+            )
+        }
+        summary["wall_ns"] = {binary: load(binary, large, False)["wall_ns"]-load(binary, small, False)["wall_ns"]
                               for binary in ("clean","meter")}
         report[mode] = summary
     return report
