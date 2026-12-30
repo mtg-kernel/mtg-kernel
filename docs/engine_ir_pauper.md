@@ -8,7 +8,7 @@ Baseline `a7a5196944946ea57805847f12937122c6e434ac`. The two-seat Burn mirror us
 
 ## Reproduction
 
-Run inside an admitted host allocation. Build both images from the same commit using Cargo 1.94.1, `cargo build --locked --release --example bench_kernel -j2 --features FEATURE`. Copy the executable after each build. Use `engine-ir-fixture` for clean and `engine-ir-counters` for meter. Both example paths use the platform system allocator. The profile uses opt-level 3, ThinLTO and one codegen unit.
+Run inside an admitted host allocation. Build both images from the same commit using Cargo 1.94.1, `cargo build --locked --release --example bench_kernel -j2 --features FEATURE`. Copy the executable after each build. Use `engine-ir-fixture` alone for clean and `engine-ir-counters` for meter. `--engine-ir` rejects `count_allocs` without `engine-ir-counters` because the legacy allocator would instrument the clean process. The combined meter build still uses only the engine IR allocator. Both example paths use the platform system allocator. The profile uses opt-level 3, ThinLTO and one codegen unit.
 
 For each binary, run `--engine-ir MODE COUNT` and `--engine-ir MODE COUNT audit`, with MODE in {raw, collector} and COUNT in {1, 4}. Save each stdout JSON as `{clean|meter}-{mode}-{count}-{0|1}.json`, last digit 1 for audit. Audit hashes the raw ordered decision, action, policy RNG and state hash at each step, and records the terminal game and canonical state. Collector audit hashes the full serialized trajectory, including each tensor, selected action, logits and outcome. Audit is outside the cost passes.
 
@@ -35,7 +35,7 @@ test "$n_status:$m_status" = "0:0"
 sha256sum callgrind.raw.1 callgrind.raw.1.json callgrind.raw.4 callgrind.raw.4.json >> callgrind.sha256
 ```
 
-Preserve the binary, profiles, stdout JSON, hash manifest and Linux toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. For Ir, the reducer verifies all evidence hashes and requires each profiled run's games, posed and forced counts to match the corresponding reference counts. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer also accepts the earlier native-only receipts.
+Preserve the binary, profiles, stdout JSON, hash manifest and Linux toolchain pins. Whole-process Ir includes game setup, raw policy work, the driver and output. Run `python python/tools/engine_ir_report.py DIRECTORY` to check audit parity and subtract the raw counts before division. For Ir, the reducer requires one unambiguous instruction count per profile with `0 < Ir(N) < Ir(M)`. It verifies all evidence hashes and requires each profiled run's games, posed and forced counts to match the corresponding reference counts. Use `--require-v4-observations` on the typed follow-up to check its one-observation-per-substep coverage. The reducer also accepts the earlier native-only receipts.
 
 ## Counter interpretation
 

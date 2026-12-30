@@ -102,6 +102,13 @@ fn raw(games: u32, audit: bool) -> Value {
 }
 
 pub(super) fn run(args: &[String]) {
+    // The legacy allocator instruments the entire process, including a nominally clean run.
+    if cfg!(all(
+        feature = "count_allocs",
+        not(feature = "engine-ir-counters")
+    )) {
+        panic!("--engine-ir requires engine-ir-counters when count_allocs is enabled");
+    }
     #[cfg(feature = "engine-ir-counters")]
     mtg_kernel::engine_ir_counters::enable();
     assert!(
@@ -137,4 +144,12 @@ pub(super) fn run(args: &[String]) {
         "{}",
         json!({"result":result,"wall_ns":ns,"metrics":metrics})
     );
+}
+
+#[cfg(all(test, feature = "count_allocs", not(feature = "engine-ir-counters")))]
+#[test]
+#[should_panic(expected = "--engine-ir requires engine-ir-counters")]
+fn legacy_allocator_cannot_emit_clean_receipts() {
+    // Reject the build before parsing arguments or running a workload.
+    run(&[]);
 }

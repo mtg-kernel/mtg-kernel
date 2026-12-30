@@ -51,7 +51,8 @@ def _receipt(path, mode, games, *, meter, audit, require_v4=False):
         if audit and (not all(_raw_game(game, 2026091601 + i) for i, game in enumerate(trace))
                       or sum(game["steps"] for game in trace) != result["posed"]):
             raise ValueError(f"invalid raw trace in {path}")
-    elif not _uint(result["substeps"]) or not all(map(_digest, trace)):
+    elif (not _uint(result["substeps"]) or result["substeps"] == 0
+          or not all(map(_digest, trace))):
         raise ValueError(f"invalid collector trace in {path}")
     if not meter:
         if metrics is not None:
@@ -83,7 +84,13 @@ def read_callgrind(path):
             if key in fields:
                 raise ValueError(f"multiple {key} fields in {path}")
             fields[key] = value.split()
-    return int(fields["summary"][fields["events"].index("Ir")])
+    events, totals = fields.get("events", []), fields.get("summary", [])
+    if events.count("Ir") != 1 or len(events) != len(totals):
+        raise ValueError(f"ambiguous Callgrind Ir summary in {path}")
+    value = totals[events.index("Ir")]
+    if not re.fullmatch(r"[0-9]+", value) or int(value) == 0:
+        raise ValueError(f"expected positive Callgrind Ir in {path}")
+    return int(value)
 
 
 def read_callgrind_pair(directory, expected_counts):
@@ -161,6 +168,9 @@ def reduce(directory, small=1, large=4, require_v4_observations=False):
         a, b = (load("meter", games, False) for games in (small, large))
         delta = {key: b["result"][key] - a["result"][key] for key in counters}
         ndec = delta["posed" if mode == "raw" else "substeps"]
+        if ndec <= 0 or (mode == "raw" and not 0 <= delta["forced"] <= ndec):
+            raise ValueError(f"invalid incremental {mode} work")
+
         def difference(x, y):
             return [j-i for i,j in zip(x, y, strict=True)]
         alloc = difference(a["metrics"]["allocation"], b["metrics"]["allocation"])
