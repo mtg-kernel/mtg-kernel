@@ -718,6 +718,9 @@ fn merchant_scroll_finds_and_reveals_a_blue_instant() {
 #[path = "eternal_vintage_e4b_v1/library_search_colors.rs"]
 pub(super) mod library_search_colors;
 
+#[path = "eternal_vintage_e4b_v1/granted_ward.rs"]
+mod granted_ward;
+
 #[test]
 fn merchant_scroll_uses_library_colors_at_resolution() {
     library_search_colors::check(

@@ -324,14 +324,26 @@ fn tinker_copy_receipt_keeps_tinkers_source_before_shuffling_or_publishing_the_m
 
 #[test]
 fn other_registered_copy_spells_stop_before_restoring_the_replay_scope() {
-    for (name, generic) in [("Reanimate", 0), ("Exhume", 1), ("Shallow Grave", 1)] {
-        let mut menu = CopyMenu::new(name, Zone::Hand, Zone::Graveyard, "Llanowar Elves");
-        menu.cast(ManaColor::B, generic);
+    for (name, from, color, generic) in [
+        ("Reanimate", Zone::Graveyard, ManaColor::B, 0),
+        ("Exhume", Zone::Graveyard, ManaColor::B, 1),
+        ("Shallow Grave", Zone::Graveyard, ManaColor::B, 1),
+        ("Stronghold Gambit", Zone::Hand, ManaColor::R, 1),
+    ] {
+        let mut menu = CopyMenu::new(name, Zone::Hand, from, "Llanowar Elves");
+        menu.cast(color, generic);
         if name == "Reanimate" {
             menu.act(Action::ChooseTarget(Target::Object(menu.entrant)));
         }
         menu.reach_donor();
-        menu.boundary();
+        let (_, below, crossed) = menu.boundary();
+        if name == "Stronghold Gambit" {
+            // The entries that it recorded before the first move are not updated after the limit.
+            for state in [&below, &crossed] {
+                let recorded = &state.eternal_v1.as_ref().unwrap().s1o.gambit_entries;
+                assert!(matches!(recorded[..], [entry] if entry.object == menu.entrant));
+            }
+        }
     }
 }
 

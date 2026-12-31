@@ -54,6 +54,22 @@
 //! multi-buffer path 156, the fused tail 104, AVX-512 45.5 (2.3x the fused
 //! tail). `MTG_KERNEL_SHA512_NO_AVX512` (any value) keeps the AVX2 path, for
 //! a comparison run or for a CPU that lowers its clock under 512-bit work.
+//!
+//! ARM: on AArch64 with the SHA-512 instructions every job runs in a group of
+//! one to eight streams (named groups, runs of neighbours that pass
+//! `shares_body_v1` such as each action's six messages, and single jobs). A
+//! shared block gets one `SHA512SU0`/`SHA512SU1` schedule, and one loop runs
+//! the rounds of every stream: most with `SHA512H`/`SHA512H2`, up to two in
+//! scalar registers, whose integer work issues beside the one unit that runs
+//! the SHA-512 instructions (four plus two for six streams). A block holding
+//! counter bytes runs every stream with the SHA-512 instructions and expands
+//! each stream's schedule inside its round loop. Vector streams with
+//! `EOR3`/`XAR`, alone or mixed in, and a schedule of two blocks in vector
+//! lanes measured slower. Measured on one core of an Apple M3 Ultra, six
+//! counters, in ns per block per stream for 2, 8 and 160 blocks
+//! (`grouped_block_count_throughput_probe_v1`): `sha2` 174.0, 175.5, 173.9,
+//! with its `asm` feature 70.3, 76.4, 77.3; this path 52.4, 39.8, 35.5.
+//! `MTG_KERNEL_SHA512_FORCE_SCALAR` (any value) keeps `sha2`.
 
 use sha2::{Digest, Sha512};
 use std::ops::Range;
@@ -211,12 +227,13 @@ pub(crate) enum Sha512ModeV1 {
     #[cfg_attr(not(test), allow(dead_code))]
     Scalar,
     /// Groups of four jobs in the lanes of one AVX2 compression; groups of
-    /// one or two go to the `sha2` crate.
+    /// one or two go to the `sha2` crate. On AArch64 with the SHA-512
+    /// instructions, the ARM path.
     Avx2,
 }
 
 /// Digests with an explicit mode (AVX2 modes fall back to scalar without
-/// AVX2).
+/// AVX2, or use the ARM path on AArch64 with the SHA-512 instructions).
 pub(crate) fn sha512_jobs_with_mode_v1(
     mode: Sha512ModeV1,
     jobs: &[Sha512JobV1<'_>],
@@ -249,6 +266,16 @@ fn sha512_prepared_jobs_v1(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if mode != Sha512ModeV1::Scalar && arm::available_v1() {
+            // SAFETY: SHA-512 instruction support was checked at runtime.
+            unsafe {
+                arm::sha512_found_groups_v1(jobs, &vec![false; jobs.len()], out, checkpoints)
+            };
+            return;
+        }
+    }
     for (index, (job, digest)) in jobs.iter().zip(out.iter_mut()).enumerate() {
         *digest = scalar_job_v1(index, job, checkpoints.as_deref_mut());
     }
@@ -262,7 +289,9 @@ fn sha512_prepared_jobs_v1(
 /// the same `start_block`, and the CPU has AVX2 and BMI2; anything else, and
 /// every job outside a group, goes through the multi-buffer path
 /// ([`sha512_jobs_with_mode_v1`]). With AVX-512F and AVX-512BW as well, a
-/// group's streams all run in one AVX-512 round loop. Digests and checkpoints
+/// group's streams all run in one AVX-512 round loop. On AArch64 with the
+/// SHA-512 instructions the ARM path takes such groups, and also groups
+/// neighbouring jobs outside them that share a body. Digests and checkpoints
 /// are the same either way.
 pub(crate) fn sha512_jobs_grouped_v1(
     jobs: &[Sha512JobV1<'_>],
@@ -320,15 +349,10 @@ fn sha512_jobs_grouped_tail_v1(
             }
             let mut grouped = vec![false; jobs.len()];
             for group in groups {
-                let members = &jobs[group.clone()];
-                if !(1..=SHARED_GROUP_MAX_V1).contains(&members.len()) || !shares_body_v1(members) {
+                if !take_shared_group_v1(jobs, group, &mut grouped) {
                     continue;
                 }
-                assert!(
-                    grouped[group.clone()].iter().all(|taken| !taken),
-                    "overlapping shared-schedule groups"
-                );
-                grouped[group.clone()].fill(true);
+                let members = &jobs[group.clone()];
                 if tail == SharedTailV1::Wide && avx512_available_v1() {
                     // SAFETY: AVX-512F and AVX-512BW support was checked at
                     // runtime.
@@ -390,14 +414,93 @@ fn sha512_jobs_grouped_tail_v1(
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if mode != Sha512ModeV1::Scalar && arm::available_v1() {
+            if let Some(checkpoints) = checkpoints.as_deref_mut() {
+                checkpoints.prepare(jobs);
+            }
+            // Every tail runs the same ARM kernels.
+            let _ = tail;
+            let mut grouped = vec![false; jobs.len()];
+            for group in groups {
+                if !take_shared_group_v1(jobs, group, &mut grouped) {
+                    continue;
+                }
+                // SAFETY: SHA-512 instruction support was checked at runtime.
+                unsafe {
+                    arm::sha512_group_v1(
+                        &jobs[group.clone()],
+                        group.start,
+                        &mut out[group.clone()],
+                        checkpoints.as_deref_mut(),
+                    )
+                };
+            }
+            // SAFETY: as above.
+            unsafe { arm::sha512_found_groups_v1(jobs, &grouped, out, checkpoints) };
+            return;
+        }
+    }
     let _ = (tail, groups);
     sha512_jobs_with_mode_v1(mode, jobs, out, checkpoints);
+}
+
+/// Whether the named range `group` may share one schedule: it holds one to
+/// [`SHARED_GROUP_MAX_V1`] jobs that pass [`shares_body_v1`]. If so, marks
+/// its jobs in `grouped`, and panics if another group took one of them.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn take_shared_group_v1(
+    jobs: &[Sha512JobV1<'_>],
+    group: &Range<usize>,
+    grouped: &mut [bool],
+) -> bool {
+    let members = &jobs[group.clone()];
+    if !(1..=SHARED_GROUP_MAX_V1).contains(&members.len()) || !shares_body_v1(members) {
+        return false;
+    }
+    assert!(
+        grouped[group.clone()].iter().all(|taken| !taken),
+        "overlapping shared-schedule groups"
+    );
+    grouped[group.clone()].fill(true);
+    true
+}
+
+/// Groups for the jobs not marked in `grouped`: each run of neighbours that
+/// share a body with the run's first job (as each action's six messages do)
+/// is split into nearly equal groups of at most [`SHARED_GROUP_MAX_V1`]. A job
+/// that shares nothing with its neighbours forms a group of one.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn found_groups_v1(jobs: &[Sha512JobV1<'_>], grouped: &[bool]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    while start < jobs.len() {
+        if grouped[start] {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < jobs.len() && !grouped[end] && shares_body_v1(&[jobs[start], jobs[end]]) {
+            end += 1;
+        }
+        let run = end - start;
+        let parts = run.div_ceil(SHARED_GROUP_MAX_V1);
+        found.extend(
+            (0..parts).map(|part| start + run * part / parts..start + run * (part + 1) / parts),
+        );
+        start = end;
+    }
+    found
 }
 
 /// True when every job's padded blocks equal the first job's outside the
 /// counter bytes: same prefix bytes, same body slice (address and length, so
 /// no byte comparison is needed), same start block. Start states may differ.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn shares_body_v1(jobs: &[Sha512JobV1<'_>]) -> bool {
     let lead = &jobs[0];
     jobs[1..].iter().all(|job| {
@@ -1500,6 +1603,538 @@ mod x86 {
     }
 }
 
+/// The ARM path (AArch64 with the SHA-512 instructions). Every job runs in a
+/// group of one to eight streams. A block that every stream shares gets one
+/// message schedule (`SHA512SU0`/`SHA512SU1`), and its rounds run for all
+/// streams in one loop: most streams with `SHA512H`/`SHA512H2`, up to two in
+/// scalar registers, whose integer work issues beside the one unit that runs
+/// the SHA-512 instructions. A block holding counter bytes runs every stream
+/// with the SHA-512 instructions, each expanding its own schedule inside the
+/// round loop.
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{
+        digest_bytes_v1, sha512_job_scalar_v1, Sha512CheckpointsV1, Sha512JobV1, INITIAL_STATE_V1,
+        ROUND_CONSTANTS_V1, SHARED_GROUP_MAX_V1,
+    };
+    use std::arch::aarch64::*;
+
+    /// Whether the ARM path runs: the CPU has the SHA-512 instructions (the
+    /// `sha3` feature covers SHA-512 and SHA-3) and
+    /// `MTG_KERNEL_SHA512_FORCE_SCALAR` is not set. The first call that finds
+    /// the path available checks it against `sha2` ([`self_check_v1`]).
+    pub(super) fn available_v1() -> bool {
+        use std::sync::OnceLock;
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let available = std::env::var_os("MTG_KERNEL_SHA512_FORCE_SCALAR").is_none()
+                && std::arch::is_aarch64_feature_detected!("sha3");
+            if available {
+                // SAFETY: SHA-512 instruction support was checked just above.
+                unsafe { self_check_v1() };
+            }
+            available
+        })
+    }
+
+    /// Hashes groups of every size, with the counter inside block 0 and
+    /// across blocks 0 and 1, through the ARM path and through `sha2`, and
+    /// panics on any difference. As for AVX-512, a test machine may lack the
+    /// instructions and nothing downstream would notice a wrong digest, so
+    /// every process checks the path once before first using it.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support the SHA-512 instructions (`sha3`).
+    unsafe fn self_check_v1() {
+        let body: [u8; 600] = std::array::from_fn(|index| (index * 131 + 89) as u8);
+        let long_prefix = [0x5a_u8; 126];
+        for prefix in [&b"observation-state"[..], &long_prefix[..]] {
+            for count in 1..=SHARED_GROUP_MAX_V1 {
+                let jobs: Vec<Sha512JobV1<'_>> = (0..count)
+                    .map(|counter| Sha512JobV1::new(prefix, counter as u32, &body))
+                    .collect();
+                let mut digests = [[0u8; 64]; SHARED_GROUP_MAX_V1];
+                // SAFETY: the caller guarantees SHA-512 instruction support.
+                unsafe { sha512_group_v1(&jobs, 0, &mut digests[..count], None) };
+                for (job, digest) in jobs.iter().zip(&digests) {
+                    assert!(
+                        *digest == sha512_job_scalar_v1(job),
+                        "the ARM SHA-512 path differs from sha2 on this machine; \
+                         MTG_KERNEL_SHA512_FORCE_SCALAR=1 keeps the sha2 path"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs every job not marked in `grouped`, in the groups that
+    /// [`super::found_groups_v1`] forms. Checkpoint lists, when requested,
+    /// are prepared and indexed like `jobs`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support the SHA-512 instructions (`sha3`).
+    pub(super) unsafe fn sha512_found_groups_v1(
+        jobs: &[Sha512JobV1<'_>],
+        grouped: &[bool],
+        out: &mut [[u8; 64]],
+        mut checkpoints: Option<&mut Sha512CheckpointsV1>,
+    ) {
+        for group in super::found_groups_v1(jobs, grouped) {
+            // SAFETY: the caller guarantees SHA-512 instruction support.
+            unsafe {
+                sha512_group_v1(
+                    &jobs[group.clone()],
+                    group.start,
+                    &mut out[group.clone()],
+                    checkpoints.as_deref_mut(),
+                )
+            };
+        }
+    }
+
+    /// One group: jobs that share prefix, body and start block (checked by
+    /// the caller with `shares_body_v1`), so their padded blocks are equal
+    /// except where the counter lies. Records checkpoints for job `j` at
+    /// index `first_index + j`, exactly as the scalar path does.
+    #[target_feature(enable = "neon,sha3")]
+    pub(super) unsafe fn sha512_group_v1(
+        jobs: &[Sha512JobV1<'_>],
+        first_index: usize,
+        out: &mut [[u8; 64]],
+        mut checkpoints: Option<&mut Sha512CheckpointsV1>,
+    ) {
+        let count = jobs.len();
+        assert!((1..=SHARED_GROUP_MAX_V1).contains(&count));
+        assert_eq!(out.len(), count);
+        let lead = &jobs[0];
+        let total = lead.block_count();
+        let header_len = lead.header_len();
+        let message_len = lead.message_len();
+        // Blocks holding a counter byte differ per stream; a lone job has
+        // nothing to differ from.
+        let counter_blocks = if count > 1 {
+            lead.prefix.len() / 128..(lead.prefix.len() + 3) / 128 + 1
+        } else {
+            0..0
+        };
+        let mut all_states = [[0u64; 8]; SHARED_GROUP_MAX_V1];
+        let states = &mut all_states[..count];
+        for (state, job) in states.iter_mut().zip(jobs) {
+            // Without checkpoints a job at block 0 is a whole message, and
+            // its start state is ignored, as in `scalar_job_v1`.
+            *state = if job.start_block == 0 && checkpoints.is_none() {
+                INITIAL_STATE_V1
+            } else {
+                job.start_state
+            };
+        }
+        let every = checkpoints.as_deref().map(|checkpoints| checkpoints.every);
+        let mut blocks = [[0u8; 128]; SHARED_GROUP_MAX_V1];
+        let mut next = lead.start_block;
+        while next < total {
+            if counter_blocks.contains(&next) {
+                // The lead's block, then a copy with its own counter bytes
+                // for every other stream.
+                let (first, rest) = blocks.split_at_mut(1);
+                fill_block(lead, next, &mut first[0]);
+                for (block, job) in rest.iter_mut().zip(&jobs[1..]) {
+                    *block = first[0];
+                    for (offset, byte) in job.counter.to_le_bytes().into_iter().enumerate() {
+                        let position = lead.prefix.len() + offset;
+                        if position / 128 == next {
+                            block[position % 128] = byte;
+                        }
+                    }
+                }
+                compress_own(states, &blocks);
+                next += 1;
+            } else {
+                // Shared blocks up to the next checkpoint, counter block or
+                // end.
+                let mut end = total;
+                if let Some(every) = every {
+                    end = end.min((next / every + 1) * every);
+                }
+                if next < counter_blocks.start {
+                    end = end.min(counter_blocks.start);
+                }
+                let first_byte = next * 128;
+                if first_byte >= header_len && first_byte + 128 <= message_len {
+                    // Blocks inside the body are read in place.
+                    end = end.min(next + (message_len - first_byte) / 128);
+                    compress_shared(
+                        states,
+                        &lead.body[first_byte - header_len..end * 128 - header_len],
+                    );
+                } else {
+                    fill_block(lead, next, &mut blocks[0]);
+                    end = next + 1;
+                    compress_shared(states, &blocks[0]);
+                }
+                next = end;
+            }
+            if let Some(checkpoints) = checkpoints.as_deref_mut() {
+                for (offset, job) in jobs.iter().enumerate() {
+                    checkpoints.record(first_index + offset, job, next, states[offset]);
+                }
+            }
+        }
+        for (digest, state) in out.iter_mut().zip(states.iter()) {
+            *digest = digest_bytes_v1(state);
+        }
+    }
+
+    /// Writes padded block `index` of `job` into `out`: the same bytes as
+    /// `Sha512JobV1::block`, with slice copies instead of a loop per byte.
+    fn fill_block(job: &Sha512JobV1<'_>, index: usize, out: &mut [u8; 128]) {
+        let start = index * 128;
+        let counter = job.counter.to_le_bytes();
+        out.fill(0);
+        // `offset` is the message offset of each part.
+        let mut offset = 0;
+        for part in [job.prefix, &counter[..], job.body] {
+            let from = offset.max(start);
+            let to = (offset + part.len()).min(start + 128);
+            if from < to {
+                out[from - start..to - start].copy_from_slice(&part[from - offset..to - offset]);
+            }
+            offset += part.len();
+        }
+        if (start..start + 128).contains(&offset) {
+            out[offset - start] = 0x80;
+        }
+        if index + 1 == job.block_count() {
+            out[112..].copy_from_slice(&(offset as u128 * 8).to_be_bytes());
+        }
+    }
+
+    // How a group of each size splits into streams with the SHA-512
+    // instructions and streams in scalar registers (at most two: each needs
+    // eight general registers for its state), as measured best on an M3
+    // Ultra (module notes). Counter blocks run every stream with the SHA-512
+    // instructions: a scalar stream would also need a scalar schedule.
+
+    /// Compresses the whole blocks in `data`, shared by every stream, into
+    /// `states` (one per stream).
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn compress_shared(states: &mut [[u64; 8]], data: &[u8]) {
+        match states.len() {
+            1 => shared_blocks::<1, 0>(states, data),
+            2 => shared_blocks::<2, 0>(states, data),
+            3 => shared_blocks::<3, 0>(states, data),
+            4 => shared_blocks::<3, 1>(states, data),
+            5 => shared_blocks::<4, 1>(states, data),
+            6 => shared_blocks::<4, 2>(states, data),
+            7 => shared_blocks::<5, 2>(states, data),
+            8 => shared_blocks::<6, 2>(states, data),
+            _ => unreachable!("one to eight streams"),
+        }
+    }
+
+    /// Compresses `blocks[j]` into `states[j]` for every stream `j`.
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn compress_own(states: &mut [[u64; 8]], blocks: &[[u8; 128]; SHARED_GROUP_MAX_V1]) {
+        match states.len() {
+            1 => own_blocks::<1>(states, blocks),
+            2 => own_blocks::<2>(states, blocks),
+            3 => own_blocks::<3>(states, blocks),
+            4 => own_blocks::<4>(states, blocks),
+            5 => own_blocks::<5>(states, blocks),
+            6 => own_blocks::<6>(states, blocks),
+            7 => own_blocks::<7>(states, blocks),
+            8 => own_blocks::<8>(states, blocks),
+            _ => unreachable!("one to eight streams"),
+        }
+    }
+
+    /// `K + W` of one block for the 80 rounds, each pair of rounds swapped
+    /// (round `t` at index `t ^ 1`), the order in which `SHA512H` takes them.
+    type RoundWords = [u64; 80];
+
+    /// The sixteen big-endian message words of `block`, two per vector.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_block(block: &[u8; 128]) -> [uint64x2_t; 8] {
+        let mut w = [vdupq_n_u64(0); 8];
+        for (slot, bytes) in w.iter_mut().zip(block.chunks_exact(16)) {
+            // SAFETY: `bytes` holds the 16 bytes the load reads.
+            *slot = vreinterpretq_u64_u8(vrev64q_u8(unsafe { vld1q_u8(bytes.as_ptr()) }));
+        }
+        w
+    }
+
+    /// Replaces the message words of pair `i` (of the window `w` of the last
+    /// eight pairs) with those eight pairs later.
+    #[inline]
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn schedule_step(w: &mut [uint64x2_t; 8], i: usize) {
+        w[i] = vsha512su1q_u64(
+            vsha512su0q_u64(w[i], w[(i + 1) & 7]),
+            w[(i + 7) & 7],
+            vextq_u64(w[(i + 4) & 7], w[(i + 5) & 7], 1),
+        );
+    }
+
+    /// `K + W` for rounds `2 * pair` and `2 * pair + 1` from their message
+    /// words `w`, swapped.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn plus_constants(w: uint64x2_t, pair: usize) -> uint64x2_t {
+        let constants = &ROUND_CONSTANTS_V1[2 * pair..2 * pair + 2];
+        // SAFETY: `constants` holds the two words the load reads.
+        let sum = vaddq_u64(w, unsafe { vld1q_u64(constants.as_ptr()) });
+        vextq_u64(sum, sum, 1)
+    }
+
+    /// The round words of one block. The loops have fixed bounds so that
+    /// the window of eight vectors stays in registers.
+    #[inline]
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn schedule(block: &[u8; 128]) -> RoundWords {
+        let mut words = [0u64; 80];
+        let mut w = load_block(block);
+        for window in 0..5 {
+            for i in 0..8 {
+                if window > 0 {
+                    schedule_step(&mut w, i);
+                }
+                let pair = 8 * window + i;
+                let out = &mut words[2 * pair..2 * pair + 2];
+                // SAFETY: `out` holds the two words the store writes.
+                unsafe { vst1q_u64(out.as_mut_ptr(), plus_constants(w[i], pair)) };
+            }
+        }
+        words
+    }
+
+    /// Two rounds of one SHA-instruction stream. Its state is four vectors
+    /// `[a, b], [c, d], [e, f], [g, h]`; the literals name the vectors that
+    /// currently hold `ab`, `cd`, `ef` and `gh` (they rotate every two
+    /// rounds, as in the `sha2` crate's AArch64 code).
+    macro_rules! sha_rounds {
+        ($v:expr, $kw:expr, $ab:literal, $cd:literal, $ef:literal, $gh:literal) => {{
+            let v = &mut $v;
+            let sum = vaddq_u64($kw, v[$gh]);
+            let x = vsha512hq_u64(
+                sum,
+                vextq_u64(v[$ef], v[$gh], 1),
+                vextq_u64(v[$cd], v[$ef], 1),
+            );
+            v[$gh] = vsha512h2q_u64(x, v[$cd], v[$ab]);
+            v[$cd] = vaddq_u64(v[$cd], x);
+        }};
+    }
+
+    /// One round of one scalar stream. The literals name the state slots
+    /// that currently hold `a` to `h`; the round writes only `d` (the next
+    /// `e`) and `h` (the next `a`). `bc` carries `b ^ c` from round to round:
+    /// `Maj(a, b, c) = b ^ ((a ^ b) & (b ^ c))`, and this round's `a ^ b` is
+    /// the next round's `b ^ c`. `K + W` is added first, so that the late
+    /// `Sigma1(e)` term comes last.
+    macro_rules! scalar_round {
+        ($v:expr, $bc:expr, $kw:expr, $a:literal, $b:literal, $c:literal, $d:literal,
+         $e:literal, $f:literal, $g:literal, $h:literal) => {{
+            let v = &mut $v;
+            let hk = v[$h].wrapping_add($kw);
+            let e = v[$e];
+            let ch = (e & v[$f]) ^ (!e & v[$g]);
+            let sigma1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let t1 = hk.wrapping_add(ch).wrapping_add(sigma1);
+            let a = v[$a];
+            let ab = a ^ v[$b];
+            let maj = v[$b] ^ (ab & $bc);
+            let sigma0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            $bc = ab;
+            v[$d] = v[$d].wrapping_add(t1);
+            v[$h] = t1.wrapping_add(maj).wrapping_add(sigma0);
+        }};
+    }
+
+    /// The 80 rounds and the feed-forward of a shared block for `S`
+    /// SHA-instruction streams and `C` scalar streams in one loop, so that
+    /// the out-of-order core overlaps the integer work with the SHA-512
+    /// unit's. (A loop of 16 rounds, as in `rounds_own`, measured 10% slower
+    /// here.)
+    #[inline]
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn rounds_shared<const S: usize, const C: usize>(
+        sha: &mut [[uint64x2_t; 4]; S],
+        scalar: &mut [[u64; 8]; C],
+        words: &RoundWords,
+    ) {
+        let (sha_before, scalar_before) = (*sha, *scalar);
+        let mut bc = scalar.map(|v| v[1] ^ v[2]);
+        // Rounds `t` and `t + 1` of every stream. The scalar slots rotate by
+        // one per round, the SHA vectors by one per two rounds.
+        macro_rules! two_rounds {
+            ($t:expr, [$($sha:literal),*], [$($first:literal),*], [$($second:literal),*]) => {{
+                let t = $t;
+                let pair = &words[t..t + 2];
+                // SAFETY: `pair` holds the two words the load reads.
+                let kw = unsafe { vld1q_u64(pair.as_ptr()) };
+                for v in sha.iter_mut() {
+                    sha_rounds!(*v, kw, $($sha),*);
+                }
+                for (v, bc) in scalar.iter_mut().zip(bc.iter_mut()) {
+                    scalar_round!(*v, *bc, pair[1], $($first),*);
+                    scalar_round!(*v, *bc, pair[0], $($second),*);
+                }
+            }};
+        }
+        for eight in 0..10 {
+            let t = 8 * eight;
+            two_rounds!(
+                t,
+                [0, 1, 2, 3],
+                [0, 1, 2, 3, 4, 5, 6, 7],
+                [7, 0, 1, 2, 3, 4, 5, 6]
+            );
+            two_rounds!(
+                t + 2,
+                [3, 0, 1, 2],
+                [6, 7, 0, 1, 2, 3, 4, 5],
+                [5, 6, 7, 0, 1, 2, 3, 4]
+            );
+            two_rounds!(
+                t + 4,
+                [2, 3, 0, 1],
+                [4, 5, 6, 7, 0, 1, 2, 3],
+                [3, 4, 5, 6, 7, 0, 1, 2]
+            );
+            two_rounds!(
+                t + 6,
+                [1, 2, 3, 0],
+                [2, 3, 4, 5, 6, 7, 0, 1],
+                [1, 2, 3, 4, 5, 6, 7, 0]
+            );
+        }
+        add_states(sha, &sha_before);
+        for (v, before) in scalar.iter_mut().zip(&scalar_before) {
+            for (word, add) in v.iter_mut().zip(before) {
+                *word = word.wrapping_add(*add);
+            }
+        }
+    }
+
+    /// The 80 rounds and the feed-forward of a block per stream for `S`
+    /// SHA-instruction streams. `w[s]` holds stream `s`'s last eight pairs
+    /// of message words; the schedule expands inside the loop of 16 rounds
+    /// (eight pairs, so the window slots are fixed), which lets the
+    /// out-of-order core overlap every stream's schedule with the rounds
+    /// (measured 18% faster for six streams than the schedules first).
+    #[inline]
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn rounds_own<const S: usize>(
+        sha: &mut [[uint64x2_t; 4]; S],
+        w: &mut [[uint64x2_t; 8]; S],
+    ) {
+        let sha_before = *sha;
+        // Rounds `16 * window + 2q` and `+ 1` of every stream.
+        macro_rules! two_rounds {
+            ($window:expr, $q:literal, [$($sha:literal),*]) => {{
+                for (v, w) in sha.iter_mut().zip(w.iter_mut()) {
+                    if $window > 0 {
+                        schedule_step(w, $q);
+                    }
+                    let kw = plus_constants(w[$q], 8 * $window + $q);
+                    sha_rounds!(*v, kw, $($sha),*);
+                }
+            }};
+        }
+        for window in 0..5 {
+            two_rounds!(window, 0, [0, 1, 2, 3]);
+            two_rounds!(window, 1, [3, 0, 1, 2]);
+            two_rounds!(window, 2, [2, 3, 0, 1]);
+            two_rounds!(window, 3, [1, 2, 3, 0]);
+            two_rounds!(window, 4, [0, 1, 2, 3]);
+            two_rounds!(window, 5, [3, 0, 1, 2]);
+            two_rounds!(window, 6, [2, 3, 0, 1]);
+            two_rounds!(window, 7, [1, 2, 3, 0]);
+        }
+        add_states(sha, &sha_before);
+    }
+
+    /// The feed-forward of the SHA-instruction streams.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn add_states<const S: usize>(
+        sha: &mut [[uint64x2_t; 4]; S],
+        before: &[[uint64x2_t; 4]; S],
+    ) {
+        for (v, before) in sha.iter_mut().zip(before) {
+            for (word, add) in v.iter_mut().zip(before) {
+                *word = vaddq_u64(*word, *add);
+            }
+        }
+    }
+
+    /// Loads the first `S` states into SHA-instruction form and the next `C`
+    /// as scalar states.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_states<const S: usize, const C: usize>(
+        states: &[[u64; 8]],
+    ) -> ([[uint64x2_t; 4]; S], [[u64; 8]; C]) {
+        let mut sha = [[vdupq_n_u64(0); 4]; S];
+        for (v, state) in sha.iter_mut().zip(states) {
+            for (half, words) in v.iter_mut().zip(state.chunks_exact(2)) {
+                // SAFETY: `words` holds the two words the load reads.
+                *half = unsafe { vld1q_u64(words.as_ptr()) };
+            }
+        }
+        let mut scalar = [[0u64; 8]; C];
+        scalar.copy_from_slice(&states[S..S + C]);
+        (sha, scalar)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_states<const S: usize, const C: usize>(
+        sha: &[[uint64x2_t; 4]; S],
+        scalar: &[[u64; 8]; C],
+        states: &mut [[u64; 8]],
+    ) {
+        for (v, state) in sha.iter().zip(states.iter_mut()) {
+            for (half, words) in v.iter().zip(state.chunks_exact_mut(2)) {
+                // SAFETY: `words` holds the two words the store writes.
+                unsafe { vst1q_u64(words.as_mut_ptr(), *half) };
+            }
+        }
+        states[S..S + C].copy_from_slice(scalar);
+    }
+
+    /// `compress_shared` for `S + C` streams: one schedule per block, then
+    /// the rounds of every stream.
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn shared_blocks<const S: usize, const C: usize>(states: &mut [[u64; 8]], data: &[u8]) {
+        assert_eq!(states.len(), S + C);
+        let (mut sha, mut scalar) = load_states::<S, C>(states);
+        for block in data.chunks_exact(128) {
+            let words = schedule(block.try_into().expect("one block"));
+            rounds_shared(&mut sha, &mut scalar, &words);
+        }
+        store_states(&sha, &scalar, states);
+    }
+
+    /// `compress_own` for `S` streams, all with the SHA-512 instructions.
+    #[target_feature(enable = "neon,sha3")]
+    unsafe fn own_blocks<const S: usize>(
+        states: &mut [[u64; 8]],
+        blocks: &[[u8; 128]; SHARED_GROUP_MAX_V1],
+    ) {
+        assert_eq!(states.len(), S);
+        let (mut sha, _) = load_states::<S, 0>(states);
+        let mut w = [[vdupq_n_u64(0); 8]; S];
+        for (w, block) in w.iter_mut().zip(blocks) {
+            *w = load_block(block);
+        }
+        rounds_own(&mut sha, &mut w);
+        store_states(&sha, &[], states);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1978,6 +2613,340 @@ mod tests {
                 multi / fused_tail,
                 multi / wide,
                 fused_tail / wide
+            );
+        }
+    }
+
+    /// The grouped path against `Sha512` for every body length from 0 to 400
+    /// bytes and some long ones, prefix lengths 1 to 140 (the counter in
+    /// block 0, across blocks 0 and 1, and in block 1), and group sizes 1 to
+    /// 8, with each group named by the caller and found without a name.
+    #[test]
+    fn grouped_path_matches_sha2_across_counter_positions() {
+        let mut random = 0x0c07_e45a_u64;
+        let body: Vec<u8> = (0..30_000).map(|_| next(&mut random) as u8).collect();
+        let prefix_bytes: Vec<u8> = (0..140).map(|_| next(&mut random) as u8).collect();
+        let mut cases = Vec::new();
+        for body_len in 0..=400 {
+            for prefix_len in [1, 17, 108, 123, 124, 125, 126, 127, 128, 140] {
+                cases.push((prefix_len, body_len));
+            }
+        }
+        for prefix_len in 1..=140 {
+            for body_len in [0, 1, 90, 107, 108, 111, 112, 128, 236, 1_000, 4_097, 30_000] {
+                cases.push((prefix_len, body_len));
+            }
+        }
+        for (index, &(prefix_len, body_len)) in cases.iter().enumerate() {
+            let size = index % SHARED_GROUP_MAX_V1 + 1;
+            let prefix = &prefix_bytes[..prefix_len];
+            let jobs: Vec<Sha512JobV1<'_>> = (0..size)
+                .map(|_| Sha512JobV1::new(prefix, next(&mut random) as u32, &body[..body_len]))
+                .collect();
+            let expected: Vec<[u8; 64]> = jobs.iter().map(sha512_job_scalar_v1).collect();
+            let named = 0..size;
+            for groups in [std::slice::from_ref(&named), &[]] {
+                let mut actual = vec![[0u8; 64]; size];
+                sha512_jobs_grouped_v1(&jobs, groups, &mut actual, None);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "prefix {prefix_len} body {body_len} size {size} named {}",
+                    !groups.is_empty()
+                );
+            }
+        }
+    }
+
+    /// Start blocks above zero with arbitrary start states, and checkpoints
+    /// every 1, 2, 3 and 8 blocks, against the scalar `sha2` path, for every
+    /// group size, named and found, with the counter in block 0, across
+    /// blocks 0 and 1, and in block 1.
+    #[test]
+    fn grouped_path_resumes_and_records_checkpoints_like_sha2() {
+        let mut random = 0x5eed_c0de_u64;
+        let body: Vec<u8> = (0..3_000).map(|_| next(&mut random) as u8).collect();
+        let prefix_bytes: Vec<u8> = (0..140).map(|_| next(&mut random) as u8).collect();
+        for prefix_len in [17, 126, 127, 140] {
+            let prefix = &prefix_bytes[..prefix_len];
+            for body_len in [0, 200, 1_000, 3_000] {
+                let body = &body[..body_len];
+                let data_blocks = Sha512JobV1::new(prefix, 0, body).data_block_count();
+                let mut starts = vec![0, 1, 2, 3, data_blocks];
+                starts.retain(|&start| start <= data_blocks);
+                starts.dedup();
+                for start in starts {
+                    for size in 1..=SHARED_GROUP_MAX_V1 {
+                        let jobs: Vec<Sha512JobV1<'_>> = (0..size)
+                            .map(|_| {
+                                // A job at block 0 always starts from the IV.
+                                let state: [u64; 8] = if start == 0 {
+                                    INITIAL_STATE_V1
+                                } else {
+                                    std::array::from_fn(|_| next(&mut random))
+                                };
+                                Sha512JobV1::new(prefix, next(&mut random) as u32, body)
+                                    .resumed(start, state)
+                            })
+                            .collect();
+                        for every in [1, 2, 3, 8] {
+                            let mut expected = vec![[0u8; 64]; size];
+                            let mut expected_checkpoints = Sha512CheckpointsV1 {
+                                every,
+                                states: Vec::new(),
+                            };
+                            sha512_jobs_with_mode_v1(
+                                Sha512ModeV1::Scalar,
+                                &jobs,
+                                &mut expected,
+                                Some(&mut expected_checkpoints),
+                            );
+                            let named = 0..size;
+                            for groups in [std::slice::from_ref(&named), &[]] {
+                                let label = format!(
+                                    "prefix {prefix_len} body {body_len} start {start} \
+                                     size {size} every {every} named {}",
+                                    !groups.is_empty()
+                                );
+                                let mut actual = vec![[0u8; 64]; size];
+                                let mut checkpoints = Sha512CheckpointsV1 {
+                                    every,
+                                    states: vec![vec![(0, [0; 8])]; 2],
+                                };
+                                sha512_jobs_grouped_v1(
+                                    &jobs,
+                                    groups,
+                                    &mut actual,
+                                    Some(&mut checkpoints),
+                                );
+                                assert_eq!(actual, expected, "{label}");
+                                assert!(
+                                    checkpoints.states == expected_checkpoints.states,
+                                    "{label}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs of neighbours outside the named groups that share a body form
+    /// groups of at most eight (long runs split evenly); anything that
+    /// differs in prefix bytes, body address, body length or start block
+    /// stands alone.
+    #[test]
+    fn found_groups_follow_runs_of_shared_bodies() {
+        let body = [7u8; 300];
+        let copy = body;
+        let action = |counter| Sha512JobV1::new(b"legal-action", counter, &body);
+        let mut jobs = vec![
+            action(0),
+            action(1),
+            action(2),
+            Sha512JobV1::new(b"legal-action", 3, &copy),
+            action(4),
+            action(5),
+            Sha512JobV1::new(b"legal-action", 6, &body[..299]),
+            action(7).resumed(1, [1; 8]),
+            Sha512JobV1::new(b"legal-actioN", 8, &body),
+        ];
+        jobs.extend((0..27).map(action));
+        // Job 8 differs only in its prefix, so the 27 jobs after it form one
+        // run, split into groups of 6, 7, 7 and 7.
+        let mut grouped = vec![false; jobs.len()];
+        grouped[5] = true;
+        assert_eq!(
+            found_groups_v1(&jobs, &grouped),
+            [
+                0..3,
+                3..4,
+                4..5,
+                6..7,
+                7..8,
+                8..9,
+                9..15,
+                15..22,
+                22..29,
+                29..36
+            ]
+        );
+        assert!(found_groups_v1(&[], &[]).is_empty());
+    }
+
+    /// One call with named groups (one of them not sharing a body), groups
+    /// found without a name, lone jobs and a resumed group, with checkpoints
+    /// every three blocks, against the scalar `sha2` path and `Sha512`.
+    #[test]
+    fn grouped_path_mixes_named_found_and_lone_jobs() {
+        let mut random = 0x00f0_07ed_u64;
+        let state_body: Vec<u8> = (0..5_000).map(|_| next(&mut random) as u8).collect();
+        let action_a: Vec<u8> = (0..300).map(|_| next(&mut random) as u8).collect();
+        let action_b: Vec<u8> = (0..420).map(|_| next(&mut random) as u8).collect();
+        let mut jobs = Vec::new();
+        let mut groups = Vec::new();
+        // Named: six state messages.
+        groups.push(jobs.len()..jobs.len() + 6);
+        jobs.extend((0..6).map(|c| Sha512JobV1::new(b"observation-state", c, &state_body)));
+        // Found: two actions of six messages each, then a lone job.
+        jobs.extend((0..6).map(|c| Sha512JobV1::new(b"legal-action", c, &action_a)));
+        jobs.extend((0..6).map(|c| Sha512JobV1::new(b"legal-action", c, &action_b)));
+        jobs.push(Sha512JobV1::new(b"other", 9, &action_b[..77]));
+        // Named but not sharing a body: these two take the general path.
+        groups.push(jobs.len()..jobs.len() + 2);
+        jobs.push(Sha512JobV1::new(b"legal-action", 0, &action_a[..299]));
+        jobs.push(Sha512JobV1::new(b"legal-action", 1, &action_a[..298]));
+        // Named: one job, and eight resumed messages.
+        groups.push(jobs.len()..jobs.len() + 1);
+        jobs.push(Sha512JobV1::new(b"legal-action", 5, &action_b));
+        groups.push(jobs.len()..jobs.len() + 8);
+        for counter in 0..8 {
+            let state: [u64; 8] = std::array::from_fn(|_| next(&mut random));
+            jobs.push(
+                Sha512JobV1::new(b"observation-state", counter, &state_body).resumed(9, state),
+            );
+        }
+        // Found: the same action again after the named groups.
+        jobs.extend((6..9).map(|c| Sha512JobV1::new(b"legal-action", c, &action_a)));
+        let mut expected = vec![[0u8; 64]; jobs.len()];
+        let mut expected_checkpoints = Sha512CheckpointsV1 {
+            every: 3,
+            states: Vec::new(),
+        };
+        sha512_jobs_with_mode_v1(
+            Sha512ModeV1::Scalar,
+            &jobs,
+            &mut expected,
+            Some(&mut expected_checkpoints),
+        );
+        for (job, digest) in jobs.iter().zip(&expected) {
+            if job.start_block == 0 {
+                assert_eq!(*digest, sha512_job_scalar_v1(job));
+            }
+        }
+        for mode in MODES {
+            for tail in TAILS {
+                let mut actual = vec![[0u8; 64]; jobs.len()];
+                let mut checkpoints = Sha512CheckpointsV1 {
+                    every: 3,
+                    states: Vec::new(),
+                };
+                sha512_jobs_grouped_tail_v1(
+                    mode,
+                    tail,
+                    &jobs,
+                    &groups,
+                    &mut actual,
+                    Some(&mut checkpoints),
+                );
+                assert_eq!(actual, expected, "{mode:?} {tail:?}");
+                assert!(
+                    checkpoints.states == expected_checkpoints.states,
+                    "{mode:?} {tail:?}"
+                );
+            }
+        }
+    }
+
+    /// A start state given for block 0 counts only with checkpoints, exactly
+    /// as in the scalar path. (The x86 vector paths use it in both cases. No
+    /// caller resumes at block 0: every checkpoint lies after a block.)
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_path_treats_a_start_state_at_block_zero_like_sha2() {
+        let mut random = 0x0b10_c000_u64;
+        let body: Vec<u8> = (0..700).map(|_| next(&mut random) as u8).collect();
+        for len in [0, 90, 300, 700] {
+            for size in 1..=SHARED_GROUP_MAX_V1 {
+                let jobs: Vec<Sha512JobV1<'_>> = (0..size)
+                    .map(|counter| {
+                        let state: [u64; 8] = std::array::from_fn(|_| next(&mut random));
+                        Sha512JobV1::new(b"", counter as u32, &body[..len]).resumed(0, state)
+                    })
+                    .collect();
+                assert_group_matches_scalar(&jobs, &format!("len {len} size {size}"));
+                let hash = |mode| {
+                    let mut out = vec![[0u8; 64]; size];
+                    let mut checkpoints = Sha512CheckpointsV1 {
+                        every: 2,
+                        states: Vec::new(),
+                    };
+                    sha512_jobs_with_mode_v1(mode, &jobs, &mut out, Some(&mut checkpoints));
+                    (out, checkpoints.states)
+                };
+                assert!(
+                    hash(Sha512ModeV1::Avx2) == hash(Sha512ModeV1::Scalar),
+                    "len {len} size {size} with checkpoints"
+                );
+            }
+        }
+    }
+
+    /// The ARM path must run (and pass its self check) on Apple silicon, and
+    /// wherever `MTG_CI_REQUIRE_ARM_SHA512` is set. Otherwise the tests above
+    /// would only compare `sha2` with itself.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_path_runs_where_it_must() {
+        let apple = cfg!(target_os = "macos")
+            && std::env::var_os("MTG_KERNEL_SHA512_FORCE_SCALAR").is_none();
+        if apple || std::env::var_os("MTG_CI_REQUIRE_ARM_SHA512").is_some() {
+            assert!(arm::available_v1());
+        }
+    }
+
+    /// Throughput of six-counter groups of 2, 3, 4, 8, 40 and 160 blocks
+    /// (counter in block 0) and of 3 blocks with a 126-byte prefix (counter
+    /// across blocks 0 and 1), through `sha2` one message after the other
+    /// (the scalar mode) and through `sha512_jobs_grouped_v1`. Prints ns per
+    /// block per stream; trials alternate paths and the minimum of seven is
+    /// kept.
+    #[test]
+    #[ignore = "timing probe: run explicitly"]
+    fn grouped_block_count_throughput_probe_v1() {
+        let mut random = 13_u64;
+        let bytes: Vec<u8> = (0..160 * 128).map(|_| next(&mut random) as u8).collect();
+        let long_prefix = [0x5a_u8; 126];
+        let mut shapes: Vec<(&[u8], usize)> = [2, 3, 4, 8, 40, 160]
+            .map(|blocks| (&b"observation-state"[..], blocks))
+            .to_vec();
+        shapes.push((&long_prefix[..], 3));
+        for (prefix, blocks) in shapes {
+            // The longest body that still fits `blocks` padded blocks.
+            let body = &bytes[..blocks * 128 - prefix.len() - 4 - 17];
+            let jobs: Vec<Sha512JobV1<'_>> = (0..6)
+                .map(|counter| Sha512JobV1::new(prefix, counter, body))
+                .collect();
+            assert_eq!(jobs[0].block_count(), blocks);
+            let repetitions = 200_000 / blocks;
+            let named = 0..6;
+            let run = |grouped: bool| -> f64 {
+                let mut out = vec![[0u8; 64]; 6];
+                let start = std::time::Instant::now();
+                for _ in 0..repetitions {
+                    let jobs = std::hint::black_box(&jobs[..]);
+                    if grouped {
+                        sha512_jobs_grouped_v1(jobs, std::slice::from_ref(&named), &mut out, None);
+                    } else {
+                        sha512_jobs_with_mode_v1(Sha512ModeV1::Scalar, jobs, &mut out, None);
+                    }
+                    std::hint::black_box(&out);
+                }
+                start.elapsed().as_nanos() as f64 / (repetitions * blocks * 6) as f64
+            };
+            let mut best = [f64::INFINITY; 2];
+            for _ in 0..7 {
+                best[0] = best[0].min(run(false));
+                best[1] = best[1].min(run(true));
+            }
+            println!(
+                "sha512 six-counter prefix={} blocks={blocks} ns/block-stream: sha2={:.1} \
+                 grouped={:.1} speedup={:.2}",
+                prefix.len(),
+                best[0],
+                best[1],
+                best[0] / best[1]
             );
         }
     }

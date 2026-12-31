@@ -172,6 +172,7 @@ fn game(seed: u64, changes: Value) -> Game {
         "postboard": false,
         "max_physical_decisions": MAX_PHYSICAL_DECISIONS,
         "max_policy_steps": MAX_POLICY_STEPS,
+        "max_stack_objects": MAX_STACK_OBJECTS,
         "opening": "london-v1",
         "mulligan_modes": ["learned", "learned"],
         "deck_format": "limited40-v1",

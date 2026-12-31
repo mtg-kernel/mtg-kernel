@@ -2177,17 +2177,19 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
         );
         state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 2;
         engine::issue_and_step_for_test(&mut state, Action::CastSpell(talent)).unwrap();
-        engine::advance_until_decision(&mut state);
         for _ in 0..24 {
+            let decision = engine::advance_until_decision(&mut state);
+            assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
             if state.objects.get(talent).zone == Zone::Battlefield && state.stack.is_empty() {
                 break;
             }
-            assert!(matches!(
-                engine::advance_until_decision(&mut state),
-                Decision::CastSpellOrPass { .. }
-            ));
             engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
         }
+        // Nobody has passed since the spell resolved, so `actor` may act.
+        assert!(state.stack.is_empty());
+        assert!(matches!(engine::advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player, .. } if player == actor));
+        assert_eq!(state.objects.get(talent).zone, Zone::Battlefield);
         assert_eq!(crate::standard_cards_v1::class_level(&state, talent), 1);
         for origin in [
             CounterOriginV48::Cost,
@@ -2206,15 +2208,16 @@ fn genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_
             engine::advance_until_decision(&mut state);
             assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
             for _ in 0..24 {
-                if state.stack.is_empty() {
+                let decision = engine::advance_until_decision(&mut state);
+                assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+                if state.stack.is_empty() && state.engine.pending_activation.is_none() {
                     break;
                 }
-                assert!(matches!(
-                    engine::advance_until_decision(&mut state),
-                    Decision::CastSpellOrPass { .. }
-                ));
                 engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
             }
+            assert!(state.stack.is_empty() && state.engine.pending_activation.is_none());
+            assert!(matches!(engine::advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { player, .. } if player == actor));
             assert_eq!(crate::standard_cards_v1::class_level(&state, talent), level);
         }
         for _ in 0..3 {

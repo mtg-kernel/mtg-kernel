@@ -18,6 +18,107 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 99 corrects eight separate faults. A permanent that was sacrificed face down
+/// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
+/// Repurposing Bay and Reckoner's Bargain. Face up, the card itself still
+/// counts, not what it was a copy of, and Oswald still doesn't search if that
+/// card is no artifact (#1622 in part). A game saved at a question in the
+/// middle of a spell's payment goes on after loading, unless the spell was cast
+/// and paid in one step, such as with cascade. Builds with the December cards
+/// can show such a question to both players, but not yet if the spell announced
+/// something that its row doesn't show, or if the game made one of the spell's
+/// choices by itself as it paid (#1837 in part). Effects that untap up to a
+/// number of lands, such as Snap, offer what is a land at that moment, not what
+/// the front of the card says, and no longer show that a face-down card is a
+/// land (#1827 in part). An Eldrazi Scion token offers its mana. If another
+/// effect gave a permanent a tap ability beside an ability of its own for the
+/// same color, the tap ability makes no mana any more while the permanent is
+/// tapped or is a creature that can't tap yet (302.6). The restriction on a
+/// card's mana no longer reaches other mana when that card is sacrificed as a
+/// copy (#1651). An export keeps the order of every effect timestamp it can
+/// recognize, so an imported game no longer takes an older effect for a newer
+/// one (#1711). Dominate, Blue Sun's Twilight, Kozilek's Command and March of
+/// Otherworldly Light no longer stop the game when their target has phased out
+/// (#1787 in part). A face-up creature that loses all abilities also loses ward
+/// from an older Hexing Squelcher or Coppercoat Vanguard, if the removal is
+/// Unable to Scream, Witness Protection, Dress Down or Azure Beastbinder's and
+/// the game is sure that it works and came later (#1600 in part). A human
+/// player gets a text for Delver of Secrets, Cleansing Wildfire and miracle,
+/// where the menu failed before (#1775 in part).
+///
+/// 98 corrects lands that change what they are. If a land's own animation
+/// resolves after Witness Protection was attached to it, the animation applies
+/// in full, but a token and a land for which the game has recorded a copy stay
+/// as they were (#1442). The rest is in builds with the Eternal cards. A
+/// permanent that is no longer a land, such as Oko's Elk, gets no land type
+/// from another effect, so it has no mana from one and pays no cost as one
+/// (#1496). What is or was a copy can keep a type that it already had. A land
+/// that Swift Reconfiguration made a Vehicle loses the mana of its basic land
+/// types and gets no land type from another effect. Such a Vehicle stays as it
+/// was if it is a token or a copy, or was a copy, and under Blood Moon or
+/// another land type setter if it can have other abilities (#1519 in part).
+/// Alpine Moon keeps its chosen name while it is phased out (#1542).
+///
+/// 97 puts the copy effects on one permanent into their right order and lets a
+/// copy have more of what a copy effect added to the original, in builds with
+/// the Eternal cards. When one of several copies ends, the newest of the others
+/// shows, or the card itself (#1211, #1212, #1215). A copy that Thespian's
+/// Stage makes has no end, also when Stage's ability was used under a Shifting
+/// Woodland copy or by Absorbing Man, and Woodland's own copy no longer keeps
+/// Stage's ability (#1217, #1535). Curie's combat draw belongs to the copy her
+/// ability makes, and is no longer lost when that creature leaves or an
+/// Assimilation Aegis does (#1213). A newer copy hides what an older one had
+/// added: the sacrifice of Phantasmal Image, the artifact type of Phyrexian
+/// Metamorph, the 4/4 of Superior Spider-Man and the values of a prototyped
+/// Boulderbranch Golem (#1576). Token copies have these additions already as
+/// they enter (#1644), and a copy of a changeling with such an addition has
+/// every creature type. Most copies of Reflection of Kiki-Jiki's token have its
+/// haste (#1609), but not a Metamorph that Metamorphosis Fanatic returns.
+/// Reflection's token of a prototyped Golem is prototyped (#1610), and so is
+/// Absorbing Man as a copy of one (#1577). A phased-out Golem stays prototyped,
+/// and a phased-out Absorbing Man's copy ends on time. A creature cast face
+/// down with morph has no ward (#1599), and a copy shows the ward of the card
+/// it copies (#1537). A card that is a copy still offers its own creature types
+/// for Cavern of Souls, Secluded Courtyard and Shared Triumph (#1310). A
+/// permanent that was both an Aegis and an Agatha's Soul Cauldron keeps the
+/// cards that each ability exiled apart. Legal games no longer stop when a
+/// planeswalker that has used Stage's ability uses the one from Avatar of
+/// Burgeoning Echoes, and many no longer do when a returned Metamorph copies a
+/// permanent that has several copies, or Springheart Nantuko's token; a few
+/// still do (#1766, #1767). Four changes are in Standard builds too. Reflection
+/// and Blue Sun's Twilight no longer turn a face-down creature into a token of
+/// its hidden card: the game stops there (#1672). Reflection's token has no
+/// haste under a newer copy or without its abilities. A token copy of a back
+/// face has that face up from the start (#1644). A face-down creature keeps its
+/// own ward as a copy. Turned face up, it has the ward of the card it shows
+/// then (#1594).
+///
+/// 96 corrects cards that enter together or as a copy, in builds with the
+/// Eternal cards. With Stronghold Gambit, the owner of a revealed Phyrexian
+/// Metamorph is asked what it copies, where the game stopped before. The land
+/// for a copy of Mox Diamond is discarded only if the copy enters (#1636).
+/// Exhume no longer stops the game when Containment Priest exiles the
+/// caster's creature beside such a copy (#1703). A Containment Priest that
+/// enters together with other cards no longer exiles them, and one that
+/// leaves in the same event still does (#1718). A Phyrexian Metamorph that
+/// Metamorphosis Fanatic returns never becomes the hidden card of a face-down
+/// permanent. It becomes a 2/2 without a name, or the game stops if the card
+/// catalog has no such form (#1635).
+///
+/// 95 changes two things in builds with the Eternal cards. The waiting copy
+/// trigger of Chandra, Hope's Beacon now follows its spell: the copy gets the
+/// last targets that Misdirection or Commandeer gave the spell, even if the
+/// spell has left the stack, and the player who cast the spell keeps the copy
+/// (#1331). When a response resolves above a printed draw spell such as
+/// Brainstorm, what it draws no longer counts as that spell's own draws,
+/// which could halt the game (#1177).
+///
+/// 94 lets Absorbing Man trigger in his controller's first main phase only
+/// from the battlefield and only while he has his printed abilities. He no
+/// longer triggers from the library, hand, graveyard or exile, or as an Elk.
+/// Thousand Moons Smithy follows the same rule, and no longer triggers with
+/// its back face up (#1534).
+///
 /// 93 makes day and night follow the turn that was really taken last, not a
 /// turn skipped with Time Vault. Daybound permanents turn over before Winter
 /// Orb or Winter Moon asks for a land and as they phase in, and what triggers
@@ -339,7 +440,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 93;
+pub const ENGINE_RULES_VERSION_V1: u32 = 99;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

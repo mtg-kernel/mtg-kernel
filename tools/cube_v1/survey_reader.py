@@ -36,6 +36,12 @@ VOIDS = ("void_class", "cards_incomplete", "last_unknown")
 REFERENCE = {"arena_id", "card_db_id", "owner", "controller", "zone", "zone_change_count"}
 EMPTY = {"state": "none"}
 UNKNOWN = {"state": "unknown"}
+# Section 2.5. The first is the digest of the option's text, the others are of files that are not public.
+HAND_PROFILE = {
+    "hand-option": "40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588",
+    "hand-profile": "78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296",
+    "hand-profile-signature": "2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9",
+}
 
 
 def same(actual, expected, code, detail):
@@ -71,6 +77,9 @@ def run_inputs(path, permit):
     data = c.inputs(paths["deal"], permit["deal"]["sha256"], rebuild=False)
     rehearsal = data.deal["purpose"] == "rehearsal"
     c.approvals(permit["approvals"], rehearsal)
+    approved = {row["name"]: row["sha256"] for row in permit["approvals"]}
+    for name, sha in HAND_PROFILE.items():
+        check(approved[name] == sha if name in approved else rehearsal, "format", f"approval {name}")
     for key, size in (("source_commit", 40), ("executable_sha256", 64)):
         if not rehearsal or permit[key] is not None:
             hex_digits(permit[key], size)
@@ -90,11 +99,11 @@ def run_inputs(path, permit):
     return paths, data, rules
 
 
-def manifest(folder):
+def manifest(folder, payload=FILES):
     check(stat.S_ISDIR(folder.lstat().st_mode), "file_set", "expected run directory")
     entries = list(folder.iterdir())
     names = {p.name for p in entries if stat.S_ISREG(p.lstat().st_mode)}
-    check(names == set(FILES) | {"finished.json"} and len(entries) == len(names),
+    check(names == {*payload, "finished.json"} and len(entries) == len(names),
           "file_set", "finished folder")
     obj = c.read(folder / "finished.json")
     keys(obj, "files", "finished")
@@ -103,8 +112,16 @@ def manifest(folder):
         keys(row, "name bytes sha256")
         number(row["bytes"])
         hex_digits(row["sha256"])
-    check([r["name"] for r in rows] == FILES, "file_set", "manifest")
+    check([r["name"] for r in rows] == payload, "file_set", "manifest")
     return {r["name"]: r for r in rows}
+
+
+def read_payload(folder, files, name):
+    with c.input_stream(folder / name) as file:
+        raw = file.read()
+    entry = files[name]
+    check(len(raw) == entry["bytes"] and c.digest(raw) == entry["sha256"], "digest", name)
+    return c.parse(raw)
 
 
 def check_exit(folder, sha):
@@ -138,6 +155,14 @@ def take(rows, index, kind):
     check(item is not None, "row_order", f"missing {kind} {index}")
     check(number(item[1]["index"]) == index, "row_order", f"{kind} index {index}")
     return item
+
+
+def take_game(games, stops, index):
+    """The next game row and its stop row, each with its bytes. A natural game has no stop row."""
+    game = take(games, index, "game")
+    kind = text(game[1]["class"])
+    check(kind == "natural" or kind in STAGES, "class", "unknown class")
+    return game, take(stops, index, "stop") if kind != "natural" else (None, None)
 
 
 def ending(game, deal):
@@ -552,6 +577,21 @@ def check_game(game, stop, episode, rows, deal, lookup):
          "stream", "stream states or draws")
 
 
+def card_names(ids):
+    return {row["card_id"]: name for name, row in ids.items() if row["card_id"] is not None}
+
+
+def void_reasons(stop, classes):
+    """Section 8.2: the code and the text of each reason why this stopped game makes its run void."""
+    if classes[stop["class"]] == "void":
+        yield "void_class", f"{stop['class']} at index {stop['index']}"
+    sources = (stop[field].get("source") for field in ("last_applied", "last_sourced"))
+    if not stop["cards_complete"] or any(src and src["name"] is None for src in sources):
+        yield "cards_incomplete", f"index {stop['index']}"
+    if UNKNOWN in (stop["last_applied"], stop["last_sourced"]):
+        yield "last_unknown", f"index {stop['index']}"
+
+
 class Run:
     def __init__(self, index, sha):
         self.index = index
@@ -571,14 +611,8 @@ class Run:
             self.reason(code, detail)
 
     def record(self, stop):
-        kind, seed = stop["class"], stop["seed"]
-        if self.rules["classes"][kind] == "void":
-            self.reason("void_class", f"{kind} at index {stop['index']}")
-        sources = (stop[field].get("source") for field in ("last_applied", "last_sourced"))
-        if not stop["cards_complete"] or any(src and src["name"] is None for src in sources):
-            self.reason("cards_incomplete", f"index {stop['index']}")
-        if stop["last_applied"] == UNKNOWN:
-            self.reason("last_unknown", f"index {stop['index']}")
+        for code, detail in void_reasons(stop, self.rules["classes"]):
+            self.reason(code, detail)
         if self.collect and self.phase in self.rules["name_phases"]:
             for field in self.rules["name_fields"]:
                 if field == "cards":
@@ -588,7 +622,7 @@ class Run:
                     names = (src["name"], src["live_name"]) if src else ()
                 for name in names:
                     if name is not None:
-                        self.names[field][name].add(seed)
+                        self.names[field][name].add(stop["seed"])
 
     def read(self, path, sha, collect_phases):
         permit = c.read(path, sha)
@@ -623,14 +657,7 @@ class Run:
             self.reason("file_set", f"exit or log: {type(exc).__name__}")
         files = manifest(folder)
 
-        def payload(name):
-            with c.input_stream(folder / name) as file:
-                raw = file.read()
-            entry = files[name]
-            check(len(raw) == entry["bytes"] and c.digest(raw) == entry["sha256"], "digest", name)
-            return c.parse(raw)
-
-        started = payload("started.json")
+        started = read_payload(folder, files, "started.json")
         keys(started, "permit_sha256 executable_sha256 kernel_carddb_hash policy inputs", "started")
         exe = hex_digits(started["executable_sha256"])
         digests = {k: permit[k]["sha256"] for k in paths}
@@ -640,13 +667,13 @@ class Run:
                      "digest", "started permit or executable")
         self.require(started["kernel_carddb_hash"] == data.pool["kernel_carddb_hash"]
                      and started["policy"] == permit["policy"], "game", "measured build or policy")
-        checks = payload("start_checks.json")
+        checks = read_payload(folder, files, "start_checks.json")
         keys(checks, "pool pool_sha256 decks_sha256 games difference", "start_checks")
         self.require(checks["difference"] is None, "game", "reported difference")
         self.require(encode(checks["pool"]) == encode(data.pool), "game", "program pool")
         self.require(checks["pool_sha256"] == digests["pool"]
                      and checks["decks_sha256"] == digests["decks"], "digest", "program pool or decks")
-        timing = payload("timing.json")
+        timing = read_payload(folder, files, "timing.json")
         keys(timing, "elapsed_ns games workers", "timing")
         self.elapsed = number(timing["elapsed_ns"])
         if type(timing["games"]) is int and 0 <= timing["games"] <= c.MAX:
@@ -681,7 +708,7 @@ class Run:
 
     def rows(self, data, decks, games, stops, ledger):
         counts = dict.fromkeys(["natural", *STAGES], 0)
-        lookup = {row["card_id"]: name for name, row in data.ids.items() if row["card_id"] is not None}
+        lookup = card_names(data.ids)
         dealer = c.Dealer(data)
         groups = groupby(ledger, key=lambda item: number(item[1]["index"]))
         for index in range(self.deal["count"]):
@@ -689,13 +716,8 @@ class Run:
             check(raw == encode(dealer.row(index)), "game", f"deck {index}")
             if index >= self.count:
                 continue
-            game_raw, game = take(games, index, "game")
-            kind = text(game["class"])
-            check(kind in counts, "class", "unknown class")
-            counts[kind] += 1
-            stop_raw = stop = None
-            if game["class"] != "natural":
-                stop_raw, stop = take(stops, index, "stop")
+            (game_raw, game), (stop_raw, stop) = take_game(games, stops, index)
+            counts[game["class"]] += 1
             rows = iter(())
             if number(game["ledger_rows"]):
                 group_index, rows = next(groups, (None, None))

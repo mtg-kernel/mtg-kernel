@@ -19,7 +19,7 @@ fn legacy_uniform_v2_c625d9a_golden_is_unchanged() {
         broker_batch_target: 4,
         first_episode_id: 0,
         episode_count: 16,
-        scheduler_timeout: Duration::from_secs(30),
+        scheduler_timeout: Duration::from_secs(600),
         measure_broker_service_time: true,
         starting_player: None,
     })

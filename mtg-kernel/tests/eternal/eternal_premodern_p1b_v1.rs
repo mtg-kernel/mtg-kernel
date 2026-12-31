@@ -2,6 +2,9 @@
 //! Enchantress, Replenish, Oath of Druids, Landstill, Psychatog and Grow.
 #![cfg(feature = "eternal-fixtures")]
 
+#[path = "eternal_premodern_p1b_v1/untap_choice.rs"]
+mod untap_choice;
+
 use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, TargetSpec, CARD_DEFS,
 };

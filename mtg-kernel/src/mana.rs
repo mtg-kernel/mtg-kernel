@@ -1919,9 +1919,13 @@ fn gather_sources_for_spell_restrictions_v1(
             continue;
         }
         if !crate::standard_cards_v1::mana_abilities_active(state, id, def) {
+            // A land card that became a Vehicle has no mana of its own, but
+            // Katilda can still grant it some. A lock stops that as well.
             #[cfg(feature = "eternal-fixtures")]
             if (!granted_colors.is_empty() || !separate.is_empty())
-                && crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                && (crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                    || (!crate::standard_cards_v1::activations_locked(state, id)
+                        && crate::standard_cards_v1::mana_left_with_land_types(state, id, def)))
             {
                 let choices = granted_colors
                     .into_iter()

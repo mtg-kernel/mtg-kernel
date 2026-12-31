@@ -269,7 +269,21 @@ check_fields!(FinalizedCastBindingV1 {
     chosen_creature_cost,
     mandatory_additional_cost
 });
-check_fields!(PaidCostRefV4 { object, owner, controller } printing card_def);
+impl CheckRanges for PaidCostRefV4 {
+    fn check(&self, ranges: &Ranges, field: &str) -> Check {
+        self.object.check(ranges, field)?;
+        self.owner.check(ranges, field)?;
+        self.controller.check(ranges, field)?;
+        ranges.printing(self.card_def, field)?;
+        // Only where the payment put the card counts, not where it is now.
+        if !self.face_down_v1.is_empty() && !matches!(self.zone, Zone::Graveyard | Zone::Exile) {
+            return Err(format!(
+                "{field} marks a payment as face down outside the graveyard and exile"
+            ));
+        }
+        Ok(())
+    }
+}
 check_fields!(LinkedExileRecordV4 { source, exiled, exiled_owner } printing exiled_card_def);
 check_fields!(CauldronGrantV1 { host, donor });
 impl CheckRanges for FullTextActivationRecordV1 {
@@ -955,6 +969,11 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
                 ranges.printing(copy.orig_card_def, "saved copy printing"),
             )?;
         }
+        for row in &eternal.copy_order.rows {
+            let host = row.host.object;
+            ranges.at(host, row.host.check(ranges, "permanent with a copy effect"))?;
+        }
+        crate::copy_order_v1::check_rows(state)?;
         for &(_, caster) in &eternal.e7b.casters {
             ranges.at(ObjectId(0), caster.check(ranges, "original spell caster"))?;
         }

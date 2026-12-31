@@ -785,6 +785,32 @@ fn land_type_granted_mana(
     .then_some(choice)
 }
 
+/// The text of a mana row that taps its source for a granted ability although
+/// the card has a mana ability of its own (#1651). The public observation
+/// can't tell the two apart, so this asks the engine.
+pub(super) fn granted_tap(
+    state: &crate::state::GameState,
+    action: &A,
+    handles: &Handles,
+) -> Option<String> {
+    let A::ActivateManaAbility {
+        source,
+        mana_choice: Some(choice),
+        cost_target: None,
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let id = crate::ids::ObjectId(source.arena_id);
+    state.objects.try_get(id)?;
+    if !crate::engine::granted_taps_beside_printed_v1(state, id).contains(choice) {
+        return None;
+    }
+    let name = handles.name(source).ok()?;
+    Some(format!("Tap {name}: add 1 {{{}}}", color(*choice)))
+}
+
 /// The amount a printed simple tap adds when its definition carries a
 /// conditional yield that the human label states: the fixed {C} of the fast
 /// mana rocks and Monoliths, and Tolarian Academy's count of artifacts.

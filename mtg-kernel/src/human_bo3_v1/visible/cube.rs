@@ -355,7 +355,8 @@ impl Renderer<'_> {
                         return format!("Tap {name} for {{U}} per artifact you control");
                     }
                     if let Ok(text) = labels::label(action, self.observation, self.handles, actor) {
-                        return text;
+                        let granted = self.facts.granted_taps.get(&index);
+                        return granted.cloned().unwrap_or(text);
                     }
                 }
                 let choice =

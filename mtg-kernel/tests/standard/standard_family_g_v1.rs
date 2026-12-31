@@ -1170,6 +1170,43 @@ fn coppercoat_vanguard_gives_other_humans_ward_one() {
     assert_eq!(state.objects.get(vanguard).zone, Zone::Graveyard);
 }
 
+/// Tishana's Tidebinder countered an ability of Recruitment Officer, which so
+/// lost all abilities. That takes no ward yet (#1600), neither of an older
+/// Vanguard nor of a newer one.
+#[test]
+fn issue1600_tidebinder_leaves_the_wards_of_two_vanguards() {
+    let mut state = ready(Step::Main1);
+    cast_creature(&mut state, "Coppercoat Vanguard");
+    settled(&mut state);
+    let officer = put(
+        &mut state,
+        PlayerId::P0,
+        "Recruitment Officer",
+        Zone::Battlefield,
+    );
+    state.players[0].mana_pool = pool(&[(ManaColor::W, 1)], 3);
+    assert!(activatable(&mut state).contains(&(officer, 0)));
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(officer, 0)).unwrap();
+    next(&mut state);
+    let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
+    cast_creature(&mut state, "Tishana's Tidebinder");
+    assert!(
+        matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. }) if legal_targets.contains(&ability))
+    );
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(ability)).unwrap();
+    settled(&mut state);
+    let (_, offers) = opponent_bolts(&mut state.clone(), officer, 1, false);
+    assert_eq!(offers, 1, "the ward of the older Vanguard");
+
+    cast_creature(&mut state, "Coppercoat Vanguard");
+    settled(&mut state);
+    assert_eq!(engine::effective_power(&state, officer), 4, "2, 1 and 1");
+    // Paying lets every ward ask.
+    let (_, offers) = opponent_bolts(&mut state, officer, 2, true);
+    assert_eq!(offers, 2);
+    assert_eq!(state.objects.get(officer).zone, Zone::Graveyard);
+}
+
 /// From the declare-attackers decision, attacks with `attackers`, lets the
 /// defender block nothing and passes until the second main phase.
 fn attack_unblocked(state: &mut GameState, attackers: Vec<ObjectId>) {

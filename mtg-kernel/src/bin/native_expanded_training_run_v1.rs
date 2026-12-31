@@ -1,5 +1,7 @@
 mtg_kernel::fast_global_allocator!();
 
+#[cfg(feature = "eternal-fixtures")]
+use mtg_kernel::expanded_deck_training_v1::m3_supervision_v1::SupervisionV1;
 use mtg_kernel::expanded_deck_training_v1::{
     configure_opponent_caches_v1, portable_chain_v1, ExpandedModelSourceV1,
     OpponentCacheRunOptionsV1,
@@ -7,6 +9,8 @@ use mtg_kernel::expanded_deck_training_v1::{
 use mtg_kernel::native_expanded_training_run_v1::interval_clock_v1::{
     publish_interval_record_v1, IntervalClockV1, INTERVAL_CLOCK_SCHEMA_V1, T9_THROUGH_UPDATES_V1,
 };
+#[cfg(feature = "eternal-fixtures")]
+use mtg_kernel::native_expanded_training_run_v1::run_native_expanded_training_supervised_v1;
 use mtg_kernel::native_expanded_training_run_v1::trajectory_archive_v1;
 use mtg_kernel::native_expanded_training_run_v1::{
     run_native_expanded_training_timed_v1, run_native_expanded_training_v1,
@@ -99,6 +103,10 @@ fn run() -> Result<(), String> {
         "[--gpu-exact-kernels v1|v2] [--gpu-exact-wait spin|block] ",
         "[--portable-output ABS_PACKAGE_DIRECTORY] [--interval-clock-v1 ABS_RECORD.json]"
     );
+    #[cfg(feature = "eternal-fixtures")]
+    let usage = format!("{usage} [--supervision-v1 ABS_FOLDER]");
+    #[cfg(feature = "eternal-fixtures")]
+    let usage = usage.as_str();
     let mut args = args.into_iter();
     let path = PathBuf::from(args.next().ok_or(usage)?);
     let mut limit = None;
@@ -110,6 +118,8 @@ fn run() -> Result<(), String> {
     let mut gpu_wait: Option<String> = None;
     let mut portable_output = None;
     let mut interval_record: Option<PathBuf> = None;
+    #[cfg(feature = "eternal-fixtures")]
+    let mut supervision: Option<SupervisionV1> = None;
     #[cfg(feature = "fixture-flat-v4-json")]
     let mut fixture_mode = None;
     let number = |value: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
@@ -194,8 +204,20 @@ fn run() -> Result<(), String> {
                 }
                 interval_record = Some(record);
             }
+            // Opt-in supervision of this start (issue #1342). Its folder names
+            // the run and the start, and from here on every refusal below
+            // leaves a file in it.
+            #[cfg(feature = "eternal-fixtures")]
+            Some("--supervision-v1") if supervision.is_none() => {
+                let folder = PathBuf::from(args.next().ok_or("missing supervision folder")?);
+                supervision = Some(SupervisionV1::open_v1(&folder)?);
+            }
             _ => return Err(format!("unknown option; {usage}")),
         }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if supervision.is_some() && interval_record.is_some() {
+        return Err("--supervision-v1 and --interval-clock-v1 exclude each other".into());
     }
     if gpu_latency_us.is_some() && gpu_inference.is_none() {
         return Err("--gpu-exact-latency-us needs --gpu-exact-inference".into());
@@ -271,9 +293,18 @@ fn run() -> Result<(), String> {
     let mut interval_clock = interval_record
         .as_ref()
         .map(|_| IntervalClockV1::new_v1(T9_THROUGH_UPDATES_V1, invocation_started));
+    #[cfg(not(feature = "eternal-fixtures"))]
     let result = match interval_clock.as_mut() {
         Some(clock) => run_native_expanded_training_timed_v1(&config, limit, clock),
         None => run_native_expanded_training_v1(&config, limit),
+    };
+    #[cfg(feature = "eternal-fixtures")]
+    let result = match (interval_clock.as_mut(), &supervision) {
+        (Some(clock), _) => run_native_expanded_training_timed_v1(&config, limit, clock),
+        (None, Some(supervision)) => {
+            run_native_expanded_training_supervised_v1(&config, limit, supervision)
+        }
+        (None, None) => run_native_expanded_training_v1(&config, limit),
     };
     let run_complete = result
         .as_ref()
@@ -312,6 +343,10 @@ fn run() -> Result<(), String> {
         );
         Ok(())
     })();
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(supervision) = supervision {
+        supervision.finish_v1(outcome.as_ref().err().map(String::as_str));
+    }
     let (Some(clock), Some(path)) = (interval_clock, interval_record) else {
         return outcome;
     };

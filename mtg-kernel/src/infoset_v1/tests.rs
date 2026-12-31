@@ -8,6 +8,9 @@ use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessi
 use crate::runtime_decks::runtime_deck_by_id;
 use crate::state::SplitMix64;
 
+#[cfg(feature = "eternal-fixtures")]
+mod chandra_copy;
+
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
 pub(crate) fn dump(name: &str, value: &impl serde::Serialize) {
@@ -318,6 +321,82 @@ fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
         checked,
         "expected a live decision with Limited departure history"
     );
+}
+
+/// Some history rows hold a whole object as text, with its zone change count
+/// and the numbers of its attachments. The export doesn't renumber text
+/// (#1624). Only cards of the Limited file can write such rows, and Limited
+/// builds refuse every export. The engine knows three of them by name. The
+/// others show in their effects, or in the fields that make each departure
+/// store the object that left. No other build may load that file. The back face
+/// of a card has no effect of its own to look at.
+/// Involuntary Employment beside Eternal cards also makes #1588 (phasing) and
+/// #1642 (echo and suspend) real.
+#[test]
+fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
+    use crate::card_def::CARD_DEFS;
+    use crate::effect::EffectOp;
+    let by_name = [
+        "Frenzied Goblin",
+        "Involuntary Employment",
+        "Sower of Chaos",
+    ];
+    let control = EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index: 0 };
+    let ops = [control, EffectOp::BindAuthorityEntryGainLifeV1]
+        .map(|op| format!("{op:?}").replace(" { target_index: 0 }", ""));
+    let mut writers = Vec::new();
+    for (id, def) in (0u16..)
+        .zip(CARD_DEFS.iter())
+        .filter(|(_, def)| def.is_executable())
+    {
+        let modes = 0..3 + def.additional_modes.len();
+        let modes = modes.filter_map(|mode| def.printed_mode_effect(mode as u8));
+        let abilities = def.activated_abilities.iter().map(|a| (a.effect)());
+        let triggers = crate::trigger::triggers_for(id)
+            .iter()
+            .map(|t| (t.effect)());
+        let omen = def.omen.iter().map(|omen| (omen.effect)());
+        let adventure = def.adventure.iter().map(|adventure| (adventure.effect)());
+        let sagas = def.saga.iter().flat_map(|saga| saga.chapter_effects);
+        let equipment = def.equipment.iter();
+        let granted = equipment.filter_map(|equipment| equipment.granted_activated_ability);
+        let effects: Vec<_> = modes
+            .chain(abilities)
+            .chain(triggers)
+            .chain(omen)
+            .chain(adventure)
+            .chain(sagas.map(|chapter| chapter()))
+            .chain(granted.map(|ability| (ability.effect)()))
+            .collect();
+        let effects = format!("{effects:?}");
+        if by_name.contains(&def.name)
+            || ops.iter().any(|op| effects.contains(op))
+            || def.controlled_creature_grant.is_some()
+            || def.source_type_hexproof_v1.is_some()
+        {
+            writers.push(def.name);
+        }
+    }
+    writers.sort_unstable();
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        for name in by_name.into_iter().chain([
+            "Akroma's Memorial",
+            "Authority of the Consuls",
+            "Elenda, Saint of Dusk",
+        ]) {
+            assert!(writers.contains(&name), "{name} is not found: {writers:?}");
+        }
+    } else {
+        assert!(
+            writers.is_empty(),
+            "#1624: {writers:?} can store an object as text in the history. First make the \
+             export renumber that text, or refuse it, and show it in a test. Involuntary \
+             Employment also needs #1588 and #1642."
+        );
+    }
 }
 
 /// The export input of `viewer` at `state`, without decision marks.
@@ -647,6 +726,68 @@ fn landfall_survives_export_when_either_deck_can_use_it() {
         }
         assert_eq!(state.land_entries_this_turn_v1(), [true, true]);
     }
+}
+
+/// The export gives a saved copy order the new numbers of its permanent and
+/// of an Assimilation Aegis, and the Aegis copy's new timestamp. The order
+/// itself stays.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn copy_order_is_exported_with_new_numbers() {
+    use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, WalkerV1};
+    use crate::copy_order_v1::{CopyKindV1, CopyOrderV1, CopyRowV1};
+    use crate::ids::ObjectId;
+    use crate::state::ObjectLinkV4;
+
+    let link = |object, zone_change_count| ObjectLinkV4 {
+        object: ObjectId(object),
+        zone_change_count,
+    };
+    let order = |host, aegis, attachment_timestamp| CopyOrderV1 {
+        rows: vec![CopyRowV1 {
+            host,
+            copies: vec![
+                CopyKindV1::Stage,
+                CopyKindV1::Aegis {
+                    aegis,
+                    attachment_timestamp,
+                },
+                CopyKindV1::Woodland,
+            ],
+        }],
+    };
+    let mut value = tagged_value(&order(link(7, 3), link(9, 2), 40));
+    let mut resolve = |found: RefV1| {
+        let (object, generation) = match (found.object.0, found.generations.as_slice()) {
+            (7, [3]) => (1, 1),
+            (9, [2]) => (2, 0),
+            other => panic!("unexpected reference {other:?}"),
+        };
+        Ok(Some((object, vec![generation])))
+    };
+    let mut timestamp = |old: u64| (old == 40).then_some(5);
+    WalkerV1 {
+        resolve: &mut resolve,
+        timestamp: &mut timestamp,
+        slot: 0,
+        check_pairs: true,
+        self_object: None,
+        item_self_paid: None,
+        container: None,
+        container_seq: None,
+        seq_next: 0,
+        membership: false,
+        turn_scoped: false,
+        announcing: false,
+        in_cast_origin_route: false,
+    }
+    .walk(&mut value, ClassV1::Live, "copy_order")
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(!has_tag(&value));
+    assert_eq!(
+        serde_json::from_value::<CopyOrderV1>(value).unwrap(),
+        order(link(1, 1), link(2, 0), 5)
+    );
 }
 
 /// A cleanup discard binds the complete current hand. Its projected copy
@@ -2806,10 +2947,12 @@ mod redirected_storm {
 /// cannot see it gets no export.
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
-    use super::{copy_game, hand_card, token_input, EXPORT_MODES};
+    use super::continuation_tests::{check_exports, Next};
+    use super::{assert_export_refused, copy_game, copy_game_starting, hand_card};
+    use super::{token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
-    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::ids::{ObjectId, PlayerId};
     use crate::infoset_v1::RefusalCodeV1;
     use crate::mana::ManaColor;
@@ -2967,68 +3110,140 @@ mod phased_out_tidebinder {
         }
     }
 
-    /// P0 pays 1 life for Fire Covenant on their own turn while the Tidebinder
-    /// binds a Bloodletter of Aclazotz, the Tidebinder phases out, and Snap
-    /// returns the Bloodletter to its owner's hand while Fire Covenant waits.
-    ///
-    /// Neither player can export the game while Fire Covenant waits, with or
-    /// without a Tidebinder (#1532). The life is paid just before the card is
-    /// cast. P1 has not seen the card by then, and in P0's export the payment
-    /// no longer names it. Those refusals are not new. Before Snap, what the
-    /// game keeps about the Tidebinder must not add another, whoever owns the
-    /// Bloodletter, and after Snap nothing is kept.
+    /// The decks of a game in which `owner` has the Bloodletter, and how many
+    /// cards each player draws. Nobody ever plays the Mountain they draw.
+    fn covenant_decks(owner: PlayerId) -> ([Vec<u16>; 2], [usize; 2]) {
+        let mut lists = [
+            vec![
+                id("Mountain"),
+                id("Fire Covenant"),
+                id("Talon Gates of Madara"),
+                id("Snap"),
+                id("Llanowar Elves"),
+            ],
+            vec![id("Mountain"), id("Tishana's Tidebinder")],
+        ];
+        lists[owner.index()].extend([id("Bloodletter of Aclazotz"), id("Viridian Longbow")]);
+        let drawn = lists.each_ref().map(Vec::len);
+        for list in &mut lists {
+            list.extend([id("Island"), id("Island"), id("Island"), id("Forest")]);
+        }
+        (lists, drawn)
+    }
+
+    /// The same decks, dealt so that the game looks the same to `viewer`: the
+    /// other player holds the Forest in place of the Mountain, and all cards
+    /// that `viewer` cannot see lie in another order.
+    fn other_hidden_cards(
+        lists: &[Vec<u16>; 2],
+        drawn: [usize; 2],
+        viewer: PlayerId,
+    ) -> [Vec<u16>; 2] {
+        let mut dealt = lists.clone();
+        let (mine, theirs) = (viewer.index(), viewer.opponent().index());
+        let last = dealt[theirs].len() - 1;
+        dealt[theirs].swap(0, last);
+        dealt[theirs][..drawn[theirs]].reverse();
+        dealt[mine][drawn[mine]..].reverse();
+        dealt
+    }
+
+    /// On `active`'s turn, P0 pays 1 life for Fire Covenant while the
+    /// Tidebinder binds `owner`'s Bloodletter of Aclazotz, and then the
+    /// Tidebinder phases out. Fire Covenant still waits. Returns the
+    /// Bloodletter too.
+    fn paid_while_bound(
+        dealt: &[Vec<u16>; 2],
+        drawn: [usize; 2],
+        owner: PlayerId,
+        active: PlayerId,
+    ) -> (GameState, ObjectId) {
+        let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+        let mut state = copy_game_starting(dealt, &draws, active);
+        let elves = enters(&mut state, P0, "Llanowar Elves");
+        let letter = enters(&mut state, owner, "Bloodletter of Aclazotz");
+        let bow = enters(&mut state, owner, "Viridian Longbow");
+        let host = ObjectLinkV4 {
+            object: letter,
+            zone_change_count: state.objects.get(letter).zone_change_count,
+        };
+        state.objects.get_mut(letter).attachments.push(bow);
+        state.objects.get_mut(bow).v4.attached_to = Some(host);
+
+        wait_for(&mut state, owner, 0);
+        act(&mut state, Action::ActivateAbility(letter, 0));
+        choose(&mut state, Target::Player(owner.opponent()));
+        let tidebinder = counter_with_tidebinder(&mut state, P1);
+
+        let covenant = hand_card(&state, P0, id("Fire Covenant"));
+        pool(&mut state, P0, &[ManaColor::B, ManaColor::R], 1);
+        act(&mut state, Action::CastSpell(covenant));
+        choose(&mut state, Target::Object(elves));
+        wait_for(&mut state, P0, 1);
+        assert_eq!(state.players[0].life, 19);
+
+        phase_out(&mut state, tidebinder);
+        assert_eq!(state.stack[0].source, covenant);
+        (state, letter)
+    }
+
+    /// The history holds one life payment: P0 paid 1 life, lost 1, and no
+    /// Bloodletter doubled it. It names the spell that waits.
+    fn assert_one_payment(state: &GameState, at: &str) {
+        let paid: Vec<_> = state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, CommittedEvent::CastLifeXPaidV1 { .. }))
+            .collect();
+        let [CommittedEvent::CastLifeXPaidV1 {
+            spell,
+            stack_item,
+            player: PlayerId::P0,
+            amount: 1,
+            loss: Some((_, 1)),
+            bloodletters,
+        }] = paid[..]
+        else {
+            panic!("{at}: {paid:?}");
+        };
+        assert!(bloodletters.is_empty(), "{at}");
+        let waiting = &state.stack[0];
+        assert_eq!(
+            (*spell, *stack_item),
+            (waiting.source, waiting.v4.stack_item_id),
+            "{at}"
+        );
+    }
+
+    /// The Tidebinder that bound a Bloodletter phases out, and Snap returns
+    /// the Bloodletter to its owner's hand, all while Fire Covenant waits.
+    /// Both players can export the game before and after Snap (#1532), and it
+    /// goes on from each export like the original. An export has the record
+    /// of the Tidebinder when the game has it, which is only before Snap, and
+    /// it shows nothing of the cards that its player has not seen. Version 1
+    /// keeps the two refusals it always had.
     #[test]
     fn a_returned_bloodletter_adds_no_refusal_while_the_paid_spell_waits() {
         for owner in [P0, P1] {
-            let mut lists = [
-                vec![
-                    id("Fire Covenant"),
-                    id("Talon Gates of Madara"),
-                    id("Snap"),
-                    id("Wall of Roots"),
-                ],
-                vec![id("Tishana's Tidebinder")],
-            ];
-            lists[owner.index()].extend([id("Bloodletter of Aclazotz"), id("Viridian Longbow")]);
-            let mut draws = Vec::new();
-            for player in [P0, P1] {
-                draws.extend(vec![player; lists[player.index()].len()]);
-            }
-            for list in &mut lists {
-                list.extend([id("Island"); 4]);
-            }
-            let mut state = copy_game(&lists, &draws);
-            let wall = enters(&mut state, P0, "Wall of Roots");
-            let letter = enters(&mut state, owner, "Bloodletter of Aclazotz");
-            let bow = enters(&mut state, owner, "Viridian Longbow");
-            let host = ObjectLinkV4 {
-                object: letter,
-                zone_change_count: state.objects.get(letter).zone_change_count,
-            };
-            state.objects.get_mut(letter).attachments.push(bow);
-            state.objects.get_mut(bow).v4.attached_to = Some(host);
-
-            wait_for(&mut state, owner, 0);
-            act(&mut state, Action::ActivateAbility(letter, 0));
-            choose(&mut state, Target::Player(owner.opponent()));
-            let tidebinder = counter_with_tidebinder(&mut state, P1);
-
-            let covenant = hand_card(&state, P0, id("Fire Covenant"));
-            pool(&mut state, P0, &[ManaColor::B, ManaColor::R], 1);
-            act(&mut state, Action::CastSpell(covenant));
-            choose(&mut state, Target::Object(wall));
-            wait_for(&mut state, P0, 1);
-            assert_eq!(state.players[0].life, 19);
-
-            phase_out(&mut state, tidebinder);
-            assert_eq!(records(&state), 1);
-            let bound = state.clone();
-            snap(&mut state, letter);
-            assert_eq!(state.stack[0].source, covenant);
-            assert_eq!(records(&state), 0);
-
-            for (game, kept) in [(&bound, 1), (&state, 0)] {
-                for (viewer, refusal) in [
+            let (lists, drawn) = covenant_decks(owner);
+            let mut games = [
+                lists.clone(),
+                other_hidden_cards(&lists, drawn, P0),
+                other_hidden_cards(&lists, drawn, P1),
+            ]
+            .map(|dealt| paid_while_bound(&dealt, drawn, owner, P0));
+            for kept in [1, 0] {
+                if kept == 0 {
+                    for (state, letter) in &mut games {
+                        snap(state, *letter);
+                    }
+                }
+                let at = format!("{owner:?}'s Bloodletter, {kept} records");
+                let game = &games[0].0;
+                assert_eq!(records(game), kept, "{at}");
+                check_exports(game, &lists, &at, Next::Settle, |mode, _| mode != "v1");
+                for (viewer, v1_refusal) in [
                     (
                         P0,
                         "the export's stack continuation does not authenticate: \
@@ -3037,15 +3252,199 @@ mod phased_out_tidebinder {
                     (P1, "a CastLifeXPaidV1 event names a hidden object"),
                 ] {
                     for (mode, export) in EXPORT_MODES {
-                        super::assert_export_refused(
-                            export(&token_input(game, viewer, &lists)),
-                            RefusalCodeV1::R2,
-                            refusal,
-                            &format!("{owner:?}'s Bloodletter, {kept} records, {viewer:?}, {mode}"),
-                        );
+                        let at = format!("{at}, {viewer:?}, {mode}");
+                        if mode == "v1" {
+                            let result = export(&token_input(game, viewer, &lists));
+                            assert_export_refused(result, RefusalCodeV1::R2, v1_refusal, &at);
+                            continue;
+                        }
+                        let exported = |game: &GameState| {
+                            export(&token_input(game, viewer, &lists))
+                                .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                        };
+                        let out = exported(game);
+                        assert_eq!(records(&out.state), kept, "{at}");
+                        assert_one_payment(&out.state, &at);
+                        let same = exported(&games[1 + viewer.index()].0);
+                        assert!(out.bytes == same.bytes, "{at}: a hidden card shows");
                     }
                 }
-                plays_on(game.clone());
+            }
+        }
+    }
+
+    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
+    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
+    /// after version 1 keeps it, and an exported game that lacks it is refused.
+    #[test]
+    fn an_export_keeps_the_record_that_explains_the_payment() {
+        let (lists, drawn) = covenant_decks(P1);
+        let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
+        assert_eq!(records(&state), 1);
+        for viewer in [P0, P1] {
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("{viewer:?}, {mode}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                assert_eq!(records(&out.state), 1, "{at}");
+                assert_one_payment(&out.state, &at);
+                let mut without = out.state.clone();
+                without.restored_cast_receipts_v1.0 = true;
+                let eternal = without.eternal_v1.as_mut().unwrap();
+                eternal.e5a.ended_suppressions = Default::default();
+                let (_, error) =
+                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
+                assert!(
+                    error.contains("live active Bloodletter omitted from payment"),
+                    "{at}: {error}"
+                );
+                plays_on(out.state);
+            }
+        }
+    }
+
+    fn in_play(state: &GameState, player: PlayerId, name: &str) -> ObjectId {
+        *state.players[player.index()]
+            .battlefield
+            .iter()
+            .find(|object| state.objects.get(**object).card_def == id(name))
+            .unwrap_or_else(|| panic!("{name} is in play"))
+    }
+
+    /// `player` casts `name` for one `color` mana at `target` and pays for each
+    /// ward. Returns how many asked.
+    fn cast_through_wards(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        color: ManaColor,
+        target: ObjectId,
+    ) -> usize {
+        wait_for(state, player, 0);
+        let spell = hand_card(state, player, id(name));
+        pool(state, player, &[color], 0);
+        act(state, Action::CastSpell(spell));
+        choose(state, Target::Object(target));
+        let mut asked = 0;
+        loop {
+            match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return asked,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+                Decision::ChooseEffectBoolean { player: payer, .. } => {
+                    assert_eq!(payer, player);
+                    asked += 1;
+                    act(state, Action::ChooseEffectBoolean(true));
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+    }
+
+    /// How many wards a Lightning Bolt from `player` meets at `target`.
+    fn wards_of_a_bolted(mut state: GameState, player: PlayerId, target: ObjectId) -> usize {
+        let name = "Lightning Bolt";
+        let asked = cast_through_wards(&mut state, player, name, ManaColor::R, target);
+        assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+        asked
+    }
+
+    /// Walking Ballista loses its abilities to Unable to Scream or to Azure
+    /// Beastbinder. Only a Hexing Squelcher that entered later gives it ward
+    /// (#1600). An export numbers all effect times anew, and must keep the
+    /// order of the removal and the Squelcher. It must also still show that
+    /// the Aura was cast and never a target.
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_a_removal_and_a_ward() {
+        for owner in [P0, P1] {
+            for by_aura in [true, false] {
+                for squelcher_is_newer in [true, false] {
+                    check_ward_after_an_export(owner, by_aura, squelcher_is_newer);
+                }
+            }
+        }
+    }
+
+    fn check_ward_after_an_export(owner: PlayerId, by_aura: bool, squelcher_is_newer: bool) {
+        const LANDS: [&str; 3] = ["Plains", "Swamp", "Forest"];
+        let rival = owner.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[owner.index()] = vec![id("Walking Ballista"), id("Hexing Squelcher")];
+        lists[owner.index()].extend(LANDS.map(id));
+        lists[rival.index()] = vec![id("Unable to Scream"), id("Lightning Bolt")];
+        let mut draws = Vec::new();
+        for player in [P0, P1] {
+            draws.extend(vec![player; lists[player.index()].len()]);
+        }
+        for list in &mut lists {
+            list.extend([id("Island"); 4]);
+        }
+        let mut state = copy_game_starting(&lists, &draws, rival);
+        // The times of these entries are gone when the export is made.
+        for name in LANDS {
+            let land = enters(&mut state, owner, name);
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(land, Zone::Graveyard),
+            );
+        }
+        let ballista = enters(&mut state, owner, "Walking Ballista");
+        state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
+        if !squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        let removed_at = if by_aura {
+            let name = "Unable to Scream";
+            let asked = cast_through_wards(&mut state, rival, name, ManaColor::U, ballista);
+            assert_eq!(asked, usize::from(!squelcher_is_newer));
+            let aura = in_play(&state, rival, name);
+            state.objects.get(aura).v4.layer_timestamp.unwrap()
+        } else {
+            // The record that Azure Beastbinder's attack trigger makes.
+            let host = ObjectLinkV4 {
+                object: ballista,
+                zone_change_count: state.objects.get(ballista).zone_change_count,
+            };
+            let timestamp = crate::engine::next_timestamp(&mut state);
+            crate::eternal_sideboard_s1e_v1::s1e_state(&mut state)
+                .bound
+                .push(crate::eternal_sideboard_s1e_v1::BoundV1 {
+                    host,
+                    holder: rival,
+                    timestamp,
+                    creature: true,
+                });
+            timestamp
+        };
+        if squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        wait_for(&mut state, rival, 0);
+
+        let wards = crate::eternal_lurrus_v1::granted_life_wards;
+        let expected = usize::from(squelcher_is_newer);
+        let at = format!("{owner:?}, Aura {by_aura}, newer {squelcher_is_newer}");
+        assert_eq!(wards(&state, ballista), expected, "{at}");
+        let asked = wards_of_a_bolted(state.clone(), rival, ballista);
+        assert_eq!(asked, expected, "{at}");
+        for viewer in [P0, P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{at}, {viewer:?}, {mode}");
+                let exported = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                    .state;
+                let ballista = in_play(&exported, owner, "Walking Ballista");
+                assert_eq!(wards(&exported, ballista), expected, "{at}");
+                if squelcher_is_newer {
+                    // With its old time the removal would look newer.
+                    let squelcher = in_play(&exported, owner, "Hexing Squelcher");
+                    let entered_at = exported.objects.get(squelcher).v4.layer_timestamp;
+                    assert!(entered_at.unwrap() < removed_at, "{at}");
+                }
+                // The other viewer doesn't know that hand.
+                if viewer == rival {
+                    let asked = wards_of_a_bolted(exported, rival, ballista);
+                    assert_eq!(asked, expected, "{at}");
+                }
             }
         }
     }
@@ -3057,6 +3456,10 @@ mod phased_out_tidebinder {
 ))]
 #[path = "continuation_tests.rs"]
 mod continuation_tests;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "timestamps.rs"]
+mod timestamps;
 
 /// Review of round 11: the resume check refuses play that halts. `step`
 /// returns a halt as a terminal classified `Halted`, not as an error, so a

@@ -134,7 +134,7 @@ def library_plan(executable: str, count: int) -> tuple[list[str], list[list[str]
         raise ValueError(f"Tests the timing gate's --skip would hide: {hidden}")
     tests = [test for test in listed if test != TIMING_TEST]
     weight = lib_plan.load_weights()
-    plan, walls = lib_plan.plan_parts(tests, count, weight)
+    plan, walls = lib_plan.plan_parts(tests, count, weight, locked=lib_plan.locked_tests())
     selections = []
     for part, filters in enumerate(plan):
         if not filters or any(item.startswith("-") for item in filters):

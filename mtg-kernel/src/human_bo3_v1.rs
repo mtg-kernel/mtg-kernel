@@ -12,6 +12,7 @@ mod bloom_tender_v24;
 mod employment_v18;
 mod labels;
 mod librarian_v20;
+mod optional_effect;
 mod pauper;
 pub use librarian_v20::*;
 mod life_ward_v8;
@@ -287,11 +288,10 @@ impl HumanDecisionProjectorV1 {
                     self.next_prompt_seq,
                 );
             }
+            let state = session.game_state();
             if self.pauper_labels {
-                let grants =
-                    pauper::trigger_grants(session.game_state(), &mut observation, &mut actions)?;
-                let choice = session
-                    .game_state()
+                let grants = pauper::trigger_grants(state, &mut observation, &mut actions)?;
+                let choice = state
                     .engine
                     .pending_effect
                     .as_ref()
@@ -304,6 +304,15 @@ impl HumanDecisionProjectorV1 {
                     self.next_prompt_seq,
                     Some(&grants),
                     |action, handles| {
+                        if let Some(text) = optional_effect::label(
+                            state,
+                            action,
+                            &observation,
+                            handles,
+                            self.human_seat,
+                        )? {
+                            return Ok(text);
+                        }
                         pauper::label(
                             action,
                             &observation,
@@ -315,11 +324,25 @@ impl HumanDecisionProjectorV1 {
                     },
                 );
             }
-            visible::project_decision(
+            visible::project_with_labels(
                 &observation,
                 &actions,
                 self.human_seat,
                 self.next_prompt_seq,
+                None,
+                |action, handles| {
+                    if let Some(text) = optional_effect::label(
+                        state,
+                        action,
+                        &observation,
+                        handles,
+                        self.human_seat,
+                    )? {
+                        return Ok(text);
+                    }
+                    let text = labels::label(action, &observation, handles, self.human_seat)?;
+                    Ok(labels::granted_tap(state, action, handles).unwrap_or(text))
+                },
             )
         };
         let (visible, engine_action_indexes) = project()?;
@@ -599,5 +622,7 @@ mod thousand_year_storm_consumer_v1;
 mod tutelage_consumer_v1;
 mod zimone_consumer_v1;
 
+#[cfg(test)]
+mod optional_effect_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod owned_draws_tests;

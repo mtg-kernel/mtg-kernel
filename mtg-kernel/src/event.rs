@@ -5540,6 +5540,7 @@ fn commit_with_entry_batch_and_source_color(
             token_input_index,
             mode: NativeMaterializationV1::Commit(zone_plan),
             abilities_removed_before,
+            batch_decided: donated_entries.is_some(),
         },
     )
     else {
@@ -6633,6 +6634,8 @@ impl FinalZonePtPlanV1 {
                     token_input_index: None,
                     mode: NativeMaterializationV1::FinalScene(plan),
                     abilities_removed_before: None,
+                    // A batch was decided before this preview, a single event was not.
+                    batch_decided: events.len() > 1,
                 },
             ) else {
                 return Err(scene
@@ -6859,6 +6862,15 @@ fn halt_zone_pt_v1(state: &mut GameState, source: ObjectId) {
     ));
 }
 
+/// Whether none of the printed abilities of `object` works as it leaves the
+/// battlefield: an effect removed them, or it is a land card that is no land now and
+/// had nothing there but the mana of the land types it lost.
+fn leaves_without_printed_abilities(state: &GameState, object: ObjectId) -> bool {
+    !crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_legacy_e8a_v1::statics::drops_land_type_setter(state, object))
+}
+
 /// The same native allocator/reset is used by commit and the final-scene check.
 /// Scene mode never publishes departure receipts or invokes event observers.
 struct NativeMaterializationInputV1<'a> {
@@ -6870,6 +6882,9 @@ struct NativeMaterializationInputV1<'a> {
     token_input_index: Option<u64>,
     mode: NativeMaterializationV1<'a>,
     abilities_removed_before: Option<bool>,
+    /// The batch decided its replacements before its first member moved
+    /// (`pre_apply_batch_zone_replacements_v1`).
+    batch_decided: bool,
 }
 fn materialize_event_v1(
     state: &mut GameState,
@@ -6884,6 +6899,7 @@ fn materialize_event_v1(
         token_input_index,
         mode,
         abilities_removed_before,
+        batch_decided,
     } = input;
     let mut alesha_power_departure = None;
     let mut niv_source_departure = None;
@@ -7083,12 +7099,24 @@ fn materialize_event_v1(
             crate::eternal_pauper_e6b_v1::adjust_zone_change(state, &mut z);
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c8a_v1::adjust_zone_change(state, &mut z);
-            // Dauthi Voidwalker exiles instead, with a void counter.
+            // A permanent that enters in the same batch doesn't replace what this member does
+            // (CR 614.4, 614.12): neither its entry nor, for a copy of Mox Diamond without its
+            // discard, its way to the graveyard.
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
-            // Rest in Peace, Leyline of the Void and Containment Priest.
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            if !(batch_decided
+                && (z.to_zone == Zone::Battlefield
+                    || (z.to_zone == Zone::Graveyard
+                        && crate::linked_aura_operation_v1::copy_declined_discard(
+                            state, z.object,
+                        ))))
+            {
+                // Dauthi Voidwalker exiles instead, with a void counter.
+                crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
+                // Rest in Peace, Leyline of the Void and Containment Priest.
+                crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            }
+            #[cfg(not(feature = "eternal-fixtures"))]
+            let _ = batch_decided;
             #[cfg(feature = "popular-202612-fixtures")]
             if let Some(source) = crate::popular_w07_v1::redirect_death(state, &mut z) {
                 if !mode.is_scene() {
@@ -7269,11 +7297,8 @@ fn materialize_event_v1(
                     return None;
                 }
                 if from == Zone::Battlefield
-                    && abilities_removed_before.unwrap_or_else(|| {
-                        !crate::continuous_characteristics_v1::printed_abilities_active(
-                            state, z.object,
-                        )
-                    })
+                    && abilities_removed_before
+                        .unwrap_or_else(|| leaves_without_printed_abilities(state, z.object))
                 {
                     let marker = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
                         object: z.object,
@@ -7289,6 +7314,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, true);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {
@@ -7347,6 +7373,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, false);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {
@@ -7643,6 +7670,17 @@ fn materialize_event_v1(
             if let Some(init) = &t.initialization_v48 {
                 init.creature_grant_v1.install_on_copy(state, object);
             }
+            // What a copied permanent's own copy effect added is there before
+            // any rule reads how the token enters. A token that can itself enter
+            // as a copy gets it only afterwards, because that copy replaces it.
+            #[cfg(feature = "eternal-fixtures")]
+            let enters_as_a_copy = crate::eternal_cube_c8b_v1::enters_as_a_copy(t.token_def);
+            #[cfg(feature = "eternal-fixtures")]
+            if !enters_as_a_copy {
+                crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
+            }
+            #[cfg(feature = "eternal-fixtures")]
+            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
             let tallies = &mut state.players[t.controller.index()].turn_tallies_v1;
             if tallies.enabled {
                 tallies.tokens_created = tallies.tokens_created.saturating_add(1);
@@ -7724,9 +7762,9 @@ fn materialize_event_v1(
                 }
             }
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
+            if enters_as_a_copy {
+                crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
+            }
             initialize_entry_counters(state, object, false, counter_input.as_ref());
             if season_entry_active {
                 crate::standard_cards_v1::initialize_entry_counters(
@@ -8012,8 +8050,11 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
 /// included. The name-keyed graveyard replacements read the live battlefield
 /// as each member commits, so they are decided here for the whole batch,
 /// before any member moves: a Rest in Peace or Dauthi Voidwalker destroyed in
-/// the same batch still exiles the others, whatever their order. Applying it
-/// twice changes nothing. Only the eternal catalog has such replacements.
+/// the same batch still exiles the others, whatever their order. Containment
+/// Priest is decided here in the same way: only a Priest that is already on the
+/// battlefield exiles an entering creature, not one that enters with it
+/// (614.12). Applying it twice changes nothing. Only the eternal catalog has
+/// such replacements.
 fn pre_apply_batch_zone_replacements_v1(
     state: &mut GameState,
     events: &mut [ProposedEvent],
@@ -8024,6 +8065,11 @@ fn pre_apply_batch_zone_replacements_v1(
             return false;
         };
         for (event, replacement) in events.iter_mut().zip(replacements) {
+            if let ProposedEvent::ZoneChange(change) = event {
+                if change.to_zone == Zone::Battlefield {
+                    crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+                }
+            }
             apply_batch_graveyard_replacement_v1(state, event, replacement);
         }
     }
@@ -8105,6 +8151,31 @@ pub(crate) fn try_propose_and_commit_sacrifice_batch(
         return Ok(());
     }
     log_sacrifice_owned(state, sacrificed, None)?;
+    commit_prepared_batch_unaudited(state, events)?;
+    finish_batch_audit(state)
+}
+
+/// Simultaneous batch for a caller that fixes every destination before the first move
+/// (Stronghold Gambit). `decide` runs after the copy questions: a copy choice comes before the
+/// other replacement effects (CR 616.1c), which then see what the permanent would enter as
+/// (CR 614.12). Only a copy of Mox Diamond that still enters costs its owner the land.
+pub(crate) fn try_propose_and_commit_decided_batch(
+    state: &mut GameState,
+    mut events: Vec<ProposedEvent>,
+    decide: impl FnOnce(&mut GameState, &mut [ProposedEvent]),
+) -> ChargeV1 {
+    crossed_v1(state)?;
+    let asked = crate::linked_aura_operation_v1::ask_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if !asked {
+        return Ok(());
+    }
+    decide(state, &mut events);
+    let paid = crate::linked_aura_operation_v1::pay_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if !paid {
+        return Ok(());
+    }
     commit_prepared_batch_unaudited(state, events)?;
     finish_batch_audit(state)
 }
@@ -8881,10 +8952,7 @@ fn commit_batch_survivors_native(
             .iter()
             .map(|event| match event {
                 ProposedEvent::ZoneChange(change) => {
-                    !crate::continuous_characteristics_v1::printed_abilities_active(
-                        state,
-                        change.object,
-                    )
+                    leaves_without_printed_abilities(state, change.object)
                 }
                 _ => false,
             })

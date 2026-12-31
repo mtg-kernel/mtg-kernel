@@ -1504,18 +1504,17 @@ fn try_drive(
             Ok(true)
         }
         E9bOpV1::OswaldSearchV1 => {
-            let paid = continuation
-                .ctx
-                .paid_cost_refs
-                .iter()
-                .find(|paid| {
-                    CARD_DEFS
-                        .get(paid.card_def as usize)
+            // The payment names the card, not what the permanent was. So only
+            // an artifact card counts, or a permanent that was face down. Still
+            // open in #1622: a copy of an artifact, and a permanent that
+            // another effect made one (Liquimetal Coating).
+            let paid = continuation.ctx.paid_cost_refs.iter().find(|paid| {
+                !paid.face_down_v1.is_empty()
+                    || CARD_DEFS
+                        .get(usize::from(paid.card_def))
                         .is_some_and(|def| def.has_type(CardType::Artifact))
-                })
-                .and_then(|paid| CARD_DEFS.get(paid.card_def as usize))
-                .map(|def| def.mana_value);
-            let Some(mana_value) = paid else {
+            });
+            let Some(mana_value) = paid.and_then(|paid| paid.mana_value()) else {
                 return Ok(false);
             };
             push_frame(

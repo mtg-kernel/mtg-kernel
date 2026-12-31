@@ -1117,6 +1117,19 @@ pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
         )
 }
 
+/// What Metamorph copies of a face-down permanent (CR 707.2, 708.2a): the
+/// form without a name, never the hidden card. Without that form in the
+/// catalog, the game stops for the returned reason.
+pub(crate) fn anonymous_metamorph_def() -> Result<u16, crate::engine::UnsupportedMechanic> {
+    use crate::engine::UnsupportedMechanic;
+    let def = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH)
+        .ok_or(UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1)?;
+    if !anonymous_metamorph_is_exact(def) {
+        return Err(UnsupportedMechanic::InvalidEffectContinuation);
+    }
+    Ok(def)
+}
+
 /// Recover the base printing for Bargain's token consistency check. The
 /// anonymous form can cover a permanent copy, Absorbing Man, or a temporary
 /// Saheeli copy. Read the innermost layer for this incarnation first.
@@ -1139,6 +1152,7 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
                 .find(|copy| copy.host == host)
                 .map(|copy| copy.card_def)
         })
+        .or_else(|| crate::copy_order_v1::lowest_printing(state, host))
         .or_else(|| {
             eternal
                 .c8c
@@ -1177,14 +1191,14 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
 /// CR 707.2 and 708.2. Stage just the public copiable values so that entry
 /// observers never see the hidden printing. The original stays face down.
 fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
-    let Some(def) = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH) else {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
-            ctx.source,
-        ));
-        return;
+    let def = match anonymous_metamorph_def() {
+        Ok(def) => def,
+        Err(mechanic) => {
+            state.engine.halted = Some((mechanic, ctx.source));
+            return;
+        }
     };
-    if !anonymous_metamorph_is_exact(def) || state.objects.get(ctx.source).zone != Zone::Stack {
+    if state.objects.get(ctx.source).zone != Zone::Stack {
         halt(state, ctx.source);
         return;
     }
@@ -1237,6 +1251,7 @@ pub(crate) fn enter_as_copy(
     let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
     let copied_prototyped =
         crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
+    let copied_haste = crate::copy_entry_v1::copiable_haste(state, copied.object);
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
     match MetamorphCopyV1::capture(state, ctx, copied) {
         Ok(Some(copy)) => {
@@ -1280,12 +1295,16 @@ pub(crate) fn enter_as_copy(
     live.name = CARD_DEFS[copied_def as usize].object_name.into();
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
     #[cfg(feature = "popular-202612-fixtures")]
     creature_grant.install_on_copy(state, host);
     if copied_prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
+    }
+    if copied_haste {
+        crate::eternal_cube_c8b_v1::note_copied_haste(state, host);
     }
     crate::standard_cards_v1::note_copied_definitions(
         state,
@@ -1364,6 +1383,7 @@ pub(crate) fn apply_metamorph_entry_copy(state: &mut GameState, host: ObjectId, 
     live.name = CARD_DEFS[copied_def as usize].object_name.into();
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
     crate::standard_cards_v1::note_copied_definitions(
@@ -1395,6 +1415,11 @@ pub(crate) fn retain_mage_copy_on_entry(
     if copy.physical.zone == Zone::Stack {
         crate::copy_entry_v1::creature_grant(state, copy.copied.source)
             .install_on_copy(state, object);
+    }
+    if copy.physical.zone == Zone::Stack
+        && crate::copy_entry_v1::copiable_haste(state, copy.copied.source)
+    {
+        crate::eternal_cube_c8b_v1::note_copied_haste(state, object);
     }
     if let Some(answer) = copy.entry_answer {
         crate::copy_entry_v1::install_answer(state, host, answer);
@@ -1454,6 +1479,12 @@ fn active_copy_index(state: &GameState, object: ObjectId) -> Option<usize> {
 /// Whether `object` is a battlefield permanent that entered as a copy.
 pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
     active_copy_index(state, object).is_some()
+}
+
+/// Whether `object` is an artifact because it entered as Phyrexian
+/// Metamorph's copy, and no newer copy covers that.
+pub(crate) fn adds_artifact(state: &GameState, object: ObjectId) -> bool {
+    active_copy(state, object) && !crate::copy_order_v1::covers_entry_copy(state, object)
 }
 
 /// A copy leaving the battlefield stops being a copy first, so it arrives
@@ -1547,9 +1578,7 @@ pub(crate) fn has_type_override(
         || vintage.robots.contains(&link);
     match card_type {
         CardType::Creature if animated => Some(true),
-        CardType::Artifact if animated || vintage.copies.iter().any(|copy| copy.host == link) => {
-            Some(true)
-        }
+        CardType::Artifact if animated || adds_artifact(state, object) => Some(true),
         _ => None,
     }
 }

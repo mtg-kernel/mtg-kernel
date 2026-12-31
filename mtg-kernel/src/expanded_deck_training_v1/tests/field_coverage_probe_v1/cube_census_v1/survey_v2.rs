@@ -4,6 +4,7 @@
 //! this module reads or writes. The result reader and the deck rebuild in
 //! `tools/cube_v1/` are written from the same text and share no code with it.
 
+mod crash_check;
 mod inputs;
 mod play;
 mod rehearsal;
@@ -12,8 +13,13 @@ mod stop_row;
 
 use super::super::super::uniform_selector_tests::flat_v9_policy;
 use super::*;
+use crate::cube_b_census_v1::A2_CAPS;
 use crate::cube_seed_guard_v1::CubeSeedLockV1;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+/// The stack limit of the Cube training. Every game has it, and no deal can ask
+/// for another one.
+const MAX_STACK_OBJECTS: u32 = A2_CAPS.max_stack_objects.expect("a limit");
 
 /// A game that passed every start check.
 #[derive(Debug)]
@@ -45,6 +51,9 @@ struct Program<'a> {
     lock: CubeSeedLockV1<'a>,
     /// `(name, group)` rows of the real Cube list, which no rehearsal may use.
     real_rows: BTreeSet<(String, String)>,
+    /// Where the workers of a crash check hand over their rows. Empty unless the
+    /// start script of a crash check started the program.
+    pipes: RefCell<Vec<crash_check::Pipe>>,
     /// Whether this is a hosted job, where only a rehearsal may run.
     hosted: bool,
     executable: PathBuf,
@@ -59,6 +68,7 @@ impl<'a> Program<'a> {
             base,
             lock: CUBE_SEED_LOCK_V1,
             real_rows: inputs::real_rows()?,
+            pipes: RefCell::new(crash_check::pipes()?),
             hosted: ["CI", "GITHUB_ACTIONS"]
                 .iter()
                 .any(|name| std::env::var_os(name).is_some()),
@@ -71,7 +81,12 @@ impl<'a> Program<'a> {
 
 /// One run, from its permit to `finished.json`.
 fn execute(program: &Program<'_>, permit: &Path, sha256: &str) -> Result<(), String> {
-    run::play_all(program, inputs::start(program, permit, sha256)?)
+    let started = inputs::start(program, permit, sha256)?;
+    if program.pipes.borrow().is_empty() {
+        run::play_all(program, started)
+    } else {
+        crash_check::play_all(program, started)
+    }
 }
 
 /// Section 1 of the text. `serde_json` keeps an object's keys sorted. Digests

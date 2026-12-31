@@ -142,14 +142,14 @@ class LibraryPlanTests(unittest.TestCase):
     def test_a_plan_that_gives_a_test_to_two_parts_stops_every_part(self):
         overlapping = ([["alpha::", "beta_alpha::", "delta::", "epsilon::", "gamma::", "snapshot::", "zeta::"],
                         ["delta::two"]], [1.0, 1.0])
-        with patch.object(workspace.lib_plan, "plan_parts", lambda *_args: overlapping):
+        with patch.object(workspace.lib_plan, "plan_parts", lambda *_args, **_options: overlapping):
             with self.assertRaisesRegex(ValueError, "not in exactly one part: \\['delta::two'\\]"):
                 self.plan(count=2)
 
     def test_a_part_without_filters_or_with_an_option_stops_every_part(self):
         for broken in ([[], ["alpha::"]], [["--include-ignored"], ["alpha::"]]):
             with self.subTest(plan=broken), patch.object(workspace.lib_plan, "plan_parts",
-                                                         lambda *_args, plan=broken: (plan, [1.0, 1.0])):
+                                                         lambda *_args, plan=broken, **_: (plan, [1.0, 1.0])):
                 with self.assertRaisesRegex(ValueError, "no filters or an option"):
                     self.plan(count=2)
 

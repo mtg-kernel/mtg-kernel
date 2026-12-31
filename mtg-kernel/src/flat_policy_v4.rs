@@ -20,9 +20,13 @@ use crate::flat_policy_v3::{
     FlatDecisionLocalLibraryV3, FlatFinalizedChosenCreatureCostV3, FlatPendingCastObjectCostV3,
     FlatPendingChosenCreatureCostV3, FlatQueuedWardPaymentV3, FlatWardPaymentV3,
 };
+use crate::policy_observation_v6::ObservationV6;
 pub use crate::policy_observation_v7::HistoricalSourceContextV7;
 use crate::rl::StackItemKindV2;
-use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3};
+use crate::rl_session::{
+    FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3,
+    FlatActionDecisionSliceErrorV1,
+};
 
 pub const FLAT_POLICY_TYPED_LAYOUT_VERSION_V4: u32 = 4;
 pub const FLAT_SCORER_PACKET_VERSION_V4: u32 = 4;
@@ -117,6 +121,18 @@ pub(crate) struct FlatDecisionEncoderV4 {
     pub(crate) common: FlatDecisionEncoderV2,
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    static OBSERVATIONS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many observations V4 scores on this thread have built themselves since
+/// the last call.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn take_observations_built_v1() -> usize {
+    OBSERVATIONS_BUILT.with(|count| count.replace(0))
+}
+
 impl FastActorSessionV1 {
     /// V4 sibling of `encode_current_flat_scoring_decision_owned_v3`,
     /// reachable (compiles, callable, tested) from the same
@@ -128,22 +144,53 @@ impl FastActorSessionV1 {
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        self.encode_observed_flat_scoring_decision_owned_v4(expected, None, encoder, buffers)
+    }
+
+    /// [`Self::encode_current_flat_scoring_decision_owned_v4`] for a caller
+    /// that may already have this decision's `flat_policy_observation_v4`.
+    pub(crate) fn encode_observed_flat_scoring_decision_owned_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+        encoder: &mut FlatDecisionEncoderV4,
+        buffers: &mut FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
         crate::rl::scoring_extensions_v4::during_score(
             self.game_state(),
             crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
             self.is_cube_v1(),
-            || self.build_flat_scoring_decision_v4(expected, encoder, buffers),
+            || self.build_flat_scoring_decision_v4(expected, observation, encoder, buffers),
         )
+    }
+
+    /// The observation the V4 scorer family encodes: the caller's, or a new
+    /// one. Building it describes every visible card, the largest part of a
+    /// score, so a caller that already has it hands it on.
+    pub(crate) fn scorer_observation_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+    ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
+        match observation {
+            Some(observation) => Ok(observation),
+            None => {
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                OBSERVATIONS_BUILT.with(|count| count.set(count.get() + 1));
+                self.flat_policy_observation_v4(expected)
+            }
+        }
     }
 
     fn build_flat_scoring_decision_v4(
         &self,
         expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
-        if self.is_cube_v1() {
-            let observation = self.flat_policy_observation_v4(expected)?;
+        let observation = if self.is_cube_v1() {
+            let observation = self.scorer_observation_v4(expected, observation)?;
             if observation.projection.public_shroud.is_some() {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
@@ -185,10 +232,14 @@ impl FastActorSessionV1 {
             if observation.extensions != cube_v6 || cube_v7_frozen_rows != frozen_v7 {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
-        }
-        let mut decision = encoder
-            .common
-            .build_scoring_owned_v4(self, expected, buffers)?;
+            Some(observation)
+        } else {
+            observation
+        };
+        let mut decision =
+            encoder
+                .common
+                .build_scoring_owned_v4(self, expected, observation, buffers)?;
         // FlatV7: the London facts of a pregame decision; None in-game.
         decision.extensions.london_pregame = self
             .flat_london_pregame_v7()
@@ -298,6 +349,7 @@ mod tests {
             let rebuilt = session
                 .build_flat_scoring_decision_v4(
                     expected,
+                    None,
                     &mut FlatDecisionEncoderV4::default(),
                     &mut control.buffers(),
                 )

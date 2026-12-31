@@ -6,6 +6,10 @@ This repository is an independent extraction of kernel work formerly developed i
 
 Agents trained here are rated on [Spellbench](https://jackmaiorino.github.io/spellbench/) ([source](https://github.com/jackmaiorino/spellbench)), a cross-engine Magic: The Gathering bot benchmark.
 
+**[Software releases and compatibility](docs/releases.md)** · [Weekly changelog and drafts](https://github.com/mtg-kernel/mtg-kernel/actions/workflows/release-notes.yml)
+
+We review stable `kernel-v` releases on the first Tuesday of each month. Use the Spellbench revision listed with a release to reproduce its integration check. Browser engines, viewers and model weights have their own versions.
+
 ## Live games
 
 [Play against Basilisk 4](https://mtg-kernel.github.io/mtg-kernel/play/) on your phone or desktop. Choose from six Pauper decks for a single game or best of three. Fast and Deep search, an optional match clock, local saves and history all run on your device. See [Play](web/play/) for controls, installation and verification.

@@ -1,5 +1,7 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+mtg_kernel::fast_global_allocator!();
+
 #[path = "common/issue_v1.rs"]
 mod issue_v1;
 
@@ -120,8 +122,12 @@ mod fdn_needletooth_pack_v1;
 mod fdn_nessian_hornbeetle_v1;
 #[path = "fdn/fdn_offer_v1.rs"]
 mod fdn_offer_v1;
+#[path = "fdn/fdn_older_untap_saves_v1.rs"]
+mod fdn_older_untap_saves_v1;
 #[path = "fdn/fdn_other_creature_sacrifice_v1.rs"]
 mod fdn_other_creature_sacrifice_v1;
+#[path = "fdn/fdn_panda_older_saves_v1.rs"]
+mod fdn_panda_older_saves_v1;
 #[path = "fdn/fdn_paradise_druid_v1.rs"]
 mod fdn_paradise_druid_v1;
 #[path = "fdn/fdn_pilfer_v1.rs"]

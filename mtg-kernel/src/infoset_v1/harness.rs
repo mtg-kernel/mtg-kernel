@@ -1431,7 +1431,8 @@ fn game_tag(family: &str, decks: [&str; 2], seed: u64, viewer: PlayerId) -> Stri
 }
 
 /// G9 (fairness gate): L13 over the AC1 engine families. Here F-deal, F-prov
-/// and F-slot on every engine-family game (F-choice runs in
+/// and F-slot on one engine-family game. The tests
+/// `l13_over_the_ac1_engine_families_*` below take every game (F-choice runs in
 /// `ac1_f_choice_over_every_engine_family_game`), with every leakage mutant.
 /// A witness is a compared decision where P agrees across the worlds and L13
 /// does not. Ruling 2 (c) accepts the written vacuity argument provisionally:
@@ -1443,36 +1444,34 @@ fn game_tag(family: &str, decks: [&str; 2], seed: u64, viewer: PlayerId) -> Stri
     not(feature = "limited-fdn-fixtures"),
     feature = "standard-magezero-fixtures"
 ))]
-#[test]
-fn l13_over_the_ac1_engine_families() {
+fn l13_over_one_ac1_engine_family_game(index: usize) {
     let mutants = super::fixtures::LEAKAGE_V1;
     let (mut compared, mut witnesses, mut departs) = (0u64, 0u64, 0u64);
     let (mut p_differs, mut p_equal) = (0u64, 0u64);
     let mut notes: Vec<String> = Vec::new();
-    for (decks, seed) in ENGINE_FAMILY_GAMES {
-        let game = record_game(decks, seed, 300);
-        for viewer in [PlayerId::P0, PlayerId::P1] {
-            let tag = game_tag("fam", decks, seed, viewer);
-            let mut reports = Vec::new();
-            reports.extend(f_deal(&game, viewer, &mutants, &tag));
-            reports.extend(f_prov(&game, viewer, &mutants, &tag));
-            for at in [20, 60, 120] {
-                reports.extend(f_slot(&game, viewer, at, &mutants, &tag));
+    let (decks, seed) = ENGINE_FAMILY_GAMES[index];
+    let game = record_game(decks, seed, 300);
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        let tag = game_tag("fam", decks, seed, viewer);
+        let mut reports = Vec::new();
+        reports.extend(f_deal(&game, viewer, &mutants, &tag));
+        reports.extend(f_prov(&game, viewer, &mutants, &tag));
+        for at in [20, 60, 120] {
+            reports.extend(f_slot(&game, viewer, at, &mutants, &tag));
+        }
+        for (i, r) in reports.iter().enumerate() {
+            for note in &r.notes {
+                notes.push(format!("{decks:?} seed {seed} {viewer:?} pair {i}: {note}"));
             }
-            for (i, r) in reports.iter().enumerate() {
-                for note in &r.notes {
-                    notes.push(format!("{decks:?} seed {seed} {viewer:?} pair {i}: {note}"));
-                }
-                compared += r.compared;
-                p_differs += r.p_differs;
-                p_equal += r.compared - r.p_differs;
-                witnesses += r.witnesses.get("L13").copied().unwrap_or(0);
-                departs += r.departs.get("L13").copied().unwrap_or(0);
-            }
+            compared += r.compared;
+            p_differs += r.p_differs;
+            p_equal += r.compared - r.p_differs;
+            witnesses += r.witnesses.get("L13").copied().unwrap_or(0);
+            departs += r.departs.get("L13").copied().unwrap_or(0);
         }
     }
     eprintln!(
-        "L13 over F-deal, F-prov and F-slot on the AC1 engine-family games: compared {compared} ({p_equal} with P equal across the worlds), witnesses {witnesses}, decisions where L13 departs from P {departs}"
+        "L13 over F-deal, F-prov and F-slot on the AC1 engine-family game {decks:?} seed {seed}: compared {compared} ({p_equal} with P equal across the worlds), witnesses {witnesses}, decisions where L13 departs from P {departs}"
     );
     assert!(compared > 0);
     for note in notes.iter().filter(|n| n.contains("L13")) {
@@ -1484,6 +1483,44 @@ fn l13_over_the_ac1_engine_families() {
         witnesses, 0,
         "an L13 witness contradicts the vacuity argument"
     );
+}
+
+/// One test per game, so that CI can spread them. The list must name every
+/// game of [`ENGINE_FAMILY_GAMES`], in order.
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+macro_rules! l13_engine_family_tests {
+    ($($name:ident: $index:literal),+ $(,)?) => {
+        const _: () = {
+            let indices = [$($index),+];
+            assert!(indices.len() == ENGINE_FAMILY_GAMES.len());
+            let mut at = 0;
+            while at < indices.len() {
+                assert!(indices[at] == at);
+                at += 1;
+            }
+        };
+        $(
+            #[test]
+            fn $name() {
+                l13_over_one_ac1_engine_family_game($index);
+            }
+        )+
+    };
+}
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+l13_engine_family_tests! {
+    l13_over_the_ac1_engine_families_caw_gates_faeries_11: 0,
+    l13_over_the_ac1_engine_families_wildfire_burn_12: 1,
+    l13_over_the_ac1_engine_families_spy_elves_13: 2,
+    l13_over_the_ac1_engine_families_caw_gates_faeries_31: 3,
+    l13_over_the_ac1_engine_families_terror_caw_gates_32: 4,
+    l13_over_the_ac1_engine_families_faeries_terror_33: 5,
 }
 
 /// Ruling 3, permanent AC1 witness: on Wildfire vs Burn (seed 12), viewer

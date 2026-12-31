@@ -502,6 +502,51 @@ pub(crate) fn linked_placeholder(state: &GameState, item: &StackItem) -> Result<
             && item.v4.source_contract == Some(pending.source_contract)
     }))
 }
+/// A spell whose payment stopped at a question (#1837).
+pub(super) enum CastInPaymentV1<'a> {
+    /// The replay ended in exactly this game. This is the cast it pays for.
+    Genuine(&'a PendingCast),
+    /// The replay reached the step limit, so nothing was compared.
+    StepLimit,
+}
+/// The cast that `item` belongs to, if an open question interrupts its payment.
+/// The cast has left `pending_cast` then, and its receipt is not written yet.
+/// The question's original world has to hold this exact row and still have this
+/// cast pending. Last, the replay of that world has to lead to this very game.
+/// It runs on a budget of its own, so it is no charge to the driver.
+pub(super) fn cast_in_payment<'a>(
+    state: &'a GameState,
+    item: &StackItem,
+) -> Result<Option<CastInPaymentV1<'a>>, String> {
+    use crate::graveyard_order_v1::QuestionCheckV1;
+
+    let Some((original, row)) = replay_owned_spell_row_v1(state, item.source) else {
+        return Ok(None);
+    };
+    let Some(cast) = original.engine.pending_cast.as_ref().filter(|cast| {
+        row == item
+            && cast.spell == item.source
+            && item.v4.source_contract == Some(cast.source_contract)
+    }) else {
+        return Ok(None);
+    };
+    if authenticated_spell_cast_receipt(state, item)?.is_some()
+        || current_spell_cast_marker(state, item.source).is_some()
+    {
+        return Ok(None);
+    }
+    // The same order of owners as in `replay_owned_spell_row_v1`.
+    let check = if crate::graveyard_order_v1::has_saved_choice_v1(state) {
+        crate::graveyard_order_v1::check_question_v1(state)
+    } else {
+        crate::linked_aura_operation_v1::check_question_v1(state)
+    };
+    Ok(match check {
+        QuestionCheckV1::Genuine => Some(CastInPaymentV1::Genuine(cast)),
+        QuestionCheckV1::Different => None,
+        QuestionCheckV1::StepLimit => Some(CastInPaymentV1::StepLimit),
+    })
+}
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {
     if linked_payment_input(state)?.is_some() {
         return Ok(());
@@ -709,6 +754,59 @@ mod tests {
             )
             .is_err());
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        }
+    }
+
+    /// Both kickers of Thornscape Battlemage, and a card that may be cast face
+    /// down. No known payment of these two stops at a question, so this looks at
+    /// the announced casts themselves (#1837). `kicked` alone tells every paid
+    /// combination from the unpaid row, so this doesn't prove the comparison of
+    /// `battlemage_kickers_v1` by itself.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1837_a_row_needs_every_kicker_and_the_right_face_to_be_shown() {
+        fn shown(state: &GameState) -> bool {
+            let item = state.stack.last().unwrap();
+            let cast = state.engine.pending_cast.as_ref().unwrap();
+            unpaid_row_shows_announcement(state, item, cast)
+        }
+        fn cast(actor: PlayerId, name: &str, mana: &[(ManaColor, u8)]) -> GameState {
+            let mut state = ready_state_for(actor);
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            for (color, amount) in mana {
+                state.players[actor.index()].mana_pool[color.pool_index()] = *amount;
+            }
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            state
+        }
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for (red, white) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut state = cast(
+                    actor,
+                    "Thornscape Battlemage",
+                    &[
+                        (ManaColor::G, 1),
+                        (ManaColor::R, 1),
+                        (ManaColor::W, 1),
+                        (ManaColor::C, 2),
+                    ],
+                );
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(red)).unwrap();
+                assert!(!shown(&state), "{actor:?} {red}, the other kicker is open");
+                let white_answer = Action::ChooseEffectOption(u16::from(white));
+                issue_and_step_for_test(&mut state, white_answer).unwrap();
+                assert_eq!(shown(&state), !red && !white, "{actor:?} {red} {white}");
+            }
+            // The row is face down from the start. It has a staged method, but
+            // the final one is still open.
+            for mode in [CastMode::Normal, CastMode::Alternative] {
+                let mana = [(ManaColor::W, 2), (ManaColor::C, 4)];
+                let mut state = cast(actor, "Exalted Angel", &mana);
+                assert!(!shown(&state), "{actor:?}, the way to cast it is open");
+                issue_and_step_for_test(&mut state, Action::ChooseCastMode(mode)).unwrap();
+                assert!(!shown(&state), "{actor:?} {mode:?}");
+            }
         }
     }
 }

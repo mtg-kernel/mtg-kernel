@@ -17859,6 +17859,7 @@ mod adventure_and_monarch_rl_tests {
             zone_change_count: 0,
             visible_to_mask: 3,
             power_lki: Some(2),
+            face_down_v1: Default::default(),
         };
         let sentinel = card_id_by_name("Face-down creature").unwrap();
         for actor in [PlayerId::P0, PlayerId::P1] {

@@ -4565,6 +4565,43 @@ fn exalted_angel_is_cast_face_down_and_turned_up_for_its_morph_cost() {
     assert!(keyword(&state, angel, Keywords::FLYING));
 }
 
+/// Morph gives a face-down creature no ward (702.37a), so a Lightning Bolt
+/// destroys it. Disguise gives ward {2} (702.168a), so the Bolt is countered
+/// when its controller can't pay.
+#[test]
+fn only_disguise_gives_a_face_down_creature_ward() {
+    for (name, dies) in [
+        ("Exalted Angel", true),
+        ("Bane of the Living", true),
+        ("Birchlore Rangers", true),
+        ("Nantuko Vigilante", true),
+        ("Flourishing Bloom-Kin", false),
+    ] {
+        let mut state = islands();
+        let hidden = put(&mut state, P0, name, Zone::Hand);
+        pool(&mut state, P0, &[], 3);
+        act(&mut state, Action::CastSpell(hidden));
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Alternative),
+            other => first_answer(other),
+        });
+        assert_eq!(zone(&state, hidden), Zone::Battlefield, "{name}");
+        assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+        let bolt = put(&mut state, P1, "Lightning Bolt", Zone::Hand);
+        pass_to(&mut state, P1);
+        pool(&mut state, P1, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Object(hidden)]);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        assert_eq!(zone(&state, bolt), Zone::Graveyard, "{name}");
+        let expected = if dies {
+            Zone::Graveyard
+        } else {
+            Zone::Battlefield
+        };
+        assert_eq!(zone(&state, hidden), expected, "{name}");
+    }
+}
+
 #[test]
 fn gempalm_incinerator_cycles_for_damage_per_goblin() {
     let mut state = islands();

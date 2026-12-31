@@ -1367,7 +1367,8 @@ pub(crate) fn spell_cannot_be_countered(state: &GameState, object: ObjectId) -> 
 }
 
 /// Hexing Squelcher: 'Other creatures you control have "Ward--Pay 2
-/// life."' One ward ability per Squelcher granting it to `object`.
+/// life."' One ward ability per Squelcher granting it to `object`, unless a
+/// later effect removed the abilities of `object`.
 pub(crate) fn granted_life_wards(state: &GameState, object: ObjectId) -> usize {
     let Some(live) = state.objects.try_get(object) else {
         return 0;
@@ -1378,7 +1379,12 @@ pub(crate) fn granted_life_wards(state: &GameState, object: ObjectId) -> usize {
         return 0;
     }
     active_permanents(state, HEXING_SQUELCHER, Some(live.controller))
-        .filter(|&squelcher| squelcher != object)
+        .filter(|&squelcher| {
+            squelcher != object
+                && crate::continuous_characteristics_v1::granted_ward_survives(
+                    state, object, squelcher,
+                )
+        })
         .count()
 }
 

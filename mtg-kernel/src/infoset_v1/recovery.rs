@@ -138,6 +138,7 @@ fn v3_public_rollback_order_keeps_paid_refs_and_ignores_arena_order_both_seats()
                 zone_change_count: 2,
                 visible_to_mask: 3,
                 power_lki: None,
+                face_down_v1: Default::default(),
             });
             state.stack.push(item);
             let source = input(&state, &lists, viewer);

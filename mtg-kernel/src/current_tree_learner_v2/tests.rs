@@ -599,6 +599,149 @@ fn powi_matches_the_platform_for_adam_bias_corrections() {
     }
 }
 
+fn check_tanh_row(input: &[f64]) {
+    let mut row = input.to_vec();
+    tanh_row_v2(&mut row);
+    for (&x, actual) in input.iter().zip(row) {
+        assert_eq!(
+            actual.to_bits(),
+            tanh_v2(x).to_bits(),
+            "{:016x}",
+            x.to_bits()
+        );
+    }
+}
+
+#[test]
+fn tanh_rows_match_scalar_bits_at_boundaries_and_in_tails() {
+    let mut edges = vec![
+        0.,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE.next_down(),
+        f64::MIN_POSITIVE,
+        TANH_SATURATION,
+        f64::MAX,
+        f64::INFINITY,
+        f64::from_bits(0x7ff0_0000_0000_0001),
+        f64::from_bits(0x7ff8_1234_5678_abcd),
+        f64::from_bits(0x7fff_ffff_ffff_ffff),
+    ];
+    // Exact multiples and half-step transitions of the range reducer for 2 |x|.
+    edges.extend((0..=104).map(|i| (f64::from(i) * 0.25) / INV_LN2));
+    for edge in edges {
+        for x in [edge.next_down(), edge, edge.next_up()] {
+            for signed in [x, -x] {
+                let mut row = [signed, 0.125, -1.5, 3.25, -0., 0.5, -0.75];
+                for _ in 0..row.len() {
+                    check_tanh_row(&row);
+                    row.rotate_left(1);
+                }
+            }
+        }
+    }
+    let mut rng = SplitMix64::seed(0xfeed);
+    for len in 0..=65 {
+        let row: Vec<_> = (0..len).map(|_| f64::from_bits(rng.next_u64())).collect();
+        check_tanh_row(&row);
+    }
+}
+
+#[test]
+#[ignore = "200 million f64 inputs"]
+fn tanh_rows_match_scalar_bits_random() {
+    let mut rng = SplitMix64::seed(0x5eed);
+    for bounded in [false, true] {
+        for _ in 0..100_000 {
+            let row: [f64; 1000] = std::array::from_fn(|_| {
+                let bits = rng.next_u64();
+                if bounded {
+                    ((bits >> 11) as f64 * TWO_POW_MINUS_53 - 0.5) * 36.
+                } else {
+                    f64::from_bits(bits)
+                }
+            });
+            check_tanh_row(&row);
+        }
+    }
+}
+
+#[test]
+fn hidden_rows_and_predictions_match_scalar_bits() {
+    fn check<const H: usize>() {
+        let model = random_model::<H>(0x5eed);
+        let parameters = model.parameters();
+        let layout = TreeModelV2::<H>::LAYOUT;
+        // Replay the original scalar recurrence on the same decoded inputs.
+        let scalar = |mut tape: TreeTape<H>| {
+            tape.pooled.fill(0.);
+            for (index, input) in tape.inputs.iter().enumerate() {
+                let previous = index.checked_sub(1).map_or([0.; H], |i| tape.hidden[i]);
+                let ancestor = tape.parents[index].map_or([0.; H], |i| tape.hidden[i]);
+                let hidden = std::array::from_fn(|h| {
+                    let mut value = parameters[layout.bias() + h];
+                    for (i, feature) in input.iter().enumerate() {
+                        value += parameters[h * INPUT + i] * feature;
+                    }
+                    for i in 0..H {
+                        value += parameters[layout.recurrent() + h * H + i]
+                            * (previous[i] + ancestor[i])
+                            / 2.;
+                    }
+                    tanh_v2(value)
+                });
+                assert_eq!(
+                    tape.hidden[index].map(f64::to_bits),
+                    hidden.map(f64::to_bits)
+                );
+                tape.hidden[index] = hidden;
+                for (sum, value) in tape.pooled.iter_mut().zip(hidden) {
+                    *sum += value;
+                }
+            }
+            for sum in &mut tape.pooled {
+                *sum /= tape.hidden.len() as f64;
+            }
+            tape
+        };
+        for d in decisions(13, 12) {
+            let actual = model.forward_view(d.view()).unwrap();
+            let state = scalar(actual.state);
+            let logits: Vec<_> = actual
+                .actions
+                .into_iter()
+                .zip(&d.flags)
+                .map(|(action, flags)| model.logit(&state, &scalar(action), flags).unwrap())
+                .collect();
+            assert_eq!(
+                actual.value.to_bits(),
+                model.value_of(&state).unwrap().to_bits()
+            );
+            assert_eq!(
+                actual
+                    .logits
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            #[cfg(feature = "limited-fdn-fixtures")]
+            {
+                use crate::limited_campaign_v1::sample_logits_v1;
+                let mut rng = SplitMix64::seed(20261119);
+                for _ in 0..32 {
+                    let draw = rng.next_u64();
+                    assert_eq!(
+                        sample_logits_v1(&actual.logits, draw).unwrap(),
+                        sample_logits_v1(&logits, draw).unwrap()
+                    );
+                }
+            }
+        }
+    }
+    check::<16>();
+    check::<32>();
+}
+
 #[test]
 fn libm_free_functions_track_the_platform_functions() {
     let close = |ours: f64, reference: f64, what: &str| {

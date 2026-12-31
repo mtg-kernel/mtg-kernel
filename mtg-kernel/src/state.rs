@@ -1247,6 +1247,33 @@ pub struct PaidCostRefV4 {
     /// Other costs leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_lki: Option<i32>,
+    /// Set if this permanent was face down as this cost exiled it from the
+    /// battlefield, or sacrificed it for a spell or ability that reads a paid
+    /// mana value. It had no name and mana value 0 (708.2a), which the card it
+    /// became doesn't show. A sacrifice for anything else leaves this unset.
+    #[serde(default, skip_serializing_if = "FaceDownPaidV1::is_empty")]
+    pub face_down_v1: FaceDownPaidV1,
+}
+
+/// Whether a permanent that a cost exiled, or sacrificed for a reader of its
+/// mana value, was face down as it left the battlefield. `false` writes neither
+/// serialized bytes nor a hash domain, so every other payment keeps both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FaceDownPaidV1(pub(crate) bool);
+
+impl FaceDownPaidV1 {
+    pub fn is_empty(&self) -> bool {
+        !self.0
+    }
+}
+
+impl Hash for FaceDownPaidV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.0 {
+            b"face-down-paid/v1".hash(state);
+        }
+    }
 }
 
 /// Dynamic cast choices whose exact values must remain independently bound
@@ -3338,11 +3365,24 @@ impl PaidCostRefV4 {
             zone_change_count: object.zone_change_count,
             visible_to_mask,
             power_lki: None,
+            face_down_v1: FaceDownPaidV1::default(),
         }
     }
 
     pub fn visible_to(self, observer: PlayerId) -> bool {
         self.visible_to_mask & (1 << observer.index()) != 0
+    }
+
+    /// The mana value this object had as it paid the cost: 0 for a face-down
+    /// permanent (708.2a), otherwise the recorded card's. `None` if the
+    /// catalog doesn't have that card.
+    pub(crate) fn mana_value(self) -> Option<u16> {
+        let def = crate::card_def::CARD_DEFS.get(usize::from(self.card_def))?;
+        Some(if self.face_down_v1.is_empty() {
+            def.mana_value
+        } else {
+            0
+        })
     }
 }
 
