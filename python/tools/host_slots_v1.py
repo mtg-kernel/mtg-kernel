@@ -26,8 +26,9 @@ never changes what it means. It keeps its own records beside it, under
   and returns at once.
 - Backfill: a request that declares `--max-seconds S` may start before the
   queue head when it fits in free cores now (never a background claim's) and
-  cannot delay the head, under every order in which the live claims could end
-  (at most 12 claims, never while a timed reservation is held, and only when
+  cannot delay the head under any release order, including partial releases
+  against a keep_free reserve (at most 12 claims and 4096 combinations,
+  never while a timed reservation is held, and only when
   the head was queued under the current config). A request that could delay
   the head may still start when the head declared its own --max-seconds H
   and every such delaying backfill for that head fits in one window (first
@@ -126,6 +127,8 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import product
+from math import prod
 from pathlib import Path
 
 SCHEMA = "spellbench-host-slots/v1"
@@ -1143,6 +1146,17 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
             "deadline_mono": now + own, "delay_window": {"head_id": head["id"], "start_mono": first, "end_mono": last}}
 
 
+def _claim_outcomes(claim: dict, pool: set[int]) -> tuple[dict | None, ...]:
+    """For a pooled head with a reserve, a demotion can differ from both staying and ending.
+    The head can reclaim the in-pool cores, but the others still count against its budget."""
+    if (pool and claim.get("on_overdue") == "demote" and not claim.get("backfill")
+            and not claim.get("background") and not claim.get("draining")):
+        cores = _guaranteed_cores(claim)
+        if pool.intersection(cores) and not pool.issuperset(cores):
+            return claim, None, {"cores": cores, "background": True}
+    return claim, None
+
+
 def _after_demotion(claims: list[dict], head: dict, cores: list[int]) -> list[dict]:
     """Claims the head may still face after this backfill demotes and its delay window ends.
     Only backfills charged to this head's window have to yield by then."""
@@ -1160,21 +1174,19 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     """Cores ticket may take ahead of head, with the bounded-delay terms when it could delay the head
     (None when it cannot), or None when it may not start.
 
-    A head that can start now is never jumped. Otherwise the live claims, backfills included, may end in any
-    order, so every subset of them is tried: whenever ending a subset would let the head start with no
+    A head that can start now is never jumped. Otherwise try every combination of releases, including
+    partial releases on demotion. Whenever a combination would let the head start with no
     backfills, it must still start with the remaining backfills and this one running, without waiting on more
-    background cores. If some subset would leave the head waiting on backfills, the request may start only
+    background cores. If some combination would leave the head waiting on backfills, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
     launcher refuses such a start, so judging its ticket by it would strand the requests behind it). It never
     starts if it would leave the head waiting on more background cores. A backfill never takes a background
     claim's cores, so it never suspends one.
     Only ordinary requests backfill, behind an ordinary head: later ordinary requests overtake a
-    background head, so its proof would not hold. Ending a backfill only adds non-background cores to
-    the head's choices, so including backfills in the enumeration never refuses more; it is kept so the
-    proof does not depend on that argument.
-    Scope: the guarantee covers claims ending. A timed reservation outranks the queue and may block any
-    cores at any time, so no backfill starts while one is held, and none can be proof against one
-    acquired later."""
+    background head, so its proof would not hold. Count existing backfills in the enumeration too.
+    Keeping them ordinary is the worst case for capacity since demotion can only free room.
+    A timed reservation outranks the queue and may block any cores at any time, so no backfill
+    starts while one is held, and none can be proof against one acquired later."""
     if (_max_seconds(ticket) is None or ticket.get("background", False) or head.get("background", False)
             or timed["held"] or len(claims) > BACKFILL_MAX_RUNNING or any(lent(claim) for claim in claims)):
         return None        # lenders give every lent core back within a poll of a ticket appearing (and keep a
@@ -1191,12 +1203,14 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
     # A demoted backfill still occupies budget on cores the head cannot reclaim.
-    pool = _pool(head)
-    check_demotion = (config["keep_free"] and ticket.get("on_overdue") == "demote"
-                      and pool is not None and not set(cores).issubset(pool))
+    pool = set(_pool(head) or ()) if config["keep_free"] else set()
+    check_demotion = bool(pool) and ticket.get("on_overdue") == "demote" and not pool.issuperset(cores)
+    outcomes = [_claim_outcomes(claim, pool) for claim in claims]
+    if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
+        return None        # keep the same bound on work under the admission mutex
     delays = False
-    for mask in range(1 << len(claims)):
-        rest = [claim for bit, claim in enumerate(claims) if not mask >> bit & 1]
+    for state in product(*outcomes):
+        rest = [claim for claim in state if claim is not None]
         without = _head_start(config, timed, [claim for claim in rest if not claim.get("backfill")], head)
         if without is None:
             continue

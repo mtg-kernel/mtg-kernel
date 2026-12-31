@@ -2516,6 +2516,37 @@ class BoundedDelayBackfillTests(unittest.TestCase):
         claims = [{"cores": [7, 6, 5, 4, 3, 2]}]
         self.assertEqual(self.admit(claims, ticket("head", 4, 3600.0), bounded("t", 2, 60.0)), ([0, 1], None))
 
+    def test_running_claims_can_demote_and_still_use_budget_outside_the_heads_pool(self):
+        # Each holder releases an in-pool core to the head on demotion, but keeps an outside
+        # core. Only when all demote together does core 0 make the difference.
+        for config, pool, held in ((CONFIG4, [1, 2], [[2, 3]]),
+                                   ({**CONFIG4, "cores": [0, 1, 2, 3, 5, 6]}, [1, 2, 5], [[2, 3], [5, 6]])):
+            head = ticket("head", len(pool), 3600.0, core_pool=pool)
+            claims = [{"cores": cores, "on_overdue": "demote"} for cores in held]
+            flag = ticket("t", 1, on_overdue="flag", backfill_policy=0)
+            with self.subTest(held=held, action="flag"):
+                self.assertIsNone(admits(config, FREE, claims, [head, flag], "t"))
+                self.assertEqual(admits({**config, "keep_free": 0}, FREE, claims, [head, flag], "t"), [0])
+            with self.subTest(held=held, action="demote"):
+                small = bounded("t", 1, on_overdue="demote")
+                self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+            with self.subTest(held=held, action="kill"):
+                small = bounded("t", 1, on_overdue="kill")
+                cores, terms = slots._backfill_cores(config, FREE, claims, head, small, now=1000.0)
+                self.assertEqual(cores, [0])
+                self.assertIsNotNone(terms)
+                self.assertEqual(terms["delays_head"], "head")
+
+    def test_mixed_demotion_stays_within_the_backfill_proof_limit(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 5]}
+        head = ticket("head", 2, core_pool=[1, 2])
+        claims = [{"cores": [2, 3], "on_overdue": "demote"}]
+        tickets = [head, ticket("t", 1, on_overdue="flag")]
+        self.assertEqual(admits(config, FREE, claims, tickets, "t"), [0])
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 1):  # two combinations, not three
+            self.assertIsNone(admits(config, FREE, claims, tickets, "t"))
+            self.assertEqual(admits({**config, "keep_free": 0}, FREE, claims, tickets, "t"), [0])
+
     def test_demoting_a_delaying_backfill_must_leave_the_pooled_head_enough_budget(self):
         head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3])
         small = bounded("t", 1, on_overdue="demote", core_pool=[0])
