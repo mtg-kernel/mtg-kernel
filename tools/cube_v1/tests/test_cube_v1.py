@@ -128,6 +128,62 @@ class PoolTests(unittest.TestCase):
             for key in ("spells", "nonbasic_lands", "basics", "fenced"):
                 self.assertEqual(from_bare[key], from_wrapped[key])
 
+    def test_refuses_duplicate_json_members_in_every_pool_input(self):
+        def prepend_member(source, key, value):
+            text = json.dumps(_read_fixture(f"{source}.json"))
+            return source, key, text.replace(f'"{key}":', f'"{key}":{json.dumps(value)},"{key}":', 1)
+
+        fenced = '[{"name":"Fixture Fenced Spell","reason":"excluded"}]'
+        cases = (
+            ("fence", "cards", f'{{"cards":{fenced},"cards":[]}}'),
+            ("fence", "cards", f'{{"cards":[],"cards":{fenced}}}'),
+            ("fence", "cards", rf'{{"cards":{fenced},"c\u0061rds":[]}}'),
+            ("fence", "name", '[{"name":"Fixture Fenced Spell","name":"Fixture Fenced Land","reason":"out"}]'),
+            ("fence", "reason", '[{"name":"Fixture Fenced Spell","reason":"out","reason":"out"}]'),
+            ("fence", "id", '{"source":{"id":1,"id":2},"cards":[]}'),
+            prepend_member("cube_list", "name", "Lost"),
+            prepend_member("gaps", "partial", ["Fixture White 1"]),
+            prepend_member("id_export", "card_id", 0),
+        )
+        inputs = ("cube_list", "gaps", "id_export", "fence")
+        with tempfile.TemporaryDirectory() as tmp:
+            for source, key, text in cases:
+                with self.subTest(source=source, key=key, text=text[:100]):
+                    bad = Path(tmp) / f"{source}.json"
+                    bad.write_bytes(text.encode("utf-8"))
+                    paths = [bad if k == source else FIXTURES_DIR / f"{k}.json" for k in inputs]
+                    with self.assertRaisesRegex(ValueError, f"duplicate .*'{key}'") as error:
+                        pool.build_pool_from_paths(*paths)
+                    self.assertIn(str(bad), str(error.exception))
+
+    def test_refuses_repeated_fenced_card_in_separate_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence = Path(tmp) / "fence.json"
+            entry = {"name": "Fixture Fenced Spell", "reason": "excluded"}
+            fence.write_text(json.dumps([entry, entry]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "fenced card listed twice"):
+                pool.build_pool_from_paths(
+                    FIXTURES_DIR / "cube_list.json", FIXTURES_DIR / "gaps.json", FIXTURES_DIR / "id_export.json", fence
+                )
+
+    def test_duplicate_member_does_not_overwrite_cli_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fence = Path(tmp) / "fence.json"
+            fence.write_bytes(b'{"cards":[],"cards":[]}')
+            out = Path(tmp) / "pool.json"
+            out.write_bytes(b"original")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = pool.main([
+                    "--cube-list", str(FIXTURES_DIR / "cube_list.json"),
+                    "--gaps", str(FIXTURES_DIR / "gaps.json"),
+                    "--id-export", str(FIXTURES_DIR / "id_export.json"),
+                    "--fence", str(fence), "--out", str(out),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("duplicate", err.getvalue())
+            self.assertEqual(out.read_bytes(), b"original")
+
     def test_refuses_fenced_name_not_in_cube_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad_fence = Path(tmp) / "bad_fence.json"
