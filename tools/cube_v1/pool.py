@@ -35,13 +35,22 @@ def _is_card_id(value: Any) -> bool:
     return type(value) is int and 0 <= value <= MAX_CARD_ID
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _read_json_with_sha256(path: Path) -> tuple[Any, str]:
     # PR4 round B4: the one read path (a regular file by its own metadata).
     raw = pod_record.read_regular(path)
     digest = hashlib.sha256(raw).hexdigest()
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+    except ValueError as exc:
         raise ValueError(f"failed to parse JSON {path}: {exc}") from exc
     return doc, digest
 
