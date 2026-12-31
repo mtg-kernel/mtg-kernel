@@ -222,6 +222,79 @@ class GrantLayoutTests(unittest.TestCase):
 
 
 class LedgerTests(unittest.TestCase):
+    def test_recover_after_missing_final_newline(self):
+        for present, final in ((True, 75), (False, 50)):
+            with self.subTest(cgroup_present=present), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                spec = dict(box_slot=0, arm="C", argv=[], binary={}, config={}, memory_max_bytes=1, seed_root="test")
+                plan = dict(state_root=str(root / "state"), cgroup_root=str(root / "cgroups"), chains={"c1": spec})
+
+                def supervisor():
+                    return w5box.Supervisor(plan, "plan", "c1", None, None, {"boxes": [{"slot": 0}]}, "host", None)
+
+                sup = supervisor()
+                ledger = sup.ledger
+                ledger.append({"event": "open", "instance": 0, "base_usec": 0})
+                ledger.append({"event": "close", "instance": 0, "final_usec": 100, "closed_total_usec": 100})
+                ledger.append({"event": "open", "instance": 1, "base_usec": 100, "cgroup_inode": 42})
+                ledger.append({"event": "pause", "instance": 1, "seq": 0, "usage_usec": 50})
+                original = ledger.path.read_bytes()
+                self.assertTrue(original.endswith(b"\n"))
+                ledger.path.write_bytes(original[:-1])
+                self.assertEqual(ledger.summary()["open"]["instance"], 1)
+
+                with patch.object(sup, "chain_cg") as cg:
+                    cg.exists.return_value = present
+                    cg.inode.return_value = 42
+                    cg.populated.return_value = False
+                    cg.usage_usec.return_value = 75
+                    cg.keyed.return_value = {}
+                    sup.recover()
+
+                recovered = ledger.path.read_bytes()
+                for _ in range(2):
+                    reopened = supervisor()
+                    reopened.recover()
+                    self.assertEqual(reopened.ledger.summary(), {
+                        "closed_total_usec": 100 + final, "open": None, "next_instance": 2,
+                        "unresolved_lower_bounds": [] if present else [1],
+                    })
+                    self.assertEqual(ledger.path.read_bytes(), recovered)
+                close = reopened.ledger.records()[-1]
+                self.assertEqual(close["prev_sha256"], w5box.sha256_bytes(original.splitlines()[-1]))
+                self.assertEqual(close["final_usec"], final)
+                self.assertIs(close["lower_bound"], not present)
+                self.assertEqual(recovered, original + w5box.canonical(close) + b"\n")
+
+    def test_append_to_empty_and_terminated_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = w5box.Ledger(Path(tmp) / "ledger.jsonl")
+            ledger.path.touch()
+            first = ledger.append({"event": "open", "instance": 0, "base_usec": 0})
+            self.assertIsNone(first["prev_sha256"])
+            self.assertEqual(ledger.path.read_bytes(), w5box.canonical(first) + b"\n")
+            # The link covers the original line, including any JSON whitespace.
+            raw = json.dumps(first).encode()
+            ledger.path.write_bytes(raw + b"\n")
+            second = ledger.append({"event": "pause", "instance": 0, "seq": 0, "usage_usec": 50})
+            self.assertEqual(second["prev_sha256"], w5box.sha256_bytes(raw))
+            self.assertEqual(ledger.path.read_bytes(), raw + b"\n" + w5box.canonical(second) + b"\n")
+            self.assertEqual(ledger.records(), [first, second])
+
+    def test_append_refuses_invalid_tail_without_changing_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = w5box.Ledger(Path(tmp) / "ledger.jsonl")
+            ledger.append({"event": "open", "instance": 0, "base_usec": 0})
+            prefix = ledger.path.read_bytes()
+            pause = ledger.append({"event": "pause", "instance": 0, "seq": 0, "usage_usec": 50})
+            for name, tail in (("malformed", b"not JSON"), ("truncated", w5box.canonical(pause)[:-1]),
+                               ("wrong link", w5box.canonical(dict(pause, prev_sha256="0" * 64)))):
+                with self.subTest(name=name):
+                    ledger.path.write_bytes(prefix + tail)
+                    with self.assertRaises(ValueError):
+                        ledger.append({"event": "close", "instance": 0, "final_usec": 75, "closed_total_usec": 75})
+                    self.assertEqual(ledger.path.read_bytes(), prefix + tail)
+
     def test_closed_total_and_hash_chain(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = w5box.Ledger(Path(tmp) / "ledger.jsonl")

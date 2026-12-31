@@ -695,22 +695,27 @@ class Ledger:
     def __init__(self, path: Path):
         self.path = Path(path)
 
-    def records(self) -> list[dict]:
+    def _parse(self, data: bytes) -> tuple[list[dict], str | None]:
+        """Check the chain and return its records and the digest of the last raw line."""
         out, prev = [], None
-        for number, raw in enumerate(read_log(self.path).splitlines(), 1):
+        for number, raw in enumerate(data.splitlines(), 1):
             record = json.loads(raw)
             if record.get("prev_sha256") != prev:
                 raise ValueError(f"{self.path}: line {number} breaks the hash chain")
             prev = sha256_bytes(raw)
             out.append(record)
-        return out
+        return out, prev
+
+    def records(self) -> list[dict]:
+        return self._parse(read_log(self.path))[0]
 
     def append(self, record: dict) -> dict:
-        records = self.records()
-        prev = sha256_bytes(read_state(self.path).splitlines()[-1]) if records else None
+        data = read_log(self.path)
+        _, prev = self._parse(data)
+        separator = b"\n" if data and not data.endswith(b"\n") else b""
         record = dict(record, schema=LEDGER_SCHEMA, prev_sha256=prev, unix=round(time.time(), 3))
         with os.fdopen(open_state(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT), "ab") as handle:
-            handle.write(canonical(record) + b"\n")
+            handle.write(separator + canonical(record) + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
         return record
