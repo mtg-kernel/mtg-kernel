@@ -885,15 +885,15 @@ def timed_state() -> dict:
     return {**out, "why": "core declaration is not live: the whole host is reserved"}
 
 
-def live_claims() -> list[dict] | None:
+def _claims_or_none() -> list[dict] | None:
     """Under the mutex, return a complete claim list or None when a transition must wait."""
     snap = _snapshot(("claim-",))
     return None if snap is None or snap["unreadable"] else snap["claims"]
 
 
-def _required_claims() -> list[dict]:
-    """Operations without a retry loop must not proceed on a partial list."""
-    claims = live_claims()
+def live_claims() -> list[dict]:
+    """Under the mutex, return every live claim or refuse an incomplete reading."""
+    claims = _claims_or_none()
     if claims is None:
         raise Refused("cannot read all slot claims")
     return claims
@@ -1026,7 +1026,7 @@ def claim_conflicts(cores, background: bool) -> bool:
     """Called under the admission mutex. Background work also yields to ordinary claims."""
     if conflicts(cores):
         return True
-    claims = live_claims() if background else []
+    claims = _claims_or_none() if background else []
     return claims is None or any(
         not claim.get("background", False) and set(cores).intersection(
             _guaranteed_cores(claim) if claim.get("draining") and claim.get("state") == "suspended"
@@ -1037,7 +1037,7 @@ def claim_conflicts(cores, background: bool) -> bool:
 def background_busy(cores, claim_id: str) -> bool:
     """True while a lender still runs on these cores: a background claim that has not suspended, or a shared claim
     whose published current cores (its job affinity, narrowed before it republishes) still include them."""
-    claims = live_claims()
+    claims = _claims_or_none()
     return claims is None or any(
         claim["id"] != claim_id and (claim.get("background", False) or claim.get("shared") is True)
         and set(claim["cores"]) & set(cores) and claim.get("state") != "suspended" for claim in claims)
@@ -2005,7 +2005,7 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     if not vacated:
         return False
     lent_cores = cores - set(guard) if shared else set()
-    claims = live_claims()
+    claims = _claims_or_none()
     if claims is None:
         return True
     for other in claims:
@@ -2085,7 +2085,7 @@ def _budget_wait(claim_id: str) -> bool:
         config = load_config()
     except ValueError:
         return True
-    claims = live_claims()
+    claims = _claims_or_none()
     return claims is None or budget_pending(config, claims, claim_id)
 
 
@@ -2147,7 +2147,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 # No child exists yet, so these cores are already vacated.
                 _set_state_locked(claim, "suspended")
                 # A lender may have started draining after this claim had already left the queue.
-                claims = [] if conflict else live_claims()
+                claims = [] if conflict else _claims_or_none()
                 draining = claims is None or any(
                     c.get("draining") and c["id"] != claim_id and c.get("state") != "suspended"
                     and (set(c["cores"]).intersection(tree.cores) or (budget_wait and lending(c)))
@@ -2289,7 +2289,7 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
     pid, creation = self_identity()
     share = slots_dir() / f"share-{digest[:16]}.json"
     with Mutex():
-        _check_drain_rollout(_required_claims())
+        _check_drain_rollout(live_claims())
         try:
             existing = _read_record(share)
         except ValueError as exc:
@@ -2304,7 +2304,7 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
         deadline = time.monotonic() + vacate_seconds
         while True:  # claims on these cores suspend themselves; wait until each one has
             with Mutex():
-                busy = [c["id"] for c in _required_claims()
+                busy = [c["id"] for c in live_claims()
                         if set(c["cores"]) & set(cores) and c.get("state") != "suspended"]
             if not busy:
                 break
@@ -2328,7 +2328,7 @@ def submit(options: list[str], command: list[str], log: str) -> dict:
     """Start a detached `run --wait` and return its claim id at once."""
     load_config(shared="--shared" in options)
     with Mutex():
-        _check_drain_rollout(_required_claims())
+        _check_drain_rollout(live_claims())
     claim_id = uuid.uuid4().hex
     argv = [sys.executable, os.path.abspath(__file__), "run", "--wait", "--id", claim_id, *options, "--", *command]
     Path(log).parent.mkdir(parents=True, exist_ok=True)
@@ -2350,7 +2350,7 @@ def status() -> dict:
     timed = timed_state()
     slots_dir().mkdir(parents=True, exist_ok=True)
     with Mutex():
-        claims, tickets = _required_claims(), live_tickets()
+        claims, tickets = live_claims(), live_tickets()
         live = {c.get("id") for c in claims}
         for marker in slots_dir().glob(f"{LENDING_MARKER}*.json"):   # a killed lender's marker
             if marker.name.removeprefix(LENDING_MARKER).removesuffix(".json") not in live:

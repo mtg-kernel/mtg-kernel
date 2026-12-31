@@ -1704,16 +1704,16 @@ class BackgroundPolicyTests(unittest.TestCase):
 
     def test_background_conflicts_with_live_ordinary_claims_even_before_start(self):
         with patch.object(slots, "conflicts", return_value=False), \
-                patch.object(slots, "live_claims", return_value=[{"cores": [1], "state": "suspended"}]):
+                patch.object(slots, "_claims_or_none", return_value=[{"cores": [1], "state": "suspended"}]):
             self.assertTrue(slots.claim_conflicts([1], True))
             self.assertFalse(slots.claim_conflicts([2], True))
             self.assertFalse(slots.claim_conflicts([1], False))
 
     def test_partial_suspension_cannot_admit_foreground_work(self):
-        with patch.object(slots, "live_claims", return_value=[
+        with patch.object(slots, "_claims_or_none", return_value=[
                 {"id": "ci", "cores": [1], "background": True, "state": "running"}]):
             self.assertTrue(slots.background_busy([1], "build"))
-        with patch.object(slots, "live_claims", return_value=[
+        with patch.object(slots, "_claims_or_none", return_value=[
                 {"id": "ci", "cores": [1], "background": True, "state": "suspended"}]):
             self.assertFalse(slots.background_busy([1], "build"))
 
@@ -2946,6 +2946,8 @@ class UnreadableRecordTests(unittest.TestCase):
                     if failure == "scan":
                         owner.unlink()
                         stack.enter_context(patch.object(slots.os, "scandir", side_effect=OSError("no listing")))
+                    with self.subTest(check="public list"), self.assertRaisesRegex(slots.Refused, "slot claims"):
+                        slots.live_claims()
                     with self.subTest(check="budget"):
                         self.assertTrue(slots._budget_wait("me"))
                     with self.subTest(check="drain"):
