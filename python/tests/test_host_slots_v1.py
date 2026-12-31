@@ -2516,6 +2516,39 @@ class BoundedDelayBackfillTests(unittest.TestCase):
         claims = [{"cores": [7, 6, 5, 4, 3, 2]}]
         self.assertEqual(self.admit(claims, ticket("head", 4, 3600.0), bounded("t", 2, 60.0)), ([0, 1], None))
 
+    def test_demoting_a_delaying_backfill_must_leave_the_pooled_head_enough_budget(self):
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3])
+        small = bounded("t", 1, on_overdue="demote", core_pool=[0])
+        holder = {"cores": [1]}
+        # Even after the holder leaves and the backfill demotes, core 0 still consumes budget.
+        self.assertIsNone(admits(CONFIG4, FREE, [holder], [head, small], "t"))
+        self.assertEqual(admits(CONFIG4, FREE, [holder], [head, {**small, "core_pool": [2]}], "t"), [2])
+        self.assertEqual(admits(CONFIG4, FREE, [holder], [head, {**small, "on_overdue": "kill"}], "t"), [0])
+        self.assertEqual(admits({**CONFIG4, "keep_free": 0}, FREE, [holder], [head, small], "t"), [0])
+
+    def test_demoted_backfill_can_partly_overlap_when_the_rest_still_fits(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 7]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3])
+        holder = {"cores": [1]}
+        small = bounded("t", 2, on_overdue="demote", core_pool=[0, 2])
+        self.assertEqual(admits(config, FREE, [holder], [head, small], "t"), [0, 2])
+        # A previous, non-delaying backfill may still be running when this one demotes.
+        earlier = {"cores": [7], "backfill": True, "on_overdue": "flag"}
+        self.assertIsNone(admits(config, FREE, [holder, earlier], [head, small], "t"))
+
+    def test_only_backfills_in_the_heads_delay_window_must_yield_by_its_end(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 7]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3], config_sha256=slots.config_digest(config))
+        small = bounded("t", 1, on_overdue="demote", core_pool=[0])
+        window = {"head_id": "head", "start_mono": 990.0, "end_mono": 1050.0}
+        for action in ("demote", "kill"):
+            with self.subTest(action=action):
+                earlier = {"cores": [2], "backfill": True, "on_overdue": action, "deadline_mono": 2000.0}
+                claims = [{"cores": [1]}, earlier]
+                self.assertIsNone(slots.backfill_admits(config, FREE, claims, [head, small], "t", 1000.0, window))
+                earlier.update(delays_head="head", deadline_mono=1050.0)
+                self.assertEqual(slots.backfill_admits(config, FREE, claims, [head, small], "t", 1000.0, window), [0])
+
     def test_a_live_delaying_backfill_that_is_overdue_or_unreadable_refuses(self):
         head = ticket("head", 4, 36000.0)
         window = {"head_id": "head", "start_mono": 900.0, "end_mono": 990.0}

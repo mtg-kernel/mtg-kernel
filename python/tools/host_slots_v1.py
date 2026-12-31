@@ -1143,6 +1143,18 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
             "deadline_mono": now + own, "delay_window": {"head_id": head["id"], "start_mono": first, "end_mono": last}}
 
 
+def _after_demotion(claims: list[dict], head: dict, cores: list[int]) -> list[dict]:
+    """Claims the head may still face after this backfill demotes and its delay window ends.
+    Only backfills charged to this head's window have to yield by then."""
+    after = [{"cores": cores, "background": True}]
+    for claim in claims:
+        same_window = claim.get("backfill") and claim.get("delays_head") == head.get("id")
+        action = claim.get("on_overdue") if same_window else None
+        if action != "kill":
+            after.append({**claim, "background": True} if action == "demote" else claim)
+    return after
+
+
 def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, ticket: dict,
                     now: float | None = None, window: dict | None = None) -> tuple[list[int], dict | None] | None:
     """Cores ticket may take ahead of head, with the bounded-delay terms when it could delay the head
@@ -1178,6 +1190,10 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         return None
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
+    # A demoted backfill still occupies budget on cores the head cannot reclaim.
+    pool = _pool(head)
+    check_demotion = (config["keep_free"] and ticket.get("on_overdue") == "demote"
+                      and pool is not None and not set(cores).issubset(pool))
     delays = False
     for mask in range(1 << len(claims)):
         rest = [claim for bit, claim in enumerate(claims) if not mask >> bit & 1]
@@ -1187,6 +1203,8 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         with_backfill = _head_start(config, timed, rest + [candidate], head)
         if with_backfill is None:
             delays = True
+            if check_demotion and _head_start(config, timed, _after_demotion(rest, head, cores), head) is None:
+                return None
         elif not with_backfill[1] <= without[1]:
             return None
     if not delays:
