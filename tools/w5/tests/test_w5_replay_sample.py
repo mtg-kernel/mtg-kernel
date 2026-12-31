@@ -206,13 +206,13 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(report['replay_sample'], {})
 
 
-def fake_entry(staging, arm, chain, seed_root, update, size, *, state=None):
+def fake_entry(staging, arm, chain, seed_root, update, size, **receipt):
     """A staged entry of one selected update with an incompressible trajectory of `size` bytes."""
     seg = Path(staging).parent / 'segs' / chain
     d = seg / 'iterations' / f'{update:06d}'
     a = d / 'attempt-000000'
-    state = state or f'{update:064x}'
-    upd = jwrite(a / 'update' / 'update.json', {'after_state_sha256': state})
+    state = receipt.setdefault('after_state_sha256', f'{update:064x}')
+    upd = jwrite(a / 'update' / 'update.json', receipt)
     (a / 'collect').mkdir(parents=True, exist_ok=True)
     ep = a / 'collect' / 'episode-0000.json'
     ep.write_text(json.dumps({'x': os.urandom(size // 2).hex()}))
@@ -269,7 +269,7 @@ class ShipTests(unittest.TestCase):
         self.assert_kept(store, original)
         manifest = (store / 'MANIFEST.jsonl').read_bytes()
         # Stage a different state and its real compressed update receipt at exactly the same selection.
-        other = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', u, 0, state='f' * 64)
+        other = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', u, 0, after_state_sha256='f' * 64)
         self.assertEqual(original['selection_sha256'], other['selection_sha256'])
         self.assertNotEqual(original['after_state_sha256'], other['after_state_sha256'])
         src = replay_sample.entry_dir(staging, 'X8', 'x8-1', u)
@@ -290,17 +290,26 @@ class ShipTests(unittest.TestCase):
         staging, store = self.t / 'staged', self.t / 'store'
         winner, u = sorted(selected_updates('w5/chain1', 2),
                            key=lambda n: replay_sample.selection_hash('w5/chain1', n))
-        old = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 6000)
+        old = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 0, tag='A')
         quota = old['zst_bytes']
         replay_sample.ship(staging, store, quota, 2 * quota)
-        # The first path would evict b before the second path reveals different files at the same state.
-        fake_entry(staging, 'X8', 'a', 'w5/chain1', winner, 100)
-        other = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 100)
-        self.assertEqual(other['after_state_sha256'], old['after_state_sha256'])
+        manifest = (store / 'MANIFEST.jsonl').read_bytes()
+        # The first path would evict b before the second reveals a different receipt with the same sizes.
+        fake_entry(staging, 'X8', 'a', 'w5/chain1', winner, 0)
+        other = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 0, tag='B')
+        for field in ('after_state_sha256', 'raw_bytes', 'zst_bytes'):
+            self.assertEqual(other[field], old[field])
+        for field in ('path', 'bytes', 'zst_bytes'):
+            self.assertEqual([f[field] for f in other['files']], [f[field] for f in old['files']])
+        self.assertNotEqual([f['sha256'] for f in other['files']], [f['sha256'] for f in old['files']])
         report = replay_sample.ship(staging, store, quota, 2 * quota)
         self.assertEqual(report['evicted'], 0, report)
         self.assertIn('conflict', report['failed'][0]['reason'])
-        self.assertTrue(replay_sample.frames_intact(replay_sample.entry_dir(staging, 'X8', 'b', u), other))
+        self.assertEqual(report['failed'][0]['fields'], ['files'])
+        src = replay_sample.entry_dir(staging, 'X8', 'b', u)
+        self.assertEqual(replay_sample.read_json(src / 'ENTRY.json'), other)
+        self.assertTrue(replay_sample.frames_intact(src, other))
+        self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
         self.assert_kept(store, old)
 
     def test_interrupted_eviction_without_staging_then_restart(self):
