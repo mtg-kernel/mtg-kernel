@@ -2537,6 +2537,19 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 self.assertIsNotNone(terms)
                 self.assertEqual(terms["delays_head"], "head")
 
+    def test_demotion_can_add_a_background_handoff_even_when_the_head_still_fits(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 6, 5, 0]}
+        background = {"cores": [6], "background": True}
+        holder = {"cores": [2, 3, 5], "on_overdue": "demote"}
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        for pool in (None, [1, 2, 3, 6, 5]):
+            with self.subTest(pool=pool):
+                head = ticket("head", 3, None, core_pool=pool)
+                # After demotion the head would take 1,2,3. Spending the last fresh core on
+                # the backfill would force it onto 2,3,6 and make it wait for a second owner.
+                self.assertIsNone(admits(config, FREE, [background, holder], [head, flag], "t"))
+                self.assertEqual(admits(config, FREE, [holder], [head, flag], "t"), [0])
+
     def test_mixed_demotion_stays_within_the_backfill_proof_limit(self):
         config = {**CONFIG4, "cores": [0, 1, 2, 3, 5]}
         head = ticket("head", 2, core_pool=[1, 2])

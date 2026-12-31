@@ -1147,12 +1147,12 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
 
 
 def _claim_outcomes(claim: dict, pool: set[int]) -> tuple[dict | None, ...]:
-    """For a pooled head with a reserve, a demotion can differ from both staying and ending.
-    The head can reclaim the in-pool cores, but the others still count against its budget."""
+    """With a reserve, demotion can differ from both staying and ending. Cores outside the
+    head's pool still cost budget, and even a full overlap can change which owners must yield."""
     if (pool and claim.get("on_overdue") == "demote" and not claim.get("backfill")
             and not claim.get("background") and not claim.get("draining")):
         cores = _guaranteed_cores(claim)
-        if pool.intersection(cores) and not pool.issuperset(cores):
+        if pool.intersection(cores):
             return claim, None, {"cores": cores, "background": True}
     return claim, None
 
@@ -1203,7 +1203,7 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
     # A demoted backfill still occupies budget on cores the head cannot reclaim.
-    pool = set(_pool(head) or ()) if config["keep_free"] else set()
+    pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
     check_demotion = bool(pool) and ticket.get("on_overdue") == "demote" and not pool.issuperset(cores)
     outcomes = [_claim_outcomes(claim, pool) for claim in claims]
     if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
