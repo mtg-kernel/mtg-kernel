@@ -28,9 +28,11 @@ made first (evictions by the prefix rule, each confirmed deleted before its mani
 the first one out is refused without a copy), so the store never holds more than an arm's quota. Then each staged
 entry's frames are written to `<store>/<arm>/<chain>/u<update>/`, fsynced and hashed there, published, recorded in
 `<store>/MANIFEST.jsonl` (hash-chained, fsynced; a torn tail from an interrupted append is cut before the next),
-and only then is the staged copy deleted. A rerun checks an entry already kept against its staged copy and repairs
-missing or damaged frames; frames left by an interrupted ship that the manifest does not keep are removed. Evicted
-frames are deleted (trajectories are regenerable by deterministic replay from the chain's kept full states).
+and only then is the staged copy deleted. A conflict with a kept entry stops the batch before any eviction and
+leaves both copies in place. A matching copy can repair missing or damaged frames. Ship and status withhold totals
+if a kept frame is missing or the wrong size, including after a deletion interrupted before its eviction record.
+Frames left by an interrupted ship that the manifest does not keep are removed. Evicted frames are deleted
+(trajectories are regenerable by deterministic replay from the chain's kept full states).
 
   replay_sample.py selected SEED_ROOT UPDATE
   replay_sample.py ship --staging DIR --store DIR [--arm-quota-bytes N] [--total-cap-bytes N]
@@ -43,6 +45,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from pathlib import Path
@@ -56,6 +59,8 @@ ARM_QUOTA_BYTES = 50 * 10**9
 TOTAL_CAP_BYTES = 100 * 10**9
 ENTRY_SCHEMA = 'w5-replay-sample-entry/v1'
 MANIFEST_SCHEMA = 'w5-replay-sample-manifest/v1'
+ADD_FIELDS = ('arm', 'chain', 'seed_root', 'update', 'boundary', 'selection_sha256', 'after_state_sha256',
+              'zst_bytes', 'raw_bytes', 'files')
 STAGING = 'replay-sample'
 FRAME_OVERHEAD = 1.01  # a zstd frame of incompressible data is at most a little larger than its input
 
@@ -530,23 +535,39 @@ def ship(staging, store, arm_quota=ARM_QUOTA_BYTES, total_cap=TOTAL_CAP_BYTES):
             if d.is_dir() and ('.' in d.name or (d.parent.parent.name, d.parent.name, int(name[1:])) not in listed):
                 require(remove_tree(d), f'{d}: frames the manifest does not keep could not be removed')
                 report['orphans_removed'] += 1
+        # Check the entire batch against the original manifest. An earlier arrival in path order could
+        # otherwise evict the stored copy before we notice a conflict. Staging times are not part of an add.
+        pending = []
         for entry_path in sorted(staging.glob('*/*/u*/ENTRY.json')):
             entry = read_json(entry_path)
             require(entry.get('schema') == ENTRY_SCHEMA and entry['arm'] in SAMPLED_ARMS, f'{entry_path}: not an entry')
             require(entry['selection_sha256'] == selection_hash(entry['seed_root'], entry['update']) and
                     selected(entry['selection_sha256']), f'{entry_path}: not a selected update')
             key = (entry['arm'], entry['chain'], entry['update'])
+            if key in listed:
+                recorded = kept[key[0]][key]
+                differences = [field for field in ADD_FIELDS if entry[field] != recorded[field]]
+                if differences:
+                    report['failed'].append({'entry': entry_path.as_posix(), 'reason': 'conflict with kept entry',
+                                             'fields': differences})
+            pending.append((entry_path, key, entry))
+        if report['failed']:
+            return report
+        for entry_path, key, entry in pending:
             src, arm, digest = entry_path.parent, arms[entry['arm']], entry['selection_sha256']
             if fate.get(key) == 'kept':  # shipped before; its frames are checked and repaired from this copy
                 recorded = kept[key[0]][key]
-                if not frames_intact(entry_dir(store, *key), recorded):
+                dest = entry_dir(store, *key)
+                if not frames_intact(dest, recorded):
                     bad = repair(store, key, src, recorded)
                     if bad:
                         report['failed'].append({'entry': entry_path.as_posix(), 'files': bad})
                         continue
                     report['repaired'] += 1
-                sweep(entry_dir(store, *key), recorded)
-                sync_kept(store, entry_dir(store, *key))
+                if not (dest / 'ENTRY.json').exists():  # the entire directory may have been evicted
+                    write_json(dest / 'ENTRY.json', entry)
+                sweep(dest, recorded)
+                sync_kept(store, dest)
                 report['duplicates'] += 1
             elif key in fate:  # evicted or refused before
                 report['duplicates'] += 1
@@ -585,21 +606,33 @@ def ship(staging, store, arm_quota=ARM_QUOTA_BYTES, total_cap=TOTAL_CAP_BYTES):
                     if bad:
                         report['failed'].append({'entry': entry_path.as_posix(), 'files': bad})
                         continue
-                    append_event(store, dict({k: entry[k] for k in (
-                        'arm', 'chain', 'seed_root', 'update', 'boundary', 'selection_sha256', 'after_state_sha256',
-                        'zst_bytes', 'raw_bytes', 'files')}, event='add'))
+                    append_event(store, dict({k: entry[k] for k in ADD_FIELDS}, event='add'))
                     fate[key] = 'kept'
                     arm.add(digest, key, entry['zst_bytes'])
                     report['shipped'] += 1
             if fate.get(key) != 'kept':
                 remove_tree(entry_dir(store, *key))  # nothing of a refused or evicted entry stays in the store
             remove_tree(src)  # its fate is in the manifest
-    report.update(store_summary(store))
+        if not report['failed']:
+            report.update(store_summary(store))
     return report
 
 
 def store_summary(store):
+    """Count only a complete store. Check metadata even with no staging, leaving hashing and decoding to verify."""
     kept, cutoff, _ = store_state(store)
+    for entries in kept.values():
+        for key, entry in entries.items():
+            dest = entry_dir(store, *key)
+            for item in entry['files']:
+                path = dest / f'{item["path"]}.zst'
+                try:
+                    info = path.stat()
+                except OSError:
+                    info = None
+                if info is None or not stat.S_ISREG(info.st_mode) or info.st_size != item['zst_bytes']:
+                    return {'failed': [{'entry': dest.as_posix(), 'files': [item['path']],
+                                        'reason': 'incomplete store: frame unavailable or wrong size'}]}
     return {'arms': {arm: {'updates': len(entries), 'zst_bytes': sum(e['zst_bytes'] for e in entries.values()),
                            'raw_bytes': sum(e['raw_bytes'] for e in entries.values()), 'cutoff': cutoff.get(arm)}
                      for arm, entries in sorted(kept.items())}}

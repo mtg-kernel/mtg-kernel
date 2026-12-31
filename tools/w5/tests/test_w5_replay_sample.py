@@ -502,6 +502,15 @@ class ShipTests(unittest.TestCase):
         self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
         self.assertEqual(report['arms']['X8']['zst_bytes'], sum(p.stat().st_size for p in store.rglob('*.zst')))
         self.assertTrue(replay_sample.verify(store)['ok'])
+        # If the whole directory was deleted before an eviction was recorded, a matching copy can restore it.
+        dest = replay_sample.entry_dir(store, kept['arm'], kept['chain'], kept['update'])
+        shutil.copytree(dest, copy)
+        shutil.rmtree(dest)
+        report = replay_sample.ship(self.t / 'again', store)
+        self.assertEqual((report['failed'], report['repaired'], report['duplicates']), ([], 1, 1))
+        self.assertEqual(replay_sample.read_json(dest / 'ENTRY.json'), kept)
+        self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
+        self.assertTrue(replay_sample.verify(store)['ok'])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(replay_sample.main(['status', '--store', str(store)]), 0)
             self.assertEqual(replay_sample.main(['selected', 'w5/chain1', '0']), 0)
