@@ -268,6 +268,9 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                         continue;
                     };
                     for (menu, graph) in [(&left_menu, &left), (&right_menu, &right)] {
+                        if graph.debug.is_some() != debug {
+                            wrong.push(format!("{place}: wrong debug mode"));
+                        }
                         if menu.len() != graph.candidates.len() {
                             wrong.push(format!("{place}: the graph has other actions"));
                         }
@@ -506,6 +509,209 @@ fn issue1724_a_granted_ability_does_not_count_the_hidden_cards_own() {
             stack_rule_sub(&play.state, looker, item),
             format!("{card}#activated{index}")
         );
+        play
+    });
+}
+
+/// Use both Cauldron triggers on the manifest, even though Oculus is also legal.
+fn lend_to_manifest(play: &mut Play, cauldron: ObjectId, name: &str) -> ObjectId {
+    let host = play.card;
+    let before = play.state.objects.get(host).counters.plus1_plus1;
+    let owner = play.state.objects.get(host).controller.opponent();
+    let donor = play.put(owner, name, Zone::Graveyard);
+    play.act(Action::ActivateAbility(cauldron, 0));
+    play.aim(Target::Object(donor));
+    play.run(|_, decision| {
+        matches!(
+            decision,
+            Decision::ChooseTargets { .. } | Decision::ChooseEffectTargets { .. }
+        )
+    });
+    let target = Target::Object(host);
+    match play.next() {
+        Decision::ChooseTargets { .. } => play.aim(target),
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&target));
+            play.act(Action::ChooseEffectTarget(target));
+        }
+        _ => unreachable!(),
+    }
+    play.settle(play.state.active_player);
+    assert_eq!(play.state.objects.get(donor).zone, Zone::Exile);
+    assert_eq!(
+        play.state.objects.get(host).counters.plus1_plus1,
+        before + 1
+    );
+    donor
+}
+
+/// Figure's first ability makes a Scout. Kellan's turns that Scout into
+/// a Human. Remove the Cauldron so its other grants cannot mask a bad key.
+fn make_blue_human(play: &mut Play, actor: PlayerId) {
+    use crate::standard_cards_v1::cauldron_granted_abilities;
+    use ManaColor::{C, G, R, U, W};
+
+    let host = play.card;
+    let cauldron = play.put(actor, "Agatha's Soul Cauldron", Zone::Battlefield);
+    let figure = lend_to_manifest(play, cauldron, "Figure of Fable");
+    play.reach_main_phase(actor);
+    let kellan = lend_to_manifest(play, cauldron, "Kellan, Planar Trailblazer");
+    for (donor, color, generic, kind) in [
+        (figure, G, 0, Subtype::Scout),
+        (kellan, R, 1, Subtype::Human),
+    ] {
+        play.mana(actor, &[(color, 1), (C, generic)]);
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = play.next()
+        else {
+            panic!("expected priority");
+        };
+        let (slot, _, _, _) = cauldron_granted_abilities(&play.state, host)
+            .into_iter()
+            .find(|(slot, source, local, _)| {
+                *source == donor && *local == 0 && activatable_abilities.contains(&(host, *slot))
+            })
+            .expect("the first borrowed ability is offered");
+        play.act(Action::ActivateAbility(host, slot));
+        assert!(has_priority(&play.next(), actor));
+        assert_eq!(play.state.stack.len(), 1);
+        let grant = play.state.stack[0].v4.cauldron_grant.0.unwrap();
+        assert_eq!((grant.donor.source, grant.local_index), (donor, 0));
+        play.settle(actor);
+        assert!(engine::has_effective_subtype(&play.state, host, kind));
+    }
+    let disenchant = play.put(actor, "Disenchant", Zone::Hand);
+    play.mana(actor, &[(W, 1), (C, 1)]);
+    play.act(Action::CastSpell(disenchant));
+    play.aim(Target::Object(cauldron));
+    play.settle(actor);
+    assert_eq!(play.state.objects.get(cauldron).zone, Zone::Graveyard);
+    assert!(cauldron_granted_abilities(&play.state, host).is_empty());
+
+    let painter = play.put(actor, "Painter's Servant", Zone::Hand);
+    play.mana(actor, &[(C, 2)]);
+    play.act(Action::CastSpell(painter));
+    play.run(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
+    play.act(Action::ChooseEffectOption(1));
+    play.settle(actor);
+    assert_eq!(play.state.objects.get(painter).v4.chosen_color, Some(U));
+}
+
+fn check_blue_tap(play: &mut Play, actor: PlayerId, incarnation: u32) {
+    use crate::event::CommittedEvent;
+    use ManaColor::U;
+
+    let host = play.card;
+    let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(play.next()));
+    let state = &play.state;
+    assert_eq!(decision.actor(state), Some(actor));
+    let live = state.objects.get(host);
+    assert_eq!(live.zone_change_count, incarnation);
+    assert!(!live.tapped && live.v4.face_down_v1.is_some());
+    assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    let (choices, replaced) = engine::mana_activation_choices_v1(actor, host, state);
+    assert_eq!(choices, [U]);
+    assert!(replaced.is_empty());
+    assert_eq!(
+        engine::mana_action_ability_v1(state, host, U),
+        Some((U, true))
+    );
+
+    let rows = crate::rl::core_policy_action_candidates_v5(&decision, state).unwrap();
+    let mut taps = rows.iter().filter(|row| {
+        matches!(
+            &row.semantic,
+            ActionSemanticV1::ActivateManaAbility { source, .. } if source.arena_id == host.0
+        )
+    });
+    let row = taps.next().expect("Katilda's tap");
+    assert!(taps.next().is_none());
+    assert!(matches!(
+        &row.policy_action,
+        PolicyActionV5::Surface(SurfaceAction::Action(Action::ActivateManaAbility(id)))
+            if *id == host
+    ));
+    assert!(matches!(
+        &row.semantic,
+        ActionSemanticV1::ActivateManaAbility {
+            source,
+            mana_choice: Some(U),
+            cost_target: None,
+            ..
+        } if source.zone_change_count == incarnation && source.card_db_id != live.card_def
+    ));
+    // A missing graph alone could mean some other row failed.
+    assert!(matches!(
+        candidate(state, DecisionTypeV1::Priority, row),
+        CandKey::Invalid
+    ));
+    let surface = PolicySurfaceV5::new();
+    for debug in [false, true] {
+        assert!(encode_decision_v1(state, &surface, actor, &decision, &rows, debug).is_none());
+    }
+
+    let start = state.engine.event_history.len();
+    play.act(Action::ActivateManaAbility(host));
+    let live = play.state.objects.get(host);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert_eq!(live.zone_change_count, incarnation);
+    assert!(live.tapped && live.v4.face_down_v1.is_some());
+    let mut pool = [0; 6];
+    pool[U.pool_index()] = 1;
+    assert_eq!(play.state.players[actor.index()].mana_pool, pool);
+    let events = play.state.engine.event_history.range_v2(start..);
+    let mana: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::Tap { .. } | CommittedEvent::ManaAdded { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        mana,
+        [
+            CommittedEvent::Tap { object: host },
+            CommittedEvent::ManaAdded {
+                player: actor,
+                colors: vec![U],
+            },
+        ]
+    );
+}
+
+#[test]
+fn issue1724_a_granted_tap_on_a_manifest_does_not_name_its_printed_ability() {
+    check(&["Lotus Petal", "Sol Ring"], |blind, card| {
+        let actor = blind.opponent();
+        let mut play = manifested(blind, card);
+        let incarnation = play.state.objects.get(play.card).zone_change_count;
+        play.look_both("the manifest", (blind, false), true);
+        make_blue_human(&mut play, actor);
+
+        let before = play.state.clone();
+        play.look_both("before Katilda", (actor, true), false);
+        play.state = before;
+        let katilda = play.put(actor, "Katilda, Dawnhart Prime", Zone::Battlefield);
+        play.state.objects.get_mut(katilda).tapped = true;
+        let granted = play.state.clone();
+        play.act(Action::Pass);
+        play.look("while Katilda grants a tap", blind, false);
+
+        let saved = serde_json::to_vec(&granted).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        for (what, state) in [
+            ("after tapping", granted),
+            ("after reloading and tapping", restored),
+        ] {
+            play.state = state;
+            check_blue_tap(&mut play, actor, incarnation);
+            play.look_both(what, (actor, true), false);
+        }
         play
     });
 }

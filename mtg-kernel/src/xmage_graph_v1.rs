@@ -2755,6 +2755,12 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
             _,
         ) => CandKey::Invalid,
+        // Even when the viewer can see the printed card, a tap on its
+        // public stand-in cannot refer to the printed mana ability.
+        (
+            Some(Action::ActivateManaAbility(o) | Action::ActivateManaAbilityChoice(o, _)),
+            S::ActivateManaAbility { source, .. },
+        ) if source.card_db_id != state.objects.get(*o).card_def => CandKey::Invalid,
         // The same goes for a granted tap beside a mana ability of the card's
         // own (#1651). Pointing to the card's ability would name the wrong one.
         (Some(Action::ActivateManaAbilityChoice(o, color)), _)
