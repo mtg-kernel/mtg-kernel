@@ -257,7 +257,7 @@ pub fn missing_rows_v1(table_bytes: &[u8], active: &BTreeSet<u16>) -> Result<Vec
 /// fenced name on the list.
 pub fn active_ids_v1(cube_list: &str, fence: &str) -> Result<BTreeSet<u16>, String> {
     use crate::card_def::card_id_by_name;
-    let list: serde_json::Value = serde_json::from_str(cube_list).map_err(|e| e.to_string())?;
+    let list = crate::rl::parse_strict_json_value(cube_list).map_err(|e| e.to_string())?;
     if list["schema"].as_str() != Some("cube_list/v1") {
         return Err("cube list schema is not cube_list/v1".into());
     }

@@ -22,6 +22,7 @@ use crate::limited_session_v1::{
     CustomCardCountV1, CustomDeckV1, LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedRequestV1,
 };
 use crate::mana::{ManaColor, Pip};
+use crate::rl::parse_strict_json_value;
 pub(crate) use crate::rl_session::CubeDealtResetV2;
 use crate::rl_session::RlSessionTerminalV1;
 use crate::state::{SplitMix64, Zone};
@@ -394,7 +395,8 @@ impl CubePool {
     /// top-level array of names, such as `partial`, `fdn_only` and
     /// `missing`, is excluded) and an optional fence record (see
     /// [`parse_fence_record`]), whose cards are excluded too. `None` fences
-    /// nothing. A name listed twice, or two names of one registry card, enter
+    /// nothing. All three inputs reject duplicate JSON object keys.
+    /// A name listed twice, or two names of one registry card, enter
     /// the pool once, at the first position. A name outside the gap record
     /// and the fence that the registry does not know is an error, and so is a
     /// fenced name that is not on the cube list.
@@ -403,13 +405,13 @@ impl CubePool {
         gap_record: &str,
         fence_record: Option<&str>,
     ) -> Result<Self, CubeDraftError> {
-        let cube: Value = serde_json::from_str(cube_list)
+        let cube = parse_strict_json_value(cube_list)
             .map_err(|error| CubeDraftError::Json(format!("cube list: {error}")))?;
         let fenced_names = match fence_record {
             Some(text) => parse_fence_record(text)?,
             None => BTreeSet::new(),
         };
-        let gaps: Value = serde_json::from_str(gap_record)
+        let gaps = parse_strict_json_value(gap_record)
             .map_err(|error| CubeDraftError::Json(format!("gap record: {error}")))?;
         let gap_object = gaps
             .as_object()
@@ -484,9 +486,9 @@ impl CubePool {
 /// "reason": ...}, ...]}`, or the bare `[{"name": ..., "reason": ...}, ...]`
 /// list that `tools/cube_v1/pool.py` reads. Every entry needs a non-empty
 /// string `name` and a non-empty string `reason`; a name listed twice is an
-/// error. An empty list fences nothing.
+/// error. Duplicate JSON object keys are rejected. An empty list fences nothing.
 pub fn parse_fence_record(text: &str) -> Result<BTreeSet<String>, CubeDraftError> {
-    let record: Value = serde_json::from_str(text)
+    let record = parse_strict_json_value(text)
         .map_err(|error| CubeDraftError::Json(format!("fence record: {error}")))?;
     let entries = match &record {
         Value::Array(entries) => entries,

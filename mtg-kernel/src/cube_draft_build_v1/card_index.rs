@@ -379,7 +379,7 @@ impl CardIndexV1 {
 /// The registry ids of every name of a cube list
 /// (`{"cards": [{"name": ...}, ...]}`).
 fn cube_list_ids_v1(cube_list_text: &str) -> Result<BTreeSet<u16>, CardIndexErrorV1> {
-    let cube: Value = serde_json::from_str(cube_list_text)
+    let cube: Value = crate::rl::parse_strict_json_value(cube_list_text)
         .map_err(|error| CardIndexErrorV1::CubeList(error.to_string()))?;
     let cards = cube["cards"]
         .as_array()

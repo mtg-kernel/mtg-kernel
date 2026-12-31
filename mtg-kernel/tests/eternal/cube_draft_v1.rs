@@ -11,11 +11,12 @@
 use mtg_kernel::card_def::{card_id_by_name, CardDef, CARD_DEFS};
 use mtg_kernel::cube_draft_v1::{
     basic_land_ids, build_deck, card_colour_bits, catch_game_panic, colour_count_pickers,
-    land_colour_bits, land_fetch_bits, land_mana_bits, picker_seed, play_pod_game,
-    play_pod_round_robin_with_caps, pod_pairings, pod_seed, receiving_seat, run_draft,
-    uniform_draft_and_build, uniform_pickers, ColourCountPicker, CubeDraftError, CubePool, Deck,
-    DraftPicker, DraftRecord, GameCaps, GameEnd, PickRecord, PickView, StatedRuleDeckBuilder,
-    UniformPicker, DRAFTED_CARDS, PACK_SIZE, POD_GAMES, POOL_CARDS, ROUNDS, SEATS,
+    land_colour_bits, land_fetch_bits, land_mana_bits, parse_fence_record, picker_seed,
+    play_pod_game, play_pod_round_robin_with_caps, pod_pairings, pod_seed, receiving_seat,
+    run_draft, uniform_draft_and_build, uniform_pickers, ColourCountPicker, CubeDraftError,
+    CubePool, Deck, DraftPicker, DraftRecord, GameCaps, GameEnd, PickRecord, PickView,
+    StatedRuleDeckBuilder, UniformPicker, DRAFTED_CARDS, PACK_SIZE, POD_GAMES, POOL_CARDS, ROUNDS,
+    SEATS,
 };
 use mtg_kernel::mana::{ManaColor, Pip};
 use serde_json::Value;
@@ -101,6 +102,123 @@ fn fence_record(names: &[&str]) -> String {
         .map(|name| serde_json::json!({"name": name, "reason": "fence test"}))
         .collect();
     serde_json::json!({ "cards": cards }).to_string()
+}
+
+const REPLACED_FENCE: &str = r#"{"cards":[{"name":"Island","reason":"excluded"}],"cards":[]}"#;
+const REPLACED_GAP: &str = r#"{"partial":["Island"],"partial":[]}"#;
+
+#[test]
+fn issue1898_plain_value_loses_exclusions() {
+    // The old decode step discarded the first list before validation saw it.
+    for (text, key) in [(REPLACED_FENCE, "cards"), (REPLACED_GAP, "partial")] {
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value[key], serde_json::json!([]));
+    }
+}
+
+fn assert_duplicate_key(error: CubeDraftError, source: &str) {
+    let CubeDraftError::Json(message) = error else {
+        panic!("expected a JSON error for {source}, got {error:?}");
+    };
+    assert!(
+        message.starts_with(&format!("{source}: duplicate JSON object key")),
+        "{message}"
+    );
+}
+
+#[test]
+fn issue1898_fence_rejects_duplicate_keys_before_exclusions_are_lost() {
+    let cube = r#"{"cards":[{"name":"Island"},{"name":"Forest"}]}"#;
+    for fence in [
+        REPLACED_FENCE,
+        r#"{"cards":[],"cards":[{"name":"Island","reason":"excluded"}]}"#,
+        r#"{"cards":[{"name":"Island","reason":"excluded"}],"\u0063ards":[]}"#,
+        r#"{"\u0063ards":[],"cards":[{"name":"Island","reason":"excluded"}]}"#,
+        r#"{"cards":[],"cards":[]}"#,
+        r#"[{"name":"Island","name":"Forest","reason":"excluded"}]"#,
+        r#"[{"name":"Forest","name":"Island","reason":"excluded"}]"#,
+        r#"{"cards":[{"name":"Island","\u006eame":"Forest","reason":"excluded"}]}"#,
+        r#"{"cards":[{"\u006eame":"Forest","name":"Island","reason":"excluded"}]}"#,
+    ] {
+        let error = parse_fence_record(fence).unwrap_err();
+        assert_eq!(
+            CubePool::from_json_texts(cube, "{}", Some(fence)).unwrap_err(),
+            error,
+            "{fence}"
+        );
+        assert_duplicate_key(error, "fence record");
+    }
+}
+
+#[test]
+fn issue1898_pool_rejects_duplicate_cube_and_gap_keys() {
+    for cube in [
+        r#"{"cards":[{"name":"Island"}],"cards":[]}"#,
+        r#"{"cards":[],"cards":[{"name":"Island"}]}"#,
+        r#"{"cards":[{"name":"Island"}],"\u0063ards":[]}"#,
+        r#"{"\u0063ards":[],"cards":[{"name":"Island"}]}"#,
+        r#"{"cards":[{"name":"Island","name":"Forest"}]}"#,
+        r#"{"cards":[{"name":"Forest","name":"Island"}]}"#,
+        r#"{"cards":[{"name":"Island","\u006eame":"Forest"}]}"#,
+        r#"{"cards":[{"\u006eame":"Forest","name":"Island"}]}"#,
+    ] {
+        let error = CubePool::from_json_texts(cube, "{}", None).unwrap_err();
+        assert_duplicate_key(error, "cube list");
+    }
+    let cube = r#"{"cards":[{"name":"Island"}]}"#;
+    for gap in [
+        REPLACED_GAP,
+        r#"{"partial":[],"partial":["Island"]}"#,
+        r#"{"partial":["Island"],"\u0070artial":[]}"#,
+        r#"{"\u0070artial":[],"partial":["Island"]}"#,
+        r#"{"metadata":{"weight":0.5,"weight":0.25}}"#,
+    ] {
+        let error = CubePool::from_json_texts(cube, gap, None).unwrap_err();
+        assert_duplicate_key(error, "gap record");
+    }
+}
+
+#[test]
+fn issue1898_pool_keeps_first_positions_and_unions_exclusions() {
+    let cube = r#"{"\u0063ards":[
+        {"name":"Island","weight":0.5},{"name":"Fire // Ice"},{"name":"Forest"},
+        {"name":"Counterspell"},{"name":"Swamp"},{"name":"Mountain"},{"name":"Plains"},
+        {"name":"Fire \/\/ Ice"},{"name":"Island"}
+    ]}"#;
+    let gaps = r#"{"partial":["Forest"],"missing":["Swamp","Forest"],"fdn_only":["Mountain"],
+                   "other":["Plains"],"version":1.5}"#;
+    let pool = CubePool::from_json_texts(cube, gaps, None).unwrap();
+    let expected = ["Island", "Fire // Ice", "Counterspell"];
+    assert_eq!(pool.names(), expected);
+    assert_eq!(
+        pool.ids(),
+        expected.map(|name| card_id_by_name(name).unwrap())
+    );
+
+    for fence in [
+        r#"{"cards":[{"name":"Island","reason":"excluded"}],"version":1.5}"#,
+        r#"[{"name":"Island","reason":"excluded"}]"#,
+    ] {
+        let fenced = CubePool::from_json_texts(cube, gaps, Some(fence)).unwrap();
+        assert_eq!(fenced.names(), &pool.names()[1..]);
+        assert_eq!(fenced.ids(), &pool.ids()[1..]);
+    }
+}
+
+#[test]
+fn issue1898_repeated_fence_names_and_deck_aliases_keep_their_errors() {
+    let fence = fence_record(&["Island", "Island"]);
+    assert_eq!(
+        parse_fence_record(&fence),
+        Err(CubeDraftError::Json(
+            r#"fence record lists "Island" twice"#.into()
+        ))
+    );
+    // The pool uses registry names. Only deck import accepts this alias.
+    assert_eq!(
+        CubePool::from_json_texts(r#"{"cards":[{"name":"Fire/Ice"}]}"#, "{}", None),
+        Err(CubeDraftError::UnknownCard("Fire/Ice".into()))
+    );
 }
 
 #[test]
