@@ -7,6 +7,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,204 @@ class SlotMutexDeletionTests(unittest.TestCase):
                         mutex.__enter__()
                     write.assert_not_called()
                     sleep.assert_not_called()
+
+
+class MutexSignalTests(unittest.TestCase):
+    """SIGINT and SIGTERM raise wherever the program is. Inside the mutex, that would leave it with a live owner."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = patch.object(slots, "slots_dir", return_value=Path(self.temp.name))
+        root.start()
+        self.addCleanup(root.stop)
+        self.path = slots.Mutex().path
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+
+    def interrupt_at(self, moment):
+        """Patches under which one Ctrl+C arrives at this moment of taking or releasing the mutex."""
+        write, unlink, sent = slots.write_json, Path.unlink, []
+
+        def arrive(now):
+            if now == moment and not sent:
+                sent.append(now)
+                signal.raise_signal(signal.SIGINT)
+
+        def write_json(path, value):
+            arrive("made")
+            write(path, value)
+            arrive("owned")
+
+        def remove(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path.name == "owner.json":
+                arrive("leaving")
+
+        stack = ExitStack()
+        stack.enter_context(patch.object(slots, "write_json", write_json))
+        stack.enter_context(patch.object(Path, "unlink", remove))
+        return stack, arrive
+
+    def test_a_signal_waits_until_the_mutex_is_released(self):
+        for moment in ("made", "owned", "held", "leaving"):
+            with self.subTest(moment=moment):
+                patches, arrive = self.interrupt_at(moment)
+                done = []
+                with patches, self.assertRaises(KeyboardInterrupt):
+                    with slots.Mutex():
+                        arrive("held")
+                        done.append("the body went on")
+                self.assertEqual(done, ["the body went on"])
+                self.assertFalse(self.path.exists())
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_waiting_for_another_holder_can_be_interrupted(self):
+        pid, creation = slots.self_identity()
+        self.path.mkdir()
+        slots.write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+        timer = threading.Timer(0.3, signal.raise_signal, [signal.SIGINT])
+        timer.start()
+        self.addCleanup(timer.join)
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt), slots.Mutex():
+            self.fail("another holder still had it")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue((self.path / "owner.json").exists())
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_it_works_outside_the_main_thread_and_keeps_an_ignored_signal_ignored(self):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        seen = []
+
+        def use():
+            with slots.Mutex():
+                seen.append(signal.getsignal(signal.SIGINT))
+
+        use()
+        thread = threading.Thread(target=use)
+        thread.start()
+        thread.join(10)
+        self.assertEqual(seen, [signal.SIG_IGN, signal.SIG_IGN])
+        self.assertFalse(self.path.exists())
+
+    def test_a_failed_owner_record_leaves_no_mutex(self):
+        with patch.object(slots, "write_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            slots.Mutex().__enter__()
+        self.assertFalse(self.path.exists())
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_an_interrupt_during_admission_leaves_no_claim_and_no_ticket(self):
+        events = []
+
+        def event(kind, *_args, **_kwargs):
+            events.append(kind)
+            if kind == "admit":
+                signal.raise_signal(signal.SIGINT)
+
+        slots.write_json(slots.slots_dir() / "config.json", {"cores": str(min(CPUS))})
+        with patch.object(slots, "_event", event), \
+                patch.object(slots, "timed_state", return_value={"held": False, "cores": []}), \
+                self.assertRaises(KeyboardInterrupt):
+            slots.run("build", "job", 1, [sys.executable, "-c", "raise SystemExit('it must not start')"])
+        self.assertEqual(events, ["admit", "end"])
+        self.assertEqual([p.name for p in slots.slots_dir().iterdir() if p.name != "config.json"], [])
+
+    def test_a_refused_request_keeps_the_claim_of_a_running_one_with_the_same_id(self):
+        pid, creation = slots.self_identity()
+        slots.write_json(slots.slots_dir() / "config.json", {"cores": str(min(CPUS))})
+        claim = slots.slots_dir() / f"claim-{'a' * 32}.json"
+        record = {"schema": slots.SCHEMA, "id": "a" * 32, "lane": "build", "work_id": "job", "pid": pid,
+                  "creation_time": creation, "background": False, "cores": [min(CPUS)], "state": "running"}
+        slots.write_json(claim, record)
+        with patch.object(slots, "timed_state", return_value={"held": False, "cores": []}), \
+                self.assertRaises(slots.NoRoom):
+            slots.run("build", "job", 1, [sys.executable, "-c", "pass"], claim_id="a" * 32)
+        self.assertEqual(slots.read_json(claim), record)
+
+
+class StaleMutexTests(unittest.TestCase):
+    """A runner that waits too long for the mutex ends its own command, so a mutex left behind must not cost that."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = patch.object(slots, "slots_dir", return_value=Path(self.temp.name))
+        root.start()
+        self.addCleanup(root.stop)
+        self.path = slots.Mutex().path
+
+    def test_waiters_outlast_a_mutex_without_an_owner(self):
+        """Its holder was killed between the mkdir and its record. It counts as left behind after the stale limit, and
+        somebody may have been waiting for it since the mkdir."""
+        self.assertGreaterEqual(slots.MUTEX_TIMEOUT_SECONDS, slots.MUTEX_STALE_SECONDS + 10)
+
+    def test_a_late_waiter_does_not_remove_the_mutex_of_a_new_holder(self):
+        """Two waiters judge one mutex stale. The first removes it and a new holder takes it. The second is late."""
+        self.path.mkdir()
+        slots.write_json(self.path / "owner.json", {"pid": 2 ** 22 + 1, "creation_time": 1})
+        pid, creation = slots.self_identity()
+        judge, verdicts = slots.Mutex._stale, []
+
+        def stale(mutex):
+            verdicts.append(judge(mutex))
+            if len(verdicts) == 1:      # right after the late waiter's look
+                shutil.rmtree(self.path)
+                self.path.mkdir()
+                slots.write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            return verdicts[-1]
+
+        with patch.object(slots.Mutex, "_stale", stale), \
+                patch.object(slots, "process_state", side_effect=lambda p, _c: "alive" if p == pid else "absent"), \
+                patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.5), self.assertRaises(TimeoutError):
+            slots.Mutex().__enter__()
+        self.assertTrue(verdicts[0])
+        self.assertEqual(slots.read_json(self.path / "owner.json"), {"pid": pid, "creation_time": creation})
+
+    def test_a_waiter_that_ended_while_removing_one_does_not_block_the_others(self):
+        self.path.mkdir()
+        slots.write_json(self.path / "owner.json", {"pid": 2 ** 22 + 1, "creation_time": 1})
+        guard = self.path.with_name(".mutex.breaking")
+        guard.mkdir()
+        old = time.time() - 60
+        os.utime(guard, (old, old))
+        with patch.object(slots, "process_state", return_value="absent"), slots.Mutex():
+            self.assertTrue((self.path / "owner.json").exists())
+        self.assertEqual(list(slots.slots_dir().iterdir()), [])
+
+
+@unittest.skipUnless(sys.platform == "linux", "a real SIGTERM reaches a handler only there")
+class MutexSignalProcessTests(unittest.TestCase):
+    def test_a_runner_stopped_while_it_takes_the_mutex_ends_at_once_and_releases_its_claim(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = {**os.environ, slots.ROOT_ENV: temp, slots.HOST_ENV: "TESTHOST", slots.POLL_ENV: "0.1"}
+            registry, hit = root / "TESTHOST.slots", root / "hit"
+            registry.mkdir()
+            slots.write_json(registry / "config.json", {"cores": str(min(CPUS))})
+            runner = script(root, "runner.py", (
+                "import signal\n"
+                "from pathlib import Path\n"
+                "write, hit = h.write_json, Path(sys.argv[1])\n"
+                "def write_json(path, value):\n"
+                "    write(path, value)\n"
+                "    if path.name == 'owner.json' and hit.exists():\n"
+                "        hit.unlink()\n"
+                "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                "h.write_json = write_json\n"
+                "sys.exit(h.run('build', 'job', 1, ['/bin/sleep', '600']))\n"))
+            proc = subprocess.Popen([sys.executable, runner, str(hit)], env=env)
+            try:
+                self.assertTrue(wait_for(lambda: any((slots.read_json(p) or {}).get("state") == "running"
+                                                     for p in registry.glob("claim-*.json"))))
+                hit.touch()
+                self.assertEqual(proc.wait(timeout=10), 128 + signal.SIGTERM)
+                self.assertFalse(hit.exists())
+                self.assertEqual([p.name for p in registry.iterdir() if p.suffix == ".json"], ["config.json"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
 
 class SuspensionHandshakeTests(unittest.TestCase):
