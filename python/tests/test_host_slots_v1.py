@@ -1577,6 +1577,31 @@ class BackgroundPolicyTests(unittest.TestCase):
         head = ticket("head", 3, None, core_pool=[0, 1, 3])
         self.assertEqual(slots._head_start(CONFIG4, FREE, claims, head), ({0, 1, 3}, {0}))
 
+    def test_reserve_keeps_the_ci_floor_separate_and_allows_lender_handoffs(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 7], "ci_floor": 1}
+        background = {"cores": [7, 0], "background": True, "state": "suspended"}
+        claims = [background, shared("s", [1], [1, 2])]
+        # Only one new core fits. The lender can narrow, but the background claim keeps both cores.
+        self.assertIsNone(slots._head_start(config, FREE, claims, ticket("h", 2, core_pool=[2, 3, 7])))
+        self.assertEqual(slots._head_start(config, FREE, claims, ticket("h", 2, core_pool=[0, 3, 7])),
+                         ({0, 3}, {0, -1}))
+        self.assertEqual(slots._head_start(config, FREE, claims, ticket("h", 2)), ({0, 2}, {0, 2}))
+        background["draining"] = True
+        self.assertIsNone(slots._head_start(config, FREE, claims, ticket("h", 2)))
+
+    def test_partial_handoff_keeps_the_other_background_cores_in_the_budget(self):
+        # A background job can resume when the borrower is demoted. Its other cores still count.
+        for groups in ([[0, 1]], [[0], [1]]):
+            with self.subTest(groups=groups):
+                claims = [{"cores": cores, "background": True} for cores in groups]
+                head = ticket("h", 3, core_pool=[1, 2, 3])
+                self.assertIsNone(slots._head_start(CONFIG4, FREE, claims, head))
+                self.assertEqual(slots._head_start(CONFIG4, FREE, claims, ticket("h", 3)), ({0, 1, 2}, {0, 1}))
+                timed = {"held": True, "cores": [0]}
+                self.assertEqual(slots.available(CONFIG4, timed, claims, background=False), [1, 2])
+                # An earlier handoff on 1 must not charge it twice.
+                self.assertEqual(slots.available(CONFIG4, FREE, claims + [{"cores": [1]}], background=False), [0, 2])
+
     def test_review_states_keep_mains_outcome_for_ordinary_requests_and_predictions(self):
         # review round 1, state 1: preference 0 to 4, ordinary C on 0, 1, 4, background G on 3, a three-core head
         config = {"cores": [0, 1, 2, 3, 4], "keep_free": 0, "priority": "below_normal"}
@@ -1868,6 +1893,113 @@ class OrdinaryAdmissionPathTests(unittest.TestCase):
             slots.run("l", "probe", wanted, ["unused"], **kwargs)
         self.assertEqual(len(seen), 1)
         return seen[0]
+
+    def test_head_waits_for_an_unreadable_claim_unless_it_vanished(self):
+        folder = slots.slots_dir()
+        slots.write_json(folder / "config.json", {"cores": str(CPUS[0])})
+        self.write("a" * 32, [CPUS[0]], False)
+        owner = folder / f"claim-{'a' * 32}.json"
+        with self.assertRaises(slots.NoRoom):  # readable owner
+            self.admit(1)
+
+        read = slots.read_shared
+        for vanished in (False, True):
+            def fail_read(path):
+                if path == owner:
+                    if vanished:
+                        owner.unlink()
+                    raise OSError("claim read failed")
+                return read(path)
+
+            with self.subTest(vanished=vanished), patch.object(slots, "read_shared", fail_read):
+                if vanished:
+                    self.assertEqual(self.admit(1)["cores"], [CPUS[0]])
+                else:
+                    with self.assertRaises(slots.NoRoom):
+                        self.admit(1)
+                    self.assertTrue(owner.exists())
+                self.assertFalse(list(folder.glob("queue-*.json")))
+
+    def test_unreadable_later_ticket_and_delay_do_not_block_the_head(self):
+        folder = slots.slots_dir()
+        (folder / f"queue-z-{1:020d}-{'a' * 32}.json").write_text("{ torn")
+        (folder / f"delay-{'b' * 32}.json").write_text("{ torn")
+        self.assertEqual(len(self.admit(1)["cores"]), 1)
+
+    def test_reserve_counts_background_cores_outside_the_pool_in_admission_and_prediction(self):
+        slots.write_json(slots.slots_dir() / "config.json", {"cores": "0-3", "keep_free": 1})
+        self.write("a" * 32, [0], True)
+        claims = slots.live_claims()
+        with patch.object(slots, "cpu_total", return_value=4):
+            with self.subTest("disjoint admission"), self.assertRaises(slots.NoRoom):
+                self.admit(3, core_pool=[1, 2, 3], pool_reason="isolation")
+            with self.subTest("disjoint prediction"):
+                head = ticket("h", 3, core_pool=[1, 2, 3])
+                self.assertIsNone(slots._head_start(CONFIG4, FREE, claims, head))
+            self.assertEqual(self.admit(2, core_pool=[1, 2, 3], pool_reason="isolation")["cores"], [1, 2])
+            for order in ("0-3", "1-3,0"):
+                with self.subTest(order=order):
+                    slots.write_json(slots.slots_dir() / "config.json", {"cores": order, "keep_free": 1})
+                    head = ticket("h", 3, core_pool=[0, 1, 2, 3])
+                    self.assertEqual(slots._head_start(slots.load_config(), FREE, claims, head), ({0, 1, 2}, {0}))
+                    self.assertEqual(self.admit(3, core_pool=head["core_pool"], pool_reason="isolation")["cores"],
+                                     [0, 1, 2])
+
+    def test_wait_deadline_is_checked_after_a_successful_head_or_backfill_decision(self):
+        folder = slots.slots_dir()
+        slots.write_json(folder / "config.json", {"cores": "0-1", "lending": True})
+        with patch.object(slots, "cpu_total", return_value=2):
+            for backfill in (False, True):
+                if backfill:
+                    # A two-core head waits for the holder. One core can backfill with a delay debit.
+                    self.write("c" * 32, [0], False)
+                    pid, creation = slots.self_identity()
+                    head = ticket("a" * 32, 2, 3600.0, pid=pid, creation_time=creation,
+                                  config_sha256=slots.config_digest(slots.load_config()))
+                    slots.write_json(folder / f"queue-{1:020d}-{head['id']}.json", head)
+                for elapsed, timeout, expires in ((1.25, 1.0, True), (1.0, 1.0, False), (1.25, None, False),
+                                                  (0.0, 0.0, False), (0.25, 0.0, True)):
+                    with self.subTest(backfill=backfill, elapsed=elapsed, timeout=timeout):
+                        self.check_wait_deadline(backfill, elapsed, timeout, expires)
+                with self.subTest(backfill=backfill, wait=False):
+                    self.check_wait_deadline(backfill, 1.25, 1.0, expires=False, wait=False)
+
+    def check_wait_deadline(self, backfill, elapsed, timeout, expires, *, wait=True):
+        folder, own = slots.slots_dir(), "b" * 32
+        decision = "backfill_admission" if backfill else "available"
+        decide = getattr(slots, decision)
+
+        def finish(*args, **kwargs):
+            result = decide(*args, **kwargs)
+            self.assertTrue((folder / ".mutex").is_dir())
+            clock.monotonic.return_value = 1000.0 + elapsed
+            return result
+
+        with patch.object(slots, "time", wraps=time) as clock, patch.object(slots, decision, finish), \
+                patch.object(slots, "poll_seconds", side_effect=AssertionError("unexpected second poll")), \
+                patch.object(slots, "write_json", wraps=slots.write_json) as write, \
+                patch.object(slots, "_set_lending_marker", wraps=slots._set_lending_marker) as marker, \
+                patch.object(slots, "_run_claimed", return_value=0) as worker:
+            clock.monotonic.return_value = 1000.0
+            options = dict(wait=wait, wait_timeout=timeout, claim_id=own, shared=not backfill,
+                           max_seconds=60.0, on_overdue="demote")
+            if expires:
+                with self.assertRaises(slots.NoRoom):
+                    slots.run("l", "probe", 1 if backfill else 2, ["unused"], **options)
+                worker.assert_not_called()
+                marker.assert_not_called()
+                self.assertFalse(any(call.args[0].name.startswith(("claim-", "delay-"))
+                                     for call in write.call_args_list))
+            else:
+                slots.run("l", "probe", 1 if backfill else 2, ["unused"], **options)
+                worker.assert_called_once()
+                deadline = 1060.0 if backfill else 1060.0 + elapsed
+                self.assertEqual(worker.call_args.kwargs["overdue"], {"deadline_mono": deadline, "action": "demote"})
+                if backfill:
+                    self.assertTrue(slots._delay_window_path("a" * 32).exists())
+                else:
+                    marker.assert_any_call(own, True)
+            self.assertFalse(list(folder.glob(f"queue-*-{own}.json")))
 
     def test_ordinary_admission_matches_the_prediction_beside_old_and_new_background_placements(self):
         slots.write_json(self.host / "TESTHOST.slots/config.json", {"cores": "7-0", "lending": True})
@@ -2259,6 +2391,17 @@ class BackfillAdmissionTests(unittest.TestCase):
                           max_seconds=60.0)
         admission.assert_not_called()
 
+    def test_even_an_unreadable_later_ticket_or_unrelated_delay_blocks_backfill(self):
+        self.write_head("a" * 32)
+        for name in (f"queue-z-{3:020d}-{'c' * 32}.json", f"delay-{'d' * 32}.json"):
+            with self.subTest(name=name), patch.object(slots, "backfill_admission") as admission:
+                path = slots.slots_dir() / name
+                path.write_text("{ torn")
+                with self.assertRaises(slots.NoRoom):
+                    slots.run("probe", "bf", 1, ["unused"], max_seconds=60.0)
+                admission.assert_not_called()
+                path.unlink()
+
     def test_every_new_backfill_records_a_monotonic_deadline(self):
         # review r3: zero-delay backfills too, so status can flag them overdue after a wall-clock change
         self.write_head("a" * 32)
@@ -2372,6 +2515,119 @@ class BoundedDelayBackfillTests(unittest.TestCase):
     def test_a_backfill_that_cannot_delay_carries_no_terms(self):
         claims = [{"cores": [7, 6, 5, 4, 3, 2]}]
         self.assertEqual(self.admit(claims, ticket("head", 4, 3600.0), bounded("t", 2, 60.0)), ([0, 1], None))
+
+    def test_running_claims_can_demote_and_still_use_budget_outside_the_heads_pool(self):
+        # Each holder releases an in-pool core to the head on demotion, but keeps an outside
+        # core. Only when all demote together does core 0 make the difference.
+        for config, pool, held in ((CONFIG4, [1, 2], [[2, 3]]),
+                                   ({**CONFIG4, "cores": [0, 1, 2, 3, 5, 6]}, [1, 2, 5], [[2, 3], [5, 6]])):
+            head = ticket("head", len(pool), 3600.0, core_pool=pool)
+            claims = [{"cores": cores, "on_overdue": "demote"} for cores in held]
+            flag = ticket("t", 1, on_overdue="flag", backfill_policy=0)
+            with self.subTest(held=held, action="flag"):
+                self.assertIsNone(admits(config, FREE, claims, [head, flag], "t"))
+                self.assertEqual(admits({**config, "keep_free": 0}, FREE, claims, [head, flag], "t"), [0])
+            with self.subTest(held=held, action="demote"):
+                small = bounded("t", 1, on_overdue="demote")
+                self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+            with self.subTest(held=held, action="kill"):
+                small = bounded("t", 1, on_overdue="kill")
+                cores, terms = slots._backfill_cores(config, FREE, claims, head, small, now=1000.0)
+                self.assertEqual(cores, [0])
+                self.assertIsNotNone(terms)
+                self.assertEqual(terms["delays_head"], "head")
+
+    def test_demotion_can_add_a_background_handoff_even_when_the_head_still_fits(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 6, 5, 0]}
+        background = {"cores": [6], "background": True}
+        holder = {"cores": [2, 3, 5], "on_overdue": "demote"}
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        for pool in (None, [1, 2, 3, 6, 5]):
+            with self.subTest(pool=pool):
+                head = ticket("head", 3, None, core_pool=pool)
+                # After demotion the head would take 1,2,3. Spending the last fresh core on
+                # the backfill would force it onto 2,3,6 and make it wait for a second owner.
+                self.assertIsNone(admits(config, FREE, [background, holder], [head, flag], "t"))
+                self.assertEqual(admits(config, FREE, [holder], [head, flag], "t"), [0])
+
+    def test_mixed_demotion_stays_within_the_backfill_proof_limit(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 5]}
+        head = ticket("head", 2, core_pool=[1, 2])
+        claims = [{"cores": [2, 3], "on_overdue": "demote"}]
+        tickets = [head, ticket("t", 1, on_overdue="flag")]
+        self.assertEqual(admits(config, FREE, claims, tickets, "t"), [0])
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 1):  # two combinations, not three
+            self.assertIsNone(admits(config, FREE, claims, tickets, "t"))
+            self.assertEqual(admits({**config, "keep_free": 0}, FREE, claims, tickets, "t"), [0])
+
+    def test_demoting_a_delaying_backfill_must_leave_the_pooled_head_enough_budget(self):
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3])
+        small = bounded("t", 1, on_overdue="demote", core_pool=[0])
+        holder = {"cores": [1]}
+        # Even after the holder leaves and the backfill demotes, core 0 still consumes budget.
+        self.assertIsNone(admits(CONFIG4, FREE, [holder], [head, small], "t"))
+        self.assertEqual(admits(CONFIG4, FREE, [holder], [head, {**small, "core_pool": [2]}], "t"), [2])
+        self.assertEqual(admits(CONFIG4, FREE, [holder], [head, {**small, "on_overdue": "kill"}], "t"), [0])
+        self.assertEqual(admits({**CONFIG4, "keep_free": 0}, FREE, [holder], [head, small], "t"), [0])
+
+    def test_demoted_backfill_can_partly_overlap_when_the_rest_still_fits(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 7]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3])
+        holder = {"cores": [1]}
+        small = bounded("t", 2, on_overdue="demote", core_pool=[0, 2])
+        self.assertEqual(admits(config, FREE, [holder], [head, small], "t"), [0, 2])
+        # A previous, non-delaying backfill may still be running when this one demotes.
+        earlier = {"cores": [7], "backfill": True, "on_overdue": "flag"}
+        self.assertIsNone(admits(config, FREE, [holder, earlier], [head, small], "t"))
+
+    def test_a_delaying_backfill_may_yield_its_own_cores_but_not_force_another_handoff(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 5, 6, 0]}
+        claims = [{"cores": [6], "background": True}, {"cores": [2, 3]}]
+        for pool in (None, [1, 2, 3, 5, 6]):
+            with self.subTest(pool=pool):
+                head = ticket("head", 4, 3600.0, core_pool=pool)
+                # Once the holder exits and the backfill demotes, taking 0 instead of 5
+                # would move the head onto 6, suspending a different owner.
+                small = bounded("t", 2, on_overdue="demote", core_pool=[0, 1])
+                self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+                self.assertEqual(admits(config, FREE, claims, [head, {**small, "core_pool": [1, 5]}], "t"), [1, 5])
+                self.assertEqual(admits(config, FREE, claims, [head, {**small, "on_overdue": "kill"}], "t"), [0, 1])
+
+    def test_an_earlier_backfill_can_demote_while_the_next_one_is_still_running(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 5, 6, 7, 8, 9, 0]}
+        claims = [{"cores": [8], "background": True}, {"cores": [2, 3, 5]}]
+        head = ticket("head", 6, 3600.0)
+        first = bounded("a", 3, on_overdue="demote", core_pool=[1, 6, 9])
+        cores, terms = slots._backfill_cores(config, FREE, claims, head, first, now=1000.0)
+        window = terms.pop("delay_window")
+        claims.append({"cores": cores, "backfill": True, "on_overdue": "demote", **terms})
+        # With the first backfill demoted, spending core 0 would force a handoff on 8.
+        for action in ("kill", "demote"):
+            with self.subTest(action=action):
+                small = bounded("b", 1, on_overdue=action, core_pool=[0])
+                self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1001.0, window))
+
+    def test_an_unrelated_demotion_the_head_already_needs_does_not_block_safe_backfill(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 5, 6]}
+        earlier = {"cores": [0], "backfill": True, "on_overdue": "demote", "head_id": "old"}
+        claims = [{"cores": [1, 2, 3]}, earlier]
+        tickets = [ticket("head", 3, None), ticket("t", 1, on_overdue="flag", core_pool=[6])]
+        # When the holder exits, core 6 changes neither placement nor handoffs, even if
+        # the older backfill has demoted and the head now takes core 0.
+        self.assertEqual(admits(config, FREE, claims, tickets, "t"), [6])
+
+    def test_only_backfills_in_the_heads_delay_window_must_yield_by_its_end(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 7]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3], config_sha256=slots.config_digest(config))
+        small = bounded("t", 1, on_overdue="demote", core_pool=[0])
+        window = {"head_id": "head", "start_mono": 990.0, "end_mono": 1050.0}
+        for action in ("demote", "kill"):
+            with self.subTest(action=action):
+                earlier = {"cores": [2], "backfill": True, "on_overdue": action, "deadline_mono": 2000.0}
+                claims = [{"cores": [1]}, earlier]
+                self.assertIsNone(slots.backfill_admits(config, FREE, claims, [head, small], "t", 1000.0, window))
+                earlier.update(delays_head="head", deadline_mono=1050.0)
+                self.assertEqual(slots.backfill_admits(config, FREE, claims, [head, small], "t", 1000.0, window), [0])
 
     def test_a_live_delaying_backfill_that_is_overdue_or_unreadable_refuses(self):
         head = ticket("head", 4, 36000.0)

@@ -26,8 +26,9 @@ never changes what it means. It keeps its own records beside it, under
   and returns at once.
 - Backfill: a request that declares `--max-seconds S` may start before the
   queue head when it fits in free cores now (never a background claim's) and
-  cannot delay the head, under every order in which the live claims could end
-  (at most 12 claims, never while a timed reservation is held, and only when
+  cannot delay the head under any release order, including partial releases
+  against a keep_free reserve (at most 12 claims and 4096 combinations,
+  never while a timed reservation is held, and only when
   the head was queued under the current config). A request that could delay
   the head may still start when the head declared its own --max-seconds H
   and every such delaying backfill for that head fits in one window (first
@@ -126,6 +127,8 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import product
+from math import prod
 from pathlib import Path
 
 SCHEMA = "spellbench-host-slots/v1"
@@ -952,12 +955,28 @@ def available(config: dict, timed: dict, claims: list[dict], *, background: bool
     # The CI floor is for background (CI) claims only, which try it first; ordinary work never counts it as room.
     allowed = config["cores"] if ci else [core for core in config["cores"] if core not in floor]
     order = _preferred(allowed, floor) if ci else allowed
-    used = {core for claim in claims if background or not claim.get("background", False) or claim.get("draining")
-            for core in held(claim)}
-    room = len(allowed) - config["keep_free"] - len(used & set(allowed))
-    free = [core for core in order if core not in blocked and core not in used
-            and (core_pool is None or core in core_pool)]
-    return free[:max(0, room)]
+    used, reclaimable = set(), set()
+    for claim in claims:
+        if background or not claim.get("background") or claim.get("draining"):
+            used.update(held(claim))
+        else:
+            reclaimable.update(held(claim))
+    # Background claims retain their cores even while suspended. Charge them once, including
+    # those outside the pool. Taking one of those cores needs no additional budget.
+    room = len(allowed) - config["keep_free"] - len(used.intersection(allowed))
+    new_room = room - len((reclaimable - used).intersection(allowed))
+    free = []
+    for core in order:
+        if len(free) >= room:
+            break
+        if core in blocked or core in used or (core_pool is not None and core not in core_pool):
+            continue
+        if core not in reclaimable:
+            if new_room <= 0:
+                continue
+            new_room -= 1
+        free.append(core)
+    return free
 
 
 def background_order(config: dict, room: list[int]) -> list[int]:
@@ -966,11 +985,8 @@ def background_order(config: dict, room: list[int]) -> list[int]:
     Ordinary admission takes the front of the same order, so this reduces avoidable overlap between ordinary and
     background work at admission; it does not remove it: once other claims end, a later ordinary request can still
     take a background claim's core while other cores are free.
-    A host with a keep_free reserve retains the original order: an ordinary core pool can use the whole
-    allocatable budget, so moving a background claim off that pool could keep it running outside the budget.
-    Ordinary admission and its prediction both use the live claims' cores and their original placement order, so
-    copies with the old and the new rule decide alike on an identical live snapshot; different placement histories
-    can still lead to different later admissions.
+    A host with a keep_free reserve retains the original order: moving a background claim off an
+    ordinary request's pool could leave too little budget for that request.
     """
     if config["keep_free"]:
         return room
@@ -1130,26 +1146,36 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
             "deadline_mono": now + own, "delay_window": {"head_id": head["id"], "start_mono": first, "end_mono": last}}
 
 
+def _demoted_claim(claim: dict, pool: set[int], same_window: bool) -> dict | None:
+    """With a reserve, demotion can differ from both staying and ending. Cores outside the
+    head's pool still cost budget, and even a full overlap can change which owners must yield."""
+    if (pool and claim.get("on_overdue") == "demote"
+            and not claim.get("background") and not claim.get("draining")):
+        cores = _guaranteed_cores(claim)
+        if pool.intersection(cores):
+            # A demotion outside this delay window is background work the head would
+            # also face without the proposed backfill.
+            return {"cores": cores, "background": True, "backfill": same_window}
+    return None
+
+
 def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, ticket: dict,
                     now: float | None = None, window: dict | None = None) -> tuple[list[int], dict | None] | None:
     """Cores ticket may take ahead of head, with the bounded-delay terms when it could delay the head
     (None when it cannot), or None when it may not start.
 
-    A head that can start now is never jumped. Otherwise the live claims, backfills included, may end in any
-    order, so every subset of them is tried: whenever ending a subset would let the head start with no
+    A head that can start now is never jumped. Otherwise try every combination of releases, including
+    partial releases on demotion. Whenever a combination would let the head start with no
     backfills, it must still start with the remaining backfills and this one running, without waiting on more
-    background cores. If some subset would leave the head waiting on backfills, the request may start only
+    background cores. If some combination would leave the head waiting on backfills, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
     launcher refuses such a start, so judging its ticket by it would strand the requests behind it). It never
-    starts if it would leave the head waiting on more background cores. A backfill never takes a background
-    claim's cores, so it never suspends one.
+    starts if it would leave the head waiting on more background cores, apart from the delaying
+    backfills' own handoffs. A backfill never takes a background claim's cores, so it never suspends one.
     Only ordinary requests backfill, behind an ordinary head: later ordinary requests overtake a
-    background head, so its proof would not hold. Ending a backfill only adds non-background cores to
-    the head's choices, so including backfills in the enumeration never refuses more; it is kept so the
-    proof does not depend on that argument.
-    Scope: the guarantee covers claims ending. A timed reservation outranks the queue and may block any
-    cores at any time, so no backfill starts while one is held, and none can be proof against one
-    acquired later."""
+    background head, so its proof would not hold. Count existing backfills in the enumeration too.
+    A timed reservation outranks the queue and may block any cores at any time, so no backfill
+    starts while one is held, and none can be proof against one acquired later."""
     if (_max_seconds(ticket) is None or ticket.get("background", False) or head.get("background", False)
             or timed["held"] or len(claims) > BACKFILL_MAX_RUNNING or any(lent(claim) for claim in claims)):
         return None        # lenders give every lent core back within a poll of a ticket appearing (and keep a
@@ -1165,16 +1191,41 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         return None
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
+    # With a reserve, check the handoffs and remaining budget after demotions too.
+    pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
+    check_demotion = bool(pool) and ticket.get("on_overdue") == "demote"
+    outcomes, pending = [], []
+    window_handoffs = set(cores) if check_demotion else set()
+    for i, claim in enumerate(claims):
+        same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
+        demoted = _demoted_claim(claim, pool, same_window)
+        outcomes.append((claim, None, demoted) if demoted else (claim, None))
+        if same_window:
+            if demoted or claim.get("on_overdue") == "kill":
+                pending.append(i)
+            if demoted:
+                window_handoffs.update(demoted["cores"])
+    if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
+        return None        # keep the same bound on work under the admission mutex
     delays = False
-    for mask in range(1 << len(claims)):
-        rest = [claim for bit, claim in enumerate(claims) if not mask >> bit & 1]
+    for state in product(*outcomes):
+        rest = [claim for claim in state if claim is not None]
         without = _head_start(config, timed, [claim for claim in rest if not claim.get("backfill")], head)
         if without is None:
             continue
         with_backfill = _head_start(config, timed, rest + [candidate], head)
         if with_backfill is None:
             delays = True
-        elif not with_backfill[1] <= without[1]:
+            if not check_demotion:
+                continue
+            with_backfill = _head_start(config, timed, rest + [{"cores": cores, "background": True}], head)
+            if with_backfill is None:
+                # Only earlier backfills in this head's window must still yield. Their
+                # released states are checked separately in this same enumeration.
+                if any(state[i] is claims[i] for i in pending):
+                    continue
+                return None
+        if not with_backfill[1] <= without[1] | window_handoffs:
             return None
     if not delays:
         return cores, None
@@ -1730,7 +1781,12 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     # on who may enter. Otherwise each can wait for the other's first ticket.
     queue_class = "z-" if background else ""
     claim = slots_dir() / f"claim-{claim_id}.json"
-    deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
+    deadline = time.monotonic() + wait_timeout if wait and wait_timeout is not None else None
+
+    def check_wait_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+
     enqueued_at = now_utc()
     request = {**base, "cores_wanted": wanted, "enqueued_at": enqueued_at, "config_sha256": config_digest(config)}
     if max_seconds is not None:
@@ -1747,15 +1803,16 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     try:
         while True:
             with Mutex():
-                # One snapshot for the whole decision. A file that exists but cannot be read leaves the true
-                # queue order or the claims unknown: no request starts while a queue file ahead of it is
-                # unreadable, and nothing backfills while any queue, claim or delay file is.
+                # An unreadable claim or earlier ticket blocks admission. Backfill also needs
+                # every later ticket and delay file to be readable in this same snapshot.
                 snap = _snapshot()
                 if snap is not None:
                     _check_drain_rollout(snap["claims"])
                 tickets = [] if snap is None else snap["tickets"]
                 tickets.sort(key=lambda ticket: bool(ticket.get("background", False)))
-                if snap is None or any(name.startswith("queue-") and name < ticket.name
+                record = delay_window = None
+                current = config
+                if snap is None or any(name.startswith("claim-") or (name.startswith("queue-") and name < ticket.name)
                                        for name in snap["unreadable"]):
                     pass
                 elif tickets and tickets[0]["id"] == claim_id:
@@ -1768,19 +1825,12 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                         record = _claim_record(base, cores, priority, now_utc(), enqueued_at,
                                                time.monotonic() - queued_mono, config, timed, snap["claims"],
                                                core_pool, alone)
-                        if lent(record):
-                            _set_lending_marker(claim_id, True)
                         if max_seconds is not None:
                             mono = time.monotonic()
                             record.update(max_seconds=max_seconds, on_overdue=on_overdue,
                                           deadline_mono=mono + max_seconds, deadline_at=(datetime.now(
                                               timezone.utc) + timedelta(seconds=max_seconds)).isoformat(
                                               timespec="milliseconds"))
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            config, timed, snap["claims"], base, wanted, core_pool))
-                        break
                 elif max_seconds is not None and len(tickets) > 1 and not snap["unreadable"]:
                     try:
                         current = load_config()
@@ -1796,7 +1846,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                         cores, terms = admitted
                         if terms is not None:
                             terms = dict(terms)
-                            write_json(_delay_window_path(tickets[0]["id"]), terms.pop("delay_window"))
+                            delay_window = terms.pop("delay_window")
                         backfill = {"backfill": True, "max_seconds": max_seconds, "on_overdue": on_overdue,
                                     "head_id": tickets[0]["id"],
                                     "deadline_at": (started + timedelta(seconds=max_seconds)).isoformat(
@@ -1806,17 +1856,24 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                                                enqueued_at, mono - queued_mono, current, timed, snap["claims"],
                                                core_pool, False)
                         record = {**record, **backfill}
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            current, timed, snap["claims"], base, wanted, core_pool))
-                        break
+                if record is not None:
+                    # The locked decision itself can outlast the wait. Check before the first
+                    # admission write, including a lender's marker or a backfill's delay debit.
+                    check_wait_deadline()
+                    if lent(record):
+                        _set_lending_marker(claim_id, True)
+                    if delay_window is not None:
+                        write_json(_delay_window_path(tickets[0]["id"]), delay_window)
+                    write_json(claim, record)
+                    ticket.unlink()
+                    _event("admit", record, old_rules_room=old_rules_room(
+                        current, timed, snap["claims"], base, wanted, core_pool))
+                    break
             if not wait:
                 raise NoRoom(f"{host()} has no {wanted} free cores for {lane}/{work_id} now")
             if adopted and process_state(adopted["pid"], adopted["creation"]) == "absent":
                 raise Refused("worker exited while waiting for CPU slots")
-            if deadline is not None and time.monotonic() > deadline:
-                raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+            check_wait_deadline()
             time.sleep(poll_seconds())
     except BaseException:
         with Mutex():
