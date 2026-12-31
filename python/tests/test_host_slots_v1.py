@@ -2898,6 +2898,22 @@ class UnreadableRecordTests(unittest.TestCase):
             with self.fail_read(folder / "claim-owner.json", vanish=True):
                 self.assertEqual(self.step(tree, grow=True)[1]["cores"], [6, 7])
 
+    def test_retry_after_partial_give_back_does_not_widen_with_an_unreadable_owner(self):
+        folder = slots.slots_dir()
+        slots.write_json(folder / "config.json", {"cores": "7,6", "lending": True})
+        me = "5" * 32
+        self.write(f"claim-{me}", shared(me, [7], [6, 7]))
+        self.write("claim-owner", {"id": "owner", "cores": [6]})
+        tree = AppliedMaskTests.ScriptedTree([6, 7], [(True, False)])
+        with patch.object(slots, "cpu_total", return_value=8):
+            self.assertFalse(self.step(tree, grow=False)[0])
+            self.assertEqual((tree.applied, tree.cores), ([7], [6, 7]))
+            with self.fail_read(folder / "claim-owner.json"):
+                ok, record = self.step(tree, grow=True)
+        self.assertTrue(ok)
+        self.assertEqual(tree.calls, [[7], [7]])
+        self.assertEqual(record["cores"], [7])
+
     def test_unreadable_owners_block_handoffs_until_they_are_known_to_be_gone(self):
         owner = slots.slots_dir() / "claim-owner.json"
         with slots.Mutex():
@@ -3065,7 +3081,8 @@ class UnreadableRecordTests(unittest.TestCase):
         self.write("claim-owner", {"id": "owner", "cores": [5]})
         tree = SharedStepTests.FakeTree([6, 7])
         with patch.object(slots, "cpu_total", return_value=8):
-            with self.subTest(check="growth"), self.fail_read(config, when=iter([True, False]).__next__):
+            failures = iter([True])
+            with self.subTest(check="growth"), self.fail_read(config, when=lambda: next(failures, False)):
                 ok, record = self.step(tree, grow=True)
                 self.assertTrue(ok)
                 self.assertEqual((tree.cores, record["cores"]), ([7], [7]))
