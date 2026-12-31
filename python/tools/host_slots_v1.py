@@ -847,20 +847,10 @@ class Mutex:
             shutil.rmtree(self.path, ignore_errors=True)
 
 
-def _lock_cores(record: dict) -> list[int] | None:
-    """Cores the reservation recorded when it was acquired (acquire --cores), or None."""
-    cores = record.get("cores")
-    if (isinstance(cores, list) and cores and len(set(cores)) == len(cores)
-            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in cores)):
-        return sorted(cores)
-    return None
-
-
 def timed_state() -> dict:
     """The v1 reservation as slots see it. held=False: free. cores=None: the whole host.
-    A live declaration by `timed` names the cores; without one, cores recorded in the lock at
-    acquire do. An unreadable lock, or no live declaration and no recorded cores, means the
-    whole host."""
+    A live declaration by `timed` names the cores. Fall back to the cores recorded at
+    acquire only when the declaration or its owner is known to be absent."""
     try:
         body = read_shared(lock_path())
     except FileNotFoundError:
@@ -876,14 +866,20 @@ def timed_state() -> dict:
     digest = token_hash(record["token"])
     out = {"held": True, "cores": None, "token_sha256": digest,
            "lane": record.get("lane"), "work_id": record.get("work_id"), "acquired_at": record.get("acquired_at")}
-    share = read_json(slots_dir() / f"share-{digest[:16]}.json")
-    live = (share is not None and share.get("token_sha256") == digest
-            and process_state(share.get("pid"), share.get("creation_time")) == "alive")
-    if live:
-        return {**out, "cores": sorted(share["cores"]), "why": "timed work declared its cores"}
-    recorded = _lock_cores(record)
+    try:
+        share = _read_record(slots_dir() / f"share-{digest[:16]}.json")
+    except ValueError:
+        return {**out, "why": "core declaration unreadable: the whole host is reserved"}
+    if share is not None:
+        owner = process_state(share.get("pid"), share.get("creation_time"))
+        declared = _core_list(share.get("cores"))
+        if owner == "alive" and share.get("token_sha256") == digest and declared is not None:
+            return {**out, "cores": sorted(declared), "why": "timed work declared its cores"}
+        if owner != "absent":
+            return {**out, "why": "core declaration uncertain: the whole host is reserved"}
+    recorded = _core_list(record.get("cores"))
     if recorded is not None:
-        return {**out, "cores": recorded, "why": "the reservation recorded its cores when it was acquired"}
+        return {**out, "cores": sorted(recorded), "why": "the reservation recorded its cores when it was acquired"}
     if share is None:
         return {**out, "why": "no core declaration: the whole host is reserved"}
     return {**out, "why": "core declaration is not live: the whole host is reserved"}
@@ -2294,7 +2290,10 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
     share = slots_dir() / f"share-{digest[:16]}.json"
     with Mutex():
         _check_drain_rollout(_required_claims())
-        existing = read_json(share)
+        try:
+            existing = _read_record(share)
+        except ValueError as exc:
+            raise Refused("cannot read the existing core declaration") from exc
         if existing is not None and process_state(existing.get("pid"), existing.get("creation_time")) != "absent":
             raise Refused("this reservation already declared its cores")
         write_json(share, {"schema": SCHEMA, "token_sha256": digest, "cores": sorted(cores), "pid": pid,

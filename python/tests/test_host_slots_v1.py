@@ -3000,6 +3000,51 @@ class UnreadableRecordTests(unittest.TestCase):
                 factory.return_value.start.assert_not_called()
                 self.assertFalse(list(folder.glob("share-*.json")))
 
+    def test_timed_cannot_replace_an_unreadable_declaration_under_the_same_token(self):
+        lock(self.host)
+        share = slots.slots_dir() / f"share-{slots.token_hash(TOKEN)[:16]}.json"
+        with patch.dict(os.environ, {slots.TOKEN_ENV: TOKEN}), patch.object(slots, "cpu_total", return_value=8), \
+                patch.object(slots, "Tree") as factory:
+            factory.return_value.members.return_value = []
+            factory.return_value.start.return_value.wait.return_value = 0
+            for failure in ("readable", "locked read", "torn"):
+                declare(self.host, [6])
+                with self.subTest(failure=failure), ExitStack() as stack:
+                    if failure == "locked read":
+                        reads = iter([False, True])
+                        stack.enter_context(self.fail_read(share, when=lambda: next(reads, False)))
+                    elif failure == "torn":
+                        share.write_text("{ torn")
+                    before = share.read_bytes()
+                    with self.assertRaises(slots.Refused):
+                        slots.timed([7], ["unused"])
+                    factory.assert_not_called()
+                    self.assertEqual(share.read_bytes(), before)
+            declare(self.host, [6])
+            with patch.object(slots, "process_state", return_value="absent"):
+                self.assertEqual(slots.timed([7], ["unused"]), 0)
+            self.assertFalse(share.exists())
+
+    def test_an_uncertain_declaration_cannot_free_cores_outside_the_recorded_set(self):
+        lock(self.host, cores=[0])
+        share = slots.slots_dir() / f"share-{slots.token_hash(TOKEN)[:16]}.json"
+        declare(self.host, [6])
+        self.assertEqual(slots.timed_state()["cores"], [6])
+        for failure in ("unreadable", "unknown owner", "damaged cores"):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                if failure == "unreadable":
+                    stack.enter_context(self.fail_read(share))
+                elif failure == "unknown owner":
+                    stack.enter_context(patch.object(slots, "process_state", return_value="unknown"))
+                else:
+                    declare(self.host, [])
+                self.assertTrue(slots.claim_conflicts([6], False))
+                self.assertIsNone(slots.timed_state()["cores"])
+        with patch.object(slots, "process_state", return_value="absent"):
+            self.assertEqual(slots.timed_state()["cores"], [0])
+        with self.fail_read(share, vanish=True):
+            self.assertEqual(slots.timed_state()["cores"], [0])
+
     def test_status_never_prunes_a_lending_marker_on_a_read_failure(self):
         self.write("claim-owner", shared("owner", [7], [6, 7]))
         slots._set_lending_marker("owner", True)
