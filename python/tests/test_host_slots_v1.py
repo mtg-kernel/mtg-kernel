@@ -2580,6 +2580,42 @@ class BoundedDelayBackfillTests(unittest.TestCase):
         earlier = {"cores": [7], "backfill": True, "on_overdue": "flag"}
         self.assertIsNone(admits(config, FREE, [holder, earlier], [head, small], "t"))
 
+    def test_a_delaying_backfill_may_yield_its_own_cores_but_not_force_another_handoff(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 5, 6, 0]}
+        claims = [{"cores": [6], "background": True}, {"cores": [2, 3]}]
+        for pool in (None, [1, 2, 3, 5, 6]):
+            with self.subTest(pool=pool):
+                head = ticket("head", 4, 3600.0, core_pool=pool)
+                # Once the holder exits and the backfill demotes, taking 0 instead of 5
+                # would move the head onto 6, suspending a different owner.
+                small = bounded("t", 2, on_overdue="demote", core_pool=[0, 1])
+                self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+                self.assertEqual(admits(config, FREE, claims, [head, {**small, "core_pool": [1, 5]}], "t"), [1, 5])
+                self.assertEqual(admits(config, FREE, claims, [head, {**small, "on_overdue": "kill"}], "t"), [0, 1])
+
+    def test_an_earlier_backfill_can_demote_while_the_next_one_is_still_running(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 5, 6, 7, 8, 9, 0]}
+        claims = [{"cores": [8], "background": True}, {"cores": [2, 3, 5]}]
+        head = ticket("head", 6, 3600.0)
+        first = bounded("a", 3, on_overdue="demote", core_pool=[1, 6, 9])
+        cores, terms = slots._backfill_cores(config, FREE, claims, head, first, now=1000.0)
+        window = terms.pop("delay_window")
+        claims.append({"cores": cores, "backfill": True, "on_overdue": "demote", **terms})
+        # With the first backfill demoted, spending core 0 would force a handoff on 8.
+        for action in ("kill", "demote"):
+            with self.subTest(action=action):
+                small = bounded("b", 1, on_overdue=action, core_pool=[0])
+                self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1001.0, window))
+
+    def test_an_unrelated_demotion_the_head_already_needs_does_not_block_safe_backfill(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 5, 6]}
+        earlier = {"cores": [0], "backfill": True, "on_overdue": "demote", "head_id": "old"}
+        claims = [{"cores": [1, 2, 3]}, earlier]
+        tickets = [ticket("head", 3, None), ticket("t", 1, on_overdue="flag", core_pool=[6])]
+        # When the holder exits, core 6 changes neither placement nor handoffs, even if
+        # the older backfill has demoted and the head now takes core 0.
+        self.assertEqual(admits(config, FREE, claims, tickets, "t"), [6])
+
     def test_only_backfills_in_the_heads_delay_window_must_yield_by_its_end(self):
         config = {**CONFIG4, "cores": [0, 1, 2, 3, 7]}
         head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3], config_sha256=slots.config_digest(config))

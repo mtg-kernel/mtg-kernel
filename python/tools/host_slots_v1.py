@@ -1146,27 +1146,17 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
             "deadline_mono": now + own, "delay_window": {"head_id": head["id"], "start_mono": first, "end_mono": last}}
 
 
-def _claim_outcomes(claim: dict, pool: set[int]) -> tuple[dict | None, ...]:
+def _demoted_claim(claim: dict, pool: set[int], same_window: bool) -> dict | None:
     """With a reserve, demotion can differ from both staying and ending. Cores outside the
     head's pool still cost budget, and even a full overlap can change which owners must yield."""
-    if (pool and claim.get("on_overdue") == "demote" and not claim.get("backfill")
+    if (pool and claim.get("on_overdue") == "demote"
             and not claim.get("background") and not claim.get("draining")):
         cores = _guaranteed_cores(claim)
         if pool.intersection(cores):
-            return claim, None, {"cores": cores, "background": True}
-    return claim, None
-
-
-def _after_demotion(claims: list[dict], head: dict, cores: list[int]) -> list[dict]:
-    """Claims the head may still face after this backfill demotes and its delay window ends.
-    Only backfills charged to this head's window have to yield by then."""
-    after = [{"cores": cores, "background": True}]
-    for claim in claims:
-        same_window = claim.get("backfill") and claim.get("delays_head") == head.get("id")
-        action = claim.get("on_overdue") if same_window else None
-        if action != "kill":
-            after.append({**claim, "background": True} if action == "demote" else claim)
-    return after
+            # A demotion outside this delay window is background work the head would
+            # also face without the proposed backfill.
+            return {"cores": cores, "background": True, "backfill": same_window}
+    return None
 
 
 def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, ticket: dict,
@@ -1180,11 +1170,10 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     background cores. If some combination would leave the head waiting on backfills, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
     launcher refuses such a start, so judging its ticket by it would strand the requests behind it). It never
-    starts if it would leave the head waiting on more background cores. A backfill never takes a background
-    claim's cores, so it never suspends one.
+    starts if it would leave the head waiting on more background cores, apart from the delaying
+    backfills' own handoffs. A backfill never takes a background claim's cores, so it never suspends one.
     Only ordinary requests backfill, behind an ordinary head: later ordinary requests overtake a
     background head, so its proof would not hold. Count existing backfills in the enumeration too.
-    Keeping them ordinary is the worst case for capacity since demotion can only free room.
     A timed reservation outranks the queue and may block any cores at any time, so no backfill
     starts while one is held, and none can be proof against one acquired later."""
     if (_max_seconds(ticket) is None or ticket.get("background", False) or head.get("background", False)
@@ -1202,10 +1191,20 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         return None
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
-    # A demoted backfill still occupies budget on cores the head cannot reclaim.
+    # With a reserve, check the handoffs and remaining budget after demotions too.
     pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
-    check_demotion = bool(pool) and ticket.get("on_overdue") == "demote" and not pool.issuperset(cores)
-    outcomes = [_claim_outcomes(claim, pool) for claim in claims]
+    check_demotion = bool(pool) and ticket.get("on_overdue") == "demote"
+    outcomes, pending = [], []
+    window_handoffs = set(cores) if check_demotion else set()
+    for i, claim in enumerate(claims):
+        same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
+        demoted = _demoted_claim(claim, pool, same_window)
+        outcomes.append((claim, None, demoted) if demoted else (claim, None))
+        if same_window:
+            if demoted or claim.get("on_overdue") == "kill":
+                pending.append(i)
+            if demoted:
+                window_handoffs.update(demoted["cores"])
     if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
         return None        # keep the same bound on work under the admission mutex
     delays = False
@@ -1217,9 +1216,16 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         with_backfill = _head_start(config, timed, rest + [candidate], head)
         if with_backfill is None:
             delays = True
-            if check_demotion and _head_start(config, timed, _after_demotion(rest, head, cores), head) is None:
+            if not check_demotion:
+                continue
+            with_backfill = _head_start(config, timed, rest + [{"cores": cores, "background": True}], head)
+            if with_backfill is None:
+                # Only earlier backfills in this head's window must still yield. Their
+                # released states are checked separately in this same enumeration.
+                if any(state[i] is claims[i] for i in pending):
+                    continue
                 return None
-        elif not with_backfill[1] <= without[1]:
+        if not with_backfill[1] <= without[1] | window_handoffs:
             return None
     if not delays:
         return cores, None
