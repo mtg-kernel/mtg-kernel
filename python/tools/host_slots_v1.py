@@ -1743,7 +1743,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     # on who may enter. Otherwise each can wait for the other's first ticket.
     queue_class = "z-" if background else ""
     claim = slots_dir() / f"claim-{claim_id}.json"
-    deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
+    deadline = time.monotonic() + wait_timeout if wait and wait_timeout is not None else None
 
     def check_wait_deadline():
         if deadline is not None and time.monotonic() > deadline:

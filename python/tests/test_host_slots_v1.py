@@ -1589,6 +1589,19 @@ class BackgroundPolicyTests(unittest.TestCase):
         background["draining"] = True
         self.assertIsNone(slots._head_start(config, FREE, claims, ticket("h", 2)))
 
+    def test_partial_handoff_keeps_the_other_background_cores_in_the_budget(self):
+        # A background job can resume when the borrower is demoted. Its other cores still count.
+        for groups in ([[0, 1]], [[0], [1]]):
+            with self.subTest(groups=groups):
+                claims = [{"cores": cores, "background": True} for cores in groups]
+                head = ticket("h", 3, core_pool=[1, 2, 3])
+                self.assertIsNone(slots._head_start(CONFIG4, FREE, claims, head))
+                self.assertEqual(slots._head_start(CONFIG4, FREE, claims, ticket("h", 3)), ({0, 1, 2}, {0, 1}))
+                timed = {"held": True, "cores": [0]}
+                self.assertEqual(slots.available(CONFIG4, timed, claims, background=False), [1, 2])
+                # An earlier handoff on 1 must not charge it twice.
+                self.assertEqual(slots.available(CONFIG4, FREE, claims + [{"cores": [1]}], background=False), [0, 2])
+
     def test_review_states_keep_mains_outcome_for_ordinary_requests_and_predictions(self):
         # review round 1, state 1: preference 0 to 4, ordinary C on 0, 1, 4, background G on 3, a three-core head
         config = {"cores": [0, 1, 2, 3, 4], "keep_free": 0, "priority": "below_normal"}
@@ -1944,11 +1957,14 @@ class OrdinaryAdmissionPathTests(unittest.TestCase):
                     head = ticket("a" * 32, 2, 3600.0, pid=pid, creation_time=creation,
                                   config_sha256=slots.config_digest(slots.load_config()))
                     slots.write_json(folder / f"queue-{1:020d}-{head['id']}.json", head)
-                for elapsed, timeout, expires in ((1.25, 1.0, True), (1.0, 1.0, False), (1.25, None, False)):
+                for elapsed, timeout, expires in ((1.25, 1.0, True), (1.0, 1.0, False), (1.25, None, False),
+                                                  (0.0, 0.0, False), (0.25, 0.0, True)):
                     with self.subTest(backfill=backfill, elapsed=elapsed, timeout=timeout):
                         self.check_wait_deadline(backfill, elapsed, timeout, expires)
+                with self.subTest(backfill=backfill, wait=False):
+                    self.check_wait_deadline(backfill, 1.25, 1.0, expires=False, wait=False)
 
-    def check_wait_deadline(self, backfill, elapsed, timeout, expires):
+    def check_wait_deadline(self, backfill, elapsed, timeout, expires, *, wait=True):
         folder, own = slots.slots_dir(), "b" * 32
         decision = "backfill_admission" if backfill else "available"
         decide = getattr(slots, decision)
@@ -1960,12 +1976,12 @@ class OrdinaryAdmissionPathTests(unittest.TestCase):
             return result
 
         with patch.object(slots, "time", wraps=time) as clock, patch.object(slots, decision, finish), \
+                patch.object(slots, "poll_seconds", side_effect=AssertionError("unexpected second poll")), \
                 patch.object(slots, "write_json", wraps=slots.write_json) as write, \
                 patch.object(slots, "_set_lending_marker", wraps=slots._set_lending_marker) as marker, \
                 patch.object(slots, "_run_claimed", return_value=0) as worker:
             clock.monotonic.return_value = 1000.0
-            clock.sleep.side_effect = AssertionError("expected a decision on the first poll")
-            options = dict(wait=True, wait_timeout=timeout, claim_id=own, shared=not backfill,
+            options = dict(wait=wait, wait_timeout=timeout, claim_id=own, shared=not backfill,
                            max_seconds=60.0, on_overdue="demote")
             if expires:
                 with self.assertRaises(slots.NoRoom):
