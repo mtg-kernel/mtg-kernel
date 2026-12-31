@@ -685,6 +685,39 @@ fn check_blue_tap(play: &mut Play, actor: PlayerId, incarnation: u32) {
 }
 
 #[test]
+fn issue1724_a_creature_type_change_keeps_the_manifested_land_type_hidden() {
+    check(&["Island", "Forest"], |blind, card| {
+        let actor = blind.opponent();
+        let mut play = manifested(blind, card);
+        play.act(Action::Pass);
+        make_blue_human(&mut play, actor);
+        play.look_both("after changing creature types", (actor, true), false);
+
+        // Just dropping all subtypes would make the two graphs equal too.
+        let moment = play.seen.last().unwrap();
+        for reload in [false, true] {
+            let (_, graph) = view(moment, CombatDecisionsV1::Legacy, reload, true);
+            let graph = graph.expect("opponent's graph");
+            let names = &graph.debug.as_ref().unwrap().node_names;
+            let edges = || graph.edge_parent.iter().zip(&graph.edge_child);
+            let manifest = edges()
+                .find(|&(&parent, &child)| {
+                    names[parent as usize] == "PERMANENT"
+                        && names[child as usize].starts_with("Face-down ")
+                })
+                .map(|(&parent, _)| parent)
+                .expect("the manifested permanent");
+            let has = |kind: &str| {
+                edges().any(|(&parent, &child)| parent == manifest && names[child as usize] == kind)
+            };
+            assert!(has("HUMAN") && has("FAERIE") && has("DETECTIVE"));
+            assert!(!has("ISLAND") && !has("FOREST"));
+        }
+        play
+    });
+}
+
+#[test]
 fn issue1724_a_granted_tap_on_a_manifest_does_not_name_its_printed_ability() {
     check(&["Lotus Petal", "Sol Ring"], |blind, card| {
         let actor = blind.opponent();

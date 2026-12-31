@@ -2076,6 +2076,15 @@ impl<'a> Enc<'a> {
         }
     }
 
+    /// A creature-type change keeps noncreature subtypes from the base
+    /// object. On a hidden manifest that base may still say Island or
+    /// Forest. Remove it before applying the public type changes and grants.
+    fn subtypes_after_hidden_upgrade(&self, id: ObjectId) -> Vec<u16> {
+        let mut visible = self.s.clone();
+        visible.objects.get_mut(id).v4.effective_subtype_ids.clear();
+        engine::effective_subtype_ids(&visible, id)
+    }
+
     /// `processPermBattlefield`.
     fn process_permanent(&mut self, id: ObjectId, player: PlayerId, parent: JavaUuid) {
         let s = self.s;
@@ -2098,10 +2107,18 @@ impl<'a> Enc<'a> {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
         } else {
-            for st in engine::effective_subtype_ids(s, id)
-                .into_iter()
-                .filter_map(Subtype::from_stable_id)
+            let subtypes = if hidden.is_some()
+                && o.v4
+                    .creature_upgrade
+                    .as_ref()
+                    .is_some_and(|u| u.creature_types.is_some())
+                && !o.v4.effective_subtype_ids.is_empty()
             {
+                self.subtypes_after_hidden_upgrade(id)
+            } else {
+                engine::effective_subtype_ids(s, id)
+            };
+            for st in subtypes.into_iter().filter_map(Subtype::from_stable_id) {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
         }
