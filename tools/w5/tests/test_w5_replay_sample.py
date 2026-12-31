@@ -206,19 +206,20 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(report['replay_sample'], {})
 
 
-def fake_entry(staging, arm, chain, seed_root, update, size):
+def fake_entry(staging, arm, chain, seed_root, update, size, *, state=None):
     """A staged entry of one selected update with an incompressible trajectory of `size` bytes."""
     seg = Path(staging).parent / 'segs' / chain
     d = seg / 'iterations' / f'{update:06d}'
     a = d / 'attempt-000000'
-    upd = jwrite(a / 'update' / 'update.json', {'after_state_sha256': f'{update:064x}'})
+    state = state or f'{update:064x}'
+    upd = jwrite(a / 'update' / 'update.json', {'after_state_sha256': state})
     (a / 'collect').mkdir(parents=True, exist_ok=True)
     ep = a / 'collect' / 'episode-0000.json'
     ep.write_text(json.dumps({'x': os.urandom(size // 2).hex()}))
     jwrite(a / 'collect' / 'collection.json', {'trajectories': [{'path': ep.as_posix(),
                                                                  'sha256': replay_sample.sha_file(ep)}]})
     jwrite(d / 'complete.json', {'update': {'path': upd.as_posix()}})
-    rec = {'update': update, 'boundary': update + 1, 'iteration': update, 'after_state_sha256': f'{update:064x}'}
+    rec = {'update': update, 'boundary': update + 1, 'iteration': update, 'after_state_sha256': state}
     with mock.patch.object(replay_sample, 'staging_dir', lambda root: Path(staging)):
         return replay_sample.stage_update(None, arm, chain, seed_root, rec, seg, replay_sample.zstd_api())
 
@@ -240,6 +241,112 @@ class ShipTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def assert_kept(self, store, entry, cutoff=None):
+        """One retained update, its manifest pins, actual frames and byte counts all agree."""
+        key = (entry['arm'], entry['chain'], entry['update'])
+        kept, _, _ = replay_sample.store_state(store)
+        self.assertEqual(list(kept[key[0]]), [key])
+        event = kept[key[0]][key]
+        for field in ('seed_root', 'boundary', 'selection_sha256', 'after_state_sha256', 'files'):
+            self.assertEqual(event[field], entry[field])
+        dest = replay_sample.entry_dir(store, *key)
+        self.assertEqual(replay_sample.read_json(dest / 'ENTRY.json'), entry)
+        frames = {dest / (item['path'] + '.zst') for item in entry['files']}
+        self.assertEqual(set(store.rglob('*.zst')), frames)
+        size = sum(p.stat().st_size for p in frames)
+        self.assertEqual(size, entry['zst_bytes'])
+        self.assertEqual(replay_sample.verify(store), {'checked': 1, 'bad': [], 'ok': True})
+        self.assertEqual(replay_sample.store_summary(store), {'arms': {key[0]: {
+            'updates': 1, 'zst_bytes': size, 'raw_bytes': entry['raw_bytes'], 'cutoff': cutoff}}})
+
+    def test_conflicting_replay_is_not_a_duplicate(self):
+        staging, store = self.t / 'staged', self.t / 'store'
+        u = selected_updates('w5/chain1', 1)[0]
+        original = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', u, 0)
+        report = replay_sample.ship(staging, store)
+        self.assertEqual((report['failed'], report['shipped']), ([], 1))
+        self.assert_kept(store, original)
+        manifest = (store / 'MANIFEST.jsonl').read_bytes()
+        # Stage a different state and its real compressed update receipt at exactly the same selection.
+        other = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', u, 0, state='f' * 64)
+        self.assertEqual(original['selection_sha256'], other['selection_sha256'])
+        self.assertNotEqual(original['after_state_sha256'], other['after_state_sha256'])
+        src = replay_sample.entry_dir(staging, 'X8', 'x8-1', u)
+        self.assertTrue(replay_sample.frames_intact(src, other))
+        receipt = next(src.rglob('update.json.zst')).read_bytes()
+        self.assertEqual(json.loads(replay_sample.zstd_api()[2](receipt))['after_state_sha256'],
+                         other['after_state_sha256'])
+        report = replay_sample.ship(staging, store)
+        self.assertTrue((src / 'ENTRY.json').exists(), report)
+        self.assertEqual((report['duplicates'], report['repaired'], report['shipped']), (0, 0, 0))
+        self.assertIn('conflict', report['failed'][0]['reason'])
+        self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
+        self.assert_kept(store, original)
+        self.assertEqual(replay_sample.read_json(src / 'ENTRY.json'), other)
+        self.assertTrue(replay_sample.frames_intact(src, other))
+
+    def test_conflict_in_a_batch_precedes_eviction(self):
+        staging, store = self.t / 'staged', self.t / 'store'
+        winner, u = sorted(selected_updates('w5/chain1', 2),
+                           key=lambda n: replay_sample.selection_hash('w5/chain1', n))
+        old = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 6000)
+        quota = old['zst_bytes']
+        replay_sample.ship(staging, store, quota, 2 * quota)
+        # The first path would evict b before the second path reveals different files at the same state.
+        fake_entry(staging, 'X8', 'a', 'w5/chain1', winner, 100)
+        other = fake_entry(staging, 'X8', 'b', 'w5/chain1', u, 100)
+        self.assertEqual(other['after_state_sha256'], old['after_state_sha256'])
+        report = replay_sample.ship(staging, store, quota, 2 * quota)
+        self.assertEqual(report['evicted'], 0, report)
+        self.assertIn('conflict', report['failed'][0]['reason'])
+        self.assertTrue(replay_sample.frames_intact(replay_sample.entry_dir(staging, 'X8', 'b', u), other))
+        self.assert_kept(store, old)
+
+    def test_interrupted_eviction_without_staging_then_restart(self):
+        staging, store = self.t / 'staged', self.t / 'store'
+        first, middle, last = sorted(selected_updates('w5/chain1', 3),
+                                     key=lambda u: replay_sample.selection_hash('w5/chain1', u))
+        old = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', middle, 6000)
+        quota = old['zst_bytes']
+        replay_sample.ship(staging, store, quota, 2 * quota)
+        self.assert_kept(store, old)
+        manifest = (store / 'MANIFEST.jsonl').read_bytes()
+        new = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', first, 100)
+
+        def interrupt(_, event):
+            self.assertEqual((event['event'], event['update']), ('evict', middle))
+            self.assertFalse(replay_sample.entry_dir(store, 'X8', 'x8-1', middle).exists())
+            raise OSError('interrupted before evict append')
+
+        with mock.patch.object(replay_sample, 'append_event', interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted before evict append'):
+                replay_sample.ship(staging, store, quota, 2 * quota)
+        parked = staging.rename(self.t / 'offline')
+        staging.mkdir()
+        for present in (True, False):
+            if not present:
+                staging.rmdir()
+            for command in (['ship', '--staging', str(staging), '--arm-quota-bytes', str(quota)], ['status']):
+                with self.subTest(staging_exists=present, command=command[0]):
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        code = replay_sample.main(command + ['--store', str(store)])
+                    report = json.loads(output.getvalue())
+                    self.assertNotEqual(code, 0, report)
+                    self.assertNotIn('arms', report)
+                    self.assertIn('incomplete', report['failed'][0]['reason'])
+                    self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
+                    self.assertFalse(list(store.rglob('*.zst')))
+        # Offering the winning sample again completes the deletion and records the original cutoff.
+        report = replay_sample.ship(parked, store, quota, 2 * quota)
+        self.assertEqual((report['failed'], report['evicted'], report['shipped']), ([], 1, 1))
+        self.assert_kept(store, new, old['selection_sha256'])
+        small = fake_entry(staging, 'X8', 'x8-1', 'w5/chain1', last, 100)
+        self.assertLess(new['zst_bytes'] + small['zst_bytes'], quota)
+        self.assertEqual(replay_sample.ship(staging, store, quota, 2 * quota)['refused'], 1)
+        self.assertEqual([e['event'] for e in replay_sample.manifest_events(store)], ['add', 'evict', 'add', 'refuse'])
+        self.assertEqual(replay_sample.ship(staging, store, quota, 2 * quota)['failed'], [])
+        self.assert_kept(store, new, old['selection_sha256'])
 
     def nodes(self, tag):
         """Two nodes' staging, chains 1 to 3 and 4 to 6 of X8, three selected updates each."""
@@ -328,12 +435,15 @@ class ShipTests(unittest.TestCase):
             (keep / entries[0].relative_to(a)).read_text())
         dest = replay_sample.entry_dir(store, first['arm'], first['chain'], first['update'])
         next(dest.rglob('*.zst')).unlink()
+        self.assertNotIn('arms', replay_sample.store_summary(store))  # a partial directory is incomplete too
         # Frames published without their manifest line (a crash before it) are removed.
         orphan = replay_sample.entry_dir(store, 'X8', 'x8-1', 999_999)
         (orphan / 'collect').mkdir(parents=True)
         (orphan / 'collect' / 'episode-0000.json.zst').write_bytes(b'x')
         report = replay_sample.ship(keep, store)
         self.assertEqual((report['repaired'], report['orphans_removed']), (1, 1))
+        self.assertEqual(replay_sample.read_json(dest / 'ENTRY.json'), first)
+        self.assertEqual(report['arms']['X8']['zst_bytes'], sum(p.stat().st_size for p in store.rglob('*.zst')))
         self.assertFalse(orphan.exists())
         self.assertTrue(replay_sample.verify(store)['ok'])
         replay_sample.manifest_events(store)  # the torn tail is ignored on read
@@ -384,8 +494,14 @@ class ShipTests(unittest.TestCase):
         shutil.copytree(entry.parent, copy)
         store = self.t / 'store'
         replay_sample.ship(staging, store)
+        manifest = (store / 'MANIFEST.jsonl').read_bytes()
+        jwrite(copy / 'ENTRY.json', dict(kept, staged_unix=0))  # a new staging time is not a conflict
         report = replay_sample.ship(self.t / 'again', store)  # the same update staged twice ships once
         self.assertEqual((report['duplicates'], report['shipped']), (1, 0))
+        self.assertFalse(copy.exists())
+        self.assertEqual((store / 'MANIFEST.jsonl').read_bytes(), manifest)
+        self.assertEqual(report['arms']['X8']['zst_bytes'], sum(p.stat().st_size for p in store.rglob('*.zst')))
+        self.assertTrue(replay_sample.verify(store)['ok'])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(replay_sample.main(['status', '--store', str(store)]), 0)
             self.assertEqual(replay_sample.main(['selected', 'w5/chain1', '0']), 0)
