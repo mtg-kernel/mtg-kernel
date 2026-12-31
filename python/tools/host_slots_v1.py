@@ -952,12 +952,28 @@ def available(config: dict, timed: dict, claims: list[dict], *, background: bool
     # The CI floor is for background (CI) claims only, which try it first; ordinary work never counts it as room.
     allowed = config["cores"] if ci else [core for core in config["cores"] if core not in floor]
     order = _preferred(allowed, floor) if ci else allowed
-    used = {core for claim in claims if background or not claim.get("background", False) or claim.get("draining")
-            for core in held(claim)}
-    room = len(allowed) - config["keep_free"] - len(used & set(allowed))
-    free = [core for core in order if core not in blocked and core not in used
-            and (core_pool is None or core in core_pool)]
-    return free[:max(0, room)]
+    used, reclaimable = set(), set()
+    for claim in claims:
+        if background or not claim.get("background") or claim.get("draining"):
+            used.update(held(claim))
+        else:
+            reclaimable.update(held(claim))
+    # Background claims retain their cores even while suspended. Charge them once, including
+    # those outside the pool. Taking one of those cores needs no additional budget.
+    room = len(allowed) - config["keep_free"] - len(used.intersection(allowed))
+    new_room = room - len((reclaimable - used).intersection(allowed))
+    free = []
+    for core in order:
+        if len(free) >= room:
+            break
+        if core in blocked or core in used or (core_pool is not None and core not in core_pool):
+            continue
+        if core not in reclaimable:
+            if new_room <= 0:
+                continue
+            new_room -= 1
+        free.append(core)
+    return free
 
 
 def background_order(config: dict, room: list[int]) -> list[int]:
@@ -966,11 +982,8 @@ def background_order(config: dict, room: list[int]) -> list[int]:
     Ordinary admission takes the front of the same order, so this reduces avoidable overlap between ordinary and
     background work at admission; it does not remove it: once other claims end, a later ordinary request can still
     take a background claim's core while other cores are free.
-    A host with a keep_free reserve retains the original order: an ordinary core pool can use the whole
-    allocatable budget, so moving a background claim off that pool could keep it running outside the budget.
-    Ordinary admission and its prediction both use the live claims' cores and their original placement order, so
-    copies with the old and the new rule decide alike on an identical live snapshot; different placement histories
-    can still lead to different later admissions.
+    A host with a keep_free reserve retains the original order: moving a background claim off an
+    ordinary request's pool could leave too little budget for that request.
     """
     if config["keep_free"]:
         return room
@@ -1731,6 +1744,11 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     queue_class = "z-" if background else ""
     claim = slots_dir() / f"claim-{claim_id}.json"
     deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
+
+    def check_wait_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+
     enqueued_at = now_utc()
     request = {**base, "cores_wanted": wanted, "enqueued_at": enqueued_at, "config_sha256": config_digest(config)}
     if max_seconds is not None:
@@ -1747,15 +1765,16 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     try:
         while True:
             with Mutex():
-                # One snapshot for the whole decision. A file that exists but cannot be read leaves the true
-                # queue order or the claims unknown: no request starts while a queue file ahead of it is
-                # unreadable, and nothing backfills while any queue, claim or delay file is.
+                # An unreadable claim or earlier ticket blocks admission. Backfill also needs
+                # every later ticket and delay file to be readable in this same snapshot.
                 snap = _snapshot()
                 if snap is not None:
                     _check_drain_rollout(snap["claims"])
                 tickets = [] if snap is None else snap["tickets"]
                 tickets.sort(key=lambda ticket: bool(ticket.get("background", False)))
-                if snap is None or any(name.startswith("queue-") and name < ticket.name
+                record = delay_window = None
+                current = config
+                if snap is None or any(name.startswith("claim-") or (name.startswith("queue-") and name < ticket.name)
                                        for name in snap["unreadable"]):
                     pass
                 elif tickets and tickets[0]["id"] == claim_id:
@@ -1768,19 +1787,12 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                         record = _claim_record(base, cores, priority, now_utc(), enqueued_at,
                                                time.monotonic() - queued_mono, config, timed, snap["claims"],
                                                core_pool, alone)
-                        if lent(record):
-                            _set_lending_marker(claim_id, True)
                         if max_seconds is not None:
                             mono = time.monotonic()
                             record.update(max_seconds=max_seconds, on_overdue=on_overdue,
                                           deadline_mono=mono + max_seconds, deadline_at=(datetime.now(
                                               timezone.utc) + timedelta(seconds=max_seconds)).isoformat(
                                               timespec="milliseconds"))
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            config, timed, snap["claims"], base, wanted, core_pool))
-                        break
                 elif max_seconds is not None and len(tickets) > 1 and not snap["unreadable"]:
                     try:
                         current = load_config()
@@ -1796,7 +1808,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                         cores, terms = admitted
                         if terms is not None:
                             terms = dict(terms)
-                            write_json(_delay_window_path(tickets[0]["id"]), terms.pop("delay_window"))
+                            delay_window = terms.pop("delay_window")
                         backfill = {"backfill": True, "max_seconds": max_seconds, "on_overdue": on_overdue,
                                     "head_id": tickets[0]["id"],
                                     "deadline_at": (started + timedelta(seconds=max_seconds)).isoformat(
@@ -1806,17 +1818,24 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                                                enqueued_at, mono - queued_mono, current, timed, snap["claims"],
                                                core_pool, False)
                         record = {**record, **backfill}
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            current, timed, snap["claims"], base, wanted, core_pool))
-                        break
+                if record is not None:
+                    # The locked decision itself can outlast the wait. Check before the first
+                    # admission write, including a lender's marker or a backfill's delay debit.
+                    check_wait_deadline()
+                    if lent(record):
+                        _set_lending_marker(claim_id, True)
+                    if delay_window is not None:
+                        write_json(_delay_window_path(tickets[0]["id"]), delay_window)
+                    write_json(claim, record)
+                    ticket.unlink()
+                    _event("admit", record, old_rules_room=old_rules_room(
+                        current, timed, snap["claims"], base, wanted, core_pool))
+                    break
             if not wait:
                 raise NoRoom(f"{host()} has no {wanted} free cores for {lane}/{work_id} now")
             if adopted and process_state(adopted["pid"], adopted["creation"]) == "absent":
                 raise Refused("worker exited while waiting for CPU slots")
-            if deadline is not None and time.monotonic() > deadline:
-                raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+            check_wait_deadline()
             time.sleep(poll_seconds())
     except BaseException:
         with Mutex():
