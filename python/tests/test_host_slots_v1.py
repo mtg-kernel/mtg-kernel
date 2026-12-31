@@ -2859,6 +2859,236 @@ class SharedStepTests(unittest.TestCase):
             assert not ok and record["cores"] == [7, 6]
 
 
+class UnreadableRecordTests(unittest.TestCase):
+    setUp = HostSlotsTests.setUp
+    write = SharedStepTests.write
+    step = SharedStepTests.step
+
+    def fail_read(self, target, *, vanish=False, when=lambda: True):
+        read = slots.read_shared
+
+        def fault(path):
+            if path == target and when():
+                if vanish:
+                    target.unlink()
+                raise OSError("failed read")
+            return read(path)
+
+        return patch.object(slots, "read_shared", fault)
+
+    def test_shared_job_cannot_grow_past_an_unreadable_owner_and_still_gives_back(self):
+        folder = slots.slots_dir()
+        slots.write_json(folder / "config.json", {"cores": "7,6", "lending": True})
+        me = "5" * 32
+        self.write(f"claim-{me}", shared(me, [7], [7]))
+        self.write("claim-owner", {"id": "owner", "cores": [6]})
+        tree = SharedStepTests.FakeTree([7])
+        with patch.object(slots, "cpu_total", return_value=8):
+            self.assertEqual(self.step(tree, grow=True)[1]["cores"], [7])
+            for lending in (False, True):
+                with self.subTest(lending=lending), self.fail_read(folder / "claim-owner.json"):
+                    if lending:
+                        tree.cores = [6, 7]
+                        self.write(f"claim-{me}", shared(me, [7], tree.cores))
+                        slots._set_lending_marker(me, True)
+                    ok, record = self.step(tree, grow=True)
+                    self.assertTrue(ok)
+                    self.assertEqual((tree.cores, record["cores"]), ([7], [7]))
+                    self.assertFalse(slots._marker_path(me).exists())
+            with self.fail_read(folder / "claim-owner.json", vanish=True):
+                self.assertEqual(self.step(tree, grow=True)[1]["cores"], [6, 7])
+
+    def test_unreadable_owners_block_handoffs_until_they_are_known_to_be_gone(self):
+        owner = slots.slots_dir() / "claim-owner.json"
+        with slots.Mutex():
+            for background in (True, False):
+                def busy():
+                    return slots.background_busy([6], "other") if background else slots.claim_conflicts([6], True)
+
+                with self.subTest(background=background):
+                    self.write("claim-owner", {"id": "owner", "cores": [6], "background": background,
+                                               "state": "running", "draining": False})
+                    self.assertTrue(busy())
+                    with self.fail_read(owner):
+                        self.assertTrue(busy())
+                    with self.fail_read(owner, vanish=True):
+                        self.assertFalse(busy())
+            self.write("claim-owner", {"id": "owner", "cores": [6], "background": True, "state": "suspended"})
+            self.assertFalse(slots.background_busy([6], "other"))
+            with patch.object(slots, "process_state", return_value="absent"):
+                self.assertEqual(slots.live_claims(), [])
+                self.assertFalse(owner.exists())
+
+    def test_incomplete_claim_list_blocks_start_budget_and_drainer_resume(self):
+        folder = slots.slots_dir()
+        self.write("claim-me", {"id": "me", "cores": [6], "background": True, "state": "suspended"})
+        owner = folder / "claim-owner.json"
+        owner.write_text("{ torn")
+        with slots.Mutex():
+            for failure in ("torn", "scan"):
+                with self.subTest(failure=failure), ExitStack() as stack:
+                    if failure == "scan":
+                        owner.unlink()
+                        stack.enter_context(patch.object(slots.os, "scandir", side_effect=OSError("no listing")))
+                    with self.subTest(check="budget"):
+                        self.assertTrue(slots._budget_wait("me"))
+                    with self.subTest(check="drain"):
+                        self.assertTrue(slots._drain_conflict(MagicMock(cores=[6]), folder / "claim-me.json",
+                                                              "me", [6], True, False, True))
+            self.assertFalse(slots._budget_wait("me"))
+            self.assertFalse(slots._drain_conflict(MagicMock(cores=[6]), folder / "claim-me.json",
+                                                   "me", [6], True, False, True))
+
+    def test_invalid_live_footprint_is_not_a_free_core(self):
+        with slots.Mutex():
+            for cores in ([], ["6"], [[6]]):
+                with self.subTest(cores=cores):
+                    self.write("claim-owner", {"id": "owner", "cores": cores, "background": True})
+                    self.assertTrue(slots.background_busy([6], "other"))
+                    self.assertIn("claim-owner.json", slots._snapshot()["unreadable"])
+
+    def test_admitted_worker_waits_for_a_complete_view_before_starting(self):
+        folder = slots.slots_dir()
+        self.write("claim-me", {"id": "me", "cores": [6]})
+        self.write("claim-owner", {"id": "owner", "cores": [6], "background": True, "state": "running"})
+        owner = folder / "claim-owner.json"
+        tree = MagicMock(cores=[6])
+        tree.members.return_value = []
+        tree.start.return_value.wait.return_value = 0
+
+        def release(_):
+            tree.start.assert_not_called()
+            owner.unlink()
+
+        with self.fail_read(owner), patch.object(slots, "Tree", return_value=tree), \
+                patch.object(slots.time, "sleep", side_effect=release) as pause, patch.object(slots.signal, "signal"):
+            self.assertEqual(slots._run_claimed(folder / "claim-me.json", [6], "normal", ["probe"], None, "me"), 0)
+            pause.assert_called_once()
+            tree.start.assert_called_once()
+            tree.kill.assert_not_called()
+
+    def test_timed_handoff_refuses_unreadable_owner_before_and_after_declaration(self):
+        folder = slots.slots_dir()
+        lock(self.host)
+        self.write("claim-owner", {"id": "owner", "cores": [6], "state": "running"})
+        for after in (False, True):
+            def fail_now():
+                return not after or any(folder.glob("share-*.json"))
+
+            with self.subTest(after=after), patch.dict(os.environ, {slots.TOKEN_ENV: TOKEN}), \
+                    patch.object(slots, "cpu_total", return_value=8), patch.object(slots, "Tree") as factory, \
+                    self.fail_read(folder / "claim-owner.json", when=fail_now):
+                factory.return_value.members.return_value = []
+                with self.assertRaises(slots.Refused):
+                    slots.timed([6], ["unused"], vacate_seconds=0)
+                factory.return_value.start.assert_not_called()
+                self.assertFalse(list(folder.glob("share-*.json")))
+
+    def test_status_never_prunes_a_lending_marker_on_a_read_failure(self):
+        self.write("claim-owner", shared("owner", [7], [6, 7]))
+        slots._set_lending_marker("owner", True)
+        with self.fail_read(slots.slots_dir() / "claim-owner.json"):
+            with self.assertRaises(slots.Refused):
+                slots.status()
+        self.assertTrue(slots._marker_path("owner").exists())
+
+    def test_config_defaults_require_confirmed_absence(self):
+        folder = slots.slots_dir()
+        config = folder / "config.json"
+        slots.write_json(config, {"cores": "0-2", "keep_free": 1})
+        stat = os.stat
+
+        def uncertain(path, *args, **kwargs):
+            if path == config:
+                raise PermissionError("unknown file state")
+            return stat(path, *args, **kwargs)
+
+        with patch.object(slots, "cpu_total", return_value=4), patch.object(slots, "_run_claimed", return_value=0):
+            for failure in ("readable", "unreadable", "uncertain", "torn", "non-object", "invalid UTF-8"):
+                with ExitStack() as stack:
+                    if failure in ("unreadable", "uncertain"):
+                        stack.enter_context(self.fail_read(config))
+                        if failure == "uncertain":
+                            stack.enter_context(patch.object(slots.os, "stat", uncertain))
+                    elif failure != "readable":
+                        config.write_bytes({"torn": b"{", "non-object": b"[]", "invalid UTF-8": b"\xff"}[failure])
+                    for wanted, options in ((1, {"core_pool": [3], "pool_reason": "isolation"}), (3, {})):
+                        with self.subTest(failure=failure, wanted=wanted), patch.object(
+                                slots, "write_json", wraps=slots.write_json) as write:
+                            with self.assertRaises(ValueError):
+                                slots.run("l", "test", wanted, ["unused"], **options)
+                            write.assert_not_called()
+            with self.fail_read(config, vanish=True):
+                self.assertEqual(slots.load_config(), {"cores": [3, 2, 1, 0], "keep_free": 0,
+                                                       "priority": "below_normal"})
+            self.assertEqual(slots.run("l", "test", 3, ["unused"]), 0)
+
+    def test_config_failure_after_queueing_blocks_claim_marker_and_delay_writes(self):
+        folder = slots.slots_dir()
+        config = folder / "config.json"
+        slots.write_json(config, {"cores": "3-0", "lending": True})
+        with patch.object(slots, "cpu_total", return_value=4):
+            for backfill in (False, True):
+                if backfill:
+                    self.write("claim-owner", {"id": "owner", "cores": [0]})
+                    self.write(f"queue-{1:020d}-{'a' * 32}", ticket("a" * 32, 4, 3600.,
+                               config_sha256=slots.config_digest(slots.load_config())))
+                own = "b" * 32
+                with self.subTest(backfill=backfill), self.fail_read(
+                        config, when=lambda: any(folder.glob(f"queue-*-{own}.json"))), \
+                        patch.object(slots, "write_json", wraps=slots.write_json) as write, \
+                        patch.object(slots, "_set_lending_marker") as marker, \
+                        patch.object(slots, "_run_claimed", return_value=0) as worker:
+                    with self.assertRaises((slots.NoRoom, ValueError)):
+                        slots.run("l", "test", 1 if backfill else 2, ["unused"], shared=not backfill,
+                                  claim_id=own, max_seconds=60., on_overdue="demote")
+                    self.assertFalse(any(c.args[0].name.startswith(("claim-", "delay-")) for c in write.call_args_list))
+                    self.assertFalse(list(folder.glob(f"queue-*-{own}.json")))
+                    marker.assert_not_called()
+                    worker.assert_not_called()
+
+    def test_damaged_config_fields_refuse_instead_of_dropping_restrictions(self):
+        with patch.object(slots, "cpu_total", return_value=4):
+            for raw in ({"cores": None}, {"keep_free": None}, {"ci_floor": []}, {"keep_free": 0.5}):
+                with self.subTest(raw=raw):
+                    slots.write_json(slots.slots_dir() / "config.json", raw)
+                    with self.assertRaises(ValueError):
+                        slots.load_config()
+
+    def test_failed_config_reread_closes_growth_and_blocks_budget_dependent_resume(self):
+        folder = slots.slots_dir()
+        config = folder / "config.json"
+        slots.write_json(config, {"cores": "7,6,5", "lending": True})
+        me = "5" * 32
+        claim = folder / f"claim-{me}.json"
+        self.write(f"claim-{me}", shared(me, [7], [6, 7]))
+        self.write("claim-owner", {"id": "owner", "cores": [5]})
+        tree = SharedStepTests.FakeTree([6, 7])
+        with patch.object(slots, "cpu_total", return_value=8):
+            with self.subTest(check="growth"), self.fail_read(config, when=iter([True, False]).__next__):
+                ok, record = self.step(tree, grow=True)
+                self.assertTrue(ok)
+                self.assertEqual((tree.cores, record["cores"]), ([7], [7]))
+            self.write(f"claim-{me}", shared(me, [7], [6, 7]))
+            tree.cores = [6, 7]
+            with slots.Mutex(), self.fail_read(config):
+                with self.subTest(check="start"):
+                    self.assertTrue(slots._budget_wait(me))
+                with self.subTest(check="drain"):
+                    self.assertTrue(slots._drain_conflict(tree, claim, me, [7], False, True, True))
+            with slots.Mutex():
+                self.assertFalse(slots._drain_conflict(tree, claim, me, [7], False, True, True))
+
+    def test_submit_rejects_a_damaged_config_before_publishing_a_detached_request(self):
+        (slots.slots_dir() / "config.json").write_text("{ torn")
+        log = self.tmp_path / "submit.log"
+        with patch.object(slots.subprocess, "Popen") as start:
+            with self.assertRaises(ValueError):
+                slots.submit(["--lane", "l", "--work-id", "test", "--cores", "1"], ["unused"], str(log))
+            start.assert_not_called()
+            self.assertFalse(log.exists())
+
+
 class PlacementOptionTests(unittest.TestCase):
     setUp = HostSlotsTests.setUp
 
