@@ -2185,25 +2185,23 @@ def _budget_wait(claim_id: str) -> bool:
 
 
 def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share: dict | None) -> str | None:
-    """Apply the claim's own --on-overdue action once its deadline passed (under the admission mutex, by the
-    runner that owns the job, so only this claim's own processes are ever touched). Returns the action taken, or
-    None when nothing happened yet (not due, or a shared claim could not yet narrow to its guarantee)."""
-    if overdue.get("done") or time.monotonic() <= overdue["deadline_mono"]:
-        return None
+    """Apply the expired claim's action under the admission mutex. Return None to retry
+    if narrowing or publication failed. Only this runner handles its own job."""
     action = overdue["action"]
-    if action == "demote" and share is not None:
-        # A demoted claim is background work: it lends nothing, so it narrows to its guarantee first.
-        if not tree.set_cores(share["guaranteed"]):
-            return None
-        if not _update_claim_locked(claim, cores=tree.cores, shared=False):
-            return None
-        if not _record_lends(claim):
-            _set_lending_marker(claim_id, False)
     fields = {"overdue": True, "overdue_action": action, "overdue_at": now_utc()}
     if action == "demote":
+        if share is not None:
+            # A drainer may already have returned every lent core. Confirm the mask
+            # before publishing the new footprint and allocation class together.
+            keep = share["guaranteed"]
+            if (tree.cores != keep or tree.applied != keep) and not tree.set_cores(keep):
+                return None
+            fields.update(cores=tree.cores, shared=False)
         fields.update(background=True, draining=False)
     if not _update_claim_locked(claim, **fields) and action != "kill":
         return None           # retried next poll; a kill does not depend on its record
+    if action == "demote" and share is not None and not _record_lends(claim):
+        _set_lending_marker(claim_id, False)
     overdue["done"] = True
     if action != "kill":
         _event("overdue", {"id": claim_id, "cores": tree.cores}, action=action)
@@ -2255,6 +2253,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
         code = None
         kill_pending = False
         vacated = False
+        protect_drain = background or share is not None
         grow_at = time.monotonic() + grow_seconds()
         while True:
             if kill_pending:
@@ -2280,21 +2279,28 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                     if ended_helpers is not None:
                         ended_helpers.extend(ended)
             with Mutex():
-                if overdue is not None and code is None:
+                # The limit covers the whole claim, including descendants left after command exit.
+                if overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]:
+                    # The last helper may have exited while we waited for the mutex.
+                    if code is not None and not tree.members():
+                        break
                     action = _overdue_step(tree, claim, claim_id, overdue, share)
                     if action == "demote":
                         share, background, guard = None, True, tree.cores
+                        # A demoted tree must yield even after command exit. Marking it
+                        # draining again would prevent ordinary work from taking its cores.
+                        protect_drain = False
                     elif action == "kill":
                         kill_pending = True
                 complete = None
-                if code is None or not (background or share):
+                if code is None or not protect_drain:
                     narrowed = _share_step(tree, claim, claim_id, share, grow=False) if share else True
                     conflict = claim_conflicts(guard, background) or not narrowed
-                    if conflict and code is None and (background or share):
+                    if conflict and code is None and protect_drain:
                         # An exit can race a complete or partial suspension. Recheck before acknowledging it.
                         complete = tree.set_suspended(True)
                         code = child.poll()
-                if code is not None and (background or share):
+                if code is not None and protect_drain:
                     if share:
                         # If narrowing fails, drain using the still-published footprint.
                         _share_step(tree, claim, claim_id, share, grow=False, draining=True)
@@ -2310,7 +2316,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                             # The job's mask or record is not settled: suspend until a later step settles it.
                             vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
                         grow_at = time.monotonic() + grow_seconds()
-            if code is not None:
+            if code is not None and not kill_pending:
                 time.sleep(poll_seconds())
         return code
     except BaseException:

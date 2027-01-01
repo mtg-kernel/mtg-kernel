@@ -4353,8 +4353,275 @@ class PoolReasonTransitionTests(unittest.TestCase):
         assert proc.returncode == 0 and "unspecified" in err and slots.POOL_REASON_REQUIRED_FROM in err, err
 
 
+class DrainingDeadlineTests(unittest.TestCase):
+    """Drive the runner with a completed command and a descendant that outlives it."""
+    setUp = HostSlotsTests.setUp
+    write = SharedStepTests.write
+
+    def drain(self, action, *, shared, system, finish=2.5, kill_ok=True, late_exit=False, narrow_at=0.0, observe=None):
+        folder = slots.slots_dir()
+        cid = "a" * 32
+        claim = folder / f"claim-{cid}.json"
+        slots.write_json(folder / "config.json", {"cores": "7,5,9,13", "keep_free": 1, "lending": True})
+        self.write("claim-peer", {"id": "peer", "cores": [9], "state": "running"})
+        peer = (folder / "claim-peer.json").read_bytes()
+        tree = MagicMock(cores=[5, 7] if shared else [7], suspended=set())
+        tree.applied = tree.cores
+        tree.end_idle_helpers.return_value = []
+        child = tree.start.return_value
+        samples, events = {}, []
+
+        def wait(timeout):
+            if late_exit and child.wait.call_count == 1:
+                clock.monotonic.return_value = 1.5
+                raise subprocess.TimeoutExpired("probe", timeout)
+            return 23
+
+        def narrow(cores):
+            if clock.monotonic() < narrow_at:
+                tree.applied = None
+                return False
+            tree.cores = tree.applied = sorted(cores)
+            return True
+
+        def suspend(stop):
+            tree.suspended = {120} if stop else set()
+            return True
+
+        def kill():
+            self.assertFalse((folder / ".mutex").exists())
+            self.assertEqual(clock.monotonic(), 1.5, "kill must not wait another drain poll")
+            self.assertEqual(slots.read_json(claim)["overdue_action"], "kill")
+            if kill_ok:
+                tree.members.side_effect = None
+                tree.members.return_value = []
+            return kill_ok
+
+        def tick(delay):
+            now = clock.monotonic()
+            self.assertEqual(delay, 0.5)
+            self.assertLess(now, finish)
+            samples[now] = slots.read_json(claim)
+            if observe is not None:
+                observe(now, samples[now], tree)
+            clock.monotonic.return_value = now + delay
+
+        def event(kind, record, **extra):
+            if kind == "overdue":
+                self.assertTrue((folder / ".mutex").exists())
+                self.assertEqual(record["id"], cid)
+                events.append((clock.monotonic(), extra))
+
+        child.wait.side_effect = wait
+        tree.members.side_effect = lambda: [120] if clock.monotonic() < finish else []
+        tree.set_cores.side_effect = narrow
+        tree.set_suspended.side_effect = suspend
+        tree.kill_members.side_effect = kill
+        with patch.object(slots, "root_dir", return_value=self.host), patch.object(slots, "os", wraps=os) as api, \
+                patch.object(slots, "time", wraps=time) as clock, patch.object(slots, "poll_seconds", return_value=0.5), \
+                patch.object(slots, "cpu_total", return_value=16), patch.object(slots, "Tree", return_value=tree), \
+                patch.object(slots, "_event", event), patch.object(slots.signal, "signal"):
+            api.name, api.environ = system, os.environ
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = tick
+            code = slots.run("lane", "probe", 2 if shared else 1, ["probe"], claim_id=cid, shared=shared,
+                             max_seconds=1.0, on_overdue=action)
+        self.assertEqual(code, 23)
+        self.assertEqual(child.wait.call_count, 2 if late_exit else 1)
+        self.assertEqual(tree.end_idle_helpers.called, system == "nt")
+        self.assertFalse(claim.exists())
+        self.assertFalse(slots._marker_path(cid).exists())
+        self.assertEqual((folder / "claim-peer.json").read_bytes(), peer)
+        tree.kill.assert_not_called()
+        return samples, events, tree
+
+    def test_limits_apply_once_after_exit_but_not_at_the_exact_deadline(self):
+        for system in ("nt", "posix"):
+            for shared in (False, True):
+                for action in ("flag", "demote", "kill"):
+                    with self.subTest(system=system, shared=shared, action=action):
+                        samples, events, tree = self.drain(action, shared=shared, system=system)
+                        self.assertNotIn("overdue", samples[1.0])
+                        self.assertEqual(samples[1.0]["cores"], [7])
+                        self.assertEqual(bool(samples[1.0].get("draining")), shared)
+                        expected = {"action": action}
+                        if action == "kill":
+                            expected["ended"] = True
+                        self.assertEqual(events, [(1.5, expected)])
+                        self.assertEqual(tree.kill_members.call_count, int(action == "kill"))
+                        if action != "kill":
+                            record = samples[2.0]
+                            self.assertTrue(record["overdue"])
+                            self.assertEqual(record["overdue_action"], action)
+                            self.assertEqual(record["background"], action == "demote")
+                            self.assertEqual(bool(record.get("draining")), shared and action == "flag")
+
+    def test_an_early_drain_never_takes_an_overdue_action(self):
+        for system in ("nt", "posix"):
+            for shared in (False, True):
+                for action in ("flag", "demote", "kill"):
+                    with self.subTest(system=system, shared=shared, action=action):
+                        samples, events, tree = self.drain(action, shared=shared, system=system, finish=0.5)
+                        self.assertEqual(events, [])
+                        self.assertNotIn("overdue", samples[0.0])
+                        tree.kill_members.assert_not_called()
+
+    def test_last_member_can_exit_before_the_limit_while_the_runner_waits_for_the_mutex(self):
+        def finish_after_snapshot(now, record, tree):
+            if now == 0.0:
+                def last_snapshot():
+                    # The next snapshot sees a helper at 0.5. It exits before 1.0,
+                    # but the runner cannot act on that snapshot until 1.5.
+                    tree.members.side_effect = None
+                    tree.members.return_value = []
+                    slots.time.monotonic.return_value = 1.5
+                    return [120]
+                tree.members.side_effect = last_snapshot
+
+        for system in ("nt", "posix"):
+            with self.subTest(system=system):
+                _, events, tree = self.drain("kill", shared=False, system=system, observe=finish_after_snapshot)
+                self.assertEqual(events, [])
+                tree.kill_members.assert_not_called()
+
+    def test_failed_kill_keeps_the_claim_until_the_last_member_exits(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                samples, events, tree = self.drain("kill", shared=shared, system="nt", kill_ok=False)
+                self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+                tree.kill_members.assert_called_once_with()
+                self.assertTrue(samples[2.0]["kill_failed"])
+                self.assertEqual(slots.held(samples[2.0]), [7])
+
+    def test_a_shared_drainer_already_on_its_guarantee_can_demote_without_resetting_affinity(self):
+        def refuse_further_changes(now, record, tree):
+            if now == 1.0:
+                self.assertEqual(tree.applied, record["guaranteed"])
+                tree.set_cores.side_effect = None
+                tree.set_cores.return_value = False
+
+        samples, events, tree = self.drain("demote", shared=True, system="nt", observe=refuse_further_changes)
+        self.assertEqual(events, [(1.5, {"action": "demote"})])
+        self.assertTrue(samples[1.5]["background"])
+        tree.set_cores.assert_called_once_with([7])
+
+    def test_failed_narrowing_retains_the_full_drain_until_demotion_can_release_the_lent_core(self):
+        markers = {}
+
+        def observe(now, record, tree):
+            markers[now] = slots._marker_path(record["id"]).exists()
+            self.assertEqual(slots.held(record), tree.cores)
+
+        samples, events, _ = self.drain("demote", shared=True, system="posix", narrow_at=2.0, observe=observe)
+        before, after = samples[1.5], samples[2.0]
+        self.assertTrue(before["shared"] and before["draining"] and markers[1.5])
+        self.assertEqual(before["cores"], [5, 7])
+        self.assertNotIn("overdue", before)
+        self.assertTrue(after["background"])
+        self.assertFalse(after["shared"] or after["draining"] or markers[2.0])
+        self.assertEqual(after["cores"], [7])
+        self.assertEqual(events, [(2.0, {"action": "demote"})])
+
+    def test_failed_demotion_keeps_the_shared_drain_until_publication_succeeds(self):
+        write = slots.write_json
+        attempts = []
+
+        def publish(path, record):
+            if record.get("overdue_action") == "demote":
+                attempts.append(record)
+                if len(attempts) == 1:
+                    raise OSError("demotion not published")
+            write(path, record)
+
+        with patch.object(slots, "write_json", publish):
+            samples, events, _ = self.drain("demote", shared=True, system="posix")
+        before, after = samples[1.5], samples[2.0]
+        self.assertTrue(before["shared"] and before["draining"])
+        self.assertFalse(before["background"])
+        self.assertNotIn("overdue", before)
+        self.assertEqual(slots.held(before), [7])
+        self.assertTrue(after["background"])
+        self.assertFalse(after["shared"] or after["draining"])
+        self.assertEqual(events, [(2.0, {"action": "demote"})])
+
+    def test_demoted_descendants_yield_even_if_the_command_exits_after_demotion(self):
+        borrower = slots.slots_dir() / "claim-borrower.json"
+
+        def handoff(now, record, tree):
+            if now < 1.5:
+                return
+            self.assertTrue(record["background"])
+            self.assertFalse(record["draining"])
+            self.assertFalse(record.get("shared"))
+            self.assertEqual(record["cores"], [7])
+            self.assertEqual(tree.cores, [7])
+            self.assertFalse(slots._marker_path(record["id"]).exists())
+            self.assertEqual(record["state"], "suspended" if now in (2.0, 2.5) else "running")
+            self.assertEqual(bool(tree.suspended), record["state"] == "suspended")
+            if now == 1.5:
+                config = slots.load_config()
+                with slots.Mutex():
+                    claims = slots.live_claims()
+                    self.assertEqual(slots.available(config, FREE, claims, background=False, core_pool=[7]), [7])
+                    self.assertEqual(slots.available(config, FREE, claims, core_pool=[7]), [])
+                    self.assertEqual(slots.available(config, FREE, claims, background=False, core_pool=[5, 13]), [5])
+                    self.assertTrue(slots.background_busy([7], "borrower"))
+                self.write("claim-borrower", {"id": "borrower", "cores": [7], "state": "running"})
+            elif now == 2.0:
+                with slots.Mutex():
+                    self.assertFalse(slots.background_busy([7], "borrower"))
+                borrower.unlink()
+                lock(self.host, cores=[7])
+            elif now == 2.5:
+                (self.host / "TESTHOST.lock").unlink()
+
+        for system in ("nt", "posix"):
+            for shared in (False, True):
+                for late_exit in (False, True):
+                    with self.subTest(system=system, shared=shared, late_exit=late_exit):
+                        samples, events, tree = self.drain("demote", shared=shared, system=system, finish=3.5,
+                                                          late_exit=late_exit, observe=handoff)
+                        self.assertEqual(events, [(1.5, {"action": "demote"})])
+                        self.assertEqual(samples[3.0]["state"], "running")
+                        tree.kill_members.assert_not_called()
+
+
 class KillOutsideMutexTests(unittest.TestCase):
     """review v6 (Fable) #2: a kill never holds the admission mutex, and a member that refuses to die is bounded."""
+
+    def test_windows_kill_skips_the_runner_and_a_pid_reused_outside_its_job(self):
+        tree = slots.Tree.__new__(slots.Tree)
+        tree.job, tree.suspended = object(), {120}
+        runner, helper, reused = 100, 120, 130
+        snapshot = [runner, helper, reused]
+        members = MagicMock(side_effect=[snapshot, snapshot, [runner]])
+        resume, terminate = MagicMock(), MagicMock()
+
+        def in_job(handle, job, inside):
+            self.assertIs(job, tree.job)
+            inside.value = handle in (runner, helper)
+            return True
+
+        with patch.object(slots, "os") as api, patch.object(slots, "time") as clock, \
+                patch.multiple(slots, create=True, _job_members=members, PROCESS_QUERY_LIMITED_INFORMATION=1,
+                               PROCESS_SUSPEND_RESUME=2, _OpenProcess=lambda access, inherit, pid: pid,
+                               _IsProcessInJob=in_job, _NtResumeProcess=resume, _TerminateProcess=terminate,
+                               _CloseHandle=MagicMock(), wintypes=MagicMock(), ctypes=MagicMock(byref=lambda v: v)):
+            api.name = "nt"
+            api.getpid.return_value = runner
+            clock.monotonic.return_value = 0.0
+            self.assertTrue(tree.kill_members())
+        resume.assert_called_once_with(helper)
+        terminate.assert_called_once_with(helper, 1)
+
+    def test_posix_kill_targets_only_the_exited_commands_process_group(self):
+        tree = slots.Tree.__new__(slots.Tree)
+        tree.child = MagicMock(pid=110, returncode=23)
+        with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
+            api.name = "posix"
+            self.assertTrue(tree.kill_members())
+        self.assertEqual([call.args for call in api.killpg.call_args_list],
+                         [(110, signals.SIGKILL), (110, signals.SIGCONT)])
 
     def test_the_kill_runs_with_the_mutex_released_and_a_survivor_is_recorded(self):
         locked = [False]
