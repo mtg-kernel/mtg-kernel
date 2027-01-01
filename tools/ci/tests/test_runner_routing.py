@@ -952,6 +952,23 @@ class MatrixTests(unittest.TestCase):
                 self.assertGreaterEqual(len(used), 5)
                 self.assertEqual(set(used), {shared})
 
+    def assert_cube_filters(self, filters, names, expected):
+        # Count each substring match before the runner takes the union.
+        selected = []
+        for selector in filters:
+            matches = [name for name in names if selector in name]
+            self.assertTrue(selector and matches, f"No test matches {selector!r}")
+            selected.extend(matches)
+        self.assertCountEqual(selected, expected)
+
+    def test_cube_filters_reject_missing_overlapping_empty_and_wrong_matches(self):
+        expected = ["derive_seed_matches_the_python_port", "pod_game_seats_match_the_python_port"]
+        names = [*expected, "a15_frozen_episode_replay_matches_runner"]
+        for filters in (["derive_seed"], ["python_port", "derive_seed"], ["python_port", "typo"],
+                        ["derive_seed", "a15_frozen"], ["python_port", "a15_frozen"]):
+            with self.subTest(filters=filters), self.assertRaises(AssertionError):
+                self.assert_cube_filters(filters, names, expected)
+
     def test_the_cube_examples_run_once_on_the_shared_build(self):
         # #1155: run every launcher test with the example's required features.
         import tomllib
@@ -973,15 +990,54 @@ class MatrixTests(unittest.TestCase):
         command = prefix + "cube_training_launcher_v1"
         # #1342: the tests of the panel's supervisor exist only in this example.
         supervisor = prefix + "cube_t13_panel_v1"
-        census = ("python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures "
-                  "--example cube_b_census_v1 issue1342_")
         # All commands must run outside the Linux-only limit, including on Windows.
-        script = step.split("        run: |\n", 1)[1].splitlines()
-        self.assertEqual([line.strip() for line in script if line.strip()],
-                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, supervisor,
-                          census])
-        for example_command in (command, supervisor, census):
-            self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(example_command), 1)
+        script = step.split("        run: |\n", 1)[1].replace("\\\n", " ")
+        lines = [line.strip() for line in script.splitlines() if line.strip()]
+        before_filters = ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, supervisor]
+        self.assertEqual(lines[:len(before_filters)], before_filters)
+        census, seeds = lines[len(before_filters):]
+        workflow = WORKFLOW.read_text(encoding="utf-8").replace("\\\n", " ")
+        for example_command in (command, supervisor):
+            self.assertEqual(workflow.count(example_command), 1)
+
+        def filters(line, kind, target):
+            args = shlex.split(line)
+            prefix = ["python", "python/tools/run_rust_lib_filters.py", "--features",
+                      "eternal-fixtures,m5-driver-fixtures", kind, target]
+            self.assertEqual(args[:len(prefix)], prefix)
+            self.assertEqual(len(re.findall(rf"{kind}(?:\s+|=){target}\b", workflow)), 1, target)
+            return args[len(prefix):]
+
+        census_filters = filters(census, "--example", "cube_b_census_v1")
+        seed_filters = filters(seeds, "--test", "cube_read_seed_goldens_v1")
+        self.assertIn("issue1342_", census_filters)
+
+        # The seed target also contains the frozen A1.5 replay. The census example includes
+        # a second test module, so even "tests::" would overlap the issue1342_ filter.
+        def rust_tests(path, module=""):
+            source = (root / "mtg-kernel" / path).read_text(encoding="utf-8")
+            return [module + name for name in re.findall(r"^\s*#\[test\]\s+fn\s+(\w+)", source, re.MULTILINE)]
+
+        seed_names = rust_tests("tests/cube_read_seed_goldens_v1.rs")
+        self.assertIn("a15_frozen_episode_replay_matches_runner", seed_names)
+        self.assert_cube_filters(seed_filters, seed_names, [
+            "splitmix64_matches_the_published_vector",
+            "derive_seed_matches_the_python_port",
+            "pod_game_seats_match_the_python_port",
+            "build_seeds_match_the_python_port",
+        ])
+        local = rust_tests("examples/cube_b_census_v1.rs", "tests::")
+        included = rust_tests("examples/cube_b_census_v1/dealt_hand_tests.rs", "dealt_hand_tests::")
+        existing = [name for name in included if "issue1342_" in name]
+        self.assertEqual(len(existing), 6)
+        self.assert_cube_filters(census_filters, local + included, [
+            *existing,
+            "tests::drafted_and_dealt_stack_caps_are_recorded_and_checked",
+            "tests::heartbeat_preserves_drafted_and_dealt_output_bytes",
+            "tests::decision_progress_resets_the_watchdog",
+            "tests::heartbeat_file_keeps_a_slow_worker_alive_until_its_decisions_stop",
+        ])
+
         features = command.split("--features ", 1)[1].split()[0].split(",")
         for entry in (example, panel):
             self.assertLessEqual(set(entry["required-features"]), set(features))
