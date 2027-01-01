@@ -17,6 +17,7 @@ pub(super) fn waiting(state: &GameState) -> bool {
     }
     use crate::effect::{EffectOp, PendingEffectChoice};
     use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_legacy_e5b_v1::E5bOpV1;
     use crate::eternal_legacy_e8a_v1::E8aOpV1;
     use crate::standard_cards_v1::StandardOpV1;
 
@@ -37,16 +38,19 @@ pub(super) fn waiting(state: &GameState) -> bool {
     };
     let target = |t: &Target| matches!(t, Target::Object(id) if mox(*id));
     if let Some(row) = state.stack.last() {
-        // Kitten can target a Mox still on the battlefield. Flickerwisp
-        // and Yorion instead carry the exiled incarnations on the trigger.
+        // Kitten targets a permanent. Delayed returns carry the exiled
+        // incarnations on the trigger instead.
         if mox(row.source) || row.targets.iter().any(target) {
             return true;
         }
-        if let Some(EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::E8aV1(
-            E8aOpV1::ReturnExiledV1 { cards },
-        )))) = &row.inline_effect
-        {
-            return cards.iter().any(|link| mox(link.object));
+        if let Some(EffectOp::StandardV1(StandardOpV1::EternalV1(op))) = &row.inline_effect {
+            match op {
+                EternalOpV1::E5bV1(E5bOpV1::PheliaReturnV1 { card }) => return mox(card.object),
+                EternalOpV1::E8aV1(E8aOpV1::ReturnExiledV1 { cards }) => {
+                    return cards.iter().any(|link| mox(link.object));
+                }
+                _ => {}
+            }
         }
     }
     // A search can finish on the last pick or on an explicit finish.
