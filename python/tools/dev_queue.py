@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import chdir, closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from functools import cache
 from pathlib import Path
@@ -414,6 +414,24 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
     return code
 
 
+@contextmanager
+def working_directory(path):
+    if path is None:
+        yield
+        return
+    previous = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        # A temporary submission directory can disappear during a long
+        # build. Restoration must never replace the command's result.
+        try:
+            os.chdir(previous)
+        except OSError as exc:
+            report(cwd_restore_failed=str(exc))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
@@ -457,7 +475,7 @@ def main(argv=None):
             writes[label] = int(amount)
         # Enter a relative directory exactly once. A Windows retry supervisor
         # inherits it, as does every dispatch. Resolve Cargo identity here too.
-        with chdir(args.cwd) if args.cwd is not None and attempt is None else nullcontext():
+        with working_directory(args.cwd if attempt is None else None):
             command = slots.child_command(argv[sep + 1:])
             target = os.path.normcase(str(Path.cwd().resolve())) if cargo.is_cargo(command) else None
             demand = Demand(args.ram_mib, args.commit_mib, writes, args.build_jobs, target)

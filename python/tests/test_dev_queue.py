@@ -571,6 +571,19 @@ class ProcessTests(QueueCase):
         self.assertEqual(report.call_args.kwargs["unrecorded"], key)
         self.assertEqual(path.read_bytes(), b"old")
 
+    def test_removed_submitting_directory_cannot_replace_command_outcome(self):
+        for flags in ((), ("--wait-timeout", "10")):
+            with self.subTest(flags=flags):
+                submit = self.root / "temporary submission"
+                submit.mkdir()
+                cmd = self.cli("--cwd", "..", *flags,
+                               script="import os; os.rmdir('temporary submission'); raise SystemExit(19)")
+                result = subprocess.run(cmd, cwd=submit, text=True, capture_output=True, timeout=30)
+                self.assertFalse(submit.exists(), result.stderr)
+                self.assertEqual(result.returncode, 19, result.stderr)
+                self.assertIn('"exit_code": 19', result.stderr)
+                self.assertFalse(self.rows())
+
     def test_placement_and_wait_options_cannot_weaken_bounds(self):
         with patch.object(slots, "run") as run:
             for flags in (("--core-pool", "0"), ("--pool-reason", "isolation"), ("--wait",)):
