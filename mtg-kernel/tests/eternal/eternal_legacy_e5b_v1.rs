@@ -16,6 +16,8 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Ste
 
 #[path = "eternal_legacy_e5b_v1/effective_colors.rs"]
 mod effective_colors;
+#[path = "eternal_legacy_e5b_v1/etali_stifle.rs"]
+mod etali_stifle;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
