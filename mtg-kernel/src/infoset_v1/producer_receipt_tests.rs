@@ -205,42 +205,6 @@ fn check_games(games: &[Game], lists: &[Vec<u16>; 2], label: &str, picks: &[Obje
     assert!(failed.is_empty(), "{label}:\n{}", failed.join("\n"));
 }
 
-/// An earlier incarnation of a revealed card still has a live reference.
-/// Only the owner can follow it while the physical card is pinned in hand.
-/// Once recast, the reveal rule can follow it too.
-fn check_returned_source(
-    game: &GameState,
-    lists: &[Vec<u16>; 2],
-    owner: PlayerId,
-    viewer: PlayerId,
-    in_hand: bool,
-    label: &str,
-) {
-    let template = import_template();
-    for (mode, export) in &EXPORT_MODES[1..] {
-        let at = format!("{label}, {mode}, {viewer:?}");
-        let result = export(&token_input(game, viewer, lists));
-        if owner == viewer || (!in_hand && *mode == "reveal_v4") {
-            let out = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
-            check_one(game, &out, &template, viewer, &[]).unwrap_or_else(|e| panic!("{at}: {e}"));
-        } else if *mode == "reveal_v4" {
-            assert_export_refused(
-                result,
-                RefusalCodeV1::R7,
-                "reveal-name bound overlaps an unresolved physical pin",
-                &at,
-            );
-        } else {
-            assert_export_refused(
-                result,
-                RefusalCodeV1::R1,
-                crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
-                &at,
-            );
-        }
-    }
-}
-
 /// The games look the same to `viewer`, so versions 2 to 4 give the same
 /// bytes for all of them.
 fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
@@ -257,10 +221,102 @@ fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, la
     }
 }
 
+/// Swap a basic land between the unseen hand and the bottom of the
+/// library. Both deals use the same deck list. Neither viewer can tell.
+fn check_hidden_land(
+    me: PlayerId,
+    mine: &[&str],
+    theirs: &[&str],
+    label: &str,
+    reach: impl Fn(&mut GameState),
+) {
+    let mut mine = mine.to_vec();
+    let mut theirs = theirs.to_vec();
+    mine.resize(11, "Forest");
+    mine.push("Swamp");
+    theirs.resize(11, "Island");
+    theirs.push("Mountain");
+    let (mut state, lists) = deal(me, &mine, &theirs);
+    reach(&mut state);
+    for viewer in BOTH {
+        let mut mine = mine.clone();
+        let mut theirs = theirs.clone();
+        if viewer == me {
+            theirs.swap(4, 11);
+        } else {
+            mine.swap(4, 11);
+        }
+        let mut other = deal(me, &mine, &theirs).0;
+        reach(&mut other);
+        check_alike(&[&state, &other], &lists, viewer, label);
+    }
+}
+
+#[test]
+fn issue1728_pending_choices_and_returned_cards_keep_hidden_hands_private() {
+    for me in BOTH {
+        check_hidden_land(me, &[OATH], &["Lightning Bolt", ELVES], OATH, |state| {
+            let source = in_hand(state, me, OATH);
+            let elves = in_hand(state, me.opponent(), ELVES);
+            put(state, source, Zone::Battlefield);
+            put(state, elves, Zone::Battlefield);
+            reply_until(state, &[], |state| {
+                state.active_player == me
+                    && state
+                        .stack
+                        .last()
+                        .is_some_and(|row| row.kind == StackItemKind::TriggeredAbility)
+            });
+            keep_a_response(state, me);
+            *state = moved(state, me, source, Zone::Hand);
+        });
+        check_hidden_land(
+            me,
+            &[ANIMATE, ENFORCER, PETAL],
+            &["Lightning Bolt"],
+            ANIMATE,
+            |state| {
+                let aura = in_hand(state, me, ANIMATE);
+                let card = in_hand(state, me, ENFORCER);
+                put(state, card, Zone::Graveyard);
+                animate(state, me, aura, card);
+                cast_free(state, me, PETAL);
+                *state = moved_and_settled(state, me, aura, Zone::Hand);
+                let [_, trigger] = animate(state, me, aura, card);
+                *state = trigger;
+            },
+        );
+        for first in [true, false] {
+            check_hidden_land(
+                me,
+                &[SHOW, ENFORCER],
+                &["Lightning Bolt", ELVES],
+                SHOW,
+                |state| {
+                    let spell = in_hand(state, me, SHOW);
+                    let card = in_hand(state, me, ENFORCER);
+                    announce(state, me, Action::CastSpell(spell), &THREE, &[]);
+                    let mut skip = !first;
+                    loop {
+                        let decision = advance_until_decision(state);
+                        if matches!(decision, Decision::ChooseEffectTargets { .. }) {
+                            if !skip {
+                                break;
+                            }
+                            skip = false;
+                        }
+                        act(state, choose(&decision, &[card])).unwrap();
+                    }
+                },
+            );
+        }
+    }
+}
+
 /// While Show and Tell waits, both players' exports let it resolve. Each
 /// viewer then puts their own card onto the battlefield; the other player's
-/// hand is not known, so that player declines. Where a player is choosing,
-/// an export may be refused, but one that is given has to play on.
+/// hand is not known, so that player declines. The second player cannot
+/// tell even whether the first player has picked a card.
 #[test]
 fn issue1728_show_and_tell_resolves_in_every_export() {
     for me in BOTH {
@@ -275,37 +331,44 @@ fn issue1728_show_and_tell_resolves_in_every_export() {
         check_games(&[("it waits", state.clone())], &lists, &label, &picks);
 
         let template = import_template();
-        let mut choices = 0;
-        while !state.stack.is_empty() || choices < 2 {
-            let decision = advance_until_decision(&mut state);
-            if matches!(decision, Decision::ChooseEffectTargets { .. }) {
-                choices += 1;
-                for (mode, export) in &EXPORT_MODES[1..] {
-                    for viewer in BOTH {
-                        match export(&token_input(&state, viewer, &lists)) {
-                            // A choice backed by a pending original operation
-                            // is explicitly outside the I3 card pool.
-                            Err(ExportErrorV1::Fault {
-                                code: FaultCodeV1::I3,
-                                detail,
-                            }) if detail == "a card-pool predicate holds"
-                                && crate::linked_aura_operation_v1::pending_original_operation(
-                                    &state,
-                                )
-                                .is_some() => {}
-                            Err(ExportErrorV1::Refused { .. }) => {}
-                            Err(error) => panic!("{label}, {mode}, {viewer:?}: {error:?}"),
-                            Ok(out) => check_one(&state, &out, &template, viewer, &picks)
-                                .unwrap_or_else(|error| {
-                                    panic!("{label}, choice {choices}, {mode}: {error}")
-                                }),
-                        }
-                    }
+        let mut declined = None;
+        for choice in 1..=2 {
+            let decision = loop {
+                let next = advance_until_decision(&mut state);
+                if matches!(next, Decision::ChooseEffectTargets { .. }) {
+                    break next;
                 }
+                assert!(matches!(next, Decision::CastSpellOrPass { .. }));
+                act(&mut state, Action::Pass).unwrap();
+            };
+            if let Some(other) = &declined {
+                check_alike(&[&state, other], &lists, me.opponent(), &label);
+            }
+            for (mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{label}, choice {choice}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let expected = if viewer == me {
+                        &state
+                    } else {
+                        declined.as_ref().unwrap_or(&state)
+                    };
+                    check_one(expected, &out, &template, viewer, &picks)
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                }
+            }
+            if choice == 1 {
+                let mut other = state.clone();
+                act(&mut other, Action::FinishEffectSelection).unwrap();
+                assert!(matches!(
+                    advance_until_decision(&mut other),
+                    Decision::ChooseEffectTargets { .. }
+                ));
+                declined = Some(other);
             }
             act(&mut state, choose(&decision, &picks)).unwrap();
         }
-        assert_eq!(choices, 2);
         settle(&mut state, &[]);
         for card in picks {
             assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
@@ -365,17 +428,11 @@ fn issue1728_animate_dead_plays_on_in_every_export() {
             ("two turns after that", later),
             ("then in exile", exiled),
             ("the Aura in a hand", returned),
-        ];
-        check_games(&games, &lists, &format!("Animate Dead, {me:?}"), &[]);
-        for (label, game) in [
             ("cast again", again_spell),
             ("its second trigger waits", again_trigger),
             ("on the battlefield again", again),
-        ] {
-            for viewer in BOTH {
-                check_returned_source(&game, &lists, me, viewer, false, label);
-            }
-        }
+        ];
+        check_games(&games, &lists, &format!("Animate Dead, {me:?}"), &[]);
     }
 }
 
@@ -409,16 +466,10 @@ fn issue1728_recurring_nightmare_plays_on_in_every_export() {
         settle(&mut twice, &[]);
         assert_eq!(twice.objects.get(elves).zone, Zone::Battlefield);
         keep_a_response(&mut twice, me);
-        for (label, game) in [
+        let games = [
             ("the ability waits", waits),
             ("its target left in response", answered),
             ("its second ability waits", second),
-        ] {
-            for viewer in BOTH {
-                check_returned_source(&game, &lists, me, viewer, true, label);
-            }
-        }
-        let games = [
             ("two turns later", two_turns_later(&state, me)),
             ("resolved", state),
             ("on the battlefield again", back),
@@ -512,9 +563,7 @@ fn issue1728_oath_of_druids_can_leave_while_its_trigger_waits() {
         check_games(&games, &lists, &format!("Oath of Druids, {me:?}"), &[]);
         let returned = moved(&state, me, source, Zone::Hand);
         assert!(!returned.stack.is_empty());
-        for viewer in BOTH {
-            check_returned_source(&returned, &lists, me, viewer, true, "Oath in hand");
-        }
+        check_games(&[("Oath in hand", returned)], &lists, "Oath", &[]);
     }
 }
 
@@ -606,13 +655,7 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                 for (position, (when, _)) in worlds[0].iter().enumerate() {
                     let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
                     let label = format!("{producer}, {when}, owner {me:?}");
-                    if producer == NIGHTMARE && position == 0 && viewer != me {
-                        for game in games {
-                            check_returned_source(game, &lists, me, viewer, true, &label);
-                        }
-                    } else {
-                        check_alike(&games, &lists, viewer, &label);
-                    }
+                    check_alike(&games, &lists, viewer, &label);
                 }
             }
         }
