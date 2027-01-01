@@ -1009,7 +1009,8 @@ fn was_cat_creature(state: &GameState, object: ObjectId) -> bool {
 /// Whether `events[index]` moved `object` off the battlefield while it wasn't a
 /// creature, such as Ajani, Nacatl Avenger. Its card may be one (603.10a). The
 /// game records each permanent that leaves as a creature, but it can miss one
-/// under Swift Reconfiguration. That one still counts.
+/// that was crewed under Swift Reconfiguration (#1848). So a permanent that was
+/// crewed this turn is still judged by its card.
 fn left_as_noncreature(
     state: &GameState,
     events: &[CommittedEvent],
@@ -1022,7 +1023,7 @@ fn left_as_noncreature(
     crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
         .is_some_and(|departed| {
             !crate::eternal_legacy_e9a_v1::left_as_creature(state, object, departed)
-                && !crate::eternal_cube_c9b_v1::may_have_left_reconfigured(state, events)
+                && !crate::standard_cards_v1::was_crewed_this_turn(state, object, departed)
         })
 }
 

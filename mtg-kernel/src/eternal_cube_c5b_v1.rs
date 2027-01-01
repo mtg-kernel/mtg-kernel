@@ -502,17 +502,11 @@ pub(crate) fn trigger_matches(
 
 /// Whether the permanent `object` that `events[index]` moved off the
 /// battlefield was a land. A card with a land on its front counts, as before.
+/// For a land on the back of a double-faced card, `note_land_side` wrote down
+/// which face was up, and only for a land.
 ///
-/// Otherwise it can have been the land on the back of a double-faced card, and
-/// Titania looks back at the face that was up (712.6e, 603.10a). A sacrifice
-/// notes what it was. For any other departure there is the record of the
-/// creatures that left: these cards have a creature, an instant or a sorcery on
-/// the front, and only the creature can be up, so what wasn't a creature was the
-/// land.
-///
-/// Nothing tells these apart, so they don't count, as before: a land side that
-/// left as a creature, and a permanent under Swift Reconfiguration, a token or a
-/// copy.
+/// Other cards that turn over write down their face whatever they are. They, and
+/// a permanent that was a copy, don't count, as before.
 fn left_as_land(
     state: &GameState,
     events: &[CommittedEvent],
@@ -528,46 +522,80 @@ fn left_as_land(
     if def.has_type(CardType::Land) {
         return true;
     }
-    if !def.types_for_face(1).contains(&CardType::Land) {
+    if !def.types_for_face(1).contains(&CardType::Land)
+        || crate::standard_cards_v1::records_departure_face(def)
+    {
         return false;
     }
-    let sacrificed = (0..index).rev().find_map(|at| match &events[at] {
-        CommittedEvent::Sacrificed {
-            object: sacrificed,
-            effective_subtype_ids_before,
-            ..
-        } if *sacrificed == object
-            && crate::eternal_cards_v1::until_departure(events, at, object).count()
-                == index - at =>
-        {
-            Some((at, effective_subtype_ids_before))
-        }
-        _ => None,
-    });
-    if let Some((at, subtypes)) = sacrificed {
-        return crate::eternal_cube_c5a_v1::was_land(state, events, at, object, subtypes);
+    let Some(departed) =
+        crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
+    else {
+        return false;
+    };
+    let before = &events[..index];
+    before.iter().any(|event| {
+        matches!(event, CommittedEvent::LeftBattlefieldFaceV1 {
+            object: left,
+            zone_change_count,
+            face_index: 1,
+        } if *left == object && *zone_change_count == departed)
+    }) && !before.iter().any(|event| {
+        matches!(event, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+            if source.source == object && source.zone_change_count == departed)
+    })
+}
+
+/// Writes down that `object` is the land on the back of a double-faced card,
+/// just before it goes from the battlefield to a graveyard. A double-faced
+/// permanent has only the characteristics of the face that is up (712.8e), and
+/// Titania looks back at them (603.10a), but the card shows its front again once
+/// it has left.
+///
+/// This uses the note that other cards which turn over already leave. It is
+/// written only if a Titania of the same player sees the land leave, so no other
+/// game's history changes. Of permanents that leave together, each is judged
+/// before the first one moves.
+pub(crate) fn note_land_side(state: &mut GameState, object: ObjectId) -> ChargeV1 {
+    let Some(live) = state.objects.try_get(object) else {
+        return Ok(());
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return Ok(());
+    };
+    if live.zone != Zone::Battlefield
+        || live.v4.face_index != 1
+        || def.has_type(CardType::Land)
+        || !def.types_for_face(1).contains(&CardType::Land)
+        || crate::standard_cards_v1::records_departure_face(def)
+        || !crate::engine::object_has_type(state, object, CardType::Land)
+        || !titania_sees_departures(state, live.controller)
+    {
+        return Ok(());
     }
-    let front_is_no_other_type = def.has_type(CardType::Creature)
-        || def.has_type(CardType::Instant)
-        || def.has_type(CardType::Sorcery);
-    let was_copy = events[..index]
-        .iter()
-        .rev()
-        .take_while(|event| {
-            !matches!(event, CommittedEvent::ZoneChange { object: moved, .. } if *moved == object)
+    let marker = CommittedEvent::LeftBattlefieldFaceV1 {
+        object,
+        zone_change_count: live.zone_change_count,
+        face_index: live.v4.face_index,
+    };
+    state.engine.event_log.push(marker.clone());
+    state.engine.event_history.push(marker)
+}
+
+/// Whether `player` has a Titania on the battlefield, or one that left it since
+/// the game last looked for triggers and may still see what leaves with her.
+fn titania_sees_departures(state: &GameState, player: PlayerId) -> bool {
+    crate::eternal_e5a_v1::active_permanents(state, TITANIA, Some(player))
+        .next()
+        .is_some()
+        || state.engine.event_log.iter().any(|event| {
+            matches!(*event, CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                controller_before,
+                ..
+            } if controller_before == player
+                && definition(state, object).is_some_and(|def| def.name == TITANIA))
         })
-        .any(|event| {
-            matches!(event, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
-                if source.source == object)
-        });
-    front_is_no_other_type
-        && !live.v4.is_token
-        && !was_copy
-        && crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
-            .is_some_and(|departed| {
-                !crate::eternal_legacy_e9a_v1::left_as_creature(state, object, departed)
-                    && !crate::eternal_cube_c9b_v1::may_have_left_reconfigured(state, events)
-            })
 }
 
 // ---- Engine hooks -------------------------------------------------------------------

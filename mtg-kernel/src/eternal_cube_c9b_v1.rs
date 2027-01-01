@@ -830,37 +830,6 @@ pub(crate) fn is_aura(def: &CardDef) -> bool {
     def.name == SWIFT_RECONFIGURATION
 }
 
-/// Whether a permanent that left in `events` may have been under Swift
-/// Reconfiguration. As the host leaves, the Aura stays on the battlefield attached
-/// to nothing until state-based actions are checked. If the Aura has left too,
-/// nothing says any more what it enchanted. So this can't tell which permanent it
-/// was.
-///
-/// The host was an artifact and no creature, unless it was crewed. The record of
-/// the creatures that left can miss a crewed one (#1848).
-pub(crate) fn may_have_left_reconfigured(state: &GameState, events: &[CommittedEvent]) -> bool {
-    let is_reconfiguration = |aura: ObjectId| {
-        state
-            .objects
-            .try_get(aura)
-            .and_then(|live| CARD_DEFS.get(usize::from(live.card_def)))
-            .is_some_and(is_aura)
-    };
-    let lost_its_host = state
-        .players
-        .iter()
-        .flat_map(|player| player.battlefield.iter().copied())
-        .any(|aura| is_reconfiguration(aura) && state.objects.get(aura).v4.attached_to.is_none());
-    lost_its_host
-        || events.iter().any(|event| {
-            matches!(event, CommittedEvent::ZoneChange {
-                object: aura,
-                from: Zone::Battlefield,
-                ..
-            } if is_reconfiguration(*aura))
-        })
-}
-
 /// Swift Reconfiguration: "Enchant creature or Vehicle".
 pub(crate) fn aura_host_legal(def: &CardDef, host: ObjectId, state: &GameState) -> Option<bool> {
     (def.name == SWIFT_RECONFIGURATION).then(|| {

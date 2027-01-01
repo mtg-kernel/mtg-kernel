@@ -7099,6 +7099,19 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
             })
     })
 }
+/// Whether `object` was crewed this turn in its stay `zone_change_count` on the
+/// battlefield, also if it has left since.
+pub(crate) fn was_crewed_this_turn(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(object, zone_change_count))
+    })
+}
 /// Only a resolved Crew effect on this battlefield incarnation can
 /// change an attachment's legality when it ends.
 pub(crate) fn has_expiring_crew(state: &GameState) -> bool {

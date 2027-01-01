@@ -7237,9 +7237,21 @@ fn materialize_event_v1(
                         }
                     }
                 }
+                // Titania reads whether a double-faced card left with its land
+                // side up (#1823). A batch has noted that for all its members.
+                #[cfg(feature = "eternal-fixtures")]
+                if from == Zone::Battlefield && z.to_zone == Zone::Graveyard && !batch_decided {
+                    crate::eternal_cube_c5b_v1::note_land_side(state, z.object).ok()?;
+                }
                 if from == Zone::Battlefield {
                     record_counter_lki(state, z.object);
-                    if departure_pt.is_some() {
+                    // A batch recorded its creatures before the first one moved.
+                    // Judged again now, an Equipment that isn't a creature while
+                    // attached would be one, once its host has left in the same
+                    // batch (603.10a, #1823).
+                    let batch_recorded =
+                        batch_decided && cfg!(feature = "standard-magezero-fixtures");
+                    if departure_pt.is_some() && !batch_recorded {
                         crate::creature_stats_lki_v1::record_creature_stats_lki_with_pt(
                             state,
                             z.object,
@@ -7247,7 +7259,9 @@ fn materialize_event_v1(
                         );
                     } else {
                         #[cfg(feature = "standard-magezero-fixtures")]
-                        crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        if !batch_recorded {
+                            crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        }
                     }
                     #[cfg(feature = "popular-202612-fixtures")]
                     if z.to_zone == Zone::Exile
@@ -8835,6 +8849,14 @@ fn commit_batch_survivors_native(
         if let ProposedEvent::ZoneChange(change) = event {
             if state.objects.get(change.object).zone == Zone::Battlefield {
                 crate::standard_statics_v1::record_creature_stats_lki(state, change.object);
+            }
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    for event in &survivors {
+        if let ProposedEvent::ZoneChange(change) = event {
+            if change.to_zone == Zone::Graveyard {
+                crate::eternal_cube_c5b_v1::note_land_side(state, change.object)?;
             }
         }
     }
