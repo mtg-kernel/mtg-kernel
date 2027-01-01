@@ -40,44 +40,50 @@ use serde_json::{json, Value};
 /// that is a copy leaves a card without a back face in exile, and a token
 /// doesn't come back (#1652). A Painter's Servant that was turned face up, or
 /// that entered when a Dress Down that was cast was already there, is no longer
-/// asked for a color later (#1449 in part). Dress Down takes the granted
-/// abilities of a face-down creature whatever card it hides (#1506). A creature
-/// that can't be blocked this turn stays so when it loses its abilities
-/// (#1506). The record of a Viridian Longbow shot no longer shows how many
-/// abilities the hidden card of a face-down creature has (#1506). Builds with
-/// only the Standard cards also take the keywords of an animated land, such as
-/// Restless Reef's deathtouch, after Tishana's Tidebinder (#1840). A later loss
-/// of all abilities takes the haste that Anger gives, if the game's history
-/// shows the order (#1749 in part). The monarch's creatures can block an Azure
-/// Fleet Admiral that is face down or has lost its abilities (#1761). An Aura
-/// that Portable Hole, Leyline Binding, Aang's Iceberg or Temporary Lockdown
-/// exiled returns attached if there is exactly one thing it can enchant and no
-/// color to choose, and stays in exile if there is none (#1864 in part). A
-/// creature that Ghost Vacuum returned stays a 1/1 Spirit with flying through
-/// phasing (#1591 in part). A manifested Aura card stays on the battlefield
-/// face down (#1716 in part). Monstrous Emergence and its copy no longer stop
-/// the game when the creature chosen on the battlefield is an animated land
-/// (#1699). An exported game no longer stops when Show and Tell or Animate Dead
-/// resolves, or after an ability of Recurring Nightmare or Goblin Welder (#1728
-/// in part). Nor does one that was exported while the damage of Minsc & Boo or
-/// Goblin Bombardment for a sacrificed creature was waiting (#1769). A game can
-/// be exported after Mogg Fanatic was sacrificed for its own damage or
-/// Standstill for its trigger (#1733 in part). The other corrections are new
-/// with 100. A permanent that was sacrificed face up counts as it last was on
-/// the battlefield for Broadside Bombardiers, Oswald Fiddlebender, Repurposing
-/// Bay and Reckoner's Bargain: a copy has the mana value that it had as a copy,
-/// and Oswald also searches for one that another effect made an artifact (#1622
-/// in part). A token that is a copy of a Saga enters with its first lore
-/// counter, so its first chapter triggers (#1725). An animated permanent that
-/// Saheeli, Sublime Artificer turns into a copy keeps its animation, and one
-/// that Zoetic Glyph enchants keeps the abilities and creature types that the
-/// animation gave it (#1663). An animated Iron Man Armor, even one that no copy
-/// effect touched, now keeps its bonus for artifacts beside a loss of all
-/// abilities that is older than the animation, such as an earlier Dress Down's.
-/// It already kept flying (#1663). A face-up creature that loses all abilities
-/// to Tishana's Tidebinder, The Wondrous Wasp or Oko, Thief of Crowns also
-/// loses ward from an older Hexing Squelcher or Coppercoat Vanguard (#1600 in
-/// part).
+/// asked for a color later, and a face-down Dress Down is no reason to ask
+/// either, which would show the hidden card (#1449 in part). Dress Down takes
+/// the granted abilities of a face-down creature whatever card it hides
+/// (#1506). A creature that can't be blocked this turn stays so when it loses
+/// its abilities (#1506). The record of a Viridian Longbow shot no longer shows
+/// how many abilities the hidden card of a face-down creature has (#1506).
+/// Builds with only the Standard cards also take the keywords of an animated
+/// land, such as Restless Reef's deathtouch, after Tishana's Tidebinder
+/// (#1840). A later loss of all abilities takes the haste that Anger gives, if
+/// the game's history shows the order (#1749 in part). The monarch's creatures
+/// can block an Azure Fleet Admiral that is face down or has lost its abilities
+/// (#1761). An Aura that Portable Hole, Leyline Binding, Aang's Iceberg or
+/// Temporary Lockdown exiled returns attached if there is exactly one thing it
+/// can enchant and no color to choose, and stays in exile if there is none
+/// (#1864 in part). A creature that Ghost Vacuum returned stays a 1/1 Spirit
+/// with flying through phasing (#1591 in part). A manifested Aura card stays on
+/// the battlefield face down (#1716 in part). Monstrous Emergence and its copy
+/// no longer stop the game when the creature chosen on the battlefield is an
+/// animated land (#1699). An exported game no longer stops when Show and Tell
+/// or Animate Dead resolves, or after an ability of Recurring Nightmare or
+/// Goblin Welder (#1728 in part). Nor does one that was exported while the
+/// damage of Minsc & Boo or Goblin Bombardment for a sacrificed creature was
+/// waiting (#1769). If the draw after Boo's sacrifice asks about dredge, an
+/// export keeps that draw linked to its source, also when Minsc has left
+/// (#1769). A game can be exported after Mogg Fanatic was sacrificed for its
+/// own damage or Standstill for its trigger (#1733 in part). The other
+/// corrections are new with 100. A permanent that was sacrificed face up counts
+/// as it last was on the battlefield for Broadside Bombardiers, Oswald
+/// Fiddlebender, Repurposing Bay and Reckoner's Bargain: a copy has the mana
+/// value that it had as a copy, and Oswald also searches for one that another
+/// effect made an artifact (#1622 in part). A token that is a copy of a Saga
+/// enters with its first lore counter, so its first chapter triggers (#1725).
+/// An animated permanent that Saheeli, Sublime Artificer turns into a copy
+/// keeps its animation, and one that Zoetic Glyph enchants keeps the abilities
+/// and creature types that the animation gave it (#1663). If a permanent that
+/// Saheeli made a copy of Iron Man Armor until end of turn, such as a Sol Ring,
+/// animates itself, the animation ends with the turn. Before, it was a creature
+/// again without paying when it became such a copy on a later turn (#1663). An
+/// animated Iron Man Armor, even one that no copy effect touched, now keeps its
+/// bonus for artifacts beside a loss of all abilities that is older than the
+/// animation, such as an earlier Dress Down's. It already kept flying (#1663).
+/// A face-up creature that loses all abilities to Tishana's Tidebinder, The
+/// Wondrous Wasp or Oko, Thief of Crowns also loses ward from an older Hexing
+/// Squelcher or Coppercoat Vanguard (#1600 in part).
 ///
 /// 99 corrects eight separate faults. A permanent that was sacrificed face down
 /// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
