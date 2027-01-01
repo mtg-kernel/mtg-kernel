@@ -160,20 +160,20 @@ class SlotMutexDeletionTests(unittest.TestCase):
 
     def test_stale_directory_rename_denial_cannot_spin_past_deadline(self):
         mutex = object.__new__(slots.Mutex)
-        mutex.path = MagicMock()
-        mutex.path.mkdir.side_effect = FileExistsError("stale directory")
-        with patch.object(slots, "os") as platform, \
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        mutex.path = Path(temp.name) / ".mutex"
+        mutex.path.mkdir()
+        with patch.object(slots.os, "rename", side_effect=PermissionError("stale rename denied")) as rename, \
                 patch.object(slots, "self_identity", return_value=(123, "creation")), \
                 patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.01), \
                 patch.object(mutex, "_stale", return_value=True), \
                 patch.object(slots.time, "monotonic", side_effect=[0, 0, 0.02]), \
                 patch.object(slots.time, "sleep"), \
                 patch.object(slots, "write_json") as write:
-            platform.name = "nt"
-            platform.rename.side_effect = PermissionError("stale rename denied")
             with self.assertRaises(TimeoutError):
                 mutex.__enter__()
-            platform.rename.assert_called_once()
+            rename.assert_called_once()
             write.assert_not_called()
 
     def test_other_permission_errors_do_not_retry_or_write_an_owner(self):
@@ -250,11 +250,12 @@ class MutexSignalTests(unittest.TestCase):
         self.path.mkdir()
         slots.write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
         timer = threading.Timer(0.3, signal.raise_signal, [signal.SIGINT])
-        timer.start()
-        self.addCleanup(timer.join)
         started = time.monotonic()
-        with self.assertRaises(KeyboardInterrupt), slots.Mutex():
-            self.fail("another holder still had it")
+        with self.assertRaises(KeyboardInterrupt):
+            timer.start()
+            with slots.Mutex():
+                self.fail("another holder still had it")
+        timer.join()
         self.assertLess(time.monotonic() - started, 10)
         self.assertTrue((self.path / "owner.json").exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
@@ -273,6 +274,71 @@ class MutexSignalTests(unittest.TestCase):
         thread.join(10)
         self.assertEqual(seen, [signal.SIG_IGN, signal.SIG_IGN])
         self.assertFalse(self.path.exists())
+
+    def stop_handlers(self):
+        """One handler for both signals, which ends the program like a runner's. Returns the signals it got."""
+        got = []
+
+        def stop(signum, _frame):
+            got.append(signum)
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, stop))
+        return got, stop
+
+    def test_two_different_signals_are_both_delivered_once(self):
+        got, stop = self.stop_handlers()
+        for first, second in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+            with self.subTest(first=first):
+                got.clear()
+                with self.assertRaises(SystemExit), slots.Mutex():
+                    for sig in (first, second, first):
+                        signal.raise_signal(sig)
+                self.assertEqual(got, [first, second])
+                self.assertEqual([signal.getsignal(s) for s in (first, second)], [stop, stop])
+
+    def test_a_signal_that_comes_while_the_handlers_are_changed_raises_and_later_ones_too(self):
+        """It raises before every handler is replaced or put back. None may be left that swallows signals."""
+        got, stop = self.stop_handlers()
+        install = signal.signal
+        for number in range(1, 5):                   # two are replaced, two are put back
+            with self.subTest(change=number):
+                changes = []
+                got.clear()
+
+                def change(sig, handler):
+                    previous = install(sig, handler)
+                    changes.append(sig)
+                    if len(changes) == number:
+                        signal.raise_signal(sig)
+                    return previous
+
+                with patch.object(signal, "signal", change), self.assertRaises(SystemExit), slots.Mutex():
+                    pass
+                self.assertEqual(got, [changes[-1]])
+                self.assertFalse(self.path.exists())
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    with self.assertRaises(SystemExit):
+                        signal.raise_signal(sig)
+                self.assertEqual(got[1:], [signal.SIGINT, signal.SIGTERM])
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    install(sig, stop)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_the_default_action_ends_the_process_after_the_release(self):
+        body = ("import signal\n"
+                "from pathlib import Path\n"
+                "h.slots_dir = lambda: Path(sys.argv[1])\n"
+                "with h.Mutex():\n"
+                "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    print('still in the mutex', flush=True)\n"
+                "print('not reached')\n")
+        registry = Path(self.temp.name) / "registry"
+        done = subprocess.run([sys.executable, script(Path(self.temp.name), "default.py", body), str(registry)],
+                              stdout=subprocess.PIPE, text=True, timeout=30)
+        self.assertEqual((done.returncode, done.stdout), (-signal.SIGTERM, "still in the mutex\n"))
+        self.assertEqual(list(registry.iterdir()), [])
 
     def test_a_failed_owner_record_leaves_no_mutex(self):
         with patch.object(slots, "write_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
@@ -296,17 +362,54 @@ class MutexSignalTests(unittest.TestCase):
         self.assertEqual(events, ["admit", "end"])
         self.assertEqual([p.name for p in slots.slots_dir().iterdir() if p.name != "config.json"], [])
 
-    def test_a_refused_request_keeps_the_claim_of_a_running_one_with_the_same_id(self):
+    @needs_two
+    def test_an_interrupted_admission_of_a_lender_removes_its_marker(self):
+        def event(kind, *_args, **_kwargs):
+            if kind == "admit":
+                markers.extend(slots.slots_dir().glob(f"{slots.LENDING_MARKER}*.json"))
+                signal.raise_signal(signal.SIGINT)
+
+        markers = []
+        slots.write_json(slots.slots_dir() / "config.json",
+                         {"cores": ",".join(map(str, sorted(CPUS)[:2])), "lending": True})
+        with patch.object(slots, "_event", event), \
+                patch.object(slots, "timed_state", return_value={"held": False, "cores": []}), \
+                self.assertRaises(KeyboardInterrupt):
+            slots.run("build", "job", 2, [sys.executable, "-c", "raise SystemExit('it must not start')"],
+                      shared=True, min_cores=1)
+        self.assertEqual(len(markers), 1)
+        self.assertEqual([p.name for p in slots.slots_dir().iterdir() if p.name != "config.json"], [])
+
+    def test_a_request_that_gives_up_keeps_the_claim_of_a_running_one_with_the_same_id(self):
+        """It finds no room, or it finds room as a backfill when its wait limit has just passed."""
+        folder, own, core = slots.slots_dir(), "a" * 32, min(CPUS)
         pid, creation = slots.self_identity()
-        slots.write_json(slots.slots_dir() / "config.json", {"cores": str(min(CPUS))})
-        claim = slots.slots_dir() / f"claim-{'a' * 32}.json"
-        record = {"schema": slots.SCHEMA, "id": "a" * 32, "lane": "build", "work_id": "job", "pid": pid,
-                  "creation_time": creation, "background": False, "cores": [min(CPUS)], "state": "running"}
-        slots.write_json(claim, record)
-        with patch.object(slots, "timed_state", return_value={"held": False, "cores": []}), \
-                self.assertRaises(slots.NoRoom):
-            slots.run("build", "job", 1, [sys.executable, "-c", "pass"], claim_id="a" * 32)
-        self.assertEqual(slots.read_json(claim), record)
+        owner = {"schema": slots.SCHEMA, "pid": pid, "creation_time": creation, "background": False}
+        slots.write_json(folder / "config.json", {"cores": str(core)})
+        record = {**owner, "id": own, "lane": "build", "work_id": "job", "cores": [core], "state": "running"}
+        slots.write_json(folder / f"claim-{own}.json", record)
+        for backfill in (False, True):
+            if backfill:
+                slots.write_json(folder / f"queue-{1:020d}-{'b' * 32}.json",
+                                 {**owner, "id": "b" * 32, "lane": "build", "work_id": "head", "cores_wanted": 1,
+                                  "max_seconds": 3600.0, "on_overdue": "kill"})
+            with self.subTest(backfill=backfill), patch.object(slots, "time", wraps=time) as clock, \
+                    patch.object(slots, "timed_state", return_value={"held": False, "cores": []}), \
+                    patch.object(slots, "backfill_admission") as decide, patch.object(slots, "_event") as event:
+                clock.monotonic.return_value = 1000.0
+
+                def late(*_args):
+                    clock.monotonic.return_value = 1002.0
+                    return [core], None
+
+                decide.side_effect = late
+                with self.assertRaises(slots.NoRoom):
+                    slots.run("build", "job", 1, [sys.executable, "-c", "pass"], claim_id=own, max_seconds=60.0,
+                              on_overdue="kill", wait=backfill, wait_timeout=1.0)
+                self.assertEqual(decide.called, backfill)
+                self.assertEqual(slots.read_json(folder / f"claim-{own}.json"), record)
+                event.assert_not_called()
+                self.assertEqual(list(folder.glob(f"queue-*-{own}.json")), [])
 
 
 class StaleMutexTests(unittest.TestCase):
@@ -347,16 +450,29 @@ class StaleMutexTests(unittest.TestCase):
         self.assertTrue(verdicts[0])
         self.assertEqual(slots.read_json(self.path / "owner.json"), {"pid": pid, "creation_time": creation})
 
-    def test_a_waiter_that_ended_while_removing_one_does_not_block_the_others(self):
+    def test_one_process_at_a_time_removes_it_and_a_killed_one_does_not_block_the_others(self):
         self.path.mkdir()
         slots.write_json(self.path / "owner.json", {"pid": 2 ** 22 + 1, "creation_time": 1})
-        guard = self.path.with_name(".mutex.breaking")
-        guard.mkdir()
-        old = time.time() - 60
-        os.utime(guard, (old, old))
-        with patch.object(slots, "process_state", return_value="absent"), slots.Mutex():
-            self.assertTrue((self.path / "owner.json").exists())
-        self.assertEqual(list(slots.slots_dir().iterdir()), [])
+        remover = script(Path(self.temp.name), "remover.py", (
+            "guard = os.open(sys.argv[1], os.O_RDONLY | os.O_CREAT, 0o666)\n"
+            "h._lock_now(guard)\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(600)\n"))
+        proc = subprocess.Popen([sys.executable, remover, str(self.path.with_name(".mutex.breaking"))],
+                                stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "locked")
+            with patch.object(slots, "process_state", return_value="absent"):
+                self.assertFalse(slots.Mutex()._break())
+                self.assertTrue(self.path.exists())
+                proc.kill()
+                proc.wait()
+                self.assertTrue(wait_for(slots.Mutex()._break))
+                self.assertFalse(self.path.exists())
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
 
 
 @unittest.skipUnless(sys.platform == "linux", "a real SIGTERM reaches a handler only there")
@@ -608,8 +724,10 @@ class HostSlotsTests(unittest.TestCase):
             with slots.Mutex():
                 lock(self.host, cores=[core])
             self.assertTrue(wait_for(lambda: (slots.read_json(claim) or {}).get("state") == "suspended", timeout=5))
-            stat = Path(f"/proc/{counter(helper_pid_file)}/stat").read_text()
-            self.assertEqual(stat.rsplit(")", 1)[1].split()[0], "T")
+            # The stop signal is out before the claim says suspended. A helper that waits for a CPU at that moment shows
+            # R until it gets one, but it runs no more of its own code.
+            stat = Path(f"/proc/{counter(helper_pid_file)}/stat")
+            self.assertTrue(wait_for(lambda: stat.read_text().rsplit(")", 1)[1].split()[0] == "T", timeout=5))
             ordinary = subprocess.Popen([sys.executable, ordinary_runner, str(helper_done), str(ordinary_polled)],
                                         stderr=subprocess.PIPE, text=True)
             self.assertTrue(wait_for(lambda: list(slots.slots_dir().glob(f"queue-*-{ordinary_id}.json")), timeout=5))
