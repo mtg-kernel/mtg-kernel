@@ -386,3 +386,63 @@ fn issue1796_witness_innocence_sacrificed_with_the_tidebinder() {
     }
     assert!(wrong.is_empty(), "Innocence triggered: {wrong:?}");
 }
+
+/// Witness only, not part of the repair: Skullclamp is on a creature, and the
+/// Tidebinder counters its next equip ability. So Skullclamp has no abilities but
+/// stays where it is. That creature and the Tidebinder die together: no cards
+/// (603.10a). The control, where nothing was countered, draws two.
+#[test]
+fn issue1796_witness_stripped_skullclamp_watches_a_shared_death() {
+    fn equip(state: &mut GameState, owner: PlayerId, clamp: ObjectId, creature: ObjectId) {
+        run_until(state, priority_for(owner));
+        pool(state, owner, &[], 1);
+        act(state, Action::ActivateAbility(clamp, 0));
+        assert!(matches!(next(state), Decision::ChooseTargets { .. }));
+        act(state, Action::ChooseTarget(Target::Object(creature)));
+    }
+
+    let mut wrong = Vec::new();
+    for owner in SEATS {
+        let caster = owner.opponent();
+        for tidebinder_first in [true, false] {
+            for strips in [true, false] {
+                let mut state = main_of(owner);
+                let early =
+                    tidebinder_first.then(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                let host = put(&mut state, owner, "Goblin Anarchomancer", Zone::Battlefield);
+                let tidebinder =
+                    early.unwrap_or_else(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+                let clamp = put(&mut state, owner, "Skullclamp", Zone::Battlefield);
+                equip(&mut state, owner, clamp, host);
+                settle(&mut state);
+                let mut ability = None;
+                if strips {
+                    equip(&mut state, owner, clamp, elves);
+                    next(&mut state);
+                    let item = state.stack.last().unwrap();
+                    assert_eq!(item.source, clamp);
+                    ability = Some(item.v4.stack_item_id);
+                }
+                tidebinder_enters(&mut state, caster, tidebinder, ability);
+                let attached = state.objects.get(clamp).v4.attached_to;
+                assert_eq!(attached.map(|link| link.object), Some(host));
+                assert_eq!(tidebinder_links(&state, clamp).len(), usize::from(strips));
+
+                for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                    let library = state.players[owner.index()].library.len();
+                    both_die_in_combat(&mut state, host, tidebinder);
+                    settle(&mut state);
+                    let drawn = library - state.players[owner.index()].library.len();
+                    if drawn != if strips { 0 } else { 2 } {
+                        wrong.push((owner, tidebinder_first, strips, restored, drawn));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "owner, tidebinder_first, strips, restored, cards drawn: {wrong:?}"
+    );
+}
