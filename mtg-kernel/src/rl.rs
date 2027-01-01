@@ -4634,7 +4634,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
+    cube_entry_library_v1(state, acting_player, &mut observation.extensions);
     Ok(observation)
 }
 
@@ -7012,31 +7012,41 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
+    cube_entry_library_v1(state, acting_player, &mut extensions);
     Ok(extensions)
 }
 
-/// FlatV9's copy entry (C/R addendum v3 A2 C, B38): an admitted copy
-/// entry's Tinker entrant that its chooser does not know is shown to the
-/// chooser alone as a one-card decision-local library, positionless, as a
-/// search card is, so no library depth reaches the encoding. Only inside the
-/// V9 scope, when no decision-local library was built, and when the entrant
-/// is in the chooser's own library with no known-library entry; a known
-/// entrant (Oath of Druids reveals it to both players) keeps its known row.
-fn cube_v9_copy_entry_library_v1(
+/// Keep the entrant selected with Tinker visible to its chooser alone,
+/// without its library position. Printed Mox Diamond offers its discard
+/// menu on every Cube route. Copy entry stays scoped to FlatV9 (B38).
+/// An entrant already visible in known library cards keeps its known row.
+fn cube_entry_library_v1(
     state: &GameState,
     acting_player: PlayerId,
     extensions: &mut PolicyObservationExtensionsV6,
 ) {
-    if !crate::flat_policy_v6::in_v9_scope_v1() || extensions.decision_local_library.is_some() {
+    if extensions.decision_local_library.is_some() {
         return;
     }
-    let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+    let (entrant, chooser) = if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
+        let card = menu.physical;
+        if card.zone != Zone::Library
+            || state.objects.try_get(card.source).is_none()
+            || crate::state::AbilitySourceContractV4::capture(state, card.source) != card
+        {
+            return;
+        }
+        (card, menu.player)
+    } else if crate::flat_policy_v6::in_v9_scope_v1() {
+        let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+            return;
+        };
+        (authority.entrant, authority.chooser)
+    } else {
         return;
     };
-    let entrant = authority.entrant;
     if entrant.zone != Zone::Library
-        || authority.chooser != acting_player
+        || chooser != acting_player
         || entrant.owner != acting_player
         || state.library_knowledge[acting_player.index()][acting_player.index()]
             .iter()

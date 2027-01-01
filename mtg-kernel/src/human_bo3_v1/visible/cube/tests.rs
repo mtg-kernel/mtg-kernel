@@ -697,6 +697,7 @@ fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() 
         let ring = put(&mut game, actor, "Sol Ring", Zone::Battlefield);
         let land = put(&mut game, actor, "Forest", Zone::Hand);
         let mox = put(&mut game, actor, "Mox Diamond", Zone::Library);
+        put(&mut game, actor, "Island", Zone::Library);
         let pool = &mut game.players[actor.index()].mana_pool;
         pool[ManaColor::U.pool_index()] = 1;
         pool[ManaColor::C.pool_index()] = 2;
@@ -725,10 +726,28 @@ fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() 
         assert_eq!(game.objects.get(mox).zone, Zone::Library);
         let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
         for state in [game, loaded] {
+            let chooser = crate::rl::policy_observation_extensions_cube_v1(&state, actor)
+                .unwrap()
+                .decision_local_library
+                .unwrap();
+            assert_eq!(chooser.chooser, actor.into());
+            assert_eq!(chooser.library_owner, actor.into());
+            assert_eq!(chooser.cards.len(), 1);
+            assert_eq!(
+                chooser.cards[0].stable,
+                crate::rl::card_ref(&state, mox).unwrap()
+            );
+            assert!(
+                crate::rl::policy_observation_extensions_cube_v1(&state, actor.opponent())
+                    .unwrap()
+                    .decision_local_library
+                    .is_none()
+            );
             let session = Session::from_cube_v1_engine_windows_fixture_state(state);
             let menu = prompt(&session);
             assert_eq!(menu.actions.len(), 2);
             for row in &menu.actions {
+                assert!(row.label.starts_with("Mox Diamond ["), "{}", row.label);
                 let paid = row.label.contains("Discard Forest [");
                 assert!(paid || row.label.ends_with("Put Mox Diamond into the graveyard"));
                 let chosen = choose(&session, &row.label);

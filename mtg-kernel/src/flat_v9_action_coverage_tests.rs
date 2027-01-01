@@ -1410,6 +1410,15 @@ fn flat_v9_coverage_i_tinker_mox_diamond_without_lands_is_not_interposed() {
         .into_iter()
         .map(tinker_mox_diamond_without_lands_v1)
         .collect();
+    // Record both seats before the first mismatch stops the comparison.
+    for run in &runs {
+        for visit in &run.visits {
+            eprintln!(
+                "{} step {} {:?} digest {:?}",
+                run.label, visit.step, visit.live, visit.digest
+            );
+        }
+    }
     assert_admitted_v1(&runs, &[]);
 }
 

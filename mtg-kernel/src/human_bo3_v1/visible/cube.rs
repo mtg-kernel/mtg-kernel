@@ -598,10 +598,6 @@ impl Renderer<'_> {
                 // These words are bound to this exact public issuer, which
                 // can be a historical activation from an opponent's hand.
                 if let Some(text) = self.facts.option(source, *option_index) {
-                    if source.zone == Zone::Library {
-                        // Only the selected Mox can have library option facts.
-                        return format!("{}: {text}", crate::eternal_legacy_e7a_v1::MOX_DIAMOND);
-                    }
                     if let Ok(name) = self.handles.name(source) {
                         return format!("{name}: {text}");
                     }

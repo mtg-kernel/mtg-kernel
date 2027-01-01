@@ -510,7 +510,7 @@ fn options(menu: &CubeMenu<'_>, action: &A, handles: &Handles) -> Option<Vec<Str
         && crate::copy_entry_v1::printed_mox_menu(state).is_some_and(|menu| {
             menu.physical.source.0 == source.arena_id && PlayerSeatV1::from(menu.player) == *actor
         });
-    if !selected_mox && (handles.get(source).is_err() || source.zone == Zone::Library) {
+    if handles.get(source).is_err() || (source.zone == Zone::Library && !selected_mox) {
         return None;
     }
     // V4 binds a pending effect to its public source at activation or
