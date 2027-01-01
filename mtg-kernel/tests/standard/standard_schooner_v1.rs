@@ -657,6 +657,38 @@ mod stolen_explorer {
         check(false);
     }
 
+    /// Dominate takes a Cenote Scout while its trigger waits, and the new
+    /// controller has no library left. The Scout explores for them: no land is
+    /// revealed, so it gets its counter (701.44a), as it did before its
+    /// controller explored. Nobody is asked, and no card is seen.
+    #[test]
+    fn issue1735_a_stolen_cenote_scout_keeps_its_counter_without_a_library() {
+        for player in [P0, P1] {
+            for saved in [false, true] {
+                let what = format!("{player:?} saved: {saved}");
+                let thief = player.opponent();
+                let (mut state, scout) = trigger_on_the_stack(player, false, CREW);
+                let own = state.players[player.index()].library.clone();
+                for card in state.players[thief.index()].library.to_vec() {
+                    event::propose_and_commit(
+                        &mut state,
+                        ProposedEvent::zone_change(card, Zone::Exile),
+                    );
+                }
+                dominate(&mut state, player, scout, saved);
+
+                assert_eq!(explore_question(&mut state), None, "{what}");
+                assert_nothing_revealed(&state, &what);
+                assert!(state.players[thief.index()].library.is_empty(), "{what}");
+                assert_eq!(state.players[player.index()].library, own, "{what}");
+                let live = state.objects.get(scout);
+                assert_eq!(live.zone, Zone::Battlefield, "{what}");
+                assert_eq!(live.controller, thief, "{what}");
+                assert_eq!(live.counters.plus1_plus1, 1, "{what}");
+            }
+        }
+    }
+
     /// `player` takes the opponent's `artifact` with a Thieving Skydiver
     /// kicked for `x`.
     fn steal(state: &mut GameState, player: PlayerId, artifact: ObjectId, x: u8) {

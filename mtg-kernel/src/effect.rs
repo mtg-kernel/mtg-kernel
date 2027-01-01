@@ -14626,6 +14626,22 @@ fn shuffle_after_search_move(
     shuffled.map_err(|error| error.to_string())
 }
 
+/// Puts the +1/+1 counter of an explore on `explorer`, which `player` controls.
+fn explore_counter_v1(
+    state: &mut GameState,
+    explorer: ObjectId,
+    player: PlayerId,
+) -> Result<(), String> {
+    if crate::doubling_season_v48::requires_successor(state) {
+        return event::add_plus_one_counters(state, explorer, player, 1);
+    }
+    let counters = &mut state.objects.get_mut(explorer).counters.plus1_plus1;
+    *counters = counters
+        .checked_add(1)
+        .ok_or("Explore +1/+1 counter overflow")?;
+    Ok(())
+}
+
 fn drive_resumable_in_departure_scope_v1(
     state: &mut GameState,
     supplied_owner: Option<&NativeExecutionOwnerV1>,
@@ -18801,6 +18817,13 @@ fn drive_resumable_in_departure_scope_v1(
                     continuation.ctx.controller
                 };
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
+                    // A creature that changed hands explores for a player whose
+                    // library may be empty. No land is revealed, so it gets its
+                    // counter (701.44a). The older rules gave it one too, for a
+                    // nonland card of the ability's controller (#1735).
+                    if explorer_on_battlefield && player != continuation.ctx.controller {
+                        explore_counter_v1(state, target, player)?;
+                    }
                     continue;
                 };
                 // spellbench-public-reveal: public reveal to both players.
@@ -18819,12 +18842,7 @@ fn drive_resumable_in_departure_scope_v1(
                     continue;
                 }
                 if explorer_on_battlefield {
-                    if crate::doubling_season_v48::requires_successor(state) {
-                        event::add_plus_one_counters(state, target, player, 1)?;
-                    } else {
-                        let counters = &mut state.objects.get_mut(target).counters.plus1_plus1;
-                        *counters = counters.checked_add(1).ok_or("Explore +1/+1 counter overflow")?;
-                    }
+                    explore_counter_v1(state, target, player)?;
                 }
                 let canonical_path = path.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseOption {
