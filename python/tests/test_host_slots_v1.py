@@ -515,7 +515,29 @@ class StaleMutexTests(unittest.TestCase):
             proc.stdout.close()
 
 
-class StalledPublicationTests(unittest.TestCase):
+class SlotClock:
+    """Stands in for the tool's `time`. It moves only when a test moves it or the tool sleeps, so a loaded machine never
+    uses up a time limit. Directories are as old as their real times say, and a test makes one old with os.utime."""
+
+    def __init__(self):
+        self.now, self.wall, self.lock = 1000.0, time.time(), threading.Lock()
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.wall
+
+    def advance(self, seconds):
+        with self.lock:
+            self.now += seconds
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+        self.advance(seconds)
+
+
+class StalledMutexCase(unittest.TestCase):
     """#1908: A makes the mutex directory and stands still before it records itself as the owner. Each test resumes it at
     a fixed moment. A is this thread, B runs in another one, and both identities are made up."""
 
@@ -525,11 +547,12 @@ class StalledPublicationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.folder, self.main, self.alive = Path(self.temp.name), threading.get_ident(), {self.A, self.B}
+        self.clock = SlotClock()
         for name, value in (
                 ("slots_dir", lambda: self.folder),
                 ("self_identity", lambda: self.A if threading.get_ident() == self.main else self.B),
                 ("process_state", lambda pid, creation: "alive" if (pid, creation) in self.alive else "absent"),
-                ("MUTEX_TIMEOUT_SECONDS", 0.5)):
+                ("time", self.clock)):
             patcher = patch.object(slots, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -542,8 +565,23 @@ class StalledPublicationTests(unittest.TestCase):
 
     def expire(self):
         """The directory looks older than the stale limit."""
-        old = time.time() - slots.MUTEX_STALE_SECONDS - 60
+        old = self.clock.wall - slots.MUTEX_STALE_SECONDS - 60
         os.utime(self.path, (old, old))
+
+    def refused_removal(self):
+        """A patch under which the directory cannot be renamed, as while another process has a file in it open."""
+        rename = os.rename
+
+        def refused(source, target):
+            if Path(source) == self.path:
+                raise PermissionError("open elsewhere")
+            rename(source, target)
+
+        return patch.object(slots.os, "rename", refused)
+
+    def almost_time_out(self):
+        """Who is waiting now has half a second left."""
+        self.clock.advance(slots.MUTEX_TIMEOUT_SECONDS - 0.5)
 
     def start(self, action):
         """Run it in B's thread. Returns the thread and the list that gets its result or its exception."""
@@ -560,7 +598,7 @@ class StalledPublicationTests(unittest.TestCase):
         return thread, out
 
     def finish(self, thread, out):
-        thread.join(20)
+        thread.join(60)
         self.assertFalse(thread.is_alive())
         return out[0]
 
@@ -595,11 +633,19 @@ class StalledPublicationTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+
+class StalledPublicationTests(StalledMutexCase):
+    """Each of these fails without the correction."""
+
     def test_a_late_record_does_not_replace_the_next_holder(self):
-        started = time.monotonic()
-        with self.stall(self.replace), self.assertRaises(TimeoutError):       # A waits for B like anybody else
+        def meanwhile():
+            self.replace()
+            self.almost_time_out()
+
+        started = self.clock.monotonic()
+        with self.stall(meanwhile), self.assertRaises(TimeoutError):          # A waits for B like anybody else
             slots.Mutex().__enter__()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(self.clock.monotonic() - started, slots.MUTEX_TIMEOUT_SECONDS + 1)
         self.assert_b_alone_until_it_releases()
 
     def test_a_late_record_that_fails_does_not_remove_the_next_holder(self):
@@ -620,15 +666,6 @@ class StalledPublicationTests(unittest.TestCase):
             slots.Mutex().__enter__()
         self.assert_b_alone_until_it_releases()
 
-    def test_a_late_holder_takes_over_from_a_replacement_that_is_gone(self):
-        def meanwhile():
-            self.replace()
-            self.alive.remove(self.B)
-
-        with self.stall(meanwhile), slots.Mutex():
-            self.assertEqual(self.owner(), self.A)
-        self.assertFalse(self.path.exists())
-
     def test_a_late_record_in_a_directory_without_an_owner_wins_it(self):
         """B has made its own directory but not recorded itself when A resumes. A is the owner, and B has to wait."""
         made, resume = threading.Event(), threading.Event()
@@ -637,18 +674,19 @@ class StalledPublicationTests(unittest.TestCase):
         def paused(path, value):
             if threading.get_ident() != self.main:
                 made.set()
-                self.assertTrue(resume.wait(20))
+                self.assertTrue(resume.wait(60))
             write(path, value)
 
         def meanwhile():
             self.expire()
             self.contender = self.start(slots.Mutex().__enter__)
-            self.assertTrue(made.wait(20))
+            self.assertTrue(made.wait(60))
 
         self.write = paused
         self.addCleanup(resume.set)
         with self.stall(meanwhile), slots.Mutex():
             self.assertEqual(self.owner(), self.A)
+            self.almost_time_out()
             resume.set()
             self.assertIsInstance(self.finish(*self.contender), TimeoutError)
             self.assertEqual(self.owner(), self.A)
@@ -661,13 +699,14 @@ class StalledPublicationTests(unittest.TestCase):
         def paused(source, target):
             if Path(source) == self.path:
                 about_to.set()
-                self.assertTrue(go_on.wait(20))
+                self.assertTrue(go_on.wait(60))
             rename(source, target)
 
         def meanwhile():
             self.expire()
             self.remover = self.start(slots.Mutex()._break)
-            self.assertTrue(about_to.wait(20))
+            self.assertTrue(about_to.wait(60))
+            self.almost_time_out()
 
         with patch.object(slots.os, "rename", paused), self.stall(meanwhile):
             try:
@@ -692,18 +731,31 @@ class StalledPublicationTests(unittest.TestCase):
             self.assertIsNone(self.elsewhere(holder.__exit__))
         self.assertEqual(self.owner(), self.A)
 
+
+class StalledMutexRecoveryTests(StalledMutexCase):
+    """Recovery worked before the correction of #1908, and it must go on working."""
+
+    def test_a_late_holder_takes_over_from_a_replacement_that_is_gone(self):
+        def meanwhile():
+            self.replace()
+            self.alive.remove(self.B)
+
+        with self.stall(meanwhile), slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+
     def test_an_abandoned_directory_that_cannot_be_renamed_yet_is_removed_at_the_next_try(self):
         """Otherwise every refused rename would start the stale limit again, and waiters would give up."""
         self.path.mkdir()
         self.expire()
-        with patch.object(slots.os, "rename", side_effect=PermissionError("open elsewhere")):
+        with self.refused_removal():
             self.assertFalse(slots.Mutex()._break())
         self.assertTrue(self.path.exists())
         with slots.Mutex():
             self.assertEqual(self.owner(), self.A)
         self.assertFalse(self.path.exists())
 
-    def test_an_unreadable_owner_record_is_still_removed_after_the_stale_limit(self):
+    def test_a_damaged_owner_record_is_removed_after_the_stale_limit(self):
         self.path.mkdir()
         (self.path / "owner.json").write_bytes(b"")
         self.assertFalse(slots.Mutex()._stale())
