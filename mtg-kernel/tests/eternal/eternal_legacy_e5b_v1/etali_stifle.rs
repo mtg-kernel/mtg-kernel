@@ -236,6 +236,19 @@ fn issue1801_etali_still_offers_no_counterspell_without_a_spell_to_target() {
     }
 }
 
+/// Two libraries of lands give Etali nothing to offer.
+#[test]
+fn issue1801_etali_offers_nothing_from_libraries_of_lands() {
+    for caster in SEATS {
+        let (mut state, _, _) = main_phase(caster, "Island", "Island");
+        let cards = state.players[0].library.len() + state.players[1].library.len();
+        let (_, offer) = cast_etali(&mut state, caster);
+        assert_eq!(offer, None);
+        assert_eq!(state.exile.len(), cards);
+        assert!(state.players.iter().all(|player| player.library.is_empty()));
+    }
+}
+
 /// How often Consign to Memory's replicate cost {1} is paid: zero or one time,
 /// with exactly one mana left.
 fn answer_replicate(
@@ -314,8 +327,13 @@ fn issue1801_etali_offers_consign_to_memory_alone() {
 }
 
 /// Consign to Memory's replicate trigger makes its copy after Etali's ability
-/// has left the stack. The copy has no new target to take, so it keeps the
-/// old one and does nothing either.
+/// has left the stack. The copy keeps the old target and does nothing either.
+///
+/// The empty list of new targets is an older limit of the engine, not the
+/// rule: the resolving replicate trigger is held off the stack during this
+/// choice (`standard_copy::staging_view`). By 608.2n and 707.10c it could
+/// still be chosen. It leaves before the copy resolves, so the copy would do
+/// nothing then too.
 #[test]
 fn issue1801_a_replicated_consign_copies_after_etalis_ability_has_left() {
     for caster in SEATS {
@@ -403,6 +421,12 @@ fn issue1801_stifle_still_resolves_after_etali_itself_has_left() {
                 answer(&mut state, reload, Action::FinishEffectSelection);
                 if !before_the_offer {
                     remove(&mut state);
+                    pass_until(&mut state, |state| zone(state, etali) == Zone::Exile);
+                    let [waiting] = state.stack.as_slice() else {
+                        panic!("only Stifle is left: {:#?}", state.stack);
+                    };
+                    assert_eq!(waiting.source, stifle);
+                    answer(&mut state, reload, Action::Pass);
                 }
                 settled(&mut state);
                 assert_eq!(zone(&state, etali), Zone::Exile);
