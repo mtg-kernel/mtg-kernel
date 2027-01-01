@@ -544,3 +544,91 @@ fn paid_bonder_retains_original_source_after_departure_and_new_incarnation() {
         }
     }
 }
+
+/// Bonder's Ornament or a Phyrexian Metamorph that copies one phases out while
+/// its ability waits. The ability resolves without it (113.7a). It no longer
+/// counts, and each player with another Ornament draws. One of them may dredge
+/// instead. The Ornament phases in again in its controller's next turn.
+#[test]
+fn issue1872_the_ability_of_a_phased_out_ornament_still_resolves() {
+    for actor in [P0, P1] {
+        for copied in [false, true] {
+            for another in [false, true] {
+                let games = [false, true].map(|reloaded| {
+                    let checkpoint = |state: &mut GameState| {
+                        next(state);
+                        if reloaded {
+                            *state = restored(state);
+                        }
+                    };
+                    let other = actor.opponent();
+                    let mut state = plains();
+                    let donor = put(&mut state, other, "Bonder's Ornament", Zone::Battlefield);
+                    let source = if copied {
+                        paid_metamorph(&mut state, actor, donor)
+                    } else {
+                        put(&mut state, actor, "Bonder's Ornament", Zone::Battlefield)
+                    };
+                    if another {
+                        put(&mut state, actor, "Bonder's Ornament", Zone::Battlefield);
+                    }
+                    let thug = put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+                    activate(&mut state, source, actor, actor);
+                    checkpoint(&mut state);
+
+                    let charm = put(&mut state, actor, "Vision Charm", Zone::Hand);
+                    pool(&mut state, actor, &[ManaColor::U], 0);
+                    act(&mut state, Action::CastSpell(charm));
+                    assert!(matches!(next(&mut state), Decision::ChooseSpellMode { .. }));
+                    act(&mut state, Action::ChooseSpellMode(2));
+                    assert!(
+                        matches!(next(&mut state), Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&Target::Object(source)))
+                    );
+                    act(&mut state, Action::ChooseTarget(Target::Object(source)));
+                    for _ in 0..2 {
+                        assert!(matches!(
+                            next(&mut state),
+                            Decision::CastSpellOrPass { .. }
+                        ));
+                        act(&mut state, Action::Pass);
+                    }
+                    checkpoint(&mut state);
+                    assert_eq!(zone(&state, source), Zone::Command, "phased out");
+                    assert_eq!(state.stack.len(), 1);
+
+                    if another {
+                        assert!(
+                            matches!(settle(&mut state), Some(Decision::ChooseEffectTargets { player, legal_targets, .. }) if player == actor && legal_targets == [Target::Object(thug)])
+                        );
+                        checkpoint(&mut state);
+                        act(&mut state, Action::ChooseEffectTarget(Target::Object(thug)));
+                    }
+                    settled(&mut state);
+                    checkpoint(&mut state);
+                    let hand = |player: PlayerId| &state.players[player.index()].hand;
+                    let mine: &[ObjectId] = if another { &[thug] } else { &[] };
+                    assert_eq!(hand(actor), mine);
+                    assert_eq!(hand(other).len(), 1);
+
+                    for _ in 0..200 {
+                        let action = match next(&mut state) {
+                            _ if zone(&state, source) == Zone::Battlefield => break,
+                            Decision::CastSpellOrPass { .. } => Action::Pass,
+                            Decision::DeclareAttackers { .. } => {
+                                Action::DeclareAttackers(Vec::new())
+                            }
+                            // The Thug can take the place of the turn's draw.
+                            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+                            other => panic!("unexpected choice: {other:?}"),
+                        };
+                        act(&mut state, action);
+                    }
+                    assert_eq!(state.active_player, actor);
+                    assert!(named(&state, actor, "Bonder's Ornament").contains(&source));
+                    state.state_hash()
+                });
+                assert_eq!(games[0], games[1], "{actor:?} {copied} {another}");
+            }
+        }
+    }
+}

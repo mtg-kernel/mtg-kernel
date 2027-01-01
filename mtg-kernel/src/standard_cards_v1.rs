@@ -4537,6 +4537,18 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 /// Ward amounts `host` gains from this module's Auras attached to it
 /// ("Enchanted permanent has ward {N}").
 pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
+    granted_wards_after(state, host, None)
+}
+
+/// `granted_wards`, only those whose source is later than `after` (613.7).
+pub(crate) fn granted_wards_after(
+    state: &GameState,
+    host: ObjectId,
+    after: Option<u64>,
+) -> Vec<u8> {
+    let is_later = |source: ObjectId| {
+        after.is_none_or(|after| state.objects.get(source).v4.layer_timestamp > Some(after))
+    };
     let Some(host_live) = state.objects.try_get(host) else {
         return Vec::new();
     };
@@ -4552,14 +4564,14 @@ pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
             if aura.zone != Zone::Battlefield || aura.v4.attached_to != Some(link) {
                 return None;
             }
-            granted_ward_of(CARD_DEFS[aura.card_def as usize].name)
+            granted_ward_of(CARD_DEFS[aura.card_def as usize].name).filter(|_| is_later(attached))
         })
         .collect::<Vec<_>>();
     // Innkeeper's Talent level 2: "Permanents you control with counters on
     // them have ward {1}."
     if host_live.zone == Zone::Battlefield && has_counters(state, host) {
-        let classes = controlled_classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
-        wards.extend((0..classes).map(|_| 1));
+        let talents = classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
+        wards.extend(talents.filter(|&talent| is_later(talent)).map(|_| 1));
     }
     wards
 }
@@ -4956,16 +4968,25 @@ pub fn gain_level_three() -> EffectOp {
 /// Whether `player` controls a permanent showing a Class at `level` or
 /// higher with functioning abilities, counted once per such Class.
 fn controlled_classes_at(state: &GameState, player: PlayerId, name: &str, level: u8) -> u32 {
-    let count = state.players[player.index()]
+    u32::try_from(classes_at(state, player, name, level).count()).unwrap_or(u32::MAX)
+}
+
+/// The Classes that `controlled_classes_at` counts.
+fn classes_at<'a>(
+    state: &'a GameState,
+    player: PlayerId,
+    name: &'a str,
+    level: u8,
+) -> impl Iterator<Item = ObjectId> + 'a {
+    state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| {
+        .copied()
+        .filter(move |&id| {
             CARD_DEFS[state.objects.get(id).card_def as usize].name == name
                 && class_level(state, id) >= level
                 && crate::continuous_characteristics_v1::printed_abilities_active(state, id)
         })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Innkeeper's Talent level 3: "If you would put one or more counters on a

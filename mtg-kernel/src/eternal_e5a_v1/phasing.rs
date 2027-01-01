@@ -94,15 +94,15 @@ impl PhasedOutV1 {
 }
 
 /// Tishana's Tidebinder had taken the abilities of a Bloodletter of Aclazotz
-/// away, and that ended for good when the Tidebinder phased out. This row
-/// changes nothing in the game. It explains why a Bloodletter that has its
-/// abilities now did not double the life paid for a spell that is still on
-/// the stack (`engine::validate_cast_life_x`). So it is written only for a
-/// Bloodletter, and only while a spell with a recorded life payment is on the
-/// stack. It goes when the Bloodletter moves, when the last such spell leaves
-/// the stack, and when the Tidebinder phases in. It stays, and explains
-/// nothing, while the permanent is a copy of something else (Shifting
-/// Woodland), which is no move.
+/// away, and that ended for good when the Tidebinder phased out. Nothing in
+/// the rules reads this row any more (#1533). It once explained to the check of
+/// life payments why a Bloodletter that has its abilities now did not double
+/// the life paid for a spell that is still on the stack. It stays because it is
+/// part of the saved state. It is written only for a Bloodletter, and only
+/// while a spell with a recorded life payment is on the stack. It goes when the
+/// Bloodletter moves, when the last such spell leaves the stack, and when the
+/// Tidebinder phases in. It stays while the permanent is a copy of something
+/// else (Shifting Woodland), which is no move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndedSuppressionV1 {
@@ -116,7 +116,7 @@ pub struct EndedSuppressionV1 {
     pub history_len: u64,
 }
 
-/// The rows that may still explain a payment, oldest first.
+/// The rows of the saved state, oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EndedSuppressionsV1(pub Vec<EndedSuppressionV1>);
@@ -214,6 +214,7 @@ fn phase_out_one(
     });
     // What lasts "for as long as" this permanent remains on the battlefield
     // ends here and does not start again when it phases in (702.26f, 611.2b).
+    crate::eternal_cube_c7c_v1::retire_stings_by(state, link);
     let ended = crate::standard_creatures_v1::retire_suppression_by(state, link);
     if ended.is_empty() {
         return;
@@ -319,7 +320,7 @@ pub(crate) fn on_zone_change(
     rows.retain(|row| first_payment.is_some_and(|at| at < row.history_len));
 }
 
-/// The rows that may still explain a payment.
+/// The rows of the saved state.
 pub(crate) fn ended_suppressions(state: &GameState) -> &[EndedSuppressionV1] {
     read_state(state).map_or(&[][..], |e5a| e5a.ended_suppressions.0.as_slice())
 }
@@ -568,6 +569,7 @@ fn phase_in_one(state: &mut GameState, phased: PhasedOutV1, controller: PlayerId
     // can still hold its links. They ended when it phased out, so they must
     // not apply again now.
     crate::standard_creatures_v1::retire_suppression_by(state, phased.object);
+    crate::eternal_cube_c7c_v1::retire_stings_by(state, phased.object);
     let id = phased.object.object;
     let live = state.objects.get_mut(id);
     live.zone = Zone::Battlefield;

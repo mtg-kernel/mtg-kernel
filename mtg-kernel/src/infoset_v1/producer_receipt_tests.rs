@@ -1,0 +1,546 @@
+//! Show and Tell, Animate Dead, Recurring Nightmare, Goblin Welder and Oath of
+//! Druids (#1728). The engine proves the record of such a cast or ability
+//! against the event history again at every step, so an export has to keep
+//! each record and its events together.
+use super::copied_permanent::{
+    activate, cast_free, deal, number, pass_turns, put, reply, reply_until, settle, shown, BOTH,
+    THREE,
+};
+use super::life_payment::in_hand;
+use super::*;
+use crate::state::{AbilitySourceContractV4, StackItemKind, Step};
+
+const SHOW: &str = "Show and Tell";
+const ANIMATE: &str = "Animate Dead";
+const NIGHTMARE: &str = "Recurring Nightmare";
+const WELDER: &str = "Goblin Welder";
+const OATH: &str = "Oath of Druids";
+const ENFORCER: &str = "Myr Enforcer";
+const ELVES: &str = "Llanowar Elves";
+const MOX: &str = "Mox Emerald";
+const PETAL: &str = "Lotus Petal";
+const BLACK: [(ManaColor, u8); 2] = [(ManaColor::B, 1), (ManaColor::C, 1)];
+
+type Game = (&'static str, GameState);
+
+#[path = "sacrifice_payment_tests.rs"]
+mod sacrifice_payment;
+
+#[path = "fixed_damage_tests.rs"]
+mod fixed_damage;
+
+/// The cards whose departure the engine proves, also when the viewer has lost
+/// them (#1728, #1733).
+const PROVEN_DEPARTURES: [&str; 2] = [ANIMATE, "Mogg Fanatic"];
+
+/// As [`reply`], and pays a cost with the first of `picks` that can pay it.
+fn choose(decision: &Decision, picks: &[ObjectId]) -> Action {
+    if let Decision::ChooseCostTargets { candidates, .. } = decision {
+        let paid = picks.iter().find(|id| candidates.contains(id));
+        return Action::ChooseCostTarget(*paid.unwrap_or(&candidates[0]));
+    }
+    reply(decision, picks)
+}
+
+/// `me` announces a spell or an ability, pays for it and has priority again
+/// while it waits. The opponent keeps a response, so that no pass is forced.
+fn announce(
+    state: &mut GameState,
+    me: PlayerId,
+    action: Action,
+    mana: &[(ManaColor, u8)],
+    picks: &[ObjectId],
+) {
+    float(state, me, mana);
+    act(state, action).unwrap();
+    loop {
+        let decision = advance_until_decision(state);
+        if matches!(decision, Decision::CastSpellOrPass { .. }) {
+            break;
+        }
+        act(state, choose(&decision, picks)).unwrap();
+    }
+    assert!(!state.stack.is_empty(), "nothing waits");
+    keep_a_response(state, me);
+}
+
+fn keep_a_response(state: &mut GameState, me: PlayerId) {
+    float(state, me.opponent(), &[(ManaColor::R, 1)]);
+}
+
+/// `object` moves to `zone`, and a player has priority again. What waited on
+/// the stack still waits.
+fn moved(state: &GameState, me: PlayerId, object: ObjectId, zone: Zone) -> GameState {
+    let mut state = state.clone();
+    put(&mut state, object, zone);
+    reply_until(&mut state, &[], |_| true);
+    keep_a_response(&mut state, me);
+    state
+}
+
+/// As [`moved`], after everything on the stack has resolved.
+fn moved_and_settled(state: &GameState, me: PlayerId, object: ObjectId, zone: Zone) -> GameState {
+    let mut state = moved(state, me, object, zone);
+    settle(&mut state, &[]);
+    keep_a_response(&mut state, me);
+    state
+}
+
+fn two_turns_later(state: &GameState, me: PlayerId) -> GameState {
+    let mut state = state.clone();
+    pass_turns(&mut state, 2, &[]);
+    keep_a_response(&mut state, me);
+    state
+}
+
+/// Plays from `state` to the main phase two turns later. A stop is an error.
+fn play_on(mut state: GameState, picks: &[ObjectId]) -> Result<GameState, String> {
+    let goal = turns_begun(&state) + 2;
+    for _ in 0..200 {
+        let decision = advance_until_decision(&mut state);
+        if let Decision::Halted { mechanic, .. } = &decision {
+            return Err(format!("the game stops: {mechanic:?}"));
+        }
+        if matches!(decision, Decision::CastSpellOrPass { .. })
+            && state.stack.is_empty()
+            && state.step == Step::Main1
+            && turns_begun(&state) >= goal
+        {
+            return Ok(state);
+        }
+        act(&mut state, choose(&decision, picks))?;
+    }
+    Err("two turns never passed".into())
+}
+
+/// A record that names a stand-in counts no zone change for it.
+fn check_mention(out: &InfosetV1, card: AbilitySourceContractV4) -> Result<(), String> {
+    let stand_in = matches!(out.handles[card.source.0 as usize], HandleV1::H { .. });
+    if stand_in && card.zone_change_count != 0 {
+        let name = shown(&out.state, card.source);
+        let count = card.zone_change_count;
+        return Err(format!("a record names {name} after {count} zone changes"));
+    }
+    Ok(())
+}
+
+/// A stand-in for a card that the viewer no longer follows counts no zone
+/// change. The only exceptions are the [`PROVEN_DEPARTURES`] after they have
+/// left the battlefield: such a card counts that one departure.
+fn check_stand_ins(out: &InfosetV1) -> Result<(), String> {
+    let history = &out.state.engine.event_history;
+    for (id, object) in out.state.objects.iter() {
+        let stand_in = matches!(out.handles[id.0 as usize], HandleV1::H { .. });
+        if !stand_in || object.zone_change_count == 0 {
+            continue;
+        }
+        let departures = history.iter().filter(|event| {
+            matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Battlefield, .. }
+                if *object == id)
+        });
+        let left = (object.zone_change_count, departures.count());
+        if !PROVEN_DEPARTURES.contains(&shown(&out.state, id)) || left != (1, 1) {
+            return Err(format!("{} counts {left:?}", shown(&out.state, id)));
+        }
+    }
+    for event in history.iter() {
+        if let CommittedEvent::CopyProducerAbilityPublishedV1 { publication } = event {
+            check_mention(out, publication.source)?;
+        }
+        if let Some(record) = sacrifice_payment::minsc_record(event) {
+            check_mention(out, record.source)?;
+            check_mention(out, record.creature)?;
+        }
+    }
+    Ok(())
+}
+
+/// One export of `state` loads and plays on like the original. `picks` are
+/// the cards to choose, as far as the viewer knows where they are.
+fn check_one(
+    state: &GameState,
+    out: &InfosetV1,
+    template: &FastActorSessionV1,
+    viewer: PlayerId,
+    picks: &[ObjectId],
+) -> Result<(), String> {
+    check_stand_ins(out)?;
+    let (native, exported): (Vec<_>, Vec<_>) = picks
+        .iter()
+        .filter_map(|&pick| Some((pick, number(out, pick)?)))
+        .unzip();
+    let payload = PayloadV1::new(out, template, viewer, 0).ok_or("no payload")?;
+    let loaded = payload.import()?;
+    let expected = public_outcome(&play_on(state.clone(), &native).expect("the original"));
+    let seen = public_outcome(&play_on(loaded.game_state().clone(), &exported)?);
+    if seen != expected {
+        return Err(format!("{seen:?} instead of {expected:?}"));
+    }
+    Ok(())
+}
+
+/// In versions 2 to 4 both players get an export of every game, and it plays
+/// on like the original. A failure lists every export that doesn't.
+fn check_games(games: &[Game], lists: &[Vec<u16>; 2], label: &str, picks: &[ObjectId]) {
+    let template = import_template();
+    let mut failed = Vec::new();
+    for (position, state) in games {
+        for (mode, export) in &EXPORT_MODES[1..] {
+            for viewer in BOTH {
+                let result = export(&token_input(state, viewer, lists))
+                    .map_err(|error| format!("{error:?}"))
+                    .and_then(|out| check_one(state, &out, &template, viewer, picks));
+                if let Err(error) = result {
+                    failed.push(format!("{position}, {mode}, {viewer:?}: {error}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{label}:\n{}", failed.join("\n"));
+}
+
+/// The games look the same to `viewer`, so versions 2 to 4 give the same
+/// bytes for all of them.
+fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    for (mode, export) in &EXPORT_MODES[1..] {
+        let at = format!("{label}, {mode}, {viewer:?}");
+        let bytes: Vec<_> = games
+            .iter()
+            .map(|game| export(&token_input(game, viewer, lists)))
+            .map(|out| out.unwrap_or_else(|error| panic!("{at}: {error:?}")).bytes)
+            .collect();
+        for (index, other) in bytes.iter().enumerate() {
+            assert!(*other == bytes[0], "{at} can tell game {index} from game 0");
+        }
+    }
+}
+
+/// While Show and Tell waits, both players' exports let it resolve. Each
+/// viewer then puts their own card onto the battlefield; the other player's
+/// hand is not known, so that player declines. Where a player is choosing,
+/// an export may be refused, but one that is given has to play on.
+#[test]
+fn issue1728_show_and_tell_resolves_in_every_export() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[SHOW, ENFORCER], &["Lightning Bolt", ELVES]);
+        let spell = in_hand(&state, me, SHOW);
+        let picks = [
+            in_hand(&state, me, ENFORCER),
+            in_hand(&state, me.opponent(), ELVES),
+        ];
+        announce(&mut state, me, Action::CastSpell(spell), &THREE, &[]);
+        let label = format!("Show and Tell, {me:?}");
+        check_games(&[("it waits", state.clone())], &lists, &label, &picks);
+
+        let template = import_template();
+        let mut choices = 0;
+        while !state.stack.is_empty() || choices < 2 {
+            let decision = advance_until_decision(&mut state);
+            if matches!(decision, Decision::ChooseEffectTargets { .. }) {
+                choices += 1;
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    for viewer in BOTH {
+                        match export(&token_input(&state, viewer, &lists)) {
+                            Err(ExportErrorV1::Refused { .. }) => {}
+                            Err(error) => panic!("{label}, {mode}, {viewer:?}: {error:?}"),
+                            Ok(out) => check_one(&state, &out, &template, viewer, &picks)
+                                .unwrap_or_else(|error| {
+                                    panic!("{label}, choice {choices}, {mode}: {error}")
+                                }),
+                        }
+                    }
+                }
+            }
+            act(&mut state, choose(&decision, &picks)).unwrap();
+        }
+        assert_eq!(choices, 2);
+        settle(&mut state, &[]);
+        for card in picks {
+            assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        }
+    }
+}
+
+/// `me` returns `card` from the graveyard with Animate Dead. Gives the games
+/// in which the spell and then its trigger wait; `state` is the game after
+/// both.
+fn animate(state: &mut GameState, me: PlayerId, aura: ObjectId, card: ObjectId) -> [GameState; 2] {
+    announce(state, me, Action::CastSpell(aura), &BLACK, &[card]);
+    let spell = state.clone();
+    reply_until(state, &[], |state| {
+        let top = state.stack.last();
+        top.is_some_and(|row| row.kind == StackItemKind::TriggeredAbility)
+    });
+    keep_a_response(state, me);
+    let trigger = state.clone();
+    settle(state, &[]);
+    for id in [aura, card] {
+        assert_eq!(state.objects.get(id).zone, Zone::Battlefield);
+    }
+    [spell, trigger]
+}
+
+/// Animate Dead from its cast until long after it has left. The trigger's
+/// record names the Aura that entered. Once the viewer has lost it, one
+/// stand-in takes its place in the record, the entry and the departure.
+#[test]
+fn issue1728_animate_dead_plays_on_in_every_export() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[ANIMATE, ENFORCER, PETAL], &["Lightning Bolt"]);
+        let [aura, card] = [ANIMATE, ENFORCER].map(|name| in_hand(&state, me, name));
+        put(&mut state, card, Zone::Graveyard);
+        let [spell, trigger] = animate(&mut state, me, aura, card);
+        let answered = moved(&trigger, me, aura, Zone::Graveyard);
+        assert!(!answered.stack.is_empty(), "the trigger still waits");
+        // See [`cast_free`]: the last spell cast must not go back to a hand.
+        cast_free(&mut state, me, PETAL);
+        keep_a_response(&mut state, me);
+
+        let buried = moved_and_settled(&state, me, aura, Zone::Graveyard);
+        assert_eq!(buried.objects.get(card).zone, Zone::Graveyard);
+        let exiled = moved_and_settled(&buried, me, aura, Zone::Exile);
+        let returned = moved_and_settled(&state, me, aura, Zone::Hand);
+        let mut again = returned.clone();
+        let [again_spell, again_trigger] = animate(&mut again, me, aura, card);
+        keep_a_response(&mut again, me);
+        let later = two_turns_later(&buried, me);
+        let games = [
+            ("the spell waits", spell),
+            ("the trigger waits", trigger),
+            ("the Aura left in response", answered),
+            ("on the battlefield", state),
+            ("the Aura in a graveyard", buried),
+            ("two turns after that", later),
+            ("then in exile", exiled),
+            ("the Aura in a hand", returned),
+            ("cast again", again_spell),
+            ("its second trigger waits", again_trigger),
+            ("on the battlefield again", again),
+        ];
+        check_games(&games, &lists, &format!("Animate Dead, {me:?}"), &[]);
+    }
+}
+
+/// Recurring Nightmare goes back to its owner's hand as a cost, so the
+/// opponent loses it before its ability can resolve.
+#[test]
+fn issue1728_recurring_nightmare_plays_on_in_every_export() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[NIGHTMARE, ENFORCER, ELVES], &["Lightning Bolt"]);
+        let [source, card, elves] =
+            [NIGHTMARE, ENFORCER, ELVES].map(|name| in_hand(&state, me, name));
+        put(&mut state, source, Zone::Battlefield);
+        put(&mut state, elves, Zone::Battlefield);
+        put(&mut state, card, Zone::Graveyard);
+        let ability = Action::ActivateAbility(source, 0);
+        announce(&mut state, me, ability.clone(), &[], &[card, elves]);
+        assert_eq!(state.objects.get(source).zone, Zone::Hand);
+        assert_eq!(state.objects.get(elves).zone, Zone::Graveyard);
+        let waits = state.clone();
+        let answered = moved(&waits, me, card, Zone::Exile);
+        assert!(!answered.stack.is_empty(), "the ability still waits");
+        settle(&mut state, &[]);
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        keep_a_response(&mut state, me);
+
+        let back = moved_and_settled(&state, me, source, Zone::Battlefield);
+        let mut second = back.clone();
+        announce(&mut second, me, ability, &[], &[elves, card]);
+        assert_eq!(second.objects.get(card).zone, Zone::Graveyard);
+        let mut twice = second.clone();
+        settle(&mut twice, &[]);
+        assert_eq!(twice.objects.get(elves).zone, Zone::Battlefield);
+        keep_a_response(&mut twice, me);
+        let games = [
+            ("the ability waits", waits),
+            ("its target left in response", answered),
+            ("two turns later", two_turns_later(&state, me)),
+            ("resolved", state),
+            ("on the battlefield again", back),
+            ("its second ability waits", second),
+            ("used twice", twice),
+        ];
+        check_games(&games, &lists, &format!("Recurring Nightmare, {me:?}"), &[]);
+    }
+}
+
+/// Goblin Welder's record has to match its own tap, also after the Welder is
+/// gone, and both targets of the ability that waits.
+#[test]
+fn issue1728_goblin_welder_plays_on_in_every_export() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[WELDER, MOX, ENFORCER], &["Lightning Bolt"]);
+        let [source, mox, card] = [WELDER, MOX, ENFORCER].map(|name| in_hand(&state, me, name));
+        put(&mut state, source, Zone::Battlefield);
+        put(&mut state, mox, Zone::Battlefield);
+        put(&mut state, card, Zone::Graveyard);
+        // The opponent's lands enter, so that nobody has to discard later.
+        for land in state.players[me.opponent().index()].hand.clone() {
+            if shown(&state, land) == "Island" {
+                put(&mut state, land, Zone::Battlefield);
+            }
+        }
+        pass_turns(&mut state, 2, &[]);
+        let ability = Action::ActivateAbility(source, 0);
+        announce(&mut state, me, ability, &[], &[mox, card]);
+        let waits = state.clone();
+        let killed = moved(&waits, me, source, Zone::Graveyard);
+        let answered = moved(&waits, me, card, Zone::Exile);
+        for game in [&killed, &answered] {
+            assert!(!game.stack.is_empty(), "the ability still waits");
+        }
+        settle(&mut state, &[]);
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        assert_eq!(state.objects.get(mox).zone, Zone::Graveyard);
+        keep_a_response(&mut state, me);
+
+        // The second use puts Mox Emerald back for Myr Enforcer.
+        let mut twice = two_turns_later(&state, me);
+        activate(&mut twice, me, source, &[], &[card, mox]);
+        assert_eq!(twice.objects.get(mox).zone, Zone::Battlefield);
+        let dead = moved_and_settled(&state, me, source, Zone::Graveyard);
+        let games = [
+            ("the ability waits", waits),
+            ("the Welder died in response", killed),
+            ("its target left in response", answered),
+            ("two turns after it died", two_turns_later(&dead, me)),
+            ("the Welder in a graveyard", dead),
+            (
+                "the Welder in a hand",
+                moved_and_settled(&state, me, source, Zone::Hand),
+            ),
+            (
+                "used twice, then in a graveyard",
+                moved_and_settled(&twice, me, source, Zone::Graveyard),
+            ),
+            ("resolved", state),
+        ];
+        check_games(&games, &lists, &format!("Goblin Welder, {me:?}"), &[]);
+    }
+}
+
+/// The trigger of Oath of Druids waits while the Oath itself leaves. The
+/// player declines to reveal cards.
+#[test]
+fn issue1728_oath_of_druids_can_leave_while_its_trigger_waits() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[OATH], &["Lightning Bolt", ELVES]);
+        let source = in_hand(&state, me, OATH);
+        let elves = in_hand(&state, me.opponent(), ELVES);
+        put(&mut state, source, Zone::Battlefield);
+        put(&mut state, elves, Zone::Battlefield);
+        reply_until(&mut state, &[], |state| {
+            let top = state.stack.last();
+            state.active_player == me
+                && top.is_some_and(|row| row.kind == StackItemKind::TriggeredAbility)
+        });
+        keep_a_response(&mut state, me);
+        let games = [
+            (
+                "it went to a graveyard",
+                moved(&state, me, source, Zone::Graveyard),
+            ),
+            ("it went to a hand", moved(&state, me, source, Zone::Hand)),
+            ("the trigger waits", state),
+        ];
+        for (position, game) in &games {
+            assert!(!game.stack.is_empty(), "{position}");
+        }
+        check_games(&games, &lists, &format!("Oath of Druids, {me:?}"), &[]);
+    }
+}
+
+/// Reanimate needs no such record without a copy, so its games already play
+/// on. They have to stay that way.
+#[test]
+fn issue1728_reanimate_still_plays_on_in_every_export() {
+    for me in BOTH {
+        let mine = ["Reanimate", ENFORCER];
+        let (mut state, lists) = deal(me, &mine, &["Lightning Bolt"]);
+        let [spell, card] = mine.map(|name| in_hand(&state, me, name));
+        put(&mut state, card, Zone::Graveyard);
+        let black = [(ManaColor::B, 1)];
+        announce(&mut state, me, Action::CastSpell(spell), &black, &[card]);
+        let waits = state.clone();
+        settle(&mut state, &[]);
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        keep_a_response(&mut state, me);
+        let games = [("the spell waits", waits), ("resolved", state)];
+        check_games(&games, &lists, &format!("Reanimate, {me:?}"), &[]);
+    }
+}
+
+/// Two games that look the same to a viewer export the same bytes. The
+/// opponent does not learn which of two copies of a card was used, how often
+/// it had moved, or whether the other one is still in the hand. The owner
+/// learns nothing of the opponent's cards.
+#[test]
+fn issue1728_the_records_show_neither_player_a_hidden_card() {
+    for producer in [ANIMATE, NIGHTMARE] {
+        for me in BOTH {
+            let both = [producer, producer, PETAL, ELVES, ENFORCER];
+            let one = [producer, ELVES, PETAL, "Forest", ENFORCER, producer];
+            let theirs = ["Lightning Bolt", "Swamp", "Mountain", "Plains"];
+            let others = [
+                "Island",
+                "Swamp",
+                "Island",
+                "Mountain",
+                "Plains",
+                "Lightning Bolt",
+            ];
+            let lists = deal(me, &both, &theirs).1;
+            // The first card goes back into the library and is drawn again.
+            // `redrawn` says whether that card is the one used.
+            let world = |mine: &[&str], theirs: &[&str], redrawn: bool| {
+                let (mut state, _) = deal(me, mine, theirs);
+                let first = state.players[me.index()].hand[0];
+                put(&mut state, first, Zone::Library);
+                propose_and_commit(&mut state, ProposedEvent::draw(me));
+                assert_eq!(state.objects.get(first).zone, Zone::Hand);
+                let source = *state.players[me.index()]
+                    .hand
+                    .iter()
+                    .find(|&&id| shown(&state, id) == producer && (id == first) == redrawn)
+                    .unwrap();
+                let [card, elves] = [ENFORCER, ELVES].map(|name| in_hand(&state, me, name));
+                put(&mut state, card, Zone::Graveyard);
+                let mut seen = Vec::new();
+                if producer == ANIMATE {
+                    let [spell, trigger] = animate(&mut state, me, source, card);
+                    seen.extend([("the spell waits", spell), ("the trigger waits", trigger)]);
+                    cast_free(&mut state, me, PETAL);
+                    put(&mut state, source, Zone::Hand);
+                    settle(&mut state, &[]);
+                } else {
+                    put(&mut state, source, Zone::Battlefield);
+                    put(&mut state, elves, Zone::Battlefield);
+                    let ability = Action::ActivateAbility(source, 0);
+                    announce(&mut state, me, ability, &[], &[card, elves]);
+                    seen.push(("the ability waits", state.clone()));
+                    settle(&mut state, &[]);
+                }
+                assert_eq!(state.objects.get(source).zone, Zone::Hand);
+                seen.push(("back in hand", state.clone()));
+                pass_turns(&mut state, 2, &[]);
+                seen.push(("two turns later", state));
+                seen
+            };
+            let same_to_opponent = vec![
+                world(&both, &theirs, false),
+                world(&both, &theirs, true),
+                world(&one, &theirs, true),
+            ];
+            // Only one copy leaves the owner's hand. After two, no export could
+            // name the one that is being cast.
+            let same_to_me = vec![world(&one, &theirs, true), world(&one, &others, true)];
+            for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
+                for (position, (when, _)) in worlds[0].iter().enumerate() {
+                    let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
+                    let label = format!("{producer}, {when}, owner {me:?}");
+                    check_alike(&games, &lists, viewer, &label);
+                }
+            }
+        }
+    }
+}
