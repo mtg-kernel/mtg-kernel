@@ -1467,7 +1467,7 @@ def backfill_admits(config: dict, timed: dict, claims: list[dict], tickets: list
 
 
 def _member_snapshot(tree: "Tree") -> list[int] | None:
-    """An unavailable Windows job list is distinct from a confirmed empty job."""
+    """An unavailable member list is distinct from a confirmed empty tree."""
     try:
         return tree.members()
     except OSError:
@@ -1501,13 +1501,97 @@ def _suspend_pid(tree: "Tree", pid: int, suspend: bool, handles: ExitStack) -> i
     return creation
 
 
+def _peek_exit(child) -> int | None:
+    """Observe the session leader without freeing its PID for a different group."""
+    if child.returncode is not None:
+        raise ChildProcessError("command already reaped")
+    info = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
+def _signal_group(child, sig) -> None:
+    # Only this runner reaps the leader. Fail closed if it is no longer our child,
+    # including when a signal handler interrupts the final wait.
+    _peek_exit(child)
+    os.killpg(child.pid, sig)
+
+
+def _linux_live_stat(entry: Path) -> list[str] | None:
+    """Fields starting at state. A zombie thread-group leader can still have live sibling threads."""
+    stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+    fields = stat[stat.rindex(")") + 2:].split()
+    return None if fields[0] in ("Z", "X") and int(fields[17]) <= 1 else fields
+
+
+class _PosixCommand:
+    """Wait for the command now, but keep its group number pinned until all helpers have drained."""
+
+    def __init__(self, process):
+        self.process = process
+        self.pid = process.pid
+
+    @property
+    def returncode(self):
+        return self.process.returncode
+
+    def poll(self) -> int | None:
+        return _peek_exit(self.process)
+
+    def wait(self, timeout: float) -> int:
+        deadline = time.monotonic() + timeout
+        delay = 0.001
+        while (code := self.poll()) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(self.process.args, timeout)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return code
+
+    def helpers(self) -> list[int] | None:
+        # killpg(..., 0) would also see the retained zombie. Count stopped helpers,
+        # but ignore dead ones even on hosts where PID 1 is slow to reap orphans.
+        members, seen = [], set()
+        proc = Path("/proc")
+        try:
+            for entry in proc.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                seen.add(entry.name)
+                pid = int(entry.name)
+                if pid == self.pid:
+                    continue
+                try:
+                    group = os.getpgid(pid)
+                except ProcessLookupError:
+                    continue
+                if group != self.pid:
+                    continue
+                # A stat read failure for a known member needs another snapshot.
+                fields = _linux_live_stat(entry)
+                if fields and int(fields[2]) == self.pid:
+                    members.append(pid)
+            # A helper may have forked and exited during the walk. Retry an
+            # empty snapshot if the leader is hidden or a new group member appeared.
+            if not members:
+                if str(self.pid) not in seen:
+                    return None
+                for entry in proc.iterdir():
+                    if entry.name.isdigit() and entry.name not in seen and os.getpgid(int(entry.name)) == self.pid:
+                        return None
+        except (OSError, ValueError, IndexError):
+            return None
+        return members
+
+
 class Tree:
     """The pinned process tree of one claim or declaration."""
 
     def __init__(self, cores, priority: str | None, *, contain_self: bool = True):
         self.cores = sorted(cores)
-        # The last mask the OS accepted for the job (None when unknown). It can differ from `cores` after a failed
-        # change; a shared claim's runner re-applies `cores` before it resumes.
+        # Only a verified mask may authorize giving a core back. None requires a fresh check.
         self.applied = self.cores
         self.priority = priority
         self.job = None
@@ -1547,8 +1631,14 @@ class Tree:
                 if current < floor:
                     os.setpriority(os.PRIO_PROCESS, 0, floor)
 
-    def start(self, command: list[str], cwd: str | None, env: dict) -> subprocess.Popen:
+    def start(self, command: list[str], cwd: str | None, env: dict, *,
+              hold_group: bool = False) -> subprocess.Popen | _PosixCommand:
+        hold_group = hold_group and os.name != "nt"
+        if hold_group and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise Refused("claim runner must own the wait for its command")
         self.child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+        if hold_group:
+            self.child = _PosixCommand(self.child)
         return self.child
 
     def set_cores(self, cores) -> bool:
@@ -1570,26 +1660,33 @@ class Tree:
             if not _SetInformationJobObject(self.job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info),
                                             ctypes.sizeof(info)):
                 return False
-            self.applied = cores      # the job limit took effect, even if a member's read-back disagrees below
-            # Read back every member's affinity: the limit must have reached all of them (a nested job could
-            # refuse it).
+            # The job limit changed, but a member (e.g. in a nested job) might still
+            # have a wider mask. Even a restore must be verified before it counts.
+            self.applied = None
             members = _member_snapshot(self)
             if members is None:
-                self.applied = None
                 return False
-            for pid in [os.getpid(), *members]:
-                handle = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                if not handle:
-                    continue          # it exited
-                try:
+            runner = os.getpid()
+            with ExitStack() as handles:
+                for pid in [runner, *members]:
+                    handle = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if not handle:
+                        return False  # a later snapshot can confirm an exit
+                    handles.callback(_CloseHandle, handle)
+                    if pid != runner:
+                        inside = wintypes.BOOL(False)
+                        if not _IsProcessInJob(handle, self.job, ctypes.byref(inside)) or not inside.value:
+                            return False
                     actual, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
                     if not _GetProcessAffinityMask(handle, ctypes.byref(actual), ctypes.byref(system)):
                         return False
                     if actual.value != limits.Affinity:
                         return False
-                finally:
-                    _CloseHandle(handle)
-            self.cores = cores
+                # Keep the checked PIDs pinned through the last query, as for suspension.
+                current = _member_snapshot(self)
+                if current is None or not set(current) <= set(members):
+                    return False
+            self.cores = self.applied = cores
             return True
         physical = physical_cpus(cores)
         ok = True
@@ -1603,8 +1700,8 @@ class Tree:
                 if not entry.name.isdigit():
                     continue
                 try:
-                    text = (entry / "stat").read_text(encoding="ascii", errors="replace")
-                    if int(text[text.rindex(")") + 2:].split()[3]) != self.child.pid:
+                    fields = _linux_live_stat(entry)
+                    if not fields or int(fields[3]) != self.child.pid:
                         continue
                     tasks = [int(t.name) for t in (entry / "task").iterdir()]
                 except (OSError, ValueError, IndexError):
@@ -1713,12 +1810,15 @@ class Tree:
                 if handle:
                     _CloseHandle(handle)
 
-    def members(self) -> list[int]:
+    def members(self) -> list[int] | None:
         """Live processes of the tree other than this runner."""
         if os.name == "nt":
             return [pid for pid in _job_members(self.job) if pid != os.getpid()]
         if self.child is None:
             return []
+        if isinstance(self.child, _PosixCommand):
+            return self.child.helpers()
+        # A timed declaration only probes its group and never sends it signals.
         try:
             os.killpg(self.child.pid, 0)
         except ProcessLookupError:
@@ -1760,10 +1860,10 @@ class Tree:
             if not suspend and not self.suspended:
                 return True  # never continue a group this runner did not stop
             try:
-                os.killpg(self.child.pid, signal.SIGSTOP if suspend else signal.SIGCONT)
+                _signal_group(self.child, signal.SIGSTOP if suspend else signal.SIGCONT)
             except ProcessLookupError:
                 pass
-            except PermissionError:
+            except (PermissionError, ChildProcessError):
                 # A group that refused SIGKILL may also refuse a handoff. Keep
                 # the claim and retry without acknowledging a change that failed.
                 return False
@@ -1802,7 +1902,7 @@ class Tree:
         if os.name != "nt":
             if self.child is not None:
                 try:
-                    os.killpg(self.child.pid, signal.SIGKILL)
+                    _signal_group(self.child, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 except OSError:
@@ -1837,9 +1937,13 @@ class Tree:
         elif self.child is not None:
             for sig in (signal.SIGKILL, signal.SIGCONT):
                 try:
-                    os.killpg(self.child.pid, sig)
+                    _signal_group(self.child, sig)
+                except ChildProcessError:
+                    return
                 except ProcessLookupError:
                     pass
+            if isinstance(self.child, _PosixCommand):
+                self.child.process.poll()  # reap an exited leader on emergency cleanup
 
 
 # ---------------------------------------------------------------- operations
@@ -2256,7 +2360,9 @@ def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share
             if (tree.cores != keep or tree.applied != keep) and not tree.set_cores(keep):
                 return None
             fields.update(cores=tree.cores, shared=False)
-        fields.update(background=True, draining=False)
+        # Once publication starts, a lost read-back may leave a background
+        # record on disk. Retrying the same fields needs no second write.
+        fields.update(background=True, draining=False, overdue_at=overdue.setdefault("demote_at", fields["overdue_at"]))
     if not _update_claim_locked(claim, **fields) and action != "kill":
         return None           # retried next poll; a kill does not depend on its record
     if action == "demote" and share is not None and not _record_lends(claim):
@@ -2293,7 +2399,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 budget_wait = not conflict and _budget_wait(claim_id)
                 if not conflict and not budget_wait and not background_busy(tree.cores, claim_id):
                     if _set_state_locked(claim, "running"):
-                        child = tree.start(command, cwd, env)
+                        child = tree.start(command, cwd, env, hold_group=True)
                         _event("start", {"id": claim_id, "cores": cores})
                         break
                 # No child exists yet, so these cores are already vacated.
@@ -2354,6 +2460,11 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                         if not members:
                             break
                     action = _overdue_step(tree, claim, claim_id, overdue, share)
+                    if action is None and "demote_at" in overdue:
+                        # The background record may already be visible to borrowers.
+                        # Reconcile it before resuming, growing or marking a drain.
+                        vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
+                        continue
                     if action == "demote":
                         share, background, guard = None, True, tree.cores
                         # A demoted tree must yield even after command exit. Marking it
@@ -2385,6 +2496,8 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                             # The job's mask or record is not settled: suspend until a later step settles it.
                             vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
                         grow_at = time.monotonic() + grow_seconds()
+        if isinstance(child, _PosixCommand):
+            child.process.wait()  # no further group signal can follow
         return code
     except BaseException:
         # Retain containment on every exit, including partial suspension errors.

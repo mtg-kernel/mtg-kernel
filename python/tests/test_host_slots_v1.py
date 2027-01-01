@@ -596,8 +596,9 @@ class SuspensionHandshakeTests(unittest.TestCase):
                 tree = MagicMock()
                 tree.cores, tree.suspended = [0], set()
                 tree.members.side_effect = [[11], []]
-                def start(*_):
+                def start(*_, hold_group):
                     self.assertTrue(locked[0])
+                    self.assertTrue(hold_group)
                     return child
                 def transition(suspend):
                     self.assertTrue(locked[0])
@@ -730,17 +731,16 @@ class HostSlotsTests(unittest.TestCase):
             "sys.exit(23)\n"))
         runner = script(self.tmp_path, "runner.py", (
             "import ctypes\n"
+            "from pathlib import Path\n"
             "# Reap the orphan locally even on test hosts whose PID 1 does not reap.\n"
             "assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0\n"
-            "members = h.Tree.members\n"
-            "def reap_then_list(tree):\n"
-            "    if tree.child is not None and tree.child.returncode is not None:\n"
-            "        try: os.waitpid(-tree.child.pid, os.WNOHANG)\n"
-            "        except ChildProcessError: pass\n"
-            "    return members(tree)\n"
-            "h.Tree.members = reap_then_list\n"
-            f"sys.exit(h.run('linux', 'drain', 1, [sys.executable, *sys.argv[1:]], "
-            f"background=True, claim_id={claim_id!r}))\n"))
+            f"code = h.run('linux', 'drain', 1, [sys.executable, *sys.argv[1:]], "
+            f"background=True, claim_id={claim_id!r})\n"
+            "# The runner owns the group leader until the last helper is dead.\n"
+            "helper = int(Path(sys.argv[3]).read_text())\n"
+            "reaped = os.waitpid(helper, 0)\n"
+            "assert reaped == (helper, 0)\n"
+            "sys.exit(code)\n"))
         ordinary_runner = script(self.tmp_path, "ordinary.py", (
             "from pathlib import Path\n"
             "helper_done, polled = map(Path, sys.argv[1:])\n"
@@ -4448,7 +4448,18 @@ class WindowsMemberTests(unittest.TestCase):
     def test_unverified_affinity_is_retried_before_the_new_mask_is_accepted(self):
         job = WindowsJob()
         tree = job.tree
-        tree.members = MagicMock(side_effect=[OSError(), [130]])
+        pinned = {120, 130}
+        snapshots = iter([(OSError(), set()), ([130], set()), (OSError(), pinned),
+                          ([130], set()), ([130, 140], pinned), ([130], set()), ([130], pinned)])
+
+        def members():
+            snapshot, expected = next(snapshots)
+            self.assertEqual({pid for pid, _ in job.handles.values()}, expected)
+            if isinstance(snapshot, OSError):
+                raise snapshot
+            return snapshot
+
+        tree.members = members
 
         def affinity(handle, actual, system):
             actual.value = 1 << 5
@@ -4458,9 +4469,11 @@ class WindowsMemberTests(unittest.TestCase):
                 patch.object(slots, "_GetProcessAffinityMask", affinity, create=True):
             api.name = "nt"
             api.getpid.return_value = 120
-            self.assertFalse(tree.set_cores([5]))
-            self.assertEqual(tree.cores, [7])
-            self.assertIsNone(tree.applied)
+            for _ in range(3):  # first query failed, last query failed, new unverified member
+                self.assertFalse(tree.set_cores([5]))
+                self.assertEqual(tree.cores, [7])
+                self.assertIsNone(tree.applied)
+                self.assertFalse(job.handles)
             self.assertTrue(tree.set_cores([5]))
             self.assertEqual(tree.cores, [5])
         self.assertFalse(job.handles)
@@ -4867,6 +4880,10 @@ class DrainingDeadlineTests(unittest.TestCase):
             if now == 0.5:
                 tree.child = tree.start.return_value
                 tree.child.pid = 120
+                tree.child.returncode = None
+                slots.os.P_PID, slots.os.WEXITED, slots.os.WNOHANG, slots.os.WNOWAIT = 1, 2, 4, 8
+                slots.os.CLD_EXITED = 1
+                slots.os.waitid = MagicMock(return_value=MagicMock(si_code=1, si_status=23))
                 slots.os.killpg = signal_group
                 tree.members.side_effect = lambda: tree_type.members(tree)
                 tree.set_suspended.side_effect = lambda stop: tree_type.set_suspended(tree, stop)
@@ -4914,6 +4931,7 @@ class DrainingDeadlineTests(unittest.TestCase):
         before, after = samples[1.5], samples[2.0]
         self.assertTrue(before["shared"] and before["draining"] and markers[1.5])
         self.assertEqual(before["cores"], [5, 7])
+        self.assertEqual(before["state"], "running")
         self.assertNotIn("overdue", before)
         self.assertTrue(after["background"])
         self.assertFalse(after["shared"] or after["draining"] or markers[2.0])
@@ -4941,6 +4959,71 @@ class DrainingDeadlineTests(unittest.TestCase):
         self.assertTrue(after["background"])
         self.assertFalse(after["shared"] or after["draining"])
         self.assertEqual(events, [(2.0, {"action": "demote"})])
+
+    def test_an_unconfirmed_demotion_cannot_resume_over_a_borrower(self):
+        claim = slots.slots_dir() / f"claim-{'a' * 32}.json"
+        borrower = slots.slots_dir() / "claim-borrower.json"
+        read, write, update = slots.read_json, slots.write_json, slots._update_claim_locked
+
+        def publish(path, record):
+            nonlocal lose_read
+            if path == claim and published and record.get("overdue_at") != published[0]["overdue_at"]:
+                raise OSError("cannot replace the original demotion")
+            write(path, record)
+            if path == claim and record.get("overdue_action") == "demote" and not published:
+                published.append(record)
+                lose_read = True
+
+        def read_back(path):
+            nonlocal lose_read
+            if path == claim and lose_read:
+                lose_read = False
+                return None
+            return read(path)
+
+        def retry(path, **fields):
+            if fields.get("overdue_action") == "demote":
+                attempts.append(slots.time.monotonic())
+                if len(attempts) == 2:
+                    return False  # State writes still succeed on this poll.
+            return update(path, **fields)
+
+        def timestamp():
+            return datetime.fromtimestamp(slots.time.monotonic(), timezone.utc).isoformat()
+
+        def observe(now, record, tree):
+            if now == 1.0:
+                lock(self.host, cores=[7])
+            if now == 1.5:
+                (self.host / "TESTHOST.lock").unlink()
+                with slots.Mutex():
+                    self.assertEqual(slots.available(slots.load_config(), FREE, slots.live_claims(),
+                                                     background=False, core_pool=[7]), [7])
+                    self.assertFalse(slots.background_busy([7], "borrower"))
+                    self.write("claim-borrower", {"id": "borrower", "cores": [7], "state": "running"})
+            if 1.5 <= now <= 2.5:
+                self.assertTrue(record["background"])
+                self.assertFalse(record["draining"])
+                self.assertTrue(tree.suspended)
+                self.assertEqual(record["state"], "suspended")
+            if now == 2.5:
+                borrower.unlink()
+            if now == 3.0:
+                self.assertFalse(tree.suspended)
+                self.assertEqual(record["state"], "running")
+
+        for shared in (False, True):
+            with self.subTest(shared=shared), patch.object(slots, "read_json", read_back), \
+                    patch.object(slots, "write_json", publish), patch.object(slots, "_update_claim_locked", retry), \
+                    patch.object(slots, "now_utc", timestamp):
+                published, attempts, lose_read = [], [], False
+                try:
+                    _, events, _ = self.drain("demote", shared=shared, system="nt", finish=3.5, observe=observe)
+                finally:
+                    borrower.unlink(missing_ok=True)
+                    (self.host / "TESTHOST.lock").unlink(missing_ok=True)
+                self.assertEqual(attempts, [1.5, 2.0, 2.5])
+                self.assertEqual(events, [(2.5, {"action": "demote"})])
 
     def test_demoted_descendants_yield_even_if_the_command_exits_after_demotion(self):
         borrower = slots.slots_dir() / "claim-borrower.json"
@@ -4984,6 +5067,219 @@ class DrainingDeadlineTests(unittest.TestCase):
                         tree.kill_members.assert_not_called()
 
 
+class PosixLeaderTests(unittest.TestCase):
+    """Exercise the real claim loop and Tree against a fake process group, waitid and procfs."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.proc = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.tree = object.__new__(slots.Tree)
+        self.tree.cores, self.tree.child, self.tree.suspended = [7], None, set()
+        self.child = MagicMock(pid=110, returncode=None)
+        self.now, self.status, self.actions = 0.0, 23, []
+        self.helper, self.handoff = False, False
+        self.api = stack.enter_context(patch.object(slots, "os"))
+        self.api.name, self.api.environ = "posix", {}
+        self.api.P_PID, self.api.WEXITED, self.api.WNOHANG, self.api.WNOWAIT = 1, 2, 4, 8
+        self.api.CLD_EXITED = 1
+        self.api.waitid.side_effect = self.observe
+        self.api.killpg.side_effect = self.signal
+        self.api.getpgid.side_effect = lambda pid: 110 if pid in (110, 120) else 999
+        signals = stack.enter_context(patch.object(slots, "signal"))
+        signals.SIGKILL, signals.SIGSTOP, signals.SIGCONT = 9, 19, 18
+        signals.getsignal.return_value = signals.SIG_DFL
+        clock = stack.enter_context(patch.object(slots, "time"))
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = self.advance
+        self.child.wait.side_effect = self.reap
+        self.child.poll.side_effect = lambda: self.reap() if self.status is not None else None
+        self.launch = stack.enter_context(patch.object(slots.subprocess, "Popen", return_value=self.child))
+        stack.enter_context(patch.object(slots, "Path", side_effect=self.path))
+        self.member(110, "Z")
+        self.member(999, "R", group=999)
+
+    def path(self, name):
+        self.assertEqual(name, "/proc")
+        return self.proc
+
+    def member(self, pid, state, group=110, threads=1):
+        folder = self.proc / str(pid)
+        folder.mkdir(exist_ok=True)
+        stat = folder / "stat"
+        stat.write_text(f"{pid} (helper ) name) {state} 1 {group} {group} " + "0 " * 13 + f"{threads} 0 0")
+        return stat
+
+    def advance(self, delay):
+        self.assertGreater(delay, 0)
+        self.now += delay
+        self.assertLess(self.now, 3, "the claim must finish once only zombies remain")
+
+    def observe(self, kind, pid, flags):
+        self.assertEqual((kind, pid, flags), (1, 110, 2 | 4 | 8))
+        if self.child.returncode is not None:
+            raise ChildProcessError
+        if self.status is None:
+            return None
+        return MagicMock(si_pid=pid, si_status=abs(self.status), si_code=1 if self.status >= 0 else 2)
+
+    def reap(self, timeout=None):
+        if self.status is None:
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired("probe", timeout)
+        self.actions.append(("reap", self.status))
+        self.child.returncode = self.status
+        return self.status
+
+    def signal(self, group, sig):
+        self.assertEqual(group, 110)
+        if not sig:
+            if not self.helper:
+                raise ProcessLookupError
+            return
+        self.actions.append((sig, "owned" if self.child.returncode is None else "reused"))
+        if sig == 19:
+            self.status = 23  # command exits during suspension
+        elif sig == 9 and self.status is None:
+            self.status = -9
+        if sig in (9, 18):
+            self.helper = False
+            self.member(120, "Z")
+
+    def run_claim(self, *, publish=None):
+        with patch.object(slots, "Tree", return_value=self.tree), patch.object(slots, "Mutex"), \
+                patch.object(slots, "claim_conflicts", side_effect=lambda *_: self.handoff and self.now == 0.5), \
+                patch.object(slots, "_drain_conflict", side_effect=lambda *_: self.now == 0.5), \
+                patch.object(slots, "background_busy", return_value=False), \
+                patch.object(slots, "_budget_wait", return_value=False), \
+                patch.object(slots, "_update_claim_locked", side_effect=publish, return_value=True), \
+                patch.object(slots, "_event"), patch.object(slots, "poll_seconds", return_value=0.5):
+            return slots._run_claimed(Path("unused"), [7], "normal", ["probe"], None, "mine",
+                                      background=self.handoff,
+                                      overdue={"action": "kill", "deadline_mono": 2.0 if self.handoff else 0.5})
+
+    def test_zombies_and_foreign_groups_do_not_delay_normal_reaping(self):
+        def group(pid):
+            if pid == 999:
+                self.member(1000, "S", group=999)
+            return 110 if pid == 120 else 999
+
+        self.api.getpgid.side_effect = group
+        self.member(120, "Z")
+        self.assertEqual(self.run_claim(), 23)
+        self.assertTrue(self.api.waitid.called)
+        self.assertEqual(self.actions, [("reap", 23)])
+        self.assertEqual(self.now, 0.0)
+
+    def test_a_live_command_times_out_and_preserves_the_signal_exit(self):
+        self.status = None
+        self.assertEqual(self.run_claim(), -9)
+        self.assertEqual(self.now, 1.0)
+        self.assertEqual(self.actions, [(9, "owned"), ("reap", -9)])
+        self.child.wait.assert_called_once_with()
+
+    def test_only_dead_threads_can_be_ignored_after_command_exit(self):
+        self.helper = True
+        self.member(120, "Z", threads=2)
+        self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.actions, [(9, "owned"), ("reap", 23)])
+        self.assertEqual(self.now, 1.0)
+
+    def test_an_incomplete_helper_snapshot_is_retried_before_reaping(self):
+        stat = self.member(120, "S")
+        stat.unlink()
+
+        def recover(delay):
+            self.advance(delay)
+            if self.now == 0.5:
+                stat.write_text("incomplete")
+            else:
+                self.member(120, "Z")
+
+        slots.time.sleep.side_effect = recover
+        self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.now, 1.0)
+        self.assertEqual(self.actions, [("reap", 23)])
+
+    def test_a_helper_forking_during_an_empty_scan_prevents_early_reap(self):
+        def group(pid):
+            if pid == 999 and not self.helper and not self.actions:
+                self.member(120, "S")
+                self.helper = True
+            return 110 if pid == 120 else 999
+
+        self.api.getpgid.side_effect = group
+        self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.actions, [(9, "owned"), ("reap", 23)])
+
+    def test_the_last_helper_can_disappear_between_decision_and_group_kill(self):
+        self.helper = True
+        stat = self.member(120, "T")
+
+        def publish(path, **fields):
+            if fields.get("overdue_action") == "kill":
+                self.actions.append(("decision", self.now))
+                stat.unlink()
+                self.helper = False
+            return True
+
+        self.assertEqual(self.run_claim(publish=publish), 23)
+        self.assertEqual(self.actions, [("decision", 1.0), (9, "owned"), ("reap", 23)])
+
+    def test_a_denied_kill_waits_for_the_helper_before_reaping_the_leader(self):
+        self.member(120, "S")
+
+        def denied(group, sig):
+            if self.now >= 1.5:
+                raise ProcessLookupError
+            raise PermissionError("simulated denial")
+
+        def finish(delay):
+            self.advance(delay)
+            if self.now == 1.5:
+                self.member(120, "Z")
+
+        def publish(path, **fields):
+            if fields.get("kill_failed"):
+                self.actions.append(("failure", self.now))
+            return True
+
+        self.api.killpg.side_effect = denied
+        slots.time.sleep.side_effect = finish
+        self.assertEqual(self.run_claim(publish=publish), 23)
+        self.api.killpg.assert_called_once_with(110, 9)
+        self.assertEqual(self.actions, [("failure", 1.0), ("reap", 23)])
+        self.assertEqual(self.now, 1.5)
+
+    def test_command_exit_during_suspend_keeps_the_group_pinned_through_resume(self):
+        self.helper = self.handoff = True
+        self.status = None
+        self.member(120, "T")
+        self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.actions, [(19, "owned"), (18, "owned"), ("reap", 23)])
+        self.child.poll.assert_not_called()
+
+    def test_reaped_or_lost_children_never_authorize_a_group_signal(self):
+        self.tree.child = self.child
+        for returncode in (23, None):
+            with self.subTest(returncode=returncode):
+                self.child.returncode = returncode
+                self.api.waitid.side_effect = ChildProcessError
+                self.assertFalse(self.tree.kill_members())
+                self.assertFalse(self.tree.set_suspended(True))
+                self.tree.suspended = {110}
+                self.assertFalse(self.tree.set_suspended(False))
+                self.tree.kill()
+                self.api.killpg.assert_not_called()
+
+    def test_an_auto_reaping_parent_is_refused_before_launch(self):
+        slots.signal.getsignal.return_value = slots.signal.SIG_IGN
+        with self.assertRaises(slots.Refused):
+            self.run_claim()
+        self.launch.assert_not_called()
+        self.api.killpg.assert_not_called()
+
+
 class KillOutsideMutexTests(unittest.TestCase):
     """review v6 (Fable) #2: a kill never holds the admission mutex, and a member that refuses to die is bounded."""
 
@@ -5014,15 +5310,17 @@ class KillOutsideMutexTests(unittest.TestCase):
 
     def test_posix_kill_targets_only_the_exited_commands_process_group(self):
         tree = slots.Tree.__new__(slots.Tree)
-        tree.child = MagicMock(pid=110, returncode=23)
+        tree.child = MagicMock(pid=110, returncode=None)
         with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
             api.name = "posix"
+            api.waitid.return_value = MagicMock(si_code=api.CLD_EXITED, si_status=23)
             self.assertTrue(tree.kill_members())
+        api.waitid.assert_called_once_with(api.P_PID, 110, api.WEXITED | api.WNOHANG | api.WNOWAIT)
         api.killpg.assert_called_once_with(110, signals.SIGKILL)
 
     def test_posix_only_retries_resume_until_the_suspended_group_accepts_it(self):
         tree = slots.Tree.__new__(slots.Tree)
-        tree.child, tree.suspended = MagicMock(pid=110), set()
+        tree.child, tree.suspended = MagicMock(pid=110, returncode=None), set()
         with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
             api.name = "posix"
             api.killpg.side_effect = [None, PermissionError("simulated denial"), None]
@@ -5121,6 +5419,55 @@ class AppliedMaskTests(unittest.TestCase):
                 assert slots._share_step(tree, claim, "5" * 32, share, grow=False) is True
         assert tree.calls[-1] == [7] and tree.applied == tree.cores == [7]
         assert slots.read_json(claim)["cores"] == [7] and not slots._marker_path("5" * 32).exists()
+
+    def test_unverified_windows_restore_cannot_return_a_core_or_demote(self):
+        cid = "5" * 32
+        claim = slots.slots_dir() / f"claim-{cid}.json"
+        share = {"guaranteed": [7], "max_cores": 2, "pool": [5, 7]}
+        slots.write_json(slots.slots_dir() / "config.json", {"cores": "7,5", "lending": True})
+
+        def affinity(handle, actual, system):
+            helper = job.handles[handle][0] == 130
+            actual.value = (1 << 7) | ((1 << 5) if helper and fault == "wide" else 0)
+            return not (helper and fault == "query")
+
+        def apply(cores):
+            with patch.object(slots, "os") as api, job.calls(), \
+                    patch.object(slots, "_GetProcessAffinityMask", affinity, create=True):
+                api.name = "nt"
+                api.getpid.return_value = 120
+                if fault == "open":
+                    slots._OpenProcess = lambda *args: None if args[-1] == 130 else job.open(*args)
+                return verified_apply(cores)
+
+        for fault in ("wide", "query", "open", "foreign"):
+            with self.subTest(fault=fault), patch.object(slots, "cpu_total", return_value=8), \
+                    patch.object(slots, "_event") as event, slots.Mutex():
+                job = WindowsJob()
+                if fault == "foreign":
+                    job.foreign.add(130)
+                tree = job.tree
+                tree.members = MagicMock(return_value=[130])
+                verified_apply, tree.set_cores = tree.set_cores, apply
+                SharedStepTests.write(self, f"claim-{cid}", shared(cid, [7], [7]))
+                overdue = {"action": "demote"}
+                self.assertFalse(slots._share_step(tree, claim, cid, share, grow=True))
+                self.assertIsNone(slots._overdue_step(tree, claim, cid, overdue, share))
+                self.assertFalse(slots._share_step(tree, claim, cid, share, grow=False, draining=True))
+                self.assertEqual(tree.cores, [7])
+                self.assertIsNone(tree.applied)
+                self.assertEqual(slots.read_json(claim)["cores"], [5, 7])
+                self.assertTrue(slots._marker_path(cid).exists())
+                self.assertFalse(job.handles)
+                event.assert_not_called()
+                fault = None
+                job.foreign.clear()
+                self.assertEqual(slots._overdue_step(tree, claim, cid, overdue, share), "demote")
+                self.assertEqual(tree.applied, [7])
+                self.assertEqual(slots.read_json(claim)["cores"], [7])
+                self.assertFalse(slots._marker_path(cid).exists())
+                self.assertFalse(job.handles)
+                event.assert_called_once()
 
 
 if __name__ == "__main__":
