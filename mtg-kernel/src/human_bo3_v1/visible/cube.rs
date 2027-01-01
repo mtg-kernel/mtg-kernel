@@ -44,6 +44,18 @@ pub(in crate::human_bo3_v1) fn project(
         rows.push((text, index as u32));
     }
     distinguish(&mut rows);
+    // Preserve the existing No, Yes display indexes as well as the session's
+    // answer order. The new wording would sort the first pile ahead of the second.
+    for (text, index) in &mut rows {
+        if let Some(pile) = labels::sacrifice_pile(
+            session.game_state(),
+            &actions[*index as usize],
+            observation,
+            &handles,
+        )? {
+            *text = pile;
+        }
+    }
     Ok(publish(state, rows, observation.acting_player, prompt_seq))
 }
 

@@ -1122,6 +1122,79 @@ pub(super) fn cube_fetchland(
     Some(format!("search for a {first} or {second}"))
 }
 
+/// Only the pending effect identifies the piles. Resolve each binding against
+/// the viewer's battlefield so a hidden face never supplies its printed name.
+pub(super) fn sacrifice_pile(
+    state: &crate::state::GameState,
+    action: &A,
+    observation: &ObservationV6,
+    handles: &Handles,
+) -> Result<Option<String>, Error> {
+    use crate::effect::{EffectBooleanChoicePurpose, PendingEffectChoice};
+    let A::ChooseEffectBoolean {
+        actor,
+        source,
+        value,
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    let Some(pending) = &state.engine.pending_effect else {
+        return Ok(None);
+    };
+    let Some(PendingEffectChoice::ChooseBoolean {
+        player,
+        purpose:
+            EffectBooleanChoicePurpose::StandardSacrificePileV1 {
+                player: chooser,
+                pile_a,
+                pile_b,
+                ..
+            },
+        ..
+    }) = &pending.choice
+    else {
+        return Ok(None);
+    };
+    if player != chooser
+        || PlayerSeatV1::from(*player) != *actor
+        || *actor != observation.acting_player
+        || pending.resolving_item.source.0 != source.arena_id
+    {
+        return Err(Error::UnsupportedPrompt);
+    }
+    let (which, pile) = if *value {
+        ("first", pile_a)
+    } else {
+        ("second", pile_b)
+    };
+    let mut names = Vec::with_capacity(pile.len());
+    for binding in pile {
+        let card = observation
+            .projection
+            .surface
+            .battlefield
+            .iter()
+            .flatten()
+            .map(|card| &card.stable)
+            .find(|card| {
+                card.arena_id == binding.object.0
+                    && card.zone == binding.expected_zone
+                    && card.zone_change_count == binding.expected_zone_change_count
+                    && card.controller == *actor
+            })
+            .ok_or(Error::InvalidVisibleReference)?;
+        names.push(handles.name(card)?);
+    }
+    names.sort_unstable();
+    Ok(Some(if names.is_empty() {
+        format!("Sacrifice the {which} pile, which is empty")
+    } else {
+        format!("Sacrifice the {which} pile: {}", names.join(", "))
+    }))
+}
+
 pub(super) fn label(
     action: &A,
     observation: &ObservationV6,
