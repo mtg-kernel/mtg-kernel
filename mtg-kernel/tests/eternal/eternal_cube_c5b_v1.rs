@@ -1381,6 +1381,414 @@ fn a_land_dying_without_titania_makes_nothing() {
     assert!(named(&state, P0, "Green Elemental Token").is_empty());
 }
 
+// ---- What a departing double-faced card was (#1823) ----------------------------------
+
+const TITANIA: &str = "Titania, Protector of Argoth";
+const WITCH: &str = "Witch Enchanter";
+const STUPOR: &str = "Sink into Stupor";
+
+/// The same game after it was saved and loaded.
+fn issue1823_reload(state: &GameState) -> GameState {
+    let restored: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(state.state_hash(), restored.state_hash());
+    restored
+}
+
+/// `me`'s first main phase, with Titania under `me`'s control.
+fn issue1823_game(me: PlayerId) -> GameState {
+    let mut state = plains();
+    state.active_player = me;
+    state.priority_player = me;
+    put(&mut state, me, TITANIA, Zone::Battlefield);
+    state
+}
+
+/// Puts `name` onto the battlefield under `player`'s control with its land side
+/// up.
+fn issue1823_land_side(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let card = put(state, player, name, Zone::Exile);
+    event::propose_and_commit(
+        state,
+        ProposedEvent::transformed_battlefield_return(card, 1, player),
+    );
+    assert_eq!(state.objects.get(card).v4.face_index, 1, "{name}");
+    assert!(engine::object_has_type(state, card, CardType::Land));
+    card
+}
+
+/// Passes until nothing waits, and declines a search. With `saved`, the game is
+/// saved and loaded before every decision, and first of all before the game has
+/// looked for triggers.
+fn issue1823_finish(state: &mut GameState, saved: bool) {
+    for _ in 0..200 {
+        if saved {
+            *state = issue1823_reload(state);
+        }
+        let action = match next(state) {
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                return
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::ChooseEffectOption {
+                option_count: 2, ..
+            } => Action::ChooseEffectOption(0),
+            other => panic!("unexpected {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("the game never settled");
+}
+
+fn issue1823_elementals(state: &GameState) -> [usize; 2] {
+    [P0, P1].map(|player| named(state, player, "Green Elemental Token").len())
+}
+
+/// `count` Elementals for `me` and none for the opponent.
+fn issue1823_only(me: PlayerId, count: usize) -> [usize; 2] {
+    let mut expected = [0, 0];
+    expected[me.index()] = count;
+    expected
+}
+
+/// The opponent's Wasteland destroys a land side that was played. That was a
+/// land, so Titania makes one Elemental.
+#[test]
+fn issue1823_titania_counts_a_land_side_that_wasteland_destroys() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let opponent = me.opponent();
+                let mut state = issue1823_game(me);
+                let wasteland = put(&mut state, opponent, "Wasteland", Zone::Battlefield);
+                let land = put(&mut state, me, name, Zone::Hand);
+                act(&mut state, Action::PlayLand(land));
+                match next(&mut state) {
+                    Decision::ChooseEffectOption { source, .. } => assert_eq!(source, land),
+                    other => panic!("{context}: {other:?}"),
+                }
+                act(&mut state, Action::ChooseEffectOption(1));
+                pass_until(&mut state, |state| state.priority_player == opponent);
+                activate(&mut state, wasteland, 0, &[Target::Object(land)]);
+                issue1823_finish(&mut state, saved);
+                assert_eq!(zone(&state, land), Zone::Graveyard, "{context}");
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, 1),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Zuran Orb sacrifices a land side. The sacrifice notes what it was.
+#[test]
+fn issue1823_titania_counts_a_land_side_that_is_sacrificed() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let mut state = issue1823_game(me);
+                let orb = put(&mut state, me, "Zuran Orb", Zone::Battlefield);
+                let land = issue1823_land_side(&mut state, me, name);
+                activate(&mut state, orb, 0, &[]);
+                if let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) {
+                    assert_eq!(candidates, [land], "{context}");
+                    act(&mut state, Action::ChooseCostTarget(land));
+                }
+                issue1823_finish(&mut state, saved);
+                assert_eq!(zone(&state, land), Zone::Graveyard, "{context}");
+                assert_eq!(life(&state, me), 22, "{context}");
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, 1),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Six permanents leave at once, in both orders, and each is judged by what it
+/// was: two land sides and a Forest count, the front of Witch Enchanter and an
+/// Elf don't. The opponent's land side doesn't count for `me`, and the opponent
+/// has no Titania. Titania can also leave with them.
+#[test]
+fn issue1823_titania_judges_each_permanent_that_leaves_at_once() {
+    for me in [P0, P1] {
+        for titania_leaves in [false, true] {
+            for reversed in [false, true] {
+                for saved in [false, true] {
+                    let context = format!("{me:?}, {titania_leaves}, {reversed}, saved {saved}");
+                    let mut state = issue1823_game(me);
+                    let titania = named(&state, me, TITANIA)[0];
+                    let mut leaving = vec![
+                        put(&mut state, me, WITCH, Zone::Battlefield),
+                        issue1823_land_side(&mut state, me, WITCH),
+                        issue1823_land_side(&mut state, me.opponent(), WITCH),
+                        put(&mut state, me, "Forest", Zone::Battlefield),
+                        put(&mut state, me, "Llanowar Elves", Zone::Battlefield),
+                        issue1823_land_side(&mut state, me, STUPOR),
+                    ];
+                    issue1823_finish(&mut state, false);
+                    if titania_leaves {
+                        leaving.push(titania);
+                    }
+                    if reversed {
+                        leaving.reverse();
+                    }
+                    let moves = leaving
+                        .iter()
+                        .map(|&card| ProposedEvent::zone_change(card, Zone::Graveyard))
+                        .collect();
+                    event::propose_and_commit_batch(&mut state, moves);
+                    issue1823_finish(&mut state, saved);
+                    for card in leaving {
+                        assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
+                    }
+                    assert_eq!(
+                        issue1823_elementals(&state),
+                        issue1823_only(me, 3),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Boseiju, Who Endures destroys the land side and then asks about the search. A
+/// game saved at that question still knows what the permanent was.
+#[test]
+fn issue1823_titania_counts_a_land_side_across_an_open_question() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let opponent = me.opponent();
+                let mut state = issue1823_game(me);
+                let land = issue1823_land_side(&mut state, me, name);
+                let boseiju = put(&mut state, opponent, "Boseiju, Who Endures", Zone::Hand);
+                pass_until(&mut state, |state| state.priority_player == opponent);
+                pool(&mut state, opponent, &[ManaColor::G], 1);
+                activate(&mut state, boseiju, 0, &[Target::Object(land)]);
+                match settle(&mut state) {
+                    Some(Decision::ChooseEffectOption {
+                        player,
+                        source,
+                        option_count,
+                    }) => assert_eq!((player, source, option_count), (me, boseiju, 2)),
+                    other => panic!("{context}: {other:?}"),
+                }
+                assert_eq!(zone(&state, land), Zone::Graveyard, "{context}");
+                assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+                issue1823_finish(&mut state, saved);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, 1),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Swift Reconfiguration makes Witch Enchanter an artifact that is neither a
+/// creature nor a land. It doesn't count, whether the Aura stays behind or
+/// leaves at the same moment.
+#[test]
+fn issue1823_titania_ignores_a_front_that_became_a_vehicle() {
+    for me in [P0, P1] {
+        for aura_first in [None, Some(false), Some(true)] {
+            for saved in [false, true] {
+                let context = format!("{me:?}, {aura_first:?}, saved {saved}");
+                let mut state = issue1823_game(me);
+                let witch = put(&mut state, me, WITCH, Zone::Battlefield);
+                let swift = put(&mut state, me, "Swift Reconfiguration", Zone::Hand);
+                pool(&mut state, me, &[ManaColor::W], 0);
+                cast(&mut state, swift, &[Target::Object(witch)]);
+                issue1823_finish(&mut state, false);
+                assert!(!engine::object_has_type(&state, witch, CardType::Creature));
+                assert!(!engine::object_has_type(&state, witch, CardType::Land));
+                let leaving = match aura_first {
+                    None => vec![witch],
+                    Some(false) => vec![witch, swift],
+                    Some(true) => vec![swift, witch],
+                };
+                let moves = leaving
+                    .into_iter()
+                    .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
+                    .collect();
+                event::propose_and_commit_batch(&mut state, moves);
+                issue1823_finish(&mut state, saved);
+                assert_eq!(zone(&state, witch), Zone::Graveyard, "{context}");
+                assert_eq!(zone(&state, swift), Zone::Graveyard, "{context}");
+                assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+            }
+        }
+    }
+}
+
+/// Abhorrent Oculus manifests a card with a land on its back. Face down it is a
+/// 2/2 creature and nothing else (708.2a), so sacrificing it to Goblin Bombardment
+/// is no land for Titania.
+#[test]
+fn issue1823_titania_ignores_a_face_down_card_with_a_land_on_its_back() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let opponent = me.opponent();
+                let mut state = issue1823_game(me);
+                put(&mut state, me, "Abhorrent Oculus", Zone::Battlefield);
+                let bombardment = put(&mut state, me, "Goblin Bombardment", Zone::Battlefield);
+                for _ in 0..2 {
+                    put(&mut state, me, name, Zone::Library);
+                }
+                pass_until(&mut state, |state| {
+                    state.active_player == opponent
+                        && state.step == Step::Main1
+                        && state.priority_player == me
+                });
+                let hidden: Vec<ObjectId> = state.players[me.index()]
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .filter(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+                    .collect();
+                assert_eq!(hidden.len(), 1, "{context}");
+                assert_eq!(state.objects.get(hidden[0]).card_def, id(name), "{context}");
+                act(&mut state, Action::ActivateAbility(bombardment, 0));
+                for _ in 0..2 {
+                    match next(&mut state) {
+                        Decision::ChooseTargets { .. } => {
+                            act(&mut state, Action::ChooseTarget(Target::Player(opponent)));
+                        }
+                        Decision::ChooseCostTargets { candidates, .. } => {
+                            assert!(candidates.contains(&hidden[0]), "{context}");
+                            act(&mut state, Action::ChooseCostTarget(hidden[0]));
+                        }
+                        other => panic!("{context}: {other:?}"),
+                    }
+                }
+                issue1823_finish(&mut state, saved);
+                assert_eq!(zone(&state, hidden[0]), Zone::Graveyard, "{context}");
+                assert_eq!(life(&state, opponent), 19, "{context}");
+                assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+            }
+        }
+    }
+}
+
+/// Witch Enchanter is a copy of Enduring Curiosity through Assimilation Aegis and
+/// dies. It comes back as itself, but as an enchantment and nothing else. That is
+/// no land for Titania when Disenchant destroys it.
+#[test]
+fn issue1823_titania_ignores_a_front_that_came_back_as_an_enchantment() {
+    for me in [P0, P1] {
+        for saved in [false, true] {
+            let context = format!("{me:?}, saved {saved}");
+            let mut state = issue1823_game(me);
+            let witch = put(&mut state, me, WITCH, Zone::Battlefield);
+            let curiosity = put(
+                &mut state,
+                me.opponent(),
+                "Enduring Curiosity",
+                Zone::Battlefield,
+            );
+            let aegis = put(&mut state, me, "Assimilation Aegis", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::U, ManaColor::W], 1);
+            cast(&mut state, aegis, &[]);
+            settle_choosing(&mut state, curiosity);
+            assert_eq!(zone(&state, curiosity), Zone::Exile, "{context}");
+            pool(&mut state, me, &[ManaColor::W; 2], 0);
+            activate(&mut state, aegis, 0, &[Target::Object(witch)]);
+            settled(&mut state);
+            assert_eq!(state.objects.get(witch).card_def, id("Enduring Curiosity"));
+            to_graveyard(&mut state, witch);
+            settled(&mut state);
+            let live = state.objects.get(witch);
+            assert_eq!(
+                (live.zone, live.card_def),
+                (Zone::Battlefield, id(WITCH)),
+                "{context}"
+            );
+            for (card_type, expected) in [
+                (CardType::Enchantment, true),
+                (CardType::Creature, false),
+                (CardType::Land, false),
+            ] {
+                assert_eq!(
+                    engine::object_has_type(&state, witch, card_type),
+                    expected,
+                    "{context}"
+                );
+            }
+            let disenchant = put(&mut state, me, "Disenchant", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::W], 1);
+            cast(&mut state, disenchant, &[Target::Object(witch)]);
+            issue1823_finish(&mut state, saved);
+            assert_eq!(zone(&state, witch), Zone::Graveyard, "{context}");
+            assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+        }
+    }
+}
+
+/// The history says which face of Witch Enchanter left only if its controller has
+/// a Titania that sees it. So no other game's history changes.
+#[test]
+fn issue1823_only_a_land_side_that_titania_sees_notes_its_face() {
+    for me in [P0, P1] {
+        for (titania, expected) in [(None, 0), (Some(me), 1), (Some(me.opponent()), 0)] {
+            for batch in [false, true] {
+                let context = format!("{me:?}, {titania:?}, batch {batch}");
+                let mut state = plains();
+                state.active_player = me;
+                state.priority_player = me;
+                if let Some(player) = titania {
+                    put(&mut state, player, TITANIA, Zone::Battlefield);
+                }
+                let land = issue1823_land_side(&mut state, me, WITCH);
+                let front = put(&mut state, me, WITCH, Zone::Battlefield);
+                issue1823_finish(&mut state, false);
+                if batch {
+                    let moves = [front, land]
+                        .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
+                        .to_vec();
+                    event::propose_and_commit_batch(&mut state, moves);
+                } else {
+                    to_graveyard(&mut state, front);
+                    to_graveyard(&mut state, land);
+                }
+                let notes = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            mtg_kernel::event::CommittedEvent::LeftBattlefieldFaceV1 { .. }
+                        )
+                    })
+                    .count();
+                assert_eq!(notes, expected, "{context}");
+                issue1823_finish(&mut state, false);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, expected),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
 // ---- Otharri, Suns' Glory ------------------------------------------------------------
 
 fn experience(state: &GameState, player: PlayerId) -> u32 {

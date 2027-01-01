@@ -23,6 +23,9 @@ use std::hash::{Hash, Hasher};
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
+#[path = "eternal_cube_c8b_v1/moon_land_sides.rs"]
+mod moon_land_sides;
+
 const C8B_CARDS: [&str; 6] = [
     "Phantasmal Image",
     "Superior Spider-Man",
