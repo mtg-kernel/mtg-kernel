@@ -871,6 +871,155 @@ mod eternal {
         }
     }
 
+    /// The legacy record of an animated Sol Ring had only a timestamp.
+    #[test]
+    fn issue1663_an_absent_animation_source_preserves_old_bytes_and_hash() {
+        let old = concat!(
+            r#"{"is_token":false,"face_index":0,"effective_color_mask":0,"effective_subtype_ids":[],"chosen_color":null,"#,
+            r#""entered_battlefield_turn":null,"ability_uses_this_turn":[],"skip_next_untap":false,"goaded_by":[],"#,
+            r#""attached_to":null,"exiled_by":null,"ward_generic":0,"minimum_blockers_override":null,"landwalk_mask":0,"#,
+            r#""spell_cast_origin":null,"animation_timestamp":7}"#
+        );
+        let obj: crate::state::ObjectStateV4 = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&obj).unwrap(), old);
+        let mut h = DefaultHasher::new();
+        obj.is_token.hash(&mut h);
+        obj.face_index.hash(&mut h);
+        obj.effective_color_mask.hash(&mut h);
+        obj.effective_subtype_ids.hash(&mut h);
+        obj.chosen_color.hash(&mut h);
+        obj.entered_battlefield_turn.hash(&mut h);
+        obj.ability_uses_this_turn.hash(&mut h);
+        obj.skip_next_untap.hash(&mut h);
+        obj.deathtouch_damage.hash(&mut h);
+        obj.lifelink_keyword_counters.hash(&mut h);
+        obj.goaded_by.hash(&mut h);
+        obj.attached_to.hash(&mut h);
+        obj.exiled_by.hash(&mut h);
+        obj.ward_generic.hash(&mut h);
+        obj.minimum_blockers_override.hash(&mut h);
+        obj.landwalk_mask.hash(&mut h);
+        obj.spell_cast_origin.hash(&mut h);
+        obj.finalized_cast_binding.hash(&mut h);
+        obj.on_adventure.hash(&mut h);
+        "animation_timestamp/v1".hash(&mut h);
+        7_u64.hash(&mut h);
+        assert_eq!(hash_of(&obj), h.finish());
+    }
+
+    /// A public animation survives a save and every copy-aware export. After
+    /// cleanup neither the timestamp nor the optional source belongs to it.
+    #[test]
+    fn issue1663_the_animation_source_survives_export_and_clears_at_cleanup() {
+        for me in SEATS {
+            let (state, lists, armor) = animated_copy(me);
+            let mut older = state.clone();
+            let source = older.objects.get_mut(armor).v4.animation_source_v1.take();
+            assert_eq!(source, Some(def("Iron Man Armor")));
+            assert_ne!(older.state_hash(), state.state_hash());
+            let saved = replay_for_export(&state);
+            for game in [&state, &saved] {
+                assert_eq!(game.objects.get(armor).v4.animation_source_v1, source);
+                for &(mode, export) in copied_permanent::modes(game, &lists, "animated Ring") {
+                    for viewer in SEATS {
+                        let out = export(&token_input(game, viewer, &lists)).unwrap();
+                        let live = export(&token_input(&state, viewer, &lists)).unwrap();
+                        assert!(out.bytes == live.bytes, "{mode}, {viewer:?}");
+                        let copy = copied_permanent::number(&out, armor).unwrap();
+                        let payload = PayloadV1::new(&out, &import_template(), viewer, 0).unwrap();
+                        let imported = payload.import().unwrap();
+                        let restored = imported.game_state();
+                        assert_eq!(restored.objects.get(copy).v4.animation_source_v1, source);
+                        assert_eq!(engine::effective_power(restored, copy), 2);
+                        assert!(engine::has_effective_keyword(
+                            restored,
+                            copy,
+                            crate::card_def::Keywords::FLYING
+                        ));
+                    }
+                }
+                let mut cleaned = game.clone();
+                copied_permanent::pass_turns(&mut cleaned, 1, &[]);
+                for after in [&cleaned, &reloaded(&cleaned)] {
+                    let live = after.objects.get(armor);
+                    assert_eq!(live.card_def, def("Iron Man Armor"));
+                    assert_eq!(live.v4.animation_source_v1, None);
+                    assert_eq!(live.v4.animation_timestamp, None);
+                    assert!(serde_json::to_value(&live.v4)
+                        .unwrap()
+                        .get("animation_source_v1")
+                        .is_none());
+                }
+            }
+        }
+    }
+
+    fn animated_copy(me: PlayerId) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let mine = [
+            "Iron Man Armor",
+            "Sol Ring",
+            "Saheeli, Sublime Artificer",
+            "Summon: Bahamut",
+            "Island",
+        ];
+        let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+        let [armor, ring, saheeli, _, _] = mine.map(|name| hand_card(&state, me, def(name)));
+        for card in [armor, ring] {
+            copied_permanent::put(&mut state, card, Zone::Battlefield);
+        }
+        copied_permanent::cast(
+            &mut state,
+            me,
+            saheeli,
+            &[(ManaColor::U, 2), (ManaColor::C, 1)],
+            &[],
+        );
+        copied_permanent::activate(&mut state, me, armor, &[(ManaColor::C, 2)], &[]);
+        assert_eq!(state.objects.get(armor).v4.animation_source_v1, None);
+        copied_permanent::activate(&mut state, me, saheeli, &[], &[armor, ring]);
+        (state, lists, armor)
+    }
+
+    // These two journals travel separately from the engine save.
+    fn replay_for_export(state: &GameState) -> GameState {
+        let mut saved = reloaded(state);
+        saved.observation_journal = state.observation_journal.clone();
+        saved.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+        saved
+    }
+
+    /// Both games have the same public copy and the same deck. V1 rejects
+    /// the copy record. Later exports must refuse the opponent identically
+    /// before inspecting which face-down permanent is the Saga.
+    #[test]
+    fn issue1725_the_animation_record_cannot_reveal_a_manifested_saga() {
+        for me in SEATS {
+            let (state, lists, armor) = animated_copy(me);
+            for name in ["Summon: Bahamut", "Island"] {
+                let mut branch = state.clone();
+                let hidden = hand_card(&branch, me, def(name));
+                enter(&mut branch, me, hidden, true);
+                drive(&mut branch, |_, _| None);
+                for game in [&branch, &replay_for_export(&branch)] {
+                    assert_eq!(game.objects.get(hidden).counters.lore, 0);
+                    assert_eq!(game.objects.get(hidden).v4.animation_source_v1, None);
+                    assert_eq!(
+                        game.objects.get(armor).v4.animation_source_v1,
+                        Some(def("Iron Man Armor"))
+                    );
+                    for &(mode, export) in copied_permanent::modes(game, &lists, name) {
+                        assert_export_refused(
+                            export(&token_input(game, me.opponent(), &lists)),
+                            RefusalCodeV1::R2,
+                            "active face-down object is not representable in infoset v2",
+                            mode,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// A permanent that became a copy as it entered.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Copied {
@@ -1058,10 +1207,13 @@ mod eternal {
             for copied in Copied::BOTH {
                 let (state, lists) = copy_paid(me, copied, BOMBARDIERS);
                 let paid = payment(&state);
-                assert_eq!(payment(&reloaded(&state)), paid);
+                let saved = replay_for_export(&state);
+                assert_eq!(payment(&saved), paid);
                 for (mode, export) in EXPORT_MODES.into_iter().skip(1) {
                     for viewer in SEATS {
                         let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                        let again = export(&token_input(&saved, viewer, &lists)).unwrap();
+                        assert!(out.bytes == again.bytes, "{mode}, {viewer:?}");
                         let shown = payment(&out.state).permanent_v1;
                         assert_eq!(shown, paid.permanent_v1, "{mode}, {viewer:?}");
                     }
@@ -1078,6 +1230,15 @@ mod eternal {
                 );
                 assert_eq!(hash_of(&without), hash_of(&old));
                 assert_ne!(state.state_hash(), unmarked(&state).state_hash());
+                for mut game in [state, saved] {
+                    pass_until_stack_empty(&mut game);
+                    for done in [&game, &reloaded(&game)] {
+                        assert!(done.stack.is_empty());
+                        assert!(!serde_json::to_string(done)
+                            .unwrap()
+                            .contains(r#""permanent_v1":"#));
+                    }
+                }
             }
             // A face-up Sol Ring is what its card says.
             let (state, ..) = boast(me, false);
