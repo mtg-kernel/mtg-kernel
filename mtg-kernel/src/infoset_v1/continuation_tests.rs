@@ -3145,6 +3145,91 @@ mod row_hashes {
         }
     }
 
+    /// At the next upkeep the draw still belongs to Portent on the stack,
+    /// even though the spell card is now in the graveyard. Either answer to
+    /// the dredge question must work after loading either view.
+    #[test]
+    fn issue1737_portent_keeps_its_source_while_dredge_asks() {
+        const LOAM: &str = "Life from the Loam";
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let mine = [
+                PORTENT, LOAM, "Island", "Forest", "Forest", "Forest", "Island",
+            ];
+            let theirs = [BOLT, "Mountain", "Mountain", "Mountain", "Mountain"];
+            let (mut state, lists) = game(me, &mine, &theirs);
+            let loam = hand_card(&state, me, card_id_by_name(LOAM).unwrap());
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(loam, Zone::Graveyard),
+            );
+            let aim = Some(Target::Player(me));
+            cast(&mut state, me, (PORTENT, 0), &[(ManaColor::U, 1)], aim);
+            settle(&mut state);
+            for _ in 0..64 {
+                if state.eternal_owned_draw_progress_v1.is_some() {
+                    break;
+                }
+                step(&mut state);
+            }
+            assert!(state.eternal_owned_draw_progress_v1.is_some());
+            assert_eq!(state.step, Step::Upkeep);
+            let check = |game: &GameState, at: &str| {
+                let mut game = game.clone();
+                let decision = advance_until_decision(&mut game);
+                let Decision::ChooseEffectTargets {
+                    legal_targets,
+                    player,
+                    ..
+                } = &decision
+                else {
+                    panic!("{at}: {decision:?}");
+                };
+                assert_eq!(*player, me, "{at}");
+                let [Target::Object(card)] = legal_targets.as_slice() else {
+                    panic!("{at}: {legal_targets:?}");
+                };
+                assert_eq!(
+                    game.objects.get(*card).card_def,
+                    card_id_by_name(LOAM).unwrap()
+                );
+                let before = &game.players[me.index()];
+                for dredge in [false, true] {
+                    let mut played = game.clone();
+                    let action = if dredge {
+                        Action::ChooseEffectTarget(Target::Object(*card))
+                    } else {
+                        Action::FinishEffectSelection
+                    };
+                    act(&mut played, action).unwrap_or_else(|error| panic!("{at}: {error}"));
+                    let next = advance_until_decision(&mut played);
+                    assert!(
+                        matches!(next, Decision::CastSpellOrPass { .. }),
+                        "{at}: {next:?}"
+                    );
+                    let after = &played.players[me.index()];
+                    let removed = if dredge { 3 } else { 1 };
+                    assert_eq!(before.library.len(), after.library.len() + removed, "{at}");
+                    assert_eq!(before.hand.len() + 1, after.hand.len(), "{at}");
+                    assert_eq!(after.hand.contains(card), dredge, "{at}");
+                }
+            };
+            check(&state, "original");
+            for (mode, export) in &EXPORT_MODES[1..] {
+                for viewer in [me, me.opponent()] {
+                    let at = format!("{me:?}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                    let loaded = payload
+                        .import()
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                    check(loaded.game_state(), &at);
+                }
+            }
+        }
+    }
+
     fn denial_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
             DENIAL, DENIAL, RETURNS, "Mountain", "Island", "Mountain", "Island",
