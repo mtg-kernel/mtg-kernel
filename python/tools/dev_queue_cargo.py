@@ -109,7 +109,7 @@ def outputs(target: Path) -> str:
     return digest.hexdigest()
 
 
-def run(root: Path, command: list[str], before_start, report, *, reuse: bool, request: str) -> int:
+def run(root: Path, command: list[str], start, report, *, reuse: bool, request: str) -> int:
     """Consume a previous success once. A failed or interrupted run leaves no reusable marker."""
     key = inputs(command) if reuse else None
     marker = root / f"{key}.json" if reuse else None
@@ -122,14 +122,14 @@ def run(root: Path, command: list[str], before_start, report, *, reuse: bool, re
         target = root / generation
         if previous.get("key") != key or outputs(target) != previous.get("outputs"):
             raise ValueError("Cargo target was changed, preserve it for inspection")
-        marker.unlink()
     else:
         target = root / uuid.uuid4().hex
-        target.mkdir()
+
+    # Leave the prior receipt and disk intact until final admission succeeds.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
+    process = start(env=env, prepare=marker.unlink if reused else target.mkdir)
     report(cargo_target=target.name, verified_reuse=reused)
-    before_start()
-    result = subprocess.run(command, env=dict(os.environ, CARGO_TARGET_DIR=str(target),
-                                               CARGO_BUILD_BUILD_DIR=str(target))).returncode
+    result = process.wait()
     if result == 0 and marker is not None:
         if inputs(command) != key:
             raise ValueError("Cargo inputs changed during execution")

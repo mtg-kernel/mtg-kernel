@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -151,7 +152,7 @@ class AdmissionTests(QueueCase):
             for key in keys:
                 self.add(db, key, self.job)
                 self.cpu(key)
-        claims = queue.snapshot()
+        claims = queue.cpu_claims()
         barrier = threading.Barrier(2, timeout=10)
         results = []
 
@@ -183,13 +184,122 @@ class AdmissionTests(QueueCase):
         self.assertEqual(queue.status()["requests"][0]["owner"], "absent")
         self.assertEqual(1, len(self.rows()))
 
+    def test_dispatch_checks_and_starts_under_one_mutex_without_holding_sqlite(self):
+        key, old = uuid.uuid4().hex, uuid.uuid4().hex
+        self.cpu(key)
+        with queue.transaction() as db:
+            self.add(db, key, replace(self.job, build_jobs=1), active=True)
+            self.add(db, old, self.job, active=True)
+        mutex = self.folder / ".mutex"
+
+        def probe():
+            # Model a dispatch pausing during resource checks. Another job
+            # which has already drained must still be able to commit release.
+            self.assertTrue(mutex.is_dir())
+            with queue.transaction(timeout=0) as db:
+                self.assertEqual(db.execute("DELETE FROM requests WHERE id=?", (old,)).rowcount, 1)
+            return 1024, 1024
+
+        def wait():
+            self.assertFalse(mutex.exists())
+            return 19
+
+        def start(command, env):
+            self.assertTrue(mutex.is_dir())
+            self.assertEqual(env["CARGO_BUILD_JOBS"], "1")
+            return SimpleNamespace(wait=wait)
+
+        with patch.dict(os.environ, {slots.CLAIM_ENV: key}), \
+                patch.object(resources, "available_memory", side_effect=probe), \
+                patch.object(queue.subprocess, "Popen", side_effect=start):
+            self.assertEqual(queue.dispatch(key, queue.policy()[1], [], ["command"], False), 19)
+        self.assertEqual([row["id"] for row in self.rows()], [key])
+
+    def test_dispatch_cannot_use_an_old_snapshot_after_a_locked_ledger(self):
+        key = uuid.uuid4().hex
+        self.cpu(key)
+        with queue.transaction() as db:
+            self.add(db, key, self.job, active=True)
+        digest = queue.policy()[1]
+        with patch.dict(os.environ, {slots.CLAIM_ENV: key}), patch.object(queue.subprocess, "Popen") as start:
+            writer = sqlite3.connect(self.folder / "dev-queue.sqlite3", timeout=0)
+            try:
+                writer.execute("BEGIN EXCLUSIVE")
+                with self.assertRaisesRegex(Busy, "ledger busy"):
+                    queue.dispatch(key, digest, [], ["command"], False)
+                self.assertFalse((self.folder / ".mutex").exists())
+            finally:
+                writer.close()
+            self.cpu(uuid.uuid4().hex, lane="legacy")
+            with self.assertRaisesRegex(Busy, "no resource declaration"):
+                queue.dispatch(key, digest, [], ["command"], False)
+            slots.write_json(self.root / "DEVTEST.lock",
+                             {"schema": slots.LOCK_SCHEMA, "token": "reserve", "cores": [self.cpus[0] + 1]})
+            with self.assertRaisesRegex(Busy, "timed reservation"):
+                queue.dispatch(key, digest, [], ["command"], False)
+            start.assert_not_called()
+
+    def test_external_reservation_can_arrive_during_resource_probes(self):
+        key = uuid.uuid4().hex
+        self.cpu(key)
+        with queue.transaction() as db:
+            self.add(db, key, replace(self.job, build_jobs=1), active=True)
+        for marker, reason in ((self.lock, "compiler lock"), (self.root / "DEVTEST.lock", "timed reservation")):
+            def probe():
+                marker.touch()
+                return 1024, 1024
+
+            with self.subTest(marker=marker), patch.dict(os.environ, {slots.CLAIM_ENV: key}), \
+                    patch.object(resources, "available_memory", side_effect=probe), \
+                    patch.object(queue.subprocess, "Popen") as start:
+                with self.assertRaisesRegex(Busy, reason):
+                    queue.dispatch(key, queue.policy()[1], [], ["command"], False)
+                start.assert_not_called()
+                marker.unlink()
+
+    def test_marker_at_cargo_start_requeues_only_the_unstarted_attempt(self):
+        attempts = []
+        command = self.cli("--wait-timeout", "5", "--build-jobs", "1", "--cargo-cache")
+        command[command.index("--") + 1:] = ["cargo", "test", "--locked"]
+
+        def enter(lane, work, cores, wrapped, *, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            attempts.append(claim_id)
+            try:
+                on_claim({"id": claim_id, "cores": self.cpus[:1]})
+                with patch.dict(os.environ, {slots.CLAIM_ENV: claim_id}):
+                    return queue.main(wrapped[4:])
+            finally:
+                (self.folder / f"claim-{claim_id}.json").unlink()
+                if len(attempts) == 1:
+                    self.assertFalse(list(self.cache.iterdir()))
+                    self.lock.rmdir()
+
+        def prepare(args):
+            if len(attempts) == 1:
+                self.lock.mkdir()
+            return "a" * 64
+
+        with patch.object(slots, "run", side_effect=enter), \
+                patch.object(cargo, "inputs", side_effect=prepare), \
+                patch.object(resources, "available_memory", return_value=(1024, 1024)), \
+                patch.object(queue.subprocess, "Popen") as start:
+            # Even if the real command returns the same status as a temporary
+            # capacity refusal, a started command must execute exactly once.
+            start.return_value.wait.return_value = slots.EXIT_HELD
+            self.assertEqual(queue.main(command[4:]), slots.EXIT_HELD)
+            start.assert_called_once()
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertFalse(list(self.folder.glob("*.retry")))
+        self.assertFalse(self.rows())
+
     def test_expired_cpu_grant_and_stop_after_admission(self):
         key = uuid.uuid4().hex
         self.cpu(key, deadline_mono=time.monotonic() - 1)
         with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(512, 512)):
             self.add(db, key, self.job)
             with self.assertRaisesRegex(slots.Refused, "expired"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot(), claimed=True)
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims(), claimed=True)
             db.execute("UPDATE requests SET active=1")
         self.cpu(key)
         stop = self.root / "STOP"
@@ -211,13 +321,13 @@ class AdmissionTests(QueueCase):
             self.add(db, replay, replace(self.job, ram_mib=32768), lane="Play")
             self.add(db, practice, self.job, True, "Play")
             self.add(db, status, self.job, True, "play")
-            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             with patch.object(resources, "available_memory", return_value=(383, 384)), \
                     self.assertRaisesRegex(Busy, "RAM"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             db.execute("DELETE FROM requests WHERE id=?", (status,))
             with self.assertRaisesRegex(Busy, "no resource"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
 
     def test_legacy_is_charged_by_exact_claim_only(self):
         legacy, key = uuid.uuid4().hex, uuid.uuid4().hex
@@ -229,17 +339,17 @@ class AdmissionTests(QueueCase):
         self.save_policy()
         with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(256, 256)):
             self.add(db, key, self.job)
-            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             with patch.object(resources, "available_memory", return_value=(255, 256)), \
                     self.assertRaisesRegex(Busy, "RAM"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             self.cpu(legacy, work_id="different")
             with self.assertRaisesRegex(Busy, "no resource"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             self.cpu(legacy)
             self.cpu(uuid.uuid4().hex)
             with self.assertRaisesRegex(Busy, "no resource"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
 
     def test_ambiguous_or_orphaned_claim_and_policy_change(self):
         key, peer = uuid.uuid4().hex, uuid.uuid4().hex
@@ -247,16 +357,16 @@ class AdmissionTests(QueueCase):
             self.add(db, key, self.job)
             self.add(db, peer, self.job, True, born=1)
             with self.assertRaisesRegex(slots.Refused, "interrupted"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             self.cpu(peer)
             with self.assertRaisesRegex(slots.Refused, "identities"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             self.cpu(peer, work_id="")
             with self.assertRaisesRegex(slots.Refused, "uncertain"):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             (self.folder / f"claim-{peer}.json").write_text("{", encoding="utf-8")
             with self.assertRaises(ValueError):
-                queue.check(db, key, queue.policy()[1], queue.snapshot())
+                queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             with self.assertRaisesRegex(slots.Refused, "policy changed"):
                 queue.check(db, key, "different", {})
 
@@ -265,7 +375,7 @@ class AdmissionTests(QueueCase):
         with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(1024, 1024)):
             self.add(db, key, self.job)
             self.add(db, old, self.job, born=1, digest="old")
-            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            queue.check(db, key, queue.policy()[1], queue.cpu_claims())
             self.assertEqual([r[0] for r in db.execute("SELECT id FROM requests")], [key])
 
     def test_timed_and_unreadable_locks_precede_cpu_entry(self):
@@ -314,10 +424,11 @@ class ProcessTests(QueueCase):
     """Use the same adapter from unrelated working directories in a private registry."""
 
     def test_cross_checkout_and_child_status(self):
-        for code in (0, 19):
+        for code in (0, slots.EXIT_HELD, 19):
             directory = self.root / f"repo {code}"
             directory.mkdir()
-            result = subprocess.run(self.cli(script="import os, sys; print(os.environ['HOST_SLOTS_CLAIM']); "
+            result = subprocess.run(self.cli("--wait-timeout", "6",
+                                             script="import os, sys; print(os.environ['HOST_SLOTS_CLAIM']); "
                                              f"sys.exit({code})"), cwd=directory, capture_output=True,
                                     text=True, timeout=30)
             self.assertEqual(result.returncode, code, result.stderr)
@@ -426,16 +537,17 @@ class CargoTests(QueueCase):
     def test_reuse_reexecutes_and_a_failed_run_invalidates(self):
         paths = []
 
-        def build(command, env):
+        def build(*, env, prepare):
+            prepare()
             path = Path(env["CARGO_TARGET_DIR"])
             paths.append(path)
             (path / "artifact").write_bytes(b"program")
-            return SimpleNamespace(returncode=1 if len(paths) == 2 else 0)
+            return SimpleNamespace(wait=lambda: 1 if len(paths) == 2 else 0)
 
-        with patch.object(cargo, "inputs", return_value="a" * 64), patch.object(cargo.subprocess, "run", build):
+        with patch.object(cargo, "inputs", return_value="a" * 64):
             for result in (0, 1, 0):
                 key = uuid.uuid4().hex
-                self.assertEqual(cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report,
+                self.assertEqual(cargo.run(self.cache, ["cargo", "test"], build, queue.report,
                                            reuse=True, request=key), result)
                 self.assertFalse(list(self.cache.glob("*.json")))
                 if result == 0:
@@ -444,20 +556,20 @@ class CargoTests(QueueCase):
             self.assertNotEqual(paths[1], paths[2])
             (paths[-1] / "artifact").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "changed"):
-                cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report, reuse=True, request=key)
+                cargo.run(self.cache, ["cargo", "test"], build, queue.report, reuse=True, request=key)
             self.assertEqual(len(paths), 3)
 
     def test_preparation_loses_permission_and_dirty_postflight(self):
-        def stop():
+        def stop(**kwargs):
             raise slots.Refused("STOP")
 
-        with patch.object(cargo, "inputs", side_effect=["a", "b", "c"]), \
-                patch.object(cargo.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as execute:
+        with patch.object(cargo, "inputs", side_effect=["a", "b", "c"]):
             with self.assertRaises(slots.Refused):
                 cargo.run(self.cache, ["cargo", "test"], stop, queue.report, reuse=True, request="stopped")
-            execute.assert_not_called()
+            self.assertFalse(list(self.cache.iterdir()))
             with self.assertRaisesRegex(ValueError, "inputs changed"):
-                cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report, reuse=True, request="dirty")
+                cargo.run(self.cache, ["cargo", "test"], lambda **kw: SimpleNamespace(wait=lambda: 0),
+                          queue.report, reuse=True, request="dirty")
         self.assertFalse(list(self.cache.glob("*.json")))
 
     def test_identity_covers_tracked_bytes_flags_and_configuration(self):

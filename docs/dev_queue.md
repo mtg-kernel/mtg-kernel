@@ -25,6 +25,9 @@ and applies its kill policy to this claim at `--max-seconds`. Allow time for
 setup, verification, process startup and helpers. Physical return can take
 longer than the deadline. Leave out `--wait-timeout` for immediate admission
 or refusal. A positive wait budget covers resource and CPU contention.
+Use foreground commands that stay in the scheduler's containment boundary.
+On Linux that is a process group. Do not run programs that detach helpers
+or move them to other groups.
 
 Declare peak RAM and commit for the whole tree. Repeat `--write-mib name=N`
 for every volume that can grow, including scratch, logs and build output.
@@ -81,9 +84,12 @@ is free or acquire an external lock. Retain any required exclusive placement.
 
 Each request gets a separate row in `dev-queue.sqlite3`. Waiting rows and
 CPU tickets reserve no memory, storage or compiler jobs. The adapter checks
-before requesting CPUs, serializes grants in SQLite after CPU placement, and
-checks again inside the claim before starting the command. A lost race at
-the grant returns CPUs before waiting again. CPU ordering stays with host
+before requesting CPUs and serializes grants after CPU placement. The final
+check and process creation share the CPU mutex. The launcher closes its
+read-only database connection before probing capacity. A lost race returns
+CPUs before waiting again. A prelaunch refusal can retry with the remaining
+wait budget only when the launcher confirms it never started the command.
+The release event links to the new request ID. CPU ordering stays with host
 slots. Resource waits do not hold a place in that CPU queue. Timed work,
 including a partial reservation, blocks new grants through this adapter.
 
@@ -102,8 +108,10 @@ Each value contains `pid`, `creation_time`, `lane` and `work_id` copied from
 the claim plus `demand` with `ram_mib`, `commit_mib`, `writes_mib` (a volume
 to MiB object) and `build_jobs`. Use only verified ceilings. A later claim
 needs its own declaration. An older client can still start after the check.
-Coordinate all launchers before relying on shared capacity. Keep current
-guards during migration. Never infer safety from a lane name.
+External compiler markers and whole-host locks can also change independently
+of the CPU mutex. Coordinate all launchers before relying on shared
+capacity. Keep current guards during migration. Never infer safety from
+a lane name.
 
 Drain first before changing policy. Missing or inconsistent records, an
 unknown owner or a policy change can stop admission. `--status` reads the

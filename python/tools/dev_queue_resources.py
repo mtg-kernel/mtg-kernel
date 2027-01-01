@@ -204,8 +204,6 @@ class Policy:
         if job.build_jobs:
             if sum(other.build_jobs for other in active) + job.build_jobs > self.build_jobs:
                 raise Busy("compiler capacity")
-            if any(compiler_busy(path) for path in self.compiler_locks):
-                raise Busy("external compiler lock")
         ram, commit = available_memory()
         demand = [job, *active]
         if sum(d.ram_mib for d in demand) + self.ram_reserve_mib > ram:
@@ -218,3 +216,5 @@ class Policy:
             needed = sum(d.writes_mib.get(label, 0) for d in demand)
             if (needed + reserve) * MIB > shutil.disk_usage(path).free:
                 raise Busy(f"disk {label}")
+        if job.build_jobs and any(compiler_busy(path) for path in self.compiler_locks):
+            raise Busy("external compiler lock")

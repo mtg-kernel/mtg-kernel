@@ -39,10 +39,10 @@ def policy() -> tuple[Policy, str]:
 
 
 @contextmanager
-def transaction():
+def transaction(*, timeout=5.0):
     """Serialize only queue bookkeeping. Never await CPUs or a child with a transaction open."""
     path = slots.slots_dir() / "dev-queue.sqlite3"
-    with closing(sqlite3.connect(path, timeout=5.0, isolation_level=None)) as db:
+    with closing(sqlite3.connect(path, timeout=timeout, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS requests(
@@ -52,20 +52,27 @@ def transaction():
         db.commit()
 
 
+def read_ledger():
+    # A managed dispatch can be suspended. It must never take a writer
+    # reservation or retain a reader across resource probes or process start.
+    path = slots.slots_dir() / "dev-queue.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute("SELECT * FROM requests ORDER BY rowid").fetchall()
+
+
 def status():
     """Read the resource ledger without creating a registry or reaping any owner."""
     _, digest = policy()
     path = slots.slots_dir() / "dev-queue.sqlite3"
     requests = []
     if present(path):
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            db.row_factory = sqlite3.Row
-            for row in db.execute("SELECT * FROM requests ORDER BY rowid"):
-                item = dict(row)
-                item["owner"] = slots.process_state(row["pid"], row["born"])
-                item["demand"] = decode(row["demand"])
-                item["policy_matches"] = item.pop("policy") == digest
-                requests.append(item)
+        for row in read_ledger():
+            item = dict(row)
+            item["owner"] = slots.process_state(row["pid"], row["born"])
+            item["demand"] = decode(row["demand"])
+            item["policy_matches"] = item.pop("policy") == digest
+            requests.append(item)
     return {"policy": digest, "requests": requests}
 
 
@@ -98,12 +105,18 @@ def check_stops(stops):
             raise slots.Refused(f"STOP present at {path}")
 
 
-def snapshot():
-    # Do not wait for a CPU mutex while holding a database write lock.
+@contextmanager
+def admission():
+    """Hold the CPU decision through grant or spawn. Never wait for SQLite here."""
     with slots.Mutex():
         if slots.timed_state()["held"]:
             raise Busy("timed reservation")
-        return cpu_claims()
+        try:
+            yield cpu_claims()
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise Busy("resource ledger busy") from exc
+            raise
 
 
 def check(db, key, digest, claims, *, claimed=False, running=False):
@@ -114,12 +127,13 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
         raise slots.Refused("dev queue policy changed")
     active = []
     job = own = None
-    for row in db.execute("SELECT * FROM requests").fetchall():
+    rows = read_ledger() if db is None else db.execute("SELECT * FROM requests").fetchall()
+    for row in rows:
         peer = claims.pop(row["id"], None)
         if row["id"] != key and not row["active"] and peer is None:
             # An unclaimed waiter has no reservation. Dispose of a dead
             # waiter's metadata only when the process identity is gone.
-            if slots.process_state(row["pid"], row["born"]) == "absent":
+            if db is not None and slots.process_state(row["pid"], row["born"]) == "absent":
                 db.execute("DELETE FROM requests WHERE id=? AND active=0", (row["id"],))
             continue
         if row["active"] not in (0, 1) or row["policy"] != digest:
@@ -148,32 +162,60 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
         active.append(allowance.demand)
     limits.check(job, active)
     if claimed:
+        # Whole-host locks can be published without the CPU admission mutex.
+        # Recheck after the potentially slower memory and volume probes.
+        if slots.timed_state()["held"]:
+            raise Busy("timed reservation")
         deadline = own["deadline_mono"]
         if not math.isfinite(deadline) or time.monotonic() >= deadline:
             raise slots.Refused("claim expired before command start")
     return limits, job
 
 
-def dispatch(key, digest, stops, command, reuse):
+def retry_path(token):
+    if not ID.fullmatch(token):
+        raise ValueError("invalid dispatch token")
+    return slots.slots_dir() / f".dev-queue-{token}.retry"
+
+
+def dispatch(key, digest, stops, command, reuse, token=None):
     """Runs inside the CPU job, after any wait for lenders or a timed reservation."""
     if os.environ.get(slots.CLAIM_ENV) != key:
         raise slots.Refused("command must start inside its CPU claim")
 
-    def ready():
-        claims = snapshot()
-        with transaction() as db:
-            result = check(db, key, digest, claims, claimed=True, running=True)
+    started = False
+
+    def ready(claims):
+        result = check(None, key, digest, claims, claimed=True, running=True)
         check_stops(stops)
         return result
 
-    limits, demand = ready()
-    if demand.build_jobs:
-        os.environ["CARGO_BUILD_JOBS"] = str(demand.build_jobs)
-    if demand.target:
-        return cargo.run(limits.cargo_cache, command, ready, report, reuse=reuse, request=key)
-    if os.name != "nt":
-        os.execvp(command[0], command)
-    return subprocess.run(command, check=False).returncode
+    def start(*, env=None, prepare=None):
+        nonlocal started
+        with admission() as claims:
+            _, demand = ready(claims)
+            if env is None and demand.build_jobs:
+                env = dict(os.environ, CARGO_BUILD_JOBS=str(demand.build_jobs))
+            if prepare:
+                prepare()
+            started = True
+            return subprocess.Popen(command, env=env)
+
+    try:
+        if cargo.is_cargo(command):
+            # Hashing can take time. Recheck again in start() under the CPU
+            # mutex, then consume the receipt and spawn before releasing it.
+            with admission() as claims:
+                limits, demand = ready(claims)
+            os.environ["CARGO_BUILD_JOBS"] = str(demand.build_jobs)
+            return cargo.run(limits.cargo_cache, command, start, report, reuse=reuse, request=key)
+        return start().wait()
+    except Busy as exc:
+        # Only a positive, per-attempt acknowledgement of no launch permits
+        # another try. A real command is free to return EXIT_HELD itself.
+        if token and not started:
+            slots.write_json(retry_path(token), {"id": key, "reason": str(exc)})
+        raise
 
 
 def schedule(args, demand, command):
@@ -208,9 +250,8 @@ def schedule(args, demand, command):
         nonlocal acquired, expires
         if claim["id"] != key:
             raise slots.Refused("unexpected CPU claim")
-        claims = snapshot()
-        expires = claims[key]["deadline_mono"]
-        with transaction() as db:
+        with admission() as claims, transaction(timeout=0) as db:
+            expires = claims[key]["deadline_mono"]
             check(db, key, digest, claims, claimed=True)
             check_wait()
             db.execute("UPDATE requests SET active=1 WHERE id=?", (key,))
@@ -221,23 +262,38 @@ def schedule(args, demand, command):
         db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,0)",
                    (key, pid, born, args.lane, args.work_id, digest, json.dumps(asdict(demand))))
     try:
-        wrapped = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "_dispatch",
-                   key, digest, json.dumps(args.stop_file), str(int(args.cargo_cache)), *command]
         while True:
             check_wait()
             try:
                 # Do not publish a CPU ticket just to wait for RAM or a compiler.
                 # Recheck in on_claim. Losing a race returns the CPUs before waiting.
-                claims = snapshot()
-                with transaction() as db:
+                with admission() as claims, transaction(timeout=0) as db:
                     check(db, key, digest, claims)
+                token = uuid.uuid4().hex if deadline is not None else ""
+                wrapped = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "_dispatch",
+                           key, digest, json.dumps(args.stop_file), str(int(args.cargo_cache)), token, *command]
                 check_wait()
+                returned = False
                 code = slots.run(args.lane, args.work_id, args.cores, wrapped,
                                  claim_id=key, priority="below_normal", on_claim=admit,
                                  wait=deadline is not None,
                                  wait_timeout=deadline - time.monotonic() if deadline is not None else None,
                                  max_seconds=args.max_seconds, on_overdue="kill")
                 returned = True
+                if code == slots.EXIT_HELD and token and present(retry_path(token)):
+                    path = retry_path(token)
+                    receipt = decode(slots.read_shared(path))
+                    if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
+                        raise slots.Refused("invalid prelaunch receipt")
+                    path.unlink()
+                    # The CPU supervisor has now drained the entire wrapper.
+                    # Give the next grant its own identity and keep the deadline.
+                    new_key = uuid.uuid4().hex
+                    with transaction() as db:
+                        db.execute("UPDATE requests SET id=?, active=0 WHERE id=? AND active=1", (new_key, key))
+                    previous, acquired, key = key, None, new_key
+                    report(released=previous, started=False, retry=key)
+                    raise Busy(receipt["reason"])
                 if args.cargo_cache and code == 0 and time.monotonic() < expires:
                     cargo.publish(limits.cargo_cache, key)
                 break
@@ -265,7 +321,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
         if argv[:1] == ["_dispatch"]:
-            return dispatch(argv[1], argv[2], json.loads(argv[3]), argv[5:], argv[4] == "1")
+            return dispatch(argv[1], argv[2], json.loads(argv[3]), argv[6:], argv[4] == "1", argv[5])
         if argv == ["--status"]:
             print(json.dumps(status(), indent=2))
             return 0
