@@ -636,6 +636,66 @@ fn paid_source_control_suppression_and_independent_hidden_worlds_remain_native_b
     }
 }
 
+/// #1796. Deaths in one check are one event (704.3, 603.10a): Solemn Simulacrum
+/// has no death trigger, and Progenitus no replacement, if the creature that took
+/// their abilities dies with them, whichever moves first. The suppression links
+/// are explicit native primitives: this catalog has no Tishana's Tidebinder.
+#[test]
+fn issue1796_shared_deaths_look_back_to_the_suppressor_both_orders_and_seats() {
+    for p in [PlayerId::P0, PlayerId::P1] {
+        for (suppressor_first, suppressed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let case = format!("{p:?} first={suppressor_first} suppressed={suppressed}");
+            let mut s = ready(p, "Forest");
+            let elves = "Llanowar Elves";
+            let early =
+                suppressor_first.then(|| put(&mut s, p.opponent(), elves, Zone::Battlefield));
+            let solemn = put(&mut s, p, "Solemn Simulacrum", Zone::Battlefield);
+            let progenitus = put(&mut s, p, NAME, Zone::Battlefield);
+            let suppressor =
+                early.unwrap_or_else(|| put(&mut s, p.opponent(), elves, Zone::Battlefield));
+            let link = crate::standard_creatures_v1::TidebinderSuppressionV1 {
+                source: crate::state::ObjectLinkV4 {
+                    object: suppressor,
+                    zone_change_count: s.objects.get(suppressor).zone_change_count,
+                },
+                timestamp: 1,
+            };
+            for host in [solemn, progenitus] {
+                if suppressed {
+                    let live = s.objects.get_mut(host);
+                    let upgrade = live
+                        .v4
+                        .creature_upgrade
+                        .get_or_insert_with(Default::default);
+                    upgrade.suppressed_by.push(link);
+                }
+            }
+            for dying in [solemn, progenitus, suppressor] {
+                s.objects.get_mut(dying).damage = 100;
+            }
+            let mut r = restore(&s);
+            for world in [&mut s, &mut r] {
+                let triggers = crate::trigger::collect_and_process(world);
+                assert!(world.engine.halted.is_none(), "{case}");
+                let draws = triggers.iter().filter(|t| t.source == solemn).count();
+                assert_eq!(draws, usize::from(!suppressed), "{case}");
+                for dead in [solemn, suppressor] {
+                    assert_eq!(world.objects.get(dead).zone, Zone::Graveyard, "{case}");
+                }
+                let expected = if suppressed {
+                    Zone::Graveyard
+                } else {
+                    Zone::Library
+                };
+                assert_eq!(world.objects.get(progenitus).zone, expected, "{case}");
+            }
+            assert_eq!(s, r, "{case}");
+        }
+    }
+}
+
 #[test]
 fn paid_inspiration_orders_only_actual_graveyard_entrants_and_restores_both_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {
