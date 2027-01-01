@@ -3,8 +3,9 @@
 Implements the launcher prerequisite for issue148. No Rust or scientific
 configuration changes. The actual native binary remains pinned independently
 from the Python launcher's Git revision. Both training and evaluation enter
-through `python/tools/native_expanded_dispatch_v1.py`, which acquires the target
-host's canonical `host_reservation_v1` reservation before spawning work.
+through `python/tools/native_expanded_dispatch_v1.py`. By default it acquires
+the target host's canonical `host_reservation_v1` reservation before spawning
+work. A fixed Windows desktop assignment has a separate entry below.
 
 The operator supplies one create-only request per execution. Example shape
 (paths, hashes, byte projections, affinity, inventory and limits must come from
@@ -194,6 +195,36 @@ native execution. Completion is a process result and durable receipt, not a
 claim of playing strength. Source-dependent endpoint validation and statistical
 analysis remain in the accepted research lane. No paid launch path is provided;
 a `runpod` placement only runs on an already leased pod under its guard (below).
+
+## Fixed Windows desktop claim
+
+Use this only for a declared timing comparison that permits other work on
+disjoint cores. Timing still requires the operator's declaration. Start one
+foreground Windows `host_slots_v1.py run` with the exact `--core-pool`,
+`--cores` equal to the pool size, `--pool-reason timing`, BelowNormal priority
+and a bounded controller with `--max-seconds` and `--on-overdue kill`.
+Keep the same claim from the first qualification through the final dispatch.
+Use the live claim's ID, owner PID and Windows creation timestamp
+from its canonical record. Never supply a reservation token as well.
+
+Each request carries the matching `lane`, the exact granted CPU list in
+`placement.cpu_affinity`, a nonempty `stop_files` list of absolute paths, and
+`fixed_claim` with `id`, `work_id`, `pid` and `creation_time`. From inside the
+claim use `claim-qualify`, the usual `check-choice`, then `claim-dispatch`.
+The two claim commands run synchronously. The Windows Job contains the
+dispatcher and its native children. A lost or changed grant, an affinity
+change, a reservation conflict or a STOP prevents a completed receipt.
+The grant must have stayed running since admission. A transition timestamp
+invalidates it even if every monitor was suspended and the claim has resumed.
+Keep the controller's other resource and publication guards in force.
+
+Qualification must use the same grant, launcher, lane, cores and STOP paths.
+Use the published `report.json` in each original qualification directory.
+An interrupted final check may leave `report.pending`. It is never evidence
+of completed qualification.
+All ordinary parity, timing, storage and fastest-eligible checks apply.
+Reservation receipts and fixed-claim receipts cannot price each other.
+Shared, background, packed, remote and Linux work keep their existing paths.
 
 ## Packs: side-by-side runs of one family
 

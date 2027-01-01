@@ -521,6 +521,191 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
             else:
                 self.assertEqual(sorted(execution), ["child_seconds", "error", "exit_code", "seconds"])
 
+    def grant(self):
+        return {"lane": "test", "fixed_claim": {"id": "a" * 32, "work_id": "test-1",
+                                                 "pid": 42, "creation_time": 567},
+                "stop_files": [str(self.root / "STOP")]}
+
+    def test_claim_requires_a_live_ancestor_chain(self):
+        import host_slots_v1 as slots
+        table = {80: (70, "python"), 70: (42, "python")}
+        times = {70: 900, 42: 800}
+        with patch.object(slots, "process_table", return_value=table), \
+                patch.object(slots, "self_identity", return_value=(80, 950)), \
+                patch.object(slots, "creation_time", side_effect=times.get):
+            dispatch.check_claim_ancestry(slots, 42)
+            for invalid in (None, 901):
+                with self.subTest(created=invalid), self.assertRaisesRegex(ValueError, "ancestor"):
+                    times[42] = invalid
+                    dispatch.check_claim_ancestry(slots, 42)
+            table[70] = (70, "cycle")
+            with self.assertRaisesRegex(ValueError, "cyclic"):
+                dispatch.check_claim_ancestry(slots, 42)
+            del table[70]
+            with self.assertRaisesRegex(ValueError, "missing"):
+                dispatch.check_claim_ancestry(slots, 42)
+
+    def test_fixed_claim_needs_its_own_entry_and_live_grant(self):
+        import host_slots_v1 as slots
+        request = self.request(2) | self.grant()
+        path = Path(self.save(request)["path"])
+        with self.assertRaisesRegex(ValueError, "entry disagree"):
+            dispatch.execute(path, True)
+        with self.assertRaisesRegex(ValueError, "entry disagree"):
+            dispatch.execute(Path(self.save(self.request(1))["path"]), True, fixed=True)
+        grant = request["fixed_claim"]
+        row = dict(grant, schema=slots.SCHEMA, lane="test", cores=[0, 1], core_pool=[0, 1],
+                   on_overdue="kill", deadline_mono=time.monotonic() + 90,
+                   core_pool_reason="timing", state="running", background=False, priority="below_normal")
+        env = {slots.CLAIM_ENV: grant["id"], slots.CORES_ENV: "0-1"}
+        with patch.object(dispatch.os, "environ", env), patch.object(dispatch, "WINDOWS", True), \
+                patch.object(dispatch.platform, "node", return_value=dispatch.HOSTS["desktop"]), \
+                patch.object(slots, "Mutex"), patch.object(slots, "root_dir", return_value=Path(slots.CANONICAL_ROOT)), \
+                patch.object(slots, "slots_dir", return_value=self.root), \
+                patch.object(slots, "read_json", return_value=row) as read, \
+                patch.object(slots, "process_state", return_value="alive") as process, \
+                patch.object(slots, "claim_conflicts", return_value=False) as conflicts, \
+                patch.object(dispatch, "check_claim_tree") as tree:
+            dispatch.check_fixed_claim(request)
+            tree.assert_called_once_with(slots, 42, [0, 1])
+            for key, bad in ((slots.CLAIM_ENV, "b" * 32), (slots.CORES_ENV, "0-2"), (slots.TOKEN_ENV, "live"),
+                             (slots.HOST_ENV, "other"), (slots.ROOT_ENV, str(self.root))):
+                with self.subTest(key=key), patch.dict(os.environ, {key: bad}), self.assertRaises(ValueError):
+                    dispatch.check_fixed_claim(request)
+            for diff in (dict(state="suspended"), dict(background=True), dict(shared=True), dict(overdue=True),
+                         dict(state="running", state_at=slots.now_utc()),
+                         dict(id="b" * 32), dict(creation_time=568), dict(pid=41), dict(work_id="other"),
+                         dict(lane="other"), dict(cores=[0]), dict(core_pool=[0, 1, 2]), dict(core_pool_reason="other"),
+                         dict(priority="normal"), dict(deadline_mono=0), dict(on_overdue="demote")):
+                read.return_value = row | diff
+                with self.subTest(diff=diff), self.assertRaisesRegex(ValueError, "mismatched"):
+                    dispatch.check_fixed_claim(request)
+            read.return_value = None
+            with self.assertRaises(ValueError):
+                dispatch.check_fixed_claim(request)
+            read.return_value = row
+            process.return_value = "unknown"
+            with self.assertRaises(ValueError):
+                dispatch.check_fixed_claim(request)
+            process.return_value = "alive"
+            conflicts.return_value = True
+            with self.assertRaises(ValueError):
+                dispatch.check_fixed_claim(request)
+            conflicts.return_value = False
+            # A conflict which both monitors missed during the process walk
+            # has already returned to running by the time we get the lock.
+            with patch.object(dispatch, "check_claim_tree",
+                              side_effect=lambda *_: setattr(read, "return_value", row | {"state_at": slots.now_utc()})), \
+                    self.assertRaisesRegex(ValueError, "mismatched"):
+                dispatch.check_fixed_claim(request)
+            read.return_value = row
+            # Even a transition observed at the end of a slow stop check
+            # invalidates publication. Read the grant after that check.
+            with patch.object(dispatch, "bounded_stop_check",
+                              side_effect=lambda _: setattr(read, "return_value", row | {"state_at": slots.now_utc()})), \
+                    self.assertRaisesRegex(ValueError, "mismatched"):
+                dispatch.check_fixed_claim(request, final=True)
+            read.return_value = row
+            dispatch.check_fixed_claim(request, final=True)
+            # The final receipt checkpoint can wait while a stop is written.
+            # The grant itself is still live when the mutex finally opens.
+            with patch.object(slots, "Mutex") as lock:
+                lock.return_value.__enter__.side_effect = lambda: (self.root / "STOP").touch()
+                with self.assertRaisesRegex(ValueError, "STOP"):
+                    dispatch.check_fixed_claim(request, final=True)
+                lock.return_value.__enter__.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "STOP"):
+                dispatch.check_fixed_claim(request)
+
+    def test_final_stop_check_is_bounded_on_a_stalled_volume(self):
+        blocked, release, done = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(_):
+            blocked.set()
+            release.wait(4)
+            done.set()
+            return False
+
+        try:
+            with patch.object(Path, "exists", slow), self.assertRaisesRegex(ValueError, "unconfirmed"):
+                dispatch.bounded_stop_check([str(self.root / "STOP")])
+            self.assertTrue(blocked.is_set())
+            self.assertFalse(done.is_set())
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
+
+    def test_fixed_claim_price_is_specific_to_one_grant(self):
+        choice = self.choice()
+        request = self.request(2) | self.grant()
+        with patch.object(dispatch, "validate_request", return_value=(self.config, self.runtime)):
+            def verify(candidate, payload=request):
+                return dispatch.require_choice(self.save(candidate), payload, verify_outputs=True)
+
+            with self.assertRaisesRegex(ValueError, "fixed claim"):
+                verify(choice)
+            for i, ref in enumerate(choice["qualifications"]):
+                report = dispatch.read(dispatch.checked(ref))
+                original = dispatch.read(dispatch.checked(report["request"]))
+                report.update(request=self.save(original | self.grant()), fixed_claim=request["fixed_claim"],
+                              launcher_sha256=dispatch.pin(dispatch.__file__)["sha256"])
+                choice["qualifications"][i] = self.save(report, Path(original["root"]) / "report.json")
+            family = dispatch.workload(self.config, "training")
+            choice["selected"][family] = choice["qualifications"][1]
+            selected = verify(choice)
+            self.assertEqual(selected["projected_seconds"], 384)
+            # Correct bytes under a temporary or unrelated path do not
+            # establish that the final claim validation allowed publication.
+            first, second = choice["qualifications"]
+            published = Path(first["path"])
+            for other in (published.with_name("report.pending"), self.root / "other" / "report.json"):
+                with self.subTest(other=other), self.assertRaisesRegex(ValueError, "published report"):
+                    copy_ref = self.save(dispatch.read(published), other)
+                    self.assertEqual(copy_ref["sha256"], first["sha256"])
+                    verify(choice | {"qualifications": [copy_ref, second]})
+            ref = self.save(choice)
+            verification = {"schema": dispatch.CHOICE, "choice": ref, "selected": selected, "outputs_verified": True}
+            with self.assertRaisesRegex(ValueError, "verification launcher"):
+                dispatch.require_choice(ref, request | {"choice_verification": self.save(verification)})
+            verification["launcher"] = dispatch.pin(dispatch.__file__)
+            self.assertEqual(dispatch.require_choice(ref, request | {"choice_verification": self.save(verification)}),
+                             selected)
+            with self.assertRaisesRegex(ValueError, "fixed claim"):
+                verify(choice, self.request(2))
+            with self.assertRaisesRegex(ValueError, "fixed claim"):
+                verify(choice, request | {"fixed_claim": dict(request["fixed_claim"], pid=123)})
+            with self.assertRaisesRegex(ValueError, "packs"):
+                verify(choice | {"packs": []})
+            report = dispatch.read(dispatch.checked(choice["qualifications"][0]))
+            choice["qualifications"][0] = self.save(report | {"launcher_sha256": "e" * 64})
+            with self.assertRaisesRegex(ValueError, "launcher"):
+                verify(choice)
+
+    def test_lost_fixed_claim_stops_a_running_child(self):
+        request = self.request(1) | self.grant()
+        # Claim held at admission and just before spawn, gone at first child poll.
+        with patch.object(dispatch, "check_fixed_claim", side_effect=[None, None, ValueError("claim lost")]):
+            result = self.run_native(request, 30, fixed=True)
+        self.assertEqual(self.spawned, 1)
+        self.assertEqual(result["error"], "claim lost")
+        self.assertLess(result["child_seconds"], 5)
+        self.assertFalse((Path(request["root"]) / "report.json").exists())
+        self.assertEqual(dispatch.read(Path(request["root"]) / "started.json")["fixed_claim"], request["fixed_claim"])
+
+    def test_signal_latched_during_grant_validation_prevents_spawn(self):
+        request = self.request(1) | self.grant()
+        root = Path(request["root"])
+
+        def blocking_check(_):
+            if root.exists():  # inside the pre-spawn checkpoint, after admission
+                dispatch.STOP["signal"] = dispatch.signal.SIGTERM
+
+        with patch.object(dispatch, "check_fixed_claim", side_effect=blocking_check):
+            self.assertIsNone(self.run_native(request, 0, fixed=True, expected_error=dispatch.ExternalStop))
+        self.assertEqual(self.spawned, 0)
+        self.assertFalse(dispatch.read(root / "interruption.json")["child_started"])
+        self.assertFalse((root / "report.json").exists())
+
     def test_fastest_choice_rejects_profiled_qualification(self):
         choice = self.choice()
         request = self.request(2)
@@ -849,7 +1034,8 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
         self.assertEqual(dispatch.own_output_bytes(storage, other.name), 0)
         self.assertEqual(dispatch.own_output_bytes({k: v for k, v in storage.items() if k != "emergency"}, inside), 0)
 
-    def run_native(self, request, child_seconds, validate_seconds=0.0, child_wait=None, **patches):
+    def run_native(self, request, child_seconds, validate_seconds=0.0, child_wait=None, fixed=False,
+                   expected_error=Exception, **patches):
         """execute() on a stand-in native child that runs ``child_seconds``; samples every 0.05 s. Returns
         execution.json, or None when no native child was spawned."""
         request_ref = self.save(request)
@@ -883,7 +1069,7 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
             dispatch.validate_storage(request["storage"], admission=request.get("admission"))
             return self.config, self.runtime
         sample = {"rss_bytes": 0}
-        with patch.dict(os.environ, {"MTG_HOST_RESERVATION_TOKEN": "test-token"}), \
+        with patch.dict(os.environ, {} if fixed else {"MTG_HOST_RESERVATION_TOKEN": "test-token"}), \
                 patch.object(dispatch, "validate_request", side_effect=validate), \
                 patch.object(dispatch, "placed_config", side_effect=lambda request, config, qualification: config), \
                 patch.object(dispatch, "set_affinity"), \
@@ -893,14 +1079,16 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
                 patch.object(dispatch.shutil, "disk_usage",
                              return_value=type("Disk", (), {"free": 100*1024**3, "total": 200*1024**3})()), \
                 patch("host_reservation_v1.status", return_value={"token_fate": "holds"}), \
-                patch("host_reservation_v1.record_descendant"), \
+                patch("host_reservation_v1.record_descendant") as record, \
                 patch.object(dispatch.subprocess, "Popen", side_effect=lambda *a, **k: Child()) as spawn:
             extra = [patch.object(dispatch, name, value) for name, value in patches.items()]
             for each in extra:
                 each.start()
             try:
-                with self.assertRaises(Exception):  # the stand-in writes no native result
-                    dispatch.execute(Path(request_ref["path"]), True)
+                with self.assertRaises(expected_error):  # the stand-in writes no native result
+                    dispatch.execute(Path(request_ref["path"]), True, fixed=fixed)
+                if fixed:
+                    record.assert_not_called()
             finally:
                 for each in reversed(extra):  # this run's patches only
                     each.stop()
