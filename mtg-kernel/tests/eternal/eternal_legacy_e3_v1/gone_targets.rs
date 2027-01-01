@@ -2,6 +2,7 @@
 //! (#1353). The spell keeps that target and nobody is asked: it is in no zone,
 //! so no player could be shown it as a choice.
 use super::chandra_copy::{checkpoint, compare_replay};
+use super::mutual_targets::menu;
 use super::*;
 use mtg_kernel::state::StackItem;
 
@@ -96,6 +97,106 @@ fn issue1353_commandeer_keeps_an_ability_that_is_gone_without_asking() {
             taken_without_a_question(state, actor, lower, reload);
             // The countered trigger made no Clue.
             assert_eq!(state.players[actor.index()].battlefield, [inspector]);
+        });
+    }
+}
+
+/// Two Counterspells are aimed at one Lightning Bolt, and the upper one counters
+/// it. Commandeer itself would be the only new target for the lower one, so it
+/// isn't offered (#1346), and the lower one finds its target gone.
+#[test]
+fn issue1346_commandeer_is_not_offered_alone() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let mut game = first_main(caster);
+        let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Player(other)]);
+        act(&mut game, Action::Pass);
+        let [lower, upper] = [(); 2].map(|()| {
+            let counter = put(&mut game, other, "Counterspell", Zone::Hand);
+            pool(&mut game, other, &[ManaColor::U; 2], 0);
+            cast(&mut game, counter, &[Target::Object(bolt)]);
+            priority(&mut game);
+            counter
+        });
+        pass_until(&mut game, |state| {
+            state.objects.get(upper).zone == Zone::Graveyard
+        });
+        assert_eq!(game.objects.get(bolt).zone, Zone::Graveyard);
+        compare_replay(game, |state, reload| {
+            taken_without_a_question(state, caster, lower, reload);
+            let lives = state.players.each_ref().map(|player| player.life);
+            assert_eq!(lives, [20, 20]);
+        });
+    }
+}
+
+/// Cast into the Fire is aimed at a token, which then dies, and at a creature.
+/// It can't have the creature as both targets (CR 115.3). If no third one is
+/// there, both targets stay, whatever `actor` answers, and the creature takes 1
+/// damage. Otherwise the third one becomes the second target.
+#[test]
+fn issue1353_commandeer_gives_a_spell_no_target_twice() {
+    for (caster, with_third) in [(P0, false), (P0, true), (P1, false), (P1, true)] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let mut enters = |name| put(&mut game, actor, name, Zone::Battlefield);
+        let token = Target::Object(enters("Squirrel Token"));
+        let inspector = enters("Thraben Inspector");
+        let creature = Target::Object(inspector);
+        let third = with_third.then(|| enters("Delver of Secrets"));
+        let fire = put(&mut game, caster, "Cast into the Fire", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 1);
+        cast(&mut game, fire, &[]);
+        assert!(matches!(next(&mut game), Decision::ChooseSpellMode { .. }));
+        act(&mut game, Action::ChooseSpellMode(0));
+        for target in [token, creature] {
+            choose_target(&mut game, target);
+        }
+        priority(&mut game);
+        act(&mut game, Action::Pass);
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, actor, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[token]);
+        pass_until(&mut game, |state| {
+            state.objects.get(bolt).zone == Zone::Graveyard
+        });
+        // The active player has priority again.
+        act(&mut game, Action::Pass);
+        let old = row(&game, fire).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let offered = menu(state, actor, "Commandeer", fire);
+            let mut legal = vec![creature];
+            legal.extend(third.map(Target::Object));
+            assert_eq!(offered, Some((legal, false)));
+            checkpoint(state, reload);
+            act(state, Action::ChooseEffectTarget(creature));
+            if let Some(third) = third {
+                let third = Target::Object(third);
+                match next(state) {
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        assert_eq!(legal_targets, [third]);
+                    }
+                    other => panic!("expected the second target: {other:?}"),
+                }
+                checkpoint(state, reload);
+                act(state, Action::ChooseEffectTarget(third));
+                priority(state);
+                assert_eq!(row(state, fire).targets, [creature, third]);
+            } else {
+                priority(state);
+                assert_eq!(row(state, fire).targets, [token, creature]);
+                assert_eq!(row(state, fire).v4.target_contracts, old);
+            }
+            checkpoint(state, reload);
+            assert_eq!(row(state, fire).controller, actor);
+            settled(state);
+            assert_eq!(state.objects.get(inspector).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(inspector).damage, 1);
+            if let Some(delver) = third {
+                assert_eq!(state.objects.get(delver).zone, Zone::Graveyard);
+            }
         });
     }
 }
