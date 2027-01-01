@@ -71,9 +71,13 @@ use serde_json::{json, Value};
 /// counter, so its first chapter triggers (#1725). An animated permanent that
 /// Saheeli, Sublime Artificer turns into a copy keeps its animation, and one
 /// that Zoetic Glyph enchants keeps the abilities and creature types that the
-/// animation gave it (#1663). A face-up creature that loses all abilities to
-/// Tishana's Tidebinder, The Wondrous Wasp or Oko, Thief of Crowns also loses
-/// ward from an older Hexing Squelcher or Coppercoat Vanguard (#1600 in part).
+/// animation gave it (#1663). An animated Iron Man Armor, even one that no copy
+/// effect touched, now keeps its bonus for artifacts beside a loss of all
+/// abilities that is older than the animation, such as an earlier Dress Down's.
+/// It already kept flying (#1663). A face-up creature that loses all abilities
+/// to Tishana's Tidebinder, The Wondrous Wasp or Oko, Thief of Crowns also
+/// loses ward from an older Hexing Squelcher or Coppercoat Vanguard (#1600 in
+/// part).
 ///
 /// 99 corrects eight separate faults. A permanent that was sacrificed face down
 /// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
