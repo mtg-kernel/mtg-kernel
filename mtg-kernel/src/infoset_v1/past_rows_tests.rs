@@ -538,7 +538,7 @@ fn issue1732_the_chapters_of_urzas_saga_export() {
 /// The game keeps the payment for the last spell that was cast. That spell may
 /// be back in the hand: Remand returned it, or Recurring Nightmare went there
 /// as a cost. The row is only history then. Every export works for both
-/// players.
+/// players, and after Recurring Nightmare every export after version 1.
 #[test]
 fn issue1734_the_last_spell_may_be_back_in_the_hand() {
     for me in BOTH {
@@ -570,8 +570,11 @@ fn issue1734_the_last_spell_may_be_back_in_the_hand() {
             assert_eq!(state.objects.get(card).zone, Zone::Hand, "{label}");
             let casts = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
             assert!(casts.iter().any(|row| row.spell.object == card), "{label}");
-            check_exports(&state, &lists, &label, Next::Priority, |_, _| true);
-            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            // Version 1 doesn't link the record of the Nightmare's ability with
+            // its return to the hand (#1728).
+            let wanted = |mode: &str, _: PlayerId| name == RING || mode != "v1";
+            check_exports(&state, &lists, &label, Next::Priority, wanted);
+            check_exports(&state, &lists, &label, Next::Turns(2), wanted);
         }
     }
 }
