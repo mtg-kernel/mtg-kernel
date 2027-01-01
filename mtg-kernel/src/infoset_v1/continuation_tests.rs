@@ -6571,11 +6571,13 @@ mod copied_permanent {
     /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
     /// its controller has to choose what it copies. The engine finds this
     /// choice, and what triggers on an entry, in the events it hasn't read
-    /// yet. Show and Tell puts the opponent's Inspector in at the same time.
+    /// yet. Show and Tell puts the opponent's Elves in at the same time, while
+    /// Inspector is already on the battlefield so Image can copy it (614.12a).
     #[test]
     fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
         let [stage, furnace] = By::Stage.cards();
         let inspector = "Thraben Inspector";
+        let elves = "Llanowar Elves";
         let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
         let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
         for me in BOTH {
@@ -6584,19 +6586,21 @@ mod copied_permanent {
                 (image, show, &THREE[..], Zone::Hand),
                 (man, man, four, Zone::Graveyard),
             ] {
-                let theirs = ["Lightning Bolt", furnace, inspector];
+                let theirs = ["Lightning Bolt", furnace, inspector, elves];
                 let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
                 let [first, copy, spell] =
                     [stage, own, spell].map(|name| in_hand(&state, me, name));
-                let [furnace, donor] =
-                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                let [furnace, donor, entrant] =
+                    [furnace, inspector, elves].map(|name| in_hand(&state, me.opponent(), name));
                 put(&mut state, furnace, Zone::Battlefield);
                 play_copy(&mut state, me, first, furnace);
-                if from != Zone::Hand {
-                    put(&mut state, donor, from);
-                    settle(&mut state, &[]);
-                }
-                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                let (place, pick) = match from {
+                    Zone::Hand => (Zone::Battlefield, entrant),
+                    other => (other, donor),
+                };
+                put(&mut state, donor, place);
+                settle(&mut state, &[]);
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, pick]);
                 assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
                 let label = format!("{own} waits for its choice, Inspector from {from:?}");
                 check(&state, &lists, &label, Next::Turns(2));
