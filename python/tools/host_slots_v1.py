@@ -96,8 +96,10 @@ job object. The job kills every member when its runner exits, sets the
 affinity of the whole tree, and for claims also sets the priority class of
 the whole tree. On Linux the claim runs in its own session. Affinity and
 nice values are inherited, and suspension uses SIGSTOP/SIGCONT on that
-process group, so a process that leaves the group escapes. Linux is
-supported for WSL runners and tests; Windows is the production platform.
+process group, so a process that leaves the group escapes. The dedicated
+Linux claim runner must own the wait for its command and be able to act as
+a child subreaper for orphaned helpers. Linux is supported for WSL runners
+and tests. Windows is the production platform.
 
 CLI (JSON on stdout; exit 0 ok, 2 usage, 3 no room, 6 refused):
   run --lane L --work-id W --cores N [--wait] [--wait-timeout S] [--max-seconds S] [--priority P] [--id ID] [--cwd DIR]
@@ -1113,12 +1115,35 @@ def conflicts(cores) -> bool:
     return timed["held"] and (timed["cores"] is None or bool(set(timed["cores"]) & set(cores)))
 
 
-def claim_conflicts(cores, background: bool) -> bool:
+def _background_overlap(cores, claims: list[dict], claim_id: str) -> bool:
+    """A borrower can demote while the original background owner is suspended.
+    Keep the active owner. If both yielded, prefer the demoted borrower, then use claim ID
+    to break ties between successive borrowers, independent of polling and directory order."""
+    def order(claim):
+        return claim.get("overdue_action") != "demote", claim["id"]
+
+    cores = set(cores)
+    mine = next((c for c in claims if c["id"] == claim_id), None)
+    for other in claims:
+        if other["id"] == claim_id or not other.get("background") or cores.isdisjoint(other["cores"]):
+            continue
+        if other.get("state") != "suspended" or mine is None:
+            return True
+        if mine.get("state") == "suspended" and order(other) < order(mine):
+            return True
+    return False
+
+
+def claim_conflicts(cores, background: bool, claim_id: str | None = None) -> bool:
     """Called under the admission mutex. Background work also yields to ordinary claims."""
     if conflicts(cores):
         return True
-    claims = _claims_or_none() if background else []
-    return claims is None or any(
+    if not background:
+        return False
+    claims = _claims_or_none()
+    if claims is None or (claim_id is not None and _background_overlap(cores, claims, claim_id)):
+        return True
+    return any(
         not claim.get("background", False) and set(cores).intersection(
             _guaranteed_cores(claim) if claim.get("draining") and claim.get("state") == "suspended"
             else claim["cores"])
@@ -1250,8 +1275,9 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
 def _demoted_claim(claim: dict, pool: set[int], same_window: bool) -> dict | None:
     """With a reserve, demotion can differ from both staying and ending. Cores outside the
     head's pool still cost budget, and even a full overlap can change which owners must yield."""
+    # Demotion ends a drain's exclusive hold, even when only helpers remain.
     if (pool and claim.get("on_overdue") == "demote"
-            and not claim.get("background") and not claim.get("draining")):
+            and (not claim.get("background") or claim.get("draining"))):
         cores = _guaranteed_cores(claim)
         if pool.intersection(cores):
             # A demotion outside this delay window is background work the head would
@@ -1518,6 +1544,21 @@ def _signal_group(child, sig) -> None:
     os.killpg(child.pid, sig)
 
 
+def _set_child_subreaper(enabled: bool) -> bool:
+    """Return whether this runner changed its own Linux child subreaper setting."""
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    current = ctypes.c_int()
+    if prctl(37, ctypes.byref(current), 0, 0, 0) != 0:  # PR_GET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot check child subreaper setting")
+    if bool(current.value) == enabled:
+        return False
+    if prctl(36, int(enabled), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot change child subreaper setting")
+    return True
+
+
 def _linux_stat(entry: Path, group: int) -> list[str]:
     """Fields starting at state, for a process or thread still in our command's group and session."""
     stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
@@ -1528,17 +1569,14 @@ def _linux_stat(entry: Path, group: int) -> list[str]:
 
 
 def _linux_group(group: int) -> dict[int, int] | None:
-    """Live group processes and their thread counts. A retained zombie keeps the group number pinned."""
+    """Live thread counts, plus zero for dead group children retained by this runner."""
     members = {}
-    saw_leader = False
     try:
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
-            if pid == group:
-                saw_leader = True
-            else:
+            if pid != group:
                 try:
                     if os.getpgid(pid) != group:
                         continue
@@ -1547,11 +1585,35 @@ def _linux_group(group: int) -> dict[int, int] | None:
             fields = _linux_stat(entry, group)
             count = int(fields[17])
             # A zombie thread-group leader can still have live sibling threads.
-            if fields[0] not in ("Z", "X") or count > 1:
+            if fields[0] in ("Z", "X") and count <= 1:
+                if int(fields[1]) == os.getpid():
+                    members[pid] = 0
+            elif count > 0:
                 members[pid] = count
+            else:
+                return None
     except (OSError, ValueError, IndexError):
         return None
-    return members if saw_leader else None
+    return members if group in members else None
+
+
+def _linux_members(child, *, verify_tasks: bool = False) -> dict[int, int] | None:
+    group = _linux_group(child.pid)
+    if group is None:
+        return None
+    live = {pid: count for pid, count in group.items() if count}
+    # Once the command exits, every surviving branch has a direct child here.
+    # If that child forks and exits during inspection, it stays visible as our
+    # zombie until we reap it. A fresh walk must find the same children, dead
+    # ones included. Two lists of *live* processes alone can both miss a fork.
+    if (verify_tasks or not live) and _linux_group(child.pid) != group:
+        return None
+    if child.reap_orphans:
+        for pid, count in group.items():
+            if not count and pid != child.pid:
+                if os.waitpid(pid, os.WNOHANG)[0] != pid:
+                    return None
+    return live
 
 
 def _linux_tasks(child) -> dict[tuple[int, int, int], str] | None:
@@ -1560,7 +1622,7 @@ def _linux_tasks(child) -> dict[tuple[int, int, int], str] | None:
     tasks = {}
     try:
         leader_alive = _peek_exit(child) is None
-        members = _linux_group(group)
+        members = _linux_members(child, verify_tasks=True)
         if members is None or (group in members) != leader_alive:
             return None
         for pid, count in members.items():
@@ -1629,9 +1691,10 @@ def _linux_set_cores(tree: "Tree", physical: set[int]) -> bool:
 class _PosixCommand:
     """Wait for the command now, but keep its group number pinned until all helpers have drained."""
 
-    def __init__(self, process):
+    def __init__(self, process, reap_orphans: bool = False):
         self.process = process
         self.pid = process.pid
+        self.reap_orphans = reap_orphans
 
     @property
     def returncode(self):
@@ -1642,6 +1705,15 @@ class _PosixCommand:
 
     def wait(self, timeout: float) -> int:
         deadline = time.monotonic() + timeout
+        if self.reap_orphans and self.poll() is None:
+            # A long-running command may orphan helpers before it exits. Only
+            # collect exited children in this group, never the pinned command.
+            while time.monotonic() < deadline:
+                info = os.waitid(os.P_PGID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if info is None or info.si_pid <= 0 or info.si_pid == self.pid:
+                    break
+                if os.waitpid(info.si_pid, os.WNOHANG)[0] != info.si_pid:
+                    break
         delay = 0.001
         while (code := self.poll()) is None:
             remaining = deadline - time.monotonic()
@@ -1656,14 +1728,10 @@ class _PosixCommand:
         try:
             if self.poll() is None:
                 return [self.pid]
+            members = _linux_members(self)
+            return None if members is None else list(members)
         except OSError:
             return None
-        # A helper can inherit a PID we just saw outside the group. Walk the
-        # group again from scratch before crediting an empty snapshot.
-        members = _linux_group(self.pid)
-        if members == {}:
-            members = _linux_group(self.pid)
-        return None if members is None else list(members)
 
 
 class Tree:
@@ -1716,9 +1784,17 @@ class Tree:
         hold_group = hold_group and os.name != "nt"
         if hold_group and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
             raise Refused("claim runner must own the wait for its command")
-        self.child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+        # Enable adoption before the command can fork. An existing subreaper
+        # retains its own waits for orphaned children.
+        reap_orphans = hold_group and _set_child_subreaper(True)
+        try:
+            self.child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+        except BaseException:
+            if reap_orphans:
+                _set_child_subreaper(False)
+            raise
         if hold_group:
-            self.child = _PosixCommand(self.child)
+            self.child = _PosixCommand(self.child, reap_orphans)
         return self.child
 
     def set_cores(self, cores) -> bool:
@@ -2009,15 +2085,7 @@ class Tree:
             if self.job is not None:
                 _TerminateJobObject(self.job, 1)
         elif self.child is not None:
-            for sig in (signal.SIGKILL, signal.SIGCONT):
-                try:
-                    _signal_group(self.child, sig)
-                except ChildProcessError:
-                    return
-                except ProcessLookupError:
-                    pass
-            if isinstance(self.child, _PosixCommand):
-                self.child.process.poll()  # reap an exited leader on emergency cleanup
+            self.kill_members()  # a survivor must not be continued over an acknowledged handoff
 
 
 # ---------------------------------------------------------------- operations
@@ -2338,7 +2406,7 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
         return False
     lent_cores = cores - set(guard) if shared else set()
     claims = _claims_or_none()
-    if claims is None:
+    if claims is None or (background and _background_overlap(cores, claims, claim_id)):
         return True
     for other in claims:
         if other["id"] == claim_id:
@@ -2362,6 +2430,18 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
         except ValueError:
             return True
     return False
+
+
+def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int]) -> bool:
+    # A demotion write can fail, or succeed and lose its read-back. On shutdown
+    # only the published class tells us which handoffs the survivor must honor.
+    record = read_json(claim)
+    if record is None or record.get("id") != claim_id or _core_list(record.get("cores")) is None:
+        return True
+    background, shared = bool(record.get("background")), bool(record.get("shared"))
+    if shared or (background and record.get("overdue_action") != "demote"):
+        return _drain_conflict(tree, claim, claim_id, guard, background, shared, True)
+    return claim_conflicts(guard, background, claim_id)
 
 
 def _share_step(tree: "Tree", claim: Path, claim_id: str, share: dict, *, grow: bool, draining: bool = False) -> bool:
@@ -2457,10 +2537,13 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     # A shared claim suspends only when timed work overlaps its guaranteed cores; on its lent cores it narrows.
     guard = share["guaranteed"] if share else cores
+    stopping = kill_started = False
 
     def stop(signum, _frame):
-        tree.kill()
-        raise SystemExit(128 + signum)
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise SystemExit(128 + signum)
 
     for sig in previous:
         signal.signal(sig, stop)
@@ -2469,7 +2552,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
         while True:
             with Mutex():
                 narrowed = _share_step(tree, claim, claim_id, share, grow=False) if share else True
-                conflict = claim_conflicts(guard, background) or not narrowed
+                conflict = claim_conflicts(guard, background, claim_id) or not narrowed
                 budget_wait = not conflict and _budget_wait(claim_id)
                 if not conflict and not budget_wait and not background_busy(tree.cores, claim_id):
                     if _set_state_locked(claim, "running"):
@@ -2498,6 +2581,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
             if kill_pending:
                 # Outside the admission mutex: other runners keep admitting while this claim's own processes end.
                 kill_pending = False
+                kill_started = True
                 ended = tree.kill_members()   # its own job's members only, never this runner or another claim
                 with Mutex():
                     _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
@@ -2526,7 +2610,9 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
             with Mutex():
                 # The limit covers the whole claim, including descendants left after command exit.
                 if overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]:
-                    # The last helper may have exited while we waited for the mutex.
+                    # The command or its last helper may have exited while we waited for the mutex.
+                    if code is None:
+                        code = child.poll()
                     if code is not None:
                         members = _member_snapshot(tree)
                         if members is None:
@@ -2549,7 +2635,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 complete = None
                 if code is None or not protect_drain:
                     narrowed = _share_step(tree, claim, claim_id, share, grow=False) if share else True
-                    conflict = claim_conflicts(guard, background) or not narrowed
+                    conflict = claim_conflicts(guard, background, claim_id) or not narrowed
                     if conflict and code is None and protect_drain:
                         # An exit can race a complete or partial suspension. Recheck before acknowledging it.
                         complete = tree.set_suspended(True)
@@ -2573,16 +2659,44 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                             # A Linux growth step can stop helpers while changing their masks.
                             _resume_tree_locked(tree, claim)
                         grow_at = time.monotonic() + grow_seconds()
-        if isinstance(child, _PosixCommand):
-            child.process.wait()  # no further group signal can follow
-        return code
     except BaseException:
-        # Retain containment on every exit, including partial suspension errors.
-        tree.kill()
+        # A signal and a caught failure share one cleanup path, outside the mutex.
+        # Further interrupts must not release the claim while a helper survives.
+        stopping = True
+        child = getattr(tree, "child", None)
+        if not isinstance(child, _PosixCommand):
+            tree.kill()
+        elif child.returncode is None:
+            if not kill_started:
+                tree.kill()
+            while _member_snapshot(tree) != []:
+                # A partial kill can leave a stopped helper. Keep any acknowledged
+                # handoff until the same locked check permits the survivor to run.
+                try:
+                    with Mutex():
+                        if _interrupted_conflict(tree, claim, claim_id, guard):
+                            _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
+                        else:
+                            _resume_tree_locked(tree, claim)
+                except OSError:
+                    pass  # a failed mutex or registry operation cannot authorize release
+                time.sleep(poll_seconds())
+            child.process.wait()
         raise
+    else:
+        # The group is empty. Even an interruption between the kernel wait and
+        # Popen recording its result must never send this group another signal.
+        if isinstance(child, _PosixCommand):
+            child.process.wait()
+        return code
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        try:
+            child = getattr(tree, "child", None)
+            if isinstance(child, _PosixCommand) and child.reap_orphans:
+                _set_child_subreaper(False)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
@@ -2612,7 +2726,7 @@ def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
                 complete = None
                 draining = draining or process_state(pid, creation) == "absent"
                 if not draining:
-                    conflict = claim_conflicts(cores, background)
+                    conflict = claim_conflicts(cores, background, claim_id)
                     if conflict:
                         complete = tree.set_suspended(True)
                         draining = process_state(pid, creation) == "absent"

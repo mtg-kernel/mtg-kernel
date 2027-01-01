@@ -2900,6 +2900,26 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 self.assertIsNotNone(terms)
                 self.assertEqual(terms["delays_head"], "head")
 
+    def test_a_draining_shared_claim_can_demote_and_keep_its_outside_core(self):
+        head = ticket("head", 2, 3600.0, core_pool=[1, 2])
+        holder = {"cores": [2, 3], "guaranteed": [2, 3], "shared": True, "draining": True,
+                  "on_overdue": "demote"}
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0)
+        demoted = {"cores": [2, 3], "background": True}
+        self.assertIsNotNone(slots._head_start(CONFIG4, FREE, [demoted], head))
+        self.assertIsNone(slots._head_start(CONFIG4, FREE, [demoted, {"cores": [0]}], head))
+        self.assertIsNone(admits(CONFIG4, FREE, [holder], [head, flag], "t"))
+        background = {"cores": [2, 3], "background": True, "draining": True, "on_overdue": "demote"}
+        self.assertIsNone(admits(CONFIG4, FREE, [background], [head, flag], "t"))
+        self.assertEqual(admits({**CONFIG4, "keep_free": 0}, FREE, [holder], [head, flag], "t"), [0])
+        for action in ("flag", "kill"):
+            self.assertEqual(admits(CONFIG4, FREE, [dict(holder, on_overdue=action)], [head, flag], "t"), [0])
+        # A backfill with an enforced deadline needs the existing bounded-delay terms.
+        kill = bounded("t", 1, on_overdue="kill")
+        cores, terms = slots._backfill_cores(CONFIG4, FREE, [holder], head, kill, now=1000.0)
+        self.assertEqual(cores, [0])
+        self.assertEqual(terms["delays_head"], "head")
+
     def test_demotion_can_add_a_background_handoff_even_when_the_head_still_fits(self):
         config = {**CONFIG4, "cores": [1, 2, 3, 6, 5, 0]}
         background = {"cores": [6], "background": True}
@@ -4546,7 +4566,8 @@ class DrainingDeadlineTests(unittest.TestCase):
     setUp = HostSlotsTests.setUp
     write = SharedStepTests.write
 
-    def drain(self, action, *, shared, system, finish=2.5, kill_ok=True, late_exit=False, narrow_at=0.0, observe=None):
+    def drain(self, action, *, shared, system, finish=2.5, kill_ok=True, late_exit=False, narrow_at=0.0, observe=None,
+              background=False):
         folder = slots.slots_dir()
         cid = "a" * 32
         claim = folder / f"claim-{cid}.json"
@@ -4602,6 +4623,7 @@ class DrainingDeadlineTests(unittest.TestCase):
                 events.append((clock.monotonic(), extra))
 
         child.wait.side_effect = wait
+        child.poll.return_value = None  # still running at the locked check in the late_exit case
         tree.members.side_effect = lambda: [120] if clock.monotonic() < finish else []
         tree.set_cores.side_effect = narrow
         tree.set_suspended.side_effect = suspend
@@ -4614,7 +4636,7 @@ class DrainingDeadlineTests(unittest.TestCase):
             clock.monotonic.return_value = 0.0
             clock.sleep.side_effect = tick
             code = slots.run("lane", "probe", 2 if shared else 1, ["probe"], claim_id=cid, shared=shared,
-                             max_seconds=1.0, on_overdue=action)
+                             max_seconds=1.0, on_overdue=action, background=background)
         self.assertEqual(code, 23)
         self.assertEqual(child.wait.call_count, 2 if late_exit else 1)
         self.assertEqual(tree.end_idle_helpers.called, system == "nt")
@@ -4645,6 +4667,21 @@ class DrainingDeadlineTests(unittest.TestCase):
                             self.assertEqual(record["background"], action == "demote")
                             self.assertEqual(bool(record.get("draining")), shared and action == "flag")
 
+    def test_an_initially_background_claim_with_helpers_still_applies_its_limit_once(self):
+        for system in ("nt", "posix"):
+            for action in ("flag", "kill", "demote"):
+                with self.subTest(system=system, action=action):
+                    samples, events, tree = self.drain(action, shared=False, system=system, background=True)
+                    self.assertTrue(samples[1.0]["background"])
+                    self.assertTrue(samples[1.0]["draining"])
+                    self.assertNotIn("overdue", samples[1.0])
+                    self.assertEqual(events, [(1.5, {"action": action, "ended": True}
+                                               if action == "kill" else {"action": action})])
+                    self.assertEqual(tree.kill_members.call_count, int(action == "kill"))
+                    if action != "kill":
+                        self.assertTrue(samples[2.0]["background"])
+                        self.assertEqual(samples[2.0]["draining"], action == "flag")
+
     def test_an_early_drain_never_takes_an_overdue_action(self):
         for system in ("nt", "posix"):
             for shared in (False, True):
@@ -4672,6 +4709,42 @@ class DrainingDeadlineTests(unittest.TestCase):
                 _, events, tree = self.drain("kill", shared=False, system=system, observe=finish_after_snapshot)
                 self.assertEqual(events, [])
                 tree.kill_members.assert_not_called()
+
+    def test_command_and_group_can_finish_while_the_runner_waits_for_the_mutex(self):
+        for system in ("nt", "posix"):
+            for action in ("flag", "demote", "kill"):
+                with self.subTest(system=system, action=action), patch.object(slots, "os", wraps=os) as api, \
+                        patch.object(slots, "time") as clock, patch.object(slots, "Tree") as factory, \
+                        patch.object(slots, "Mutex") as mutex, patch.object(slots, "_event") as events, \
+                        patch.object(slots, "_update_claim_locked", return_value=True) as publish, \
+                        patch.object(slots, "claim_conflicts", return_value=False), \
+                        patch.object(slots, "_budget_wait", return_value=False), \
+                        patch.object(slots, "background_busy", return_value=False), \
+                        patch.object(slots, "poll_seconds", return_value=0.5), patch.object(slots.signal, "signal"):
+                    api.name, api.environ = system, os.environ
+                    tree = factory.return_value
+                    tree.cores, tree.suspended = [7], set()
+                    tree.members.return_value = []
+                    child = tree.start.return_value
+                    clock.monotonic.return_value = 0.0
+
+                    def time_out_wait(timeout):
+                        self.assertEqual(timeout, 0.5)
+                        clock.monotonic.return_value = 0.5
+                        mutex.return_value.__enter__.side_effect = lambda: setattr(clock.monotonic, "return_value", 1.5)
+                        child.wait.side_effect = None
+                        child.wait.return_value = 23
+                        raise subprocess.TimeoutExpired("probe", timeout)
+
+                    child.wait.side_effect = time_out_wait
+                    child.poll.side_effect = lambda: 23 if clock.monotonic() >= 0.9 else None
+                    self.assertEqual(slots._run_claimed(Path("unused"), [7], "normal", ["probe"], None, "mine",
+                                                       overdue={"deadline_mono": 1.0, "action": action}), 23)
+                    self.assertEqual([call.args[0] for call in events.call_args_list], ["start"])
+                    self.assertFalse(any(call.kwargs.get("overdue") for call in publish.call_args_list))
+                    tree.kill_members.assert_not_called()
+                    child.poll.assert_called_once_with()
+                    tree.members.assert_called_once_with()
 
     def test_failed_kill_keeps_the_claim_until_the_last_member_exits(self):
         for shared in (False, True):
@@ -5030,6 +5103,103 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertEqual(attempts, [1.5, 2.0, 2.5])
                 self.assertEqual(events, [(2.5, {"action": "demote"})])
 
+    def test_shutdown_after_an_uncertain_demotion_uses_the_published_class(self):
+        folder = slots.slots_dir()
+        claim = folder / f"claim-{'a' * 32}.json"
+        borrower = folder / "claim-borrower.json"
+        update = slots._update_claim_locked
+
+        def publish(path, **fields):
+            if fields.get("overdue_action") == "demote":
+                if reached_disk:
+                    self.assertTrue(update(path, **fields))
+                return False
+            return update(path, **fields)
+
+        def observe(now, record, tree):
+            if now < 1.5:
+                return
+            self.assertIsNotNone(record, "released a surviving helper's claim")
+            self.assertEqual(record["background"], reached_disk)
+            if not interrupted:
+                self.assertEqual(record["state"], "suspended")
+                if reached_disk:
+                    self.write("claim-borrower", {"id": "borrower", "cores": [7], "state": "running"})
+                # The wait for the command already returned 23 without reaping it.
+                tree.child = slots._PosixCommand(tree.start.return_value)
+                tree.child.process.returncode = None
+                tree.child.process.wait.side_effect = None
+                tree.child.process.wait.return_value = 23
+                interrupted.append(tree)
+                raise KeyboardInterrupt
+            tree.kill.assert_called_once_with()
+            self.assertEqual(record["state"], "suspended" if borrower.exists() else "running")
+            self.assertEqual(bool(tree.suspended), borrower.exists())
+            states.append(record["state"])
+            if now == 2.0:
+                borrower.unlink(missing_ok=True)
+
+        for reached_disk in (False, True):
+            with self.subTest(reached_disk=reached_disk), patch.object(slots, "_update_claim_locked", publish):
+                interrupted, states = [], []
+                with self.assertRaises(KeyboardInterrupt):
+                    self.drain("demote", shared=False, system="posix", finish=3.0, observe=observe)
+                self.assertEqual(states, (["suspended"] * 2 if reached_disk else ["running"] * 2) + ["running"])
+                self.assertFalse(claim.exists())
+
+    def test_demotion_preserves_an_existing_background_handoff_until_the_borrower_exits(self):
+        lender_id, borrower_id = "0" * 32, "a" * 32
+        lender_path = slots.slots_dir() / f"claim-{lender_id}.json"
+        lender = MagicMock(cores=[7], suspended={100})
+        timed = self.host / "TESTHOST.lock"
+
+        def check(now, record, tree):
+            if now < 1.5:
+                return
+            self.assertTrue(record["background"])
+            self.assertEqual(record["state"], "suspended" if now == 2.0 else "running")
+            if now == 2.0:
+                timed.unlink()
+            with slots.Mutex():
+                # The lender must wait whether its own command is running or has exited.
+                self.assertTrue(slots._drain_conflict(lender, lender_path, lender_id, [7], True, False, True))
+                self.assertTrue(slots.claim_conflicts([7], True, lender_id))
+                self.assertFalse(slots.claim_conflicts([7], True, borrower_id))
+            if now == 1.5:
+                lock(self.host, cores=[7])  # both are stopped when the timed hold ends
+
+        for system in ("nt", "posix"):
+            for shared in (False, True):
+                with self.subTest(system=system, shared=shared):
+                    self.write(lender_path.stem, {"id": lender_id, "cores": [7], "background": True,
+                                                  "state": "suspended", "draining": False})
+                    try:
+                        _, events, _ = self.drain("demote", shared=shared, system=system, finish=3.0, observe=check)
+                        self.assertEqual(events, [(1.5, {"action": "demote"})])
+                        with slots.Mutex():
+                            self.assertFalse(slots.claim_conflicts([7], True, lender_id))
+                            self.assertFalse(slots._drain_conflict(lender, lender_path, lender_id, [7], True, False,
+                                                                   True))
+                            self.assertTrue(slots._resume_tree_locked(lender, lender_path))
+                            self.assertEqual(slots.read_json(lender_path)["state"], "running")
+                    finally:
+                        lender_path.unlink(missing_ok=True)
+                        timed.unlink(missing_ok=True)
+
+    def test_repeated_demotions_break_a_suspended_tie_independently_of_poll_order(self):
+        first = {"id": "a", "cores": [7], "background": True, "state": "suspended", "overdue_action": "demote"}
+        second = dict(first, id="b")
+        for order in ([first, second], [second, first]):
+            with patch.object(slots, "_claims_or_none", return_value=order), \
+                    patch.object(slots, "conflicts", return_value=False):
+                self.assertTrue(slots.claim_conflicts([7], True, "b"))
+                self.assertFalse(slots.claim_conflicts([7], True, "a"))
+                self.assertFalse(slots.claim_conflicts([5], True, "b"))
+                second["state"] = "resuming"
+                self.assertTrue(slots.claim_conflicts([7], True, "a"))
+                self.assertFalse(slots.claim_conflicts([7], True, "b"))
+                second["state"] = "suspended"
+
     def test_demoted_descendants_yield_even_if_the_command_exits_after_demotion(self):
         borrower = slots.slots_dir() / "claim-borrower.json"
 
@@ -5086,6 +5256,9 @@ class PosixLeaderTests(unittest.TestCase):
         self.helper, self.handoff = False, False
         self.api = stack.enter_context(patch.object(slots, "os"))
         self.api.name, self.api.environ = "posix", {}
+        self.api.getpid.return_value = 100
+        self.subreaper = stack.enter_context(patch.object(slots, "_set_child_subreaper", create=True,
+                                                         return_value=False))
         self.api.P_PID, self.api.WEXITED, self.api.WNOHANG, self.api.WNOWAIT = 1, 2, 4, 8
         self.api.CLD_EXITED = 1
         self.api.waitid.side_effect = self.observe
@@ -5093,6 +5266,7 @@ class PosixLeaderTests(unittest.TestCase):
         self.groups = {}
         self.api.getpgid.side_effect = self.groups.__getitem__
         signals = stack.enter_context(patch.object(slots, "signal"))
+        signals.SIGINT, signals.SIGTERM = 2, 15
         signals.SIGKILL, signals.SIGSTOP, signals.SIGCONT = 9, 19, 18
         signals.getsignal.return_value = signals.SIG_DFL
         clock = stack.enter_context(patch.object(slots, "time"))
@@ -5109,14 +5283,14 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(name, "/proc")
         return self.proc
 
-    def member(self, pid, state, group=110, threads=1, *, sibling="S", start=1):
+    def member(self, pid, state, group=110, threads=1, *, sibling="S", start=1, parent=100):
         self.groups[pid] = group
         folder = self.proc / str(pid)
         folder.mkdir(exist_ok=True)
         stat = folder / "stat"
 
         def row(tid, status):
-            return f"{tid} (helper ) name) {status} 1 {group} {group} " + "0 " * 13 + f"{threads} 0 {start}"
+            return f"{tid} (helper ) name) {status} {parent} {group} {group} " + "0 " * 13 + f"{threads} 0 {start}"
 
         stat.write_text(row(pid, state))
         for index in range(threads):
@@ -5163,7 +5337,9 @@ class PosixLeaderTests(unittest.TestCase):
             self.member(120, "Z")
 
     def run_claim(self, *, publish=None, share=None):
+        record = {"id": "mine", "cores": [7], "background": self.handoff, "shared": bool(share)}
         with patch.object(slots, "Tree", return_value=self.tree), patch.object(slots, "Mutex"), \
+                patch.object(slots, "read_json", return_value=record), \
                 patch.object(slots, "claim_conflicts", side_effect=lambda *_: self.handoff and self.now == 0.5), \
                 patch.object(slots, "_drain_conflict", side_effect=lambda *_: self.now == 0.5), \
                 patch.object(slots, "background_busy", return_value=False), \
@@ -5187,6 +5363,116 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertTrue(self.api.waitid.called)
         self.assertEqual(self.actions, [("reap", 23)])
         self.assertEqual(self.now, 0.0)
+        self.api.waitpid.assert_not_called()  # preserve an existing subreaper's own wait
+
+    def test_successive_fork_and_exit_generations_cannot_prove_the_group_empty(self):
+        self.member(120, "S")
+        iterdir = type(self.proc).iterdir
+        births = []
+
+        def listing(path):
+            entries = list(iterdir(path))
+            if path == self.proc and len(births) < 2:
+                pid = 120 + len(births)
+                # After enumeration but before stat, the last live helper forks
+                # and exits. Its replacement repeats the race in the next walk.
+                self.member(pid + 1, "R")
+                self.member(pid, "Z")
+                births.append(pid + 1)
+            return iter(entries)
+
+        def finish(delay):
+            self.assertIsNone(self.child.returncode)
+            self.assertEqual(births, [121, 122])
+            self.advance(delay)
+            self.member(122, "Z")
+
+        slots.time.sleep.side_effect = finish
+        with patch.object(type(self.proc), "iterdir", listing):
+            self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.now, 0.5)
+        self.assertEqual(self.actions, [("reap", 23)])
+        self.api.waitpid.assert_not_called()
+
+    def test_only_the_runners_adopted_group_children_are_reaped(self):
+        self.subreaper.return_value = True
+        self.member(120, "Z")
+        self.member(125, "Z", group=999)
+        self.member(130, "S")
+        self.member(131, "Z", parent=130)
+        reaped = []
+
+        def reap(pid, flags):
+            self.assertEqual(flags, self.api.WNOHANG)
+            self.assertIsNone(self.child.returncode)
+            reaped.append(pid)
+            self.groups[pid] = 999
+            return pid, 0
+
+        def finish(delay):
+            self.assertEqual(reaped, [120])
+            self.advance(delay)
+            self.groups[131] = 999  # 130 reaps its own child before exiting
+            self.member(130, "Z")
+
+        slots.time.sleep.side_effect = finish
+        self.api.waitpid.side_effect = reap
+        self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(reaped, [120, 130])
+        self.assertEqual([c.args for c in self.subreaper.call_args_list], [(True,), (False,)])
+        self.child.wait.assert_called_once_with()
+
+    def test_a_long_running_command_does_not_accumulate_adopted_zombies(self):
+        self.status = None
+        self.api.P_PGID = 2
+        exited = [120, 130]
+
+        def observe(kind, pid, flags):
+            if kind == self.api.P_PID:
+                return self.observe(kind, pid, flags)
+            self.assertEqual((kind, pid, flags), (2, 110, 2 | 4 | 8))
+            if exited:
+                return MagicMock(si_pid=exited[0])
+            # The command exits between the PID and process-group probes.
+            self.status = 23
+            return MagicMock(si_pid=110)
+
+        def reap(pid, flags):
+            self.assertEqual((pid, flags), (exited.pop(0), self.api.WNOHANG))
+            return pid, 0
+
+        self.api.waitid.side_effect = observe
+        self.api.waitpid.side_effect = reap
+        child = slots._PosixCommand(self.child, reap_orphans=True)
+        self.assertEqual(child.wait(timeout=0.5), 23)
+        self.assertFalse(exited)
+        self.child.wait.assert_not_called()
+        self.assertIsNone(self.child.returncode)
+
+    def test_unavailable_or_failed_launch_cannot_leave_a_new_subreaper(self):
+        self.subreaper.side_effect = OSError("subreaper unavailable")
+        with self.assertRaisesRegex(OSError, "subreaper unavailable"):
+            self.run_claim()
+        self.launch.assert_not_called()
+        self.subreaper.reset_mock(side_effect=True)
+        self.subreaper.return_value = True
+        self.launch.side_effect = OSError("launch failed")
+        with self.assertRaisesRegex(OSError, "launch failed"):
+            self.run_claim()
+        self.assertEqual([c.args for c in self.subreaper.call_args_list], [(True,), (False,)])
+        self.api.killpg.assert_not_called()
+
+    def test_interrupted_final_wait_never_reopens_the_retired_group(self):
+        def reap():
+            # The kernel consumed the status before Popen could save it.
+            self.api.waitid.side_effect = AssertionError("reopened group after final wait")
+            raise KeyboardInterrupt
+
+        self.child.wait.side_effect = reap
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_claim()
+        self.api.killpg.assert_not_called()
+        self.child.wait.assert_called_once_with()
 
     def test_a_live_command_times_out_and_preserves_the_signal_exit(self):
         self.status = None
@@ -5362,6 +5648,103 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(states[-2:], ["resuming", "running"])
         self.assertEqual(self.actions, [(19, "owned"), (18, "owned"), ("reap", 23)])
         self.assertFalse(self.tree.suspended)
+
+    def check_interrupted_claim(self, *, signal):
+        self.member(120, "S")
+        self.member(130, "S")
+        kill = self.tree.kill_members
+        self.tree.kill_members = MagicMock(side_effect=lambda: kill(timeout=0.125))
+        interrupts = []
+
+        def interrupt(delay):
+            self.assertIsNone(self.child.returncode)
+            self.advance(delay)
+            if not interrupts:
+                interrupts.append(self.now)
+                if signal:
+                    handlers = {c.args[0]: c.args[1] for c in slots.signal.signal.call_args_list}
+                    handlers[15](15, None)
+                raise RuntimeError("interrupted poll")
+            if self.now >= 1.0:
+                self.member(130, "Z")
+
+        slots.time.sleep.side_effect = interrupt
+        if signal:
+            with self.assertRaises(SystemExit) as error:
+                self.run_claim()
+            self.assertEqual(error.exception.code, 143)
+        else:
+            with self.assertRaisesRegex(RuntimeError, "interrupted poll"):
+                self.run_claim()
+        self.assertGreaterEqual(self.now, 1.0)
+        self.assertEqual(self.actions, [(9, "owned"), ("reap", 23)])
+        self.tree.kill_members.assert_called_once_with()
+        self.api.killpg.assert_called_once_with(110, 9)
+
+    def test_sigterm_owns_a_partial_kill_survivor_until_exit(self):
+        self.check_interrupted_claim(signal=True)
+
+    def test_poll_failure_owns_a_partial_kill_survivor_until_exit(self):
+        self.check_interrupted_claim(signal=False)
+
+    def test_interrupted_cleanup_keeps_a_stopped_survivor_off_borrowed_cores(self):
+        self.handoff = True
+        self.member(120, "S")
+        states, interrupts = [], []
+
+        def deliver(group, sig):
+            self.assertEqual(group, 110)
+            self.actions.append((sig, self.now))
+            if sig == 9:
+                raise PermissionError("survivor refused the kill")
+            if sig == 19:
+                self.member(120, "T")
+            if sig == 18:
+                self.assertGreaterEqual(self.now, 1.0)
+                self.assertEqual(states[-1], "resuming")
+                self.member(120, "Z")
+
+        def tick(delay):
+            self.assertIsNone(self.child.returncode)
+            if self.now == 0.5:
+                self.assertEqual(states[-1], "suspended")
+                handlers = {c.args[0]: c.args[1] for c in slots.signal.signal.call_args_list}
+                sig = 2 if interrupts else 15
+                interrupts.append(sig)
+                handlers[sig](sig, None)
+            self.advance(delay)
+
+        def publish(path, **fields):
+            if "state" in fields:
+                states.append(fields["state"])
+            return True
+
+        slots.time.sleep.side_effect = tick
+        self.api.killpg.side_effect = deliver
+        with self.assertRaises(SystemExit) as error:
+            self.run_claim(publish=publish)
+        self.assertEqual(error.exception.code, 143)
+        self.assertEqual(interrupts, [15, 2])
+        self.assertEqual([a for a in self.actions if a[0] != 19], [(9, 0.5), (18, 1.0), ("reap", 23)])
+
+    def test_interrupt_after_a_failed_deadline_kill_does_not_signal_the_group_twice(self):
+        self.member(120, "R")
+        self.api.killpg.side_effect = PermissionError("denied")
+
+        def tick(delay):
+            self.assertIsNone(self.child.returncode)
+            if self.api.killpg.called:
+                if not self.actions:
+                    self.actions.append("interrupt")
+                    raise KeyboardInterrupt
+                self.member(120, "Z")
+            self.advance(delay)
+
+        slots.time.sleep.side_effect = tick
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_claim()
+        self.api.killpg.assert_called_once_with(110, 9)
+        self.assertEqual(self.actions, ["interrupt", ("reap", 23)])
 
     def test_stop_and_resume_verify_the_live_leader_and_every_sibling(self):
         self.tree.child = slots._PosixCommand(self.child)
@@ -5656,6 +6039,7 @@ class KillOutsideMutexTests(unittest.TestCase):
 
         child = MagicMock()
         child.wait.side_effect = [subprocess.TimeoutExpired("probe", 0), subprocess.TimeoutExpired("probe", 0), 1]
+        child.poll.return_value = None
         tree = MagicMock()
         tree.cores = tree.applied = [0]
         tree.members.return_value = []
