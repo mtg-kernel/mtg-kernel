@@ -553,7 +553,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
 /// at it, and otherwise passes until the first main phase of the given player.
 /// `Room` keeps the legend that is no copy, and stops where a player chooses the
-/// next room of a dungeon. Only Eternal builds have the cards for the last nine.
+/// next room of a dungeon. `Ward` passes until the stack is empty and answers
+/// each payment on the way. Only Eternal builds have the cards for the last ten.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -561,6 +562,9 @@ pub(super) enum Next {
     Payment,
     Retarget,
     Target,
+    /// Casts Troublemaker Ouphe, pays for bargain with the one token, and
+    /// passes until the stack is empty (Standard and Eternal builds).
+    BargainToken,
     Settle,
     Turns(u32),
     KeepTargets,
@@ -570,6 +574,9 @@ pub(super) enum Next {
     PassTurn,
     Aim(&'static str, PlayerId),
     Room,
+    Ward {
+        pay: bool,
+    },
 }
 
 /// Counts the turns of both players. `turn` counts rounds.
@@ -628,6 +635,22 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 );
             }
             panic!("{at}: turn {goal} never came");
+        }
+        Next::Ward { pay } => {
+            for _ in 0..16 {
+                if session.game_state().stack.is_empty() {
+                    return;
+                }
+                answer(
+                    session,
+                    |a| match a {
+                        Semantic::ChooseEffectBoolean { value, .. } => *value == pay,
+                        a => matches!(a, Semantic::Pass { .. }),
+                    },
+                    at,
+                );
+            }
+            panic!("{at}: the stack never emptied");
         }
         Next::Payment => {
             answer(
@@ -706,6 +729,55 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 [Target::Player(PlayerId::P1)],
                 "{at}"
             );
+        }
+        Next::BargainToken => {
+            let state = session.game_state();
+            let me = state.priority_player;
+            let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+            let ouphe = hand_card(state, me, ouphe);
+            let battlefield = &state.players[me.index()].battlefield;
+            let token = *battlefield
+                .iter()
+                .find(|&&id| state.objects.get(id).v4.is_token)
+                .unwrap();
+            answer(
+                session,
+                |a| matches!(a, Semantic::CastSpell { source, .. } if source.arena_id == ouphe.0),
+                at,
+            );
+            answer(
+                session,
+                |a| {
+                    matches!(
+                        a,
+                        Semantic::ChooseEffectOption {
+                            option_index: 1,
+                            ..
+                        }
+                    )
+                },
+                at,
+            );
+            // Nothing else can pay, so the session may choose the token itself.
+            let paid = |session: &FastActorSessionV1| {
+                let row = session.game_state().stack.last().unwrap();
+                assert_eq!(row.source, ouphe, "{at}");
+                row.v4.paid_cost_refs.first().map(|paid| paid.object)
+            };
+            if paid(session).is_none() {
+                answer(
+                    session,
+                    |a| {
+                        matches!(a, Semantic::ChooseCostTarget { candidate, .. }
+                            if candidate.arena_id == token.0)
+                    },
+                    at,
+                );
+            }
+            assert_eq!(paid(session), Some(token), "{at}");
+            play(session, Next::Settle, at);
+            let state = session.game_state();
+            assert_eq!(state.objects.get(ouphe).zone, Zone::Battlefield, "{at}");
         }
         Next::Through(card) => {
             if let Some(name) = card {
@@ -1027,6 +1099,10 @@ pub(super) fn check_exports(
 }
 
 #[cfg(feature = "eternal-fixtures")]
+#[path = "face_down_land_cost_tests.rs"]
+mod face_down_land_cost_tests;
+
+#[cfg(feature = "eternal-fixtures")]
 #[test]
 fn producer_copies_export_through_damage() {
     let id = |name| card_id_by_name(name).unwrap();
@@ -1129,8 +1205,529 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+/// #1646: `me` sacrifices a token copy of Mishra's Foundry for Troublemaker
+/// Ouphe's bargain. The token was only a land and left the game. An export
+/// links the record of its creation to a placeholder, and the Ouphe still
+/// resolves. In the eternal catalog bargain asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ["Mishra's Foundry", "Troublemaker Ouphe", "Island"]
+            .map(id)
+            .to_vec();
+        lists[me.opponent().index()] = ["Lightning Bolt", "Burst Lightning", "Island"]
+            .map(id)
+            .to_vec();
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+        let entry = ProposedEvent::zone_change(foundry, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+        let token = crate::standard_cards_v1::create_token_copy(&mut state, foundry, me).unwrap();
+        float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        // The opponent keeps a response, so that their passes aren't forced.
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        advance_until_decision(&mut state);
+        // The menu lists what can pay, so the token must still be known here.
+        // The imported game casts the Ouphe from its own menu and pays too.
+        check(&state, &lists, "the token waits", Next::Priority);
+        check(&state, &lists, "the token pays", Next::BargainToken);
+        let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
+        act(&mut state, Action::CastSpell(ouphe)).unwrap();
+        loop {
+            let action = match advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert_eq!(candidates, [token]);
+                    Action::ChooseCostTarget(token)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(&mut state, action).unwrap();
+        }
+        assert!(!state.players[me.index()].graveyard.contains(&token));
+        assert_eq!(state.stack[0].v4.paid_cost_refs[0].object, token);
+        act(&mut state, Action::Pass).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.priority_player, me.opponent());
+        assert_eq!(state.stack.len(), 1);
+        check(&state, &lists, "the Ouphe resolves", Next::Priority);
+    }
+}
+
+/// Resolves the stack and chooses `target` once.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn resolve_choosing(state: &mut GameState, target: Option<ObjectId>) {
+    let mut target = target.map(Target::Object);
+    for _ in 0..40 {
+        let action = match advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseTargets { .. } => target
+                .take()
+                .map_or(Action::FinishEffectSelection, Action::ChooseTarget),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        act(state, action).unwrap();
+    }
+    panic!("the stack never emptied");
+}
+
+/// `me`'s Monastery Swiftspear is a copy of the opponent's creature `original`
+/// through Assimilation Aegis, and Troublemaker Ouphe is in `me`'s hand.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn swiftspear_copies(me: PlayerId, original: &str) -> (GameState, [Vec<u16>; 2], ObjectId) {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let mut lists = [Vec::new(), Vec::new()];
+    lists[me.index()] = [
+        "Assimilation Aegis",
+        "Monastery Swiftspear",
+        "Troublemaker Ouphe",
+    ]
+    .map(id)
+    .to_vec();
+    lists[me.opponent().index()] = [original, "Lightning Bolt", "Burst Lightning"]
+        .map(id)
+        .to_vec();
+    let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+    let swiftspear = hand_card(&state, me, id("Monastery Swiftspear"));
+    let theirs = hand_card(&state, me.opponent(), id(original));
+    let aegis = hand_card(&state, me, id("Assimilation Aegis"));
+    for creature in [swiftspear, theirs] {
+        let entry = ProposedEvent::zone_change(creature, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+    }
+    resolve_choosing(&mut state, None);
+    let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 1)];
+    float(&mut state, me, &mana);
+    act(&mut state, Action::CastSpell(aegis)).unwrap();
+    resolve_choosing(&mut state, Some(theirs));
+    float(&mut state, me, &[(ManaColor::C, 2)]);
+    act(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    resolve_choosing(&mut state, Some(swiftspear));
+    let copied = state.objects.get(swiftspear).card_def;
+    assert_eq!(copied, id(original));
+    (state, lists, swiftspear)
+}
+
+/// `me` has the mana for Troublemaker Ouphe and the opponent keeps a response,
+/// so that no pass is forced.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn ready_for_the_ouphe(state: &mut GameState, me: PlayerId) {
+    float(state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    float(state, me.opponent(), &[(ManaColor::R, 1)]);
+    advance_until_decision(state);
+}
+
+/// `me` casts Troublemaker Ouphe and sacrifices `paid` for its bargain. The
+/// game doesn't ask if nothing else can pay.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn bargain_with(state: &mut GameState, me: PlayerId, paid: ObjectId) {
+    let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+    let ouphe = hand_card(state, me, ouphe);
+    act(state, Action::CastSpell(ouphe)).unwrap();
+    loop {
+        let action = match advance_until_decision(state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&paid));
+                Action::ChooseCostTarget(paid)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        act(state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(paid).zone, Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].v4.paid_cost_refs[0].object, paid);
+}
+
+/// Whether the game stops before the stack is empty.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn stops_while_it_resolves(mut game: GameState) -> bool {
+    loop {
+        let action = match advance_until_decision(&mut game) {
+            Decision::Halted { .. } => return true,
+            Decision::CastSpellOrPass { .. } if game.stack.is_empty() => return false,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            // The Ouphe exiles what the opponent has.
+            Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+            // Casualty's copy, and a counter that asks for mana.
+            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+            Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        if act(&mut game, action).is_err() {
+            return true;
+        }
+    }
+}
+
+/// #1664: `me`'s Monastery Swiftspear died as a copy of Enduring Innocence
+/// and came back as an enchantment. Returns the game before and after `me`
+/// sacrifices it for Troublemaker Ouphe's bargain, and the card.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn enduring_bargain(me: PlayerId) -> ([GameState; 2], [Vec<u16>; 2], ObjectId) {
+    let (mut state, lists, swiftspear) = swiftspear_copies(me, "Enduring Innocence");
+    let death = ProposedEvent::zone_change(swiftspear, Zone::Graveyard);
+    propose_and_commit(&mut state, death);
+    resolve_choosing(&mut state, None);
+    let live = state.objects.get(swiftspear);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert!(live.v4.enduring_enchantment_v1);
+    ready_for_the_ouphe(&mut state, me);
+    let before = state.clone();
+    bargain_with(&mut state, me, swiftspear);
+    ([before, state], lists, swiftspear)
+}
+
+/// The same card can come back by another effect, while the copied trigger
+/// waits. It is a creature again, and its way is the same in the history. `me`
+/// has sacrificed it and pays for bargain with Assimilation Aegis. A save that
+/// names the Swiftspear as the payment stops. If it came back as an enchantment,
+/// it could have paid. The eternal catalog asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_a_save_cannot_pay_bargain_with_a_creature_that_came_back_as_itself() {
+    for me in [PlayerId::P0, PlayerId::P1] {
+        for as_itself in [false, true] {
+            let (mut state, _, swiftspear) = swiftspear_copies(me, "Enduring Innocence");
+            let go = |state: &mut GameState, zone: Zone| {
+                propose_and_commit(state, ProposedEvent::zone_change(swiftspear, zone));
+                assert_eq!(state.objects.get(swiftspear).zone, zone);
+            };
+            go(&mut state, Zone::Graveyard);
+            advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            if as_itself {
+                go(&mut state, Zone::Battlefield);
+            }
+            resolve_choosing(&mut state, None);
+            let live = state.objects.get(swiftspear);
+            assert_eq!(live.zone, Zone::Battlefield);
+            assert_eq!(live.v4.enduring_enchantment_v1, !as_itself);
+            crate::event::log_sacrifice(&mut state, swiftspear);
+            go(&mut state, Zone::Graveyard);
+            resolve_choosing(&mut state, None);
+            ready_for_the_ouphe(&mut state, me);
+            let aegis = card_id_by_name("Assimilation Aegis").unwrap();
+            let battlefield = &state.players[me.index()].battlefield;
+            let aegis = battlefield
+                .iter()
+                .copied()
+                .find(|&id| state.objects.get(id).card_def == aegis)
+                .unwrap();
+            bargain_with(&mut state, me, aegis);
+            assert!(!stops_while_it_resolves(state.clone()));
+
+            let mut claimed: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let live = claimed.objects.get(swiftspear);
+            let (card_def, generation) = (live.card_def, live.zone_change_count);
+            let paid = &mut claimed.stack[0].v4.paid_cost_refs[0];
+            paid.object = swiftspear;
+            paid.card_def = card_def;
+            paid.zone_change_count = generation;
+            let expected = as_itself && !cfg!(feature = "eternal-fixtures");
+            let stops = stops_while_it_resolves(claimed);
+            assert_eq!(stops, expected, "{me:?}, as itself: {as_itself}");
+        }
+    }
+}
+
+/// An animated Mishra's Foundry and a Swiftspear that is a copy of Yotian
+/// Frontliner are artifacts only until they leave (#1621). An export keeps what
+/// shows that, so the Ouphe they paid for resolves there too. Version 1 can't
+/// export a game with a copy.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1621_a_payment_that_was_an_artifact_for_a_time_exports_and_resumes() {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, lists, swiftspear) = swiftspear_copies(me, "Yotian Frontliner");
+        ready_for_the_ouphe(&mut state, me);
+        bargain_with(&mut state, me, swiftspear);
+        assert_eq!(
+            state.objects.get(swiftspear).card_def,
+            id("Monastery Swiftspear")
+        );
+        check_exports(&state, &lists, "a copy paid", Next::Priority, |mode, _| {
+            mode != "v1"
+        });
+
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ["Mishra's Foundry", "Troublemaker Ouphe", "Island"]
+            .map(id)
+            .to_vec();
+        lists[me.opponent().index()] = ["Lightning Bolt", "Burst Lightning", "Island"]
+            .map(id)
+            .to_vec();
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+        let entry = ProposedEvent::zone_change(foundry, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+        float(&mut state, me, &[(ManaColor::C, 2)]);
+        advance_until_decision(&mut state);
+        act(&mut state, Action::ActivateAbility(foundry, 0)).unwrap();
+        resolve_choosing(&mut state, None);
+        ready_for_the_ouphe(&mut state, me);
+        bargain_with(&mut state, me, foundry);
+        check(&state, &lists, "an animated land paid", Next::Priority);
+    }
+}
+
+/// The trigger of a copy waits after the copy has left. An ability that targets
+/// it knows it by the card it copied, and the stack row by the card itself. The
+/// network's input takes both for the same one in every build (#1604).
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1604_a_departed_copys_trigger_matches_its_own_stack_row() {
+    use crate::flat_policy_v6::stack_targets_v1 as stack_targets;
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _, swiftspear) = swiftspear_copies(me, "Enduring Innocence");
+        let death = ProposedEvent::zone_change(swiftspear, Zone::Graveyard);
+        propose_and_commit(&mut state, death);
+        advance_until_decision(&mut state);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the trigger waits: {:?}", state.stack);
+        };
+        let row = row.v4.stack_item_id;
+        let target = crate::rl::stack_item_target_ref(&state, row).unwrap();
+        let TargetRefV1::StackItem { source, .. } = &target else {
+            panic!("expected the trigger: {target:?}");
+        };
+        let public = stack_targets::public_stack_source_v1(&state, 0).unwrap();
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        assert_eq!(source.card_db_id, id("Enduring Innocence"));
+        assert_eq!(public.card_db_id, id("Monastery Swiftspear"));
+        let target_row = Target::StackItem(row);
+        assert!(stack_targets::stack_item_row_matches_v1(
+            &state, &target, target_row
+        ));
+        // A card that it never copied is still another source.
+        let mut other = public.clone();
+        other.card_db_id = id("Troublemaker Ouphe");
+        assert!(!stack_targets::same_incarnation_v1(&state, &other, &public));
+    }
+}
+
+/// The paid Ouphe resolves in the game itself, in a saved copy and in every
+/// export mode that supports the game.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_a_returned_enchantment_paid_for_bargain_exports_and_resumes() {
+    // An Assimilation Aegis copy leaves a record that version 1 can't export,
+    // also after the copy has ended (#1560). The other modes export and resume
+    // both games.
+    const UNSUPPORTED: [&str; 1] = ["v1"];
+    let template = import_template();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([before, waiting], lists, _) = enduring_bargain(me);
+        let resolves = |session: &mut FastActorSessionV1, at: &str| {
+            play(session, Next::Settle, at);
+            let state = session.game_state();
+            let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+            let battlefield = &state.players[me.index()].battlefield;
+            assert!(
+                battlefield
+                    .iter()
+                    .any(|&id| state.objects.get(id).card_def == ouphe),
+                "{at}"
+            );
+            public_outcome(state)
+        };
+        let saved = serde_json::from_slice(&serde_json::to_vec(&waiting).unwrap()).unwrap();
+        let [live, saved] = [(waiting.clone(), "live"), (saved, "saved")].map(|(game, at)| {
+            let mut session =
+                FastActorSessionV1::import_infoset_with_surface_v1(&template, game, 0, None);
+            resolves(&mut session, &format!("{me:?}, {at}"))
+        });
+        assert_eq!(live, saved);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let exports =
+                    [&before, &waiting].map(|game| export(&token_input(game, viewer, &lists)));
+                if UNSUPPORTED.contains(&mode) {
+                    for result in exports {
+                        let Err(refusal) = result else {
+                            panic!("{at}: this mode is supported now");
+                        };
+                        assert!(
+                            matches!(
+                                &refusal,
+                                ExportErrorV1::Refused {
+                                    code: RefusalCodeV1::R2,
+                                    detail,
+                                } if detail.contains("copied_card_defs")
+                            ),
+                            "{at}: {refusal:?}"
+                        );
+                    }
+                    continue;
+                }
+                let [_, out] = exports.map(|out| out.unwrap_or_else(|e| panic!("{at}: {e:?}")));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(resolves(&mut imported, &at), live, "{at}");
+            }
+        }
+    }
+}
+
+/// The history proves the payment step by step: the card died as a copy of an
+/// Enduring creature that had its abilities, came back from the graveyard, and
+/// was then sacrificed. If one step is missing or belongs to another card or
+/// stay, the payment is refused. The eternal catalog asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_every_step_of_the_return_is_needed_to_prove_the_payment() {
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut GameState));
+    fn rows(game: &mut GameState) -> &mut [CommittedEvent] {
+        game.engine.event_history.iter_mut().into_slice()
+    }
+    // The position of the one row that `is_it` accepts.
+    fn only(game: &GameState, is_it: impl Fn(&CommittedEvent) -> bool) -> usize {
+        let history = game.engine.event_history.iter().enumerate();
+        let mut found = history.filter(|(_, row)| is_it(row));
+        let (at, _) = found.next().unwrap();
+        assert!(found.next().is_none());
+        at
+    }
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([_, mut waiting], _, card) = enduring_bargain(me);
+        let printed = waiting.objects.get(card).card_def;
+        let ouphe = waiting.stack[0].source;
+        // An export names an earlier stay of a card by such a placeholder.
+        let mut stand_in = waiting.objects.get(card).clone();
+        stand_in.zone = Zone::Command;
+        stand_in.zone_change_count = 0;
+        let stand_in = waiting.objects.push(stand_in);
+        let creature = only(&waiting, |row| {
+            matches!(row, CommittedEvent::WasCreatureBeforeLeavingBattlefield { object, .. }
+                if *object == card)
+        });
+        let copy = only(&waiting, |row| {
+            matches!(row, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == card)
+        });
+        let sacrifice = only(
+            &waiting,
+            |row| matches!(row, CommittedEvent::Sacrificed { object, .. } if *object == card),
+        );
+        let returned = only(&waiting, |row| {
+            matches!(row, CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            } if *object == card)
+        });
+        let creature_later = |game: &mut GameState, by: u32| {
+            let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                zone_change_count, ..
+            } = &mut rows(game)[creature]
+            else {
+                unreachable!()
+            };
+            *zone_change_count += by;
+        };
+        let edits: [Edit; 10] = [
+            ("nothing", &|_| {}),
+            ("a creature one stay later", &|game| creature_later(game, 1)),
+            ("a creature two stays later", &|game| {
+                creature_later(game, 2)
+            }),
+            ("a placeholder was the creature", &|game| {
+                rows(game)[creature] = CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                    object: stand_in,
+                    zone_change_count: 0,
+                };
+            }),
+            ("a placeholder was the copy", &|game| {
+                if let CommittedEvent::LeftBattlefieldCopyV1 { source, .. } = &mut rows(game)[copy]
+                {
+                    source.source = stand_in;
+                    source.zone_change_count = 0;
+                }
+            }),
+            ("a copy of another card", &|game| {
+                if let CommittedEvent::LeftBattlefieldCopyV1 { source, .. } = &mut rows(game)[copy]
+                {
+                    source.card_def = printed;
+                }
+            }),
+            ("no abilities", &|game| {
+                let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                    object,
+                    zone_change_count,
+                } = rows(game)[creature]
+                else {
+                    unreachable!()
+                };
+                let lost = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object,
+                    zone_change_count,
+                };
+                let history = &mut game.engine.event_history;
+                history.insert(creature + 1, lost).unwrap();
+            }),
+            ("exiled instead of dead", &|game| {
+                let death = rows(game)[creature..returned].iter_mut();
+                let mut death = death.filter_map(|row| match row {
+                    CommittedEvent::ZoneChange { object, to, .. } if *object == card => Some(to),
+                    _ => None,
+                });
+                *death.next().unwrap() = Zone::Exile;
+            }),
+            ("back from exile", &|game| {
+                if let CommittedEvent::ZoneChange { from, .. } = &mut rows(game)[returned] {
+                    *from = Zone::Exile;
+                }
+            }),
+            // The payer owns the card, and still the sacrifice must be this one.
+            ("another card's sacrifice", &|game| {
+                if let CommittedEvent::Sacrificed { object, .. } = &mut rows(game)[sacrifice] {
+                    *object = ouphe;
+                }
+            }),
+        ];
+        for (label, edit) in edits {
+            let mut game = waiting.clone();
+            edit(&mut game);
+            let stops = loop {
+                match advance_until_decision(&mut game) {
+                    Decision::Halted { .. } => break true,
+                    Decision::CastSpellOrPass { .. } if game.stack.is_empty() => break false,
+                    Decision::CastSpellOrPass { .. } => {}
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+                if act(&mut game, Action::Pass).is_err() {
+                    break true;
+                }
+            };
+            let expected = label != "nothing" && !cfg!(feature = "eternal-fixtures");
+            assert_eq!(stops, expected, "{me:?}, {label}");
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "face_down_sacrifice_tests.rs"]
+mod face_down_sacrifice_tests;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "land_side_sacrifice_tests.rs"]
+mod land_side_sacrifice_tests;
+
 /// Copies and tokens whose original has moved on, or that are gone
-/// themselves.
+/// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
 mod departed {
     use super::*;
@@ -1495,6 +2092,356 @@ mod departed {
         pass_until_stack_empty(&mut state);
         check(&state, &lists, "nothing names the token", Next::Priority);
         copies_are_gone(&state, &lists, &[], "nothing names the token");
+    }
+
+    /// `me` exiles Hexing Squelcher while the ward it gave Llanowar Elves
+    /// waits above a Lightning Bolt. The ward doesn't need Squelcher any more
+    /// (113.7a), so every export plays on to its payment, for both viewers.
+    #[test]
+    fn issue1604_a_ward_that_outlived_its_grantor_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            // The opponent keeps a response, so that no pass is forced.
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            let white = [(ManaColor::W, 1)];
+            let aim = Target::Object(squelcher);
+            cast(&mut state, me, "Swords to Plowshares", &white, aim);
+            // Squelcher's own ward asks first, and `me` pays.
+            pass(&mut state, 2);
+            act(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(squelcher).zone, Zone::Exile);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            assert_eq!(state.players[me.index()].life, 18);
+            for (pay, zone, life) in [(true, Zone::Graveyard, 16), (false, Zone::Battlefield, 18)] {
+                let label = format!("ward without Squelcher, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+                // The same answers in the game itself.
+                let mut state = state.clone();
+                pass(&mut state, 2);
+                act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(elves).zone, zone, "{label}");
+                assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
+                assert_eq!(state.players[me.index()].life, life, "{label}");
+                check(&state, &lists, &label, Next::Priority);
+            }
+        }
+    }
+
+    /// Squelcher goes into its owner's library, and the hidden cards are dealt
+    /// again as a search does. The ward is still accepted, and the player who
+    /// searches sees the same position whatever was dealt.
+    #[test]
+    fn issue1604_a_ward_survives_a_new_deal_of_the_hidden_cards() {
+        use crate::kernel_native_search_opponent_v1::redeterminize_hidden_zones_v1;
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        let seen = |state: &GameState, viewer: PlayerId| {
+            let mut state = state.clone();
+            let mut surface = PolicySurfaceV5::new();
+            let decision = surface.next_decision(&mut state).unwrap();
+            assert_eq!(decision.actor(&state), Some(viewer));
+            crate::rl::observe_policy_v8(&state, &surface, viewer, 0, 0, 0, 1).unwrap()
+        };
+        let printing = card_id_by_name("Hexing Squelcher").unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let theirs = [
+                "Hexing Squelcher",
+                "Llanowar Elves",
+                "Counterspell",
+                "Island",
+                "Island",
+            ];
+            let mine = ["Lightning Bolt", "Swords to Plowshares", "Island"];
+            let (mut state, _) = game(me, &mine, &theirs);
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Library);
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            for viewer in [me, opponent] {
+                let mut state = state.clone();
+                if viewer == opponent {
+                    pass(&mut state, 1);
+                }
+                let view = seen(&state, viewer);
+                assert_eq!(view.extensions.queued_ward_life_payments.len(), 1);
+                let mut moved = 0;
+                for seed in 0..8 {
+                    let at = format!("{me:?}, seen by {viewer:?}, seed {seed}");
+                    let mut dealt = state.clone();
+                    redeterminize_hidden_zones_v1(&mut dealt, viewer, seed).unwrap();
+                    moved += usize::from(dealt.objects.get(squelcher).card_def != printing);
+                    assert_eq!(seen(&dealt, viewer), view, "{at}");
+                    pass(&mut dealt, if viewer == me { 2 } else { 1 });
+                    act(&mut dealt, Action::ChooseEffectBoolean(true)).unwrap();
+                    pass_until_stack_empty(&mut dealt);
+                    assert_eq!(dealt.objects.get(elves).zone, Zone::Graveyard, "{at}");
+                    assert_eq!(dealt.players[me.index()].life, 18, "{at}");
+                }
+                assert!(moved > 0, "no deal gave Squelcher's place to another card");
+            }
+        }
+    }
+
+    /// The same with Squelcher back in its owner's hand. The export deals that
+    /// hand again from the decklist, and still plays on to the payment.
+    #[test]
+    fn issue1604_a_ward_exports_after_its_grantor_went_to_a_hand() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Hand);
+            // Both players keep a response, so that no pass is forced.
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            for pay in [true, false] {
+                let label = format!("Squelcher in hand, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+            }
+        }
+    }
+
+    /// The opponent aims `spell`, which costs `mana`, at `me`'s Sage token, and
+    /// the ward that Hexing Squelcher gives the token waits above it: the game,
+    /// the decklists, the original Sage, its token and the spell. The opponent
+    /// has priority, and `me` holds Swords to Plowshares.
+    fn warded_sage_token(
+        me: PlayerId,
+        spell: &str,
+        mana: &[(ManaColor, u8)],
+    ) -> (GameState, [Vec<u16>; 2], [ObjectId; 3]) {
+        let opponent = me.opponent();
+        let swords = "Swords to Plowshares";
+        let (mut state, lists) = game(
+            me,
+            &["Lightning Bolt", SAGE, "Hexing Squelcher", swords],
+            &[spell, "Counterspell", swords],
+        );
+        propose_and_commit(&mut state, ProposedEvent::draw(me));
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        let squelcher = hand_card(&state, me, card_id_by_name("Hexing Squelcher").unwrap());
+        let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, me, sage);
+        pass_until_stack_empty(&mut state);
+        let token = sage_token(&state);
+        put(&mut state, squelcher, Zone::Battlefield);
+        advance_until_decision(&mut state);
+        pass(&mut state, 1);
+        let aim = Target::Object(token);
+        let spell = cast(&mut state, opponent, spell, mana, aim);
+        // The smallest X that is allowed.
+        if let Decision::ChooseEffectOption { .. } = advance_until_decision(&mut state) {
+            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            advance_until_decision(&mut state);
+        }
+        // The opponent keeps a response, so that no pass is forced later.
+        float(&mut state, opponent, &[(ManaColor::W, 1)]);
+        let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+        assert_eq!(waiting, [spell, token]);
+        (state, lists, [sage, token, spell])
+    }
+
+    /// `me` answers with Swords to Plowshares and exiles the token. The
+    /// opponent's spell and the ward still wait, and `me` has priority.
+    fn exile_warded_token(state: &mut GameState, me: PlayerId, token: ObjectId) {
+        pass(state, 1);
+        let white = [(ManaColor::W, 1)];
+        let aim = Target::Object(token);
+        cast(state, me, "Swords to Plowshares", &white, aim);
+        pass(state, 2);
+        assert_eq!(state.objects.get(token).zone, Zone::Exile);
+        assert!(ceased_copy_v1(state, token));
+        assert_eq!(state.stack.len(), 2, "the spell and the ward");
+    }
+
+    /// Exports play on to the ward's payment, also after the token left. If the
+    /// Bolt was countered, the ward asks for nothing.
+    #[test]
+    fn issue1696_the_ward_of_a_sage_token_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let red = [(ManaColor::R, 1)];
+            let (state, lists, [_, token, bolt]) = warded_sage_token(me, "Lightning Bolt", &red);
+
+            let mut countered = state.clone();
+            let blue = [(ManaColor::U, 2)];
+            let aim = Target::Object(bolt);
+            cast(&mut countered, opponent, "Counterspell", &blue, aim);
+            pass(&mut countered, 2);
+            assert_eq!(countered.objects.get(bolt).zone, Zone::Graveyard);
+            assert_eq!(countered.stack.len(), 1, "the ward");
+            let label = format!("the Bolt is gone, {me:?}");
+            check(&countered, &lists, &label, Next::Settle);
+
+            let mut left = state.clone();
+            exile_warded_token(&mut left, me, token);
+            for (at, state) in [("in play", &state), ("gone", &left)] {
+                for pay in [true, false] {
+                    let label = format!("token {at}, {me:?}, pay {pay}");
+                    check(state, &lists, &label, Next::Ward { pay });
+                    // The same answers in the game itself.
+                    let mut state = state.clone();
+                    let life = state.players[opponent.index()].life;
+                    pass(&mut state, 2);
+                    act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                    pass_until_stack_empty(&mut state);
+                    let paid = life - state.players[opponent.index()].life;
+                    assert_eq!(paid, if pay { 2 } else { 0 }, "{label}");
+                    let survives = at == "in play" && !pay;
+                    let in_play = &state.players[me.index()].battlefield;
+                    assert_eq!(in_play.contains(&token), survives, "{label}");
+                    assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
+                }
+            }
+        }
+    }
+
+    /// The token is exiled first, and then the opponent counters their own
+    /// Bolt. The ward resolves without a payment, because the Bolt's targeting
+    /// event still shows the token. Exports from before and after the Bolt
+    /// left keep that event. Once the original Sage is in a hand, an export
+    /// can't show where the token came from and is refused.
+    #[test]
+    fn issue1696_a_sage_wards_export_outlives_the_token_and_the_spell() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let red = [(ManaColor::R, 1)];
+            let (mut state, lists, [sage, token, bolt]) =
+                warded_sage_token(me, "Lightning Bolt", &red);
+            exile_warded_token(&mut state, me, token);
+            pass(&mut state, 1);
+            let blue = [(ManaColor::U, 2)];
+            let aim = Target::Object(bolt);
+            cast(&mut state, opponent, "Counterspell", &blue, aim);
+            let label = format!("the token is gone and the Bolt is next, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [token], "the ward");
+            let label = format!("the token and the Bolt are gone, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+
+            let mut hidden = state.clone();
+            put(&mut hidden, sage, Zone::Hand);
+            // With no decision between them, the token's and the card's moves
+            // off the battlefield alone would refuse the export.
+            let marks = every_event_marks(&hidden, hidden.observation_journal.notes());
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {me:?}, {viewer:?}");
+                    let mut input = token_input(&hidden, viewer, &lists);
+                    input.marks = Some(&marks);
+                    let Err(ExportErrorV1::Refused { detail, .. }) = export(&input) else {
+                        panic!("{at}: the original Sage is in a hand");
+                    };
+                    // `me` knows that card, but its cast is no longer shown,
+                    // so nothing proves where the token came from.
+                    let lost = "the export's stack continuation does not authenticate: \
+                                resolved permanent spell copy lost its exact ancestry";
+                    assert!(viewer != me || detail == lost, "{at}: {detail}");
+                }
+            }
+
+            let life = state.players[opponent.index()].life;
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.players[opponent.index()].life, life, "{me:?}");
+            let label = format!("the ward is gone too, {me:?}");
+            check(&state, &lists, &label, Next::Priority);
+            // An export can still list the exiled token, but it no longer says
+            // which spell the token was copied from.
+            copies_are_gone(&state, &lists, &[], &label);
+        }
+    }
+
+    /// Dominate aims at the token, the token is exiled in response, and the
+    /// ward is paid. Dominate still waits. The game then looks for the event
+    /// in which Dominate targeted the token, and stops without it. Exports
+    /// from before and after the payment keep that event, so Dominate fails to
+    /// resolve, because its only target is illegal (608.2b).
+    #[test]
+    fn issue1696_a_spell_outlives_the_sage_token_and_its_paid_ward() {
+        let reload = |state: &GameState| -> GameState {
+            let saved = serde_json::to_vec(state).unwrap();
+            let mut reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+            // The players' observations aren't part of a save, and an export
+            // needs them.
+            reloaded.observation_journal = state.observation_journal.clone();
+            reloaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+            reloaded
+        };
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 4)];
+            let (mut state, lists, [_, token, dominate]) = warded_sage_token(me, "Dominate", &mana);
+            assert_eq!(state.stack[0].v4.x_value, 3);
+            exile_warded_token(&mut state, me, token);
+            for pay in [true, false] {
+                let label = format!("Dominate and the ward wait, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+            }
+
+            let life = state.players[opponent.index()].life - 2;
+            for mut state in [reload(&state), state] {
+                pass(&mut state, 2);
+                act(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+                advance_until_decision(&mut state);
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+                assert_eq!(waiting, [dominate], "the ward was paid");
+                let label = format!("only Dominate waits, {me:?}");
+                check(&state, &lists, &label, Next::Settle);
+
+                for mut state in [reload(&state), state] {
+                    pass_until_stack_empty(&mut state);
+                    let spell = state.objects.get(dominate);
+                    assert_eq!(spell.zone, Zone::Graveyard, "{label}");
+                    assert_eq!(state.players[opponent.index()].life, life, "{label}");
+                    for player in &state.players {
+                        assert!(!player.battlefield.contains(&token), "{label}");
+                    }
+                }
+            }
+        }
     }
 
     /// `me` has Chandra in play and casts `name`, and she copies it. Stops at
@@ -2438,6 +3385,329 @@ mod departed {
         for hidden_then_public in [Zone::Hand, Zone::Graveyard] {
             put(&mut state, sage, hidden_then_public);
             assert_eq!(followed(&state), [false; 2]);
+        }
+    }
+
+    /// The opponent casts Lightning Bolt, and `me` answers with Make Disappear
+    /// and the only creature there for casualty. Returns Make Disappear. Its
+    /// casualty trigger waits above it.
+    fn bolt_and_make_disappear(state: &mut GameState, me: PlayerId) -> ObjectId {
+        let red = [(ManaColor::R, 1)];
+        float(state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        float(state, me.opponent(), &red);
+        pass(state, 1);
+        let face = Target::Player(me);
+        let bolt = cast(state, me.opponent(), "Lightning Bolt", &red, face);
+        // The opponent keeps a response, so that no pass is forced later.
+        float(state, me.opponent(), &red);
+        pass(state, 1);
+        let counter = card_id_by_name("Make Disappear").unwrap();
+        let counter = hand_card(state, me, counter);
+        act(state, Action::CastSpell(counter)).unwrap();
+        loop {
+            let action = match advance_until_decision(state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(bolt)),
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+        assert_eq!(state.stack.len(), 3);
+        counter
+    }
+
+    /// Names `me`'s `name` in the graveyard as the payment of the waiting spell,
+    /// also in the trigger that copies the spell.
+    fn claim_payment(state: &mut GameState, me: PlayerId, name: &str) {
+        let def = card_id_by_name(name).unwrap();
+        let graveyard = &state.players[me.index()].graveyard;
+        let mut named = graveyard
+            .iter()
+            .copied()
+            .filter(|&id| state.objects.get(id).card_def == def);
+        let object = named.next().unwrap();
+        assert!(named.next().is_none());
+        let generation = state.objects.get(object).zone_change_count;
+        let claim = |refs: &mut Vec<crate::state::PaidCostRefV4>| {
+            for paid in refs {
+                paid.object = object;
+                paid.card_def = def;
+                paid.zone_change_count = generation;
+            }
+        };
+        for row in &mut state.stack {
+            claim(&mut row.v4.paid_cost_refs);
+            if let Some(crate::effect::EffectOp::CopySpellSnapshot { spell }) =
+                &mut row.inline_effect
+            {
+                claim(&mut spell.v4.paid_cost_refs);
+            }
+        }
+    }
+
+    /// Birds of Paradise died earlier, and Llanowar Elves pay for casualty. A
+    /// save that names an Island in the graveyard instead stops, in the game and
+    /// in every export of it, whatever creature left before (#1621). One that
+    /// names the Birds goes on: a creature card needs no other proof.
+    #[test]
+    fn issue1621_a_save_cannot_pay_casualty_with_a_land_that_was_no_creature() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &[
+                    "Llanowar Elves",
+                    "Make Disappear",
+                    "Island",
+                    "Birds of Paradise",
+                ],
+                &["Lightning Bolt", "Burst Lightning", "Island"],
+            );
+            let id = |name| card_id_by_name(name).unwrap();
+            let library = &state.players[me.index()].library;
+            let birds = library
+                .iter()
+                .copied()
+                .find(|&card| state.objects.get(card).card_def == id("Birds of Paradise"))
+                .unwrap();
+            put(&mut state, birds, Zone::Battlefield);
+            put(&mut state, birds, Zone::Graveyard);
+            let island = hand_card(&state, me, id("Island"));
+            put(&mut state, island, Zone::Graveyard);
+            let elves = hand_card(&state, me, id("Llanowar Elves"));
+            put(&mut state, elves, Zone::Battlefield);
+            bolt_and_make_disappear(&mut state, me);
+            assert_eq!(state.objects.get(elves).zone, Zone::Graveyard);
+
+            let mut games = vec![("the game".to_string(), state.clone())];
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    games.push((at, out.state));
+                }
+            }
+            for (at, game) in games {
+                assert!(!stops_while_it_resolves(game.clone()), "{me:?}, {at}");
+                for (name, expected) in [("Birds of Paradise", false), ("Island", true)] {
+                    let mut claimed = game.clone();
+                    claim_payment(&mut claimed, me, name);
+                    let stops = stops_while_it_resolves(claimed);
+                    assert_eq!(stops, expected, "{me:?}, {at}, {name}");
+                }
+            }
+        }
+    }
+
+    /// A land that was a creature as it paid for casualty is accepted in an
+    /// exported game too. Its last stats still name that land there, and they
+    /// are what proves it.
+    #[test]
+    fn issue1621_an_animated_land_paid_for_casualty_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Mishra's Foundry", "Make Disappear", "Island"],
+                &["Lightning Bolt", "Burst Lightning", "Island"],
+            );
+            let id = |name| card_id_by_name(name).unwrap();
+            let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+            put(&mut state, foundry, Zone::Battlefield);
+            float(&mut state, me, &[(ManaColor::C, 2)]);
+            advance_until_decision(&mut state);
+            act(&mut state, Action::ActivateAbility(foundry, 0)).unwrap();
+            pass_until_stack_empty(&mut state);
+            let counter = bolt_and_make_disappear(&mut state, me);
+            assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {viewer:?}");
+                    let mut game = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"))
+                        .state;
+                    let paid = game.stack[1].v4.paid_cost_refs[0];
+                    let stats = game.creature_stats_lki_v1.iter_mut().flatten();
+                    let mut stats = stats.filter(|stats| stats.source.object == paid.object);
+                    let left = &mut stats.next().unwrap().source;
+                    assert_eq!(left.zone_change_count + 1, paid.zone_change_count, "{at}");
+                    assert!(stats.next().is_none(), "{at}");
+                    left.zone_change_count += 1;
+                    assert!(stops_while_it_resolves(game), "{at}");
+                }
+            }
+            pass(&mut state, 2);
+            keep_target(&mut state, counter);
+            pass(&mut state, 1);
+            check(&state, &lists, "the casualty copy waits", Next::Priority);
+        }
+    }
+
+    /// `me` steals Gingerbrute, an artifact creature, with Dominate and
+    /// sacrifices it for Troublemaker Ouphe's bargain. Stops where `me` has
+    /// priority with the Ouphe on the stack.
+    fn stolen_bargain(me: PlayerId) -> (GameState, [Vec<u16>; 2]) {
+        let opponent = me.opponent();
+        let (mut state, lists) = game(
+            me,
+            &["Dominate", "Troublemaker Ouphe", "Island"],
+            &["Gingerbrute", "Lightning Bolt", "Burst Lightning"],
+        );
+        let id = |name| card_id_by_name(name).unwrap();
+        let stolen = hand_card(&state, opponent, id("Gingerbrute"));
+        put(&mut state, stolen, Zone::Battlefield);
+        let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+        cast(&mut state, me, "Dominate", &mana, Target::Object(stolen));
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(stolen).controller, me);
+        bargained_ouphe(&mut state, me, stolen);
+        assert!(state.players[opponent.index()].graveyard.contains(&stolen));
+        (state, lists)
+    }
+
+    /// `me` casts Troublemaker Ouphe and sacrifices `paid` for its bargain.
+    fn bargained_ouphe(state: &mut GameState, me: PlayerId, paid: ObjectId) {
+        float(state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+        let ouphe = hand_card(state, me, ouphe);
+        act(state, Action::CastSpell(ouphe)).unwrap();
+        loop {
+            let action = match advance_until_decision(state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&paid));
+                    Action::ChooseCostTarget(paid)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+        // The opponent keeps a response, so that no pass is forced.
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+    }
+
+    /// Blightsteel Colossus pays and is shuffled into its owner's library
+    /// (#1654). Nobody may know where it is, so the waiting spell can't be
+    /// exported, as before.
+    #[test]
+    fn issue1654_a_payment_in_a_library_is_not_exported() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Blightsteel Colossus", "Troublemaker Ouphe", "Island"],
+                &["Llanowar Elves", "Lightning Bolt", "Burst Lightning"],
+            );
+            let colossus = card_id_by_name("Blightsteel Colossus").unwrap();
+            let colossus = hand_card(&state, me, colossus);
+            put(&mut state, colossus, Zone::Battlefield);
+            bargained_ouphe(&mut state, me, colossus);
+            assert_eq!(state.objects.get(colossus).zone, Zone::Library);
+            assert!(!halts(state.clone()));
+            refused(&state, &lists, "a payment in a library");
+        }
+    }
+
+    /// An export still names the stolen card in the move that paid, but not in
+    /// the sacrifice before it (#1645). The paid spell resolves there as well.
+    #[test]
+    fn issue1645_a_stolen_payment_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = stolen_bargain(me);
+            check(&state, &lists, "the Ouphe waits", Next::Priority);
+            pass(&mut state, 1);
+            assert_eq!(state.priority_player, me.opponent());
+            check(&state, &lists, "the Ouphe resolves", Next::Priority);
+        }
+    }
+
+    /// Whether the game stops before the stack is empty.
+    fn halts(mut state: GameState) -> bool {
+        for _ in 0..16 {
+            match advance_until_decision(&mut state) {
+                Decision::Halted { .. } => return true,
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return false,
+                Decision::CastSpellOrPass { .. } => {}
+                other => panic!("unexpected decision: {other:?}"),
+            }
+            if act(&mut state, Action::Pass).is_err() {
+                return true;
+            }
+        }
+        panic!("the stack never emptied");
+    }
+
+    /// The history rows of the one sacrifice and of the move after it, each
+    /// with the object it names.
+    fn payment_rows(state: &GameState) -> [(usize, ObjectId); 2] {
+        let mut rows = Vec::new();
+        for (at, event) in state.engine.event_history.iter().enumerate() {
+            match event {
+                CommittedEvent::Sacrificed { object, .. } => {
+                    assert!(rows.is_empty());
+                    rows.push((at, *object));
+                }
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    ..
+                } => rows.push((at, *object)),
+                _ => {}
+            }
+        }
+        rows.try_into().unwrap()
+    }
+
+    /// Makes `player` the one who controlled the permanent in `row`.
+    fn blame(state: &mut GameState, row: usize, player: PlayerId) {
+        match state.engine.event_history.get_mut(row) {
+            Some(
+                CommittedEvent::Sacrificed {
+                    controller_before, ..
+                }
+                | CommittedEvent::ZoneChange {
+                    controller_before, ..
+                },
+            ) => *controller_before = player,
+            other => panic!("unexpected row: {other:?}"),
+        }
+    }
+
+    /// In an export a placeholder stands for the sacrificed permanent. It
+    /// proves nothing for another player, card, owner or generation.
+    #[test]
+    fn issue1645_an_exported_payment_needs_its_own_sacrifice() {
+        let island = card_id_by_name("Island").unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let owner = me.opponent();
+            let (state, lists) = stolen_bargain(me);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    let game = out.state;
+                    let paid = game.stack[0].v4.paid_cost_refs[0];
+                    assert_eq!((paid.owner, paid.controller), (owner, owner));
+                    let [(sacrifice, stand_in), (left, moved)] = payment_rows(&game);
+                    assert_eq!(moved, paid.object, "{at}");
+                    assert_ne!(stand_in, paid.object, "{at}");
+                    assert!(!halts(game.clone()), "{at}");
+                    let edits: [&dyn Fn(&mut GameState); 6] = [
+                        &|s| blame(s, sacrifice, owner),
+                        &|s| blame(s, left, owner),
+                        &|s| s.objects.get_mut(stand_in).card_def = island,
+                        &|s| s.objects.get_mut(stand_in).owner = me,
+                        &|s| s.objects.get_mut(stand_in).zone_change_count = 1,
+                        &|s| s.stack[0].v4.paid_cost_refs[0].zone_change_count += 1,
+                    ];
+                    for (index, edit) in edits.into_iter().enumerate() {
+                        let mut altered = game.clone();
+                        edit(&mut altered);
+                        assert!(halts(altered), "{at}, edit {index}");
+                    }
+                }
+            }
         }
     }
 }
