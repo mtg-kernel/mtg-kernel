@@ -3,6 +3,7 @@
 //! such tap (CR 608.2g, 605.3a). The engine never makes one by itself.
 
 use super::*;
+use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::infoset_v1::{export_v2, export_v3, ExportInputV1};
 use mtg_kernel::rl::{enable_public_shroud_v1, policy_legal_action_candidates_v5, ObservationV5};
 use serde_json::Value;
@@ -437,6 +438,136 @@ fn mana_floated_before_the_question_pays_echo_without_another_tap() {
     }
 }
 
+/// Slinger's controller taps Battlefield Forge in response to the trigger.
+/// Only its {R} pays the cost, and the Forge is no longer there to be asked for.
+#[test]
+fn battlefield_forge_tapped_in_response_decides_slingers_echo() {
+    for seat in SEATS {
+        for reload in RELOADS {
+            for color in [ManaColor::R, ManaColor::W] {
+                for pay in [true, false] {
+                    let lands = ["Plains", "Plains", "Battlefield Forge"];
+                    let mut game = Echo::new(start(seat), seat, "Ghitu Slinger", &lands, |_, _| {});
+                    let forge = game.permanents[2];
+                    let tap = Action::ActivateManaAbilityChoice(forge, color);
+                    act(&mut game.state, tap);
+                    assert_eq!((game.life(), game.tapped()), (19, vec![forge]));
+                    let mut game = game.with_reload(reload);
+                    assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                    assert_eq!(mana(&game.state, seat, color), 1);
+                    game.answer(u16::from(!pay));
+
+                    let paid = pay && color == ManaColor::R;
+                    game.assert_resolved(if paid {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    });
+                    assert_eq!(game.life(), 19, "only the tap in response dealt damage");
+                    assert_eq!(mana(&game.state, seat, color), u8::from(!paid));
+                    assert_eq!(game.pool().iter().sum::<u8>(), u8::from(!paid));
+                    let tapped = if paid {
+                        game.permanents.clone()
+                    } else {
+                        vec![forge]
+                    };
+                    assert_eq!(game.tapped(), tapped);
+                }
+            }
+        }
+    }
+}
+
+/// The taps, added mana and damage since `start`, in order.
+fn payment_events(state: &GameState, start: usize) -> Vec<CommittedEvent> {
+    let history = state.engine.event_history.range_v2(start..);
+    history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::Tap { .. }
+                    | CommittedEvent::ManaAdded { .. }
+                    | CommittedEvent::Damage { .. }
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The exact taps of payments that need no damage. The planner pays colored
+/// symbols first and generic mana after them, each with the first permanent
+/// on the battlefield that can, and a Treasure's mana comes before the lands.
+#[test]
+fn echo_payments_without_damage_make_the_same_taps_in_the_same_order() {
+    use ManaColor::{C, G, R, W};
+    type Paid = (
+        &'static str,
+        &'static [&'static str],
+        &'static [(usize, ManaColor)],
+    );
+    const PAID: [Paid; 5] = [
+        (
+            "Multani's Acolyte",
+            &["Yavimaya Coast", "Forest", "Forest"],
+            &[(1, G), (2, G)],
+        ),
+        (
+            "Ghitu Slinger",
+            &["Plains", "Mountain", "Battlefield Forge"],
+            &[(1, R), (0, W), (2, C)],
+        ),
+        (
+            "Karmic Guide",
+            &["Brushland", "Forest", "Plains", "Forest", "Plains"],
+            &[(2, W), (4, W), (0, C), (1, G), (3, G)],
+        ),
+        (
+            "Avalanche Riders",
+            &["Forest", "Karplusan Forest", "Mountain", "Forest"],
+            &[(2, R), (0, G), (1, C), (3, G)],
+        ),
+        (
+            "Multani's Acolyte",
+            &["Yavimaya Coast", "Forest", "Treasure Token"],
+            &[(2, G), (1, G)],
+        ),
+    ];
+    for (creature, permanents, taps) in PAID {
+        for seat in SEATS {
+            for reload in RELOADS {
+                let game = Echo::new(start(seat), seat, creature, permanents, |state, put| {
+                    for (name, &object) in permanents.iter().zip(put) {
+                        state.objects.get_mut(object).v4.is_token = *name == "Treasure Token";
+                    }
+                });
+                let mut game = game.with_reload(reload);
+                let start = game.state.engine.event_history.len();
+                assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                assert!(payment_events(&game.state, start).is_empty(), "only asked");
+                game.answer(0);
+                game.assert_resolved(Zone::Battlefield);
+                let expected = taps
+                    .iter()
+                    .flat_map(|&(index, color)| {
+                        [
+                            CommittedEvent::Tap {
+                                object: game.permanents[index],
+                            },
+                            CommittedEvent::ManaAdded {
+                                player: seat,
+                                colors: vec![color],
+                            },
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(payment_events(&game.state, start), expected, "{creature}");
+                assert_eq!((game.life(), game.pool()), (20, [0; 6]));
+            }
+        }
+    }
+}
+
 #[test]
 fn echo_that_needs_no_damage_never_offers_or_deals_it() {
     let boards: [(&'static str, &[&str]); 3] = [
@@ -560,20 +691,67 @@ fn exports(state: &GameState, viewer: PlayerId) -> [Result<Vec<u8>, String>; 2] 
     })
 }
 
-/// The two games look the same to the opponent, and `seat` has the same
-/// answers in both. Saving and loading changes neither player's view. (The
-/// exports also read a journal that no save holds, so only live ones count.)
-fn assert_same_question(games: &mut [Echo; 2]) -> Option<Vec<(ObjectId, ManaColor)>> {
-    let [left, right] = games;
-    let asked = left.question();
-    assert_eq!(asked, right.question());
+/// An echo board and the Spirit Guide that could add the missing color.
+const GUIDE_BOARDS: [(&str, &[&str], &str); 4] = [
+    (
+        "Ghitu Slinger",
+        &["Plains", "Plains", "Battlefield Forge"],
+        "Simian Spirit Guide",
+    ),
+    (
+        "Ghitu Slinger",
+        &["Plains", "Plains", "Plains"],
+        "Simian Spirit Guide",
+    ),
+    (
+        "Multani's Acolyte",
+        &["Forest", "Yavimaya Coast"],
+        "Elvish Spirit Guide",
+    ),
+    (
+        "Multani's Acolyte",
+        &["Forest", "Plains"],
+        "Elvish Spirit Guide",
+    ),
+];
+
+fn has_painland(lands: &[&str]) -> bool {
+    lands
+        .iter()
+        .any(|land| !["Forest", "Plains"].contains(land))
+}
+
+/// Two games that differ only in a hidden card: in the first one `seat`
+/// holds `guide`, in the second one it is at the bottom of their library.
+fn with_and_without_guide(
+    seat: PlayerId,
+    creature: &'static str,
+    lands: &[&str],
+    guide: &str,
+) -> [Echo; 2] {
+    [[guide, "Llanowar Elves"], ["Llanowar Elves", guide]].map(|cards| {
+        let state = with_hidden_card(seat, cards);
+        Echo::new(state, seat, creature, lands, |_, _| {})
+    })
+}
+
+fn assert_opponent_sees_no_difference([left, right]: &[Echo; 2]) {
     let opponent = left.seat.opponent();
     assert_eq!(left.saw(opponent), right.saw(opponent));
     assert_eq!(
         exports(&left.state, opponent),
         exports(&right.state, opponent)
     );
-    for game in [left, right] {
+}
+
+/// The two games look the same to the opponent, and `seat` has the same
+/// answers in both. Saving and loading changes neither player's view. (The
+/// exports also read a journal that no save holds, so only live ones count.)
+fn assert_same_question(games: &mut [Echo; 2]) -> Option<Vec<(ObjectId, ManaColor)>> {
+    let asked = games[0].question();
+    assert_eq!(asked, games[1].question());
+    assert_opponent_sees_no_difference(games);
+    for game in games {
         let loaded = reloaded(&game.state);
         let live = SEATS.map(|viewer| game.saw(viewer));
         let rows = asked.as_ref().map(|taps| {
@@ -600,35 +778,9 @@ fn assert_same_question(games: &mut [Echo; 2]) -> Option<Vec<(ObjectId, ManaColo
 
 #[test]
 fn the_echo_questions_do_not_depend_on_a_spirit_guide_in_hand() {
-    let boards: [(&'static str, &[&str], &str); 4] = [
-        (
-            "Ghitu Slinger",
-            &["Plains", "Plains", "Battlefield Forge"],
-            "Simian Spirit Guide",
-        ),
-        (
-            "Ghitu Slinger",
-            &["Plains", "Plains", "Plains"],
-            "Simian Spirit Guide",
-        ),
-        (
-            "Multani's Acolyte",
-            &["Forest", "Yavimaya Coast"],
-            "Elvish Spirit Guide",
-        ),
-        (
-            "Multani's Acolyte",
-            &["Forest", "Plains"],
-            "Elvish Spirit Guide",
-        ),
-    ];
-    for (creature, lands, guide) in boards {
+    for (creature, lands, guide) in GUIDE_BOARDS {
         for seat in SEATS {
-            let cards = [[guide, "Llanowar Elves"], ["Llanowar Elves", guide]];
-            let mut games = cards.map(|cards| {
-                let state = with_hidden_card(seat, cards);
-                Echo::new(state, seat, creature, lands, |_, _| {})
-            });
+            let mut games = with_and_without_guide(seat, creature, lands, guide);
             // Say yes to every question: pay, each tap, pay.
             let mut asked = 0;
             while assert_same_question(&mut games).is_some() {
@@ -637,15 +789,86 @@ fn the_echo_questions_do_not_depend_on_a_spirit_guide_in_hand() {
                     game.answer(0);
                 }
             }
-            let painland = lands
-                .iter()
-                .any(|land| !["Forest", "Plains"].contains(land));
+            let painland = has_painland(lands);
             let first = usize::from(always_asks(creature));
             assert_eq!(asked, first + if painland { 2 } else { 0 });
             for game in &games {
                 let stays = zone(&game.state, game.creature) == Zone::Battlefield;
                 assert_eq!(stays, painland);
                 assert_eq!(game.life(), if painland { 19 } else { 20 });
+            }
+        }
+    }
+}
+
+/// From the trigger to the first question or the sacrifice, the opponent
+/// can't tell at any priority pass whether a Spirit Guide is in the hand.
+#[test]
+fn the_opponent_sees_no_spirit_guide_at_any_priority_pass_before_the_question() {
+    for (creature, lands, guide) in GUIDE_BOARDS {
+        for seat in SEATS {
+            let mut games = with_and_without_guide(seat, creature, lands, guide);
+            for holder in [seat, seat.opponent()] {
+                let [left, right] = games.each_mut().map(|game| {
+                    let decision = next(&mut game.state);
+                    let Decision::CastSpellOrPass { player, .. } = decision else {
+                        panic!("expected priority, got {decision:?}");
+                    };
+                    assert_eq!(player, holder);
+                    assert_eq!(game.state.stack.len(), 1, "the trigger still waits");
+                    priority(&mut game.state)
+                });
+                // Only the player who holds the Guide can use it.
+                assert_eq!(left == right, holder != seat);
+                assert_opponent_sees_no_difference(&games);
+                for game in &mut games {
+                    act(&mut game.state, Action::Pass);
+                }
+            }
+            // Both passes are done, so the trigger resolves now.
+            let asked = assert_same_question(&mut games);
+            let expected = always_asks(creature) || has_painland(lands);
+            assert_eq!(asked.is_some(), expected);
+        }
+    }
+}
+
+/// The two games begin to differ for the opponent when the Guide is exiled
+/// for mana, which everyone sees, and not before. Its mana then pays echo
+/// without damage.
+#[test]
+fn a_spirit_guide_exiled_before_the_question_is_where_the_games_part() {
+    for (creature, lands, guide) in GUIDE_BOARDS {
+        for seat in SEATS {
+            for reload in RELOADS {
+                let games = with_and_without_guide(seat, creature, lands, guide);
+                assert_opponent_sees_no_difference(&games);
+                let [mut used, mut kept] = games;
+                let card = *used.state.players[seat.index()]
+                    .hand
+                    .iter()
+                    .find(|&&card| name_of(&used.state, card) == guide)
+                    .unwrap();
+                activate(&mut used.state, card, 0, &[]);
+                assert_eq!(zone(&used.state, card), Zone::Exile);
+                assert_eq!(used.pool().iter().sum::<u8>(), 1);
+                assert_ne!(used.saw(seat.opponent()), kept.saw(seat.opponent()));
+
+                // With the Guide's mana floating, the cost is payable.
+                let mut used = used.with_reload(reload);
+                assert_eq!(used.question(), Some(vec![]), "pay or sacrifice");
+                used.answer(0);
+                used.assert_resolved(Zone::Battlefield);
+                assert_eq!((used.life(), used.pool()), (20, [0; 6]));
+                if has_painland(lands) {
+                    let painland = used.permanents.last().unwrap();
+                    assert!(!used.tapped().contains(painland));
+                }
+
+                // Without it, the other game goes on as before.
+                kept.say_pay_if_asked_first();
+                let taps = kept.question().map(|taps| taps.len());
+                assert_eq!(taps, has_painland(lands).then_some(1));
             }
         }
     }
