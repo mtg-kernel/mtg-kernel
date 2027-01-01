@@ -15,25 +15,47 @@ pub(super) fn waiting(state: &GameState) -> bool {
     if !cfg!(feature = "eternal-fixtures") {
         return false;
     }
-    // A cast card and a Welder target are already known. Show and Tell
-    // has its own owner. A search only names its card as the effect resumes.
+    use crate::effect::{EffectOp, PendingEffectChoice};
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_legacy_e8a_v1::E8aOpV1;
+    use crate::standard_cards_v1::StandardOpV1;
+
+    // A linked exile ends when its source leaves, even without a spell
+    // on the stack. The outer operation must own that entire departure.
+    if state.engine.linked_exile_records.iter().any(|link| {
+        definition(link.exiled_card_def)
+            && usize::from(link.source.card_def) < crate::card_def::CARD_DEFS.len()
+            && crate::effect::battlefield_exile_until_source_leaves(link.source.card_def)
+    }) {
+        return true;
+    }
     let mox = |id| {
         state
             .objects
             .try_get(id)
-            .is_some_and(|card| card.zone != Zone::Battlefield && definition(card.card_def))
+            .is_some_and(|card| definition(card.card_def))
     };
-    state.stack.last().is_some_and(|row| {
-        mox(row.source)
-            || row
-                .targets
-                .iter()
-                .any(|target| matches!(target, Target::Object(id) if mox(*id)))
-    }) || (state.engine.pending_effect.is_some()
-        && state
-            .objects
-            .iter()
-            .any(|(_, card)| card.zone != Zone::Battlefield && definition(card.card_def)))
+    let target = |t: &Target| matches!(t, Target::Object(id) if mox(*id));
+    if let Some(row) = state.stack.last() {
+        // Kitten can target a Mox still on the battlefield. Flickerwisp
+        // and Yorion instead carry the exiled incarnations on the trigger.
+        if mox(row.source) || row.targets.iter().any(target) {
+            return true;
+        }
+        if let Some(EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::E8aV1(
+            E8aOpV1::ReturnExiledV1 { cards },
+        )))) = &row.inline_effect
+        {
+            return cards.iter().any(|link| mox(link.object));
+        }
+    }
+    // A search can finish on the last pick or on an explicit finish.
+    // Inspect only the cards the pending choice could actually move.
+    matches!(
+        state.engine.pending_effect.as_ref().and_then(|p| p.choice.as_ref()),
+        Some(PendingEffectChoice::SelectTargets { selected, legal, .. })
+            if selected.iter().chain(legal).any(|candidate| target(&candidate.target))
+    )
 }
 
 pub(super) fn ask(
@@ -102,7 +124,6 @@ pub(super) fn prepare(state: &mut GameState, events: &mut [ProposedEvent]) -> bo
     {
         return true;
     }
-    let mut lands = Vec::new();
     for event in events {
         let ProposedEvent::ZoneChange(change) = event else {
             continue;
@@ -143,28 +164,29 @@ pub(super) fn prepare(state: &mut GameState, events: &mut [ProposedEvent]) -> bo
             }
         }
         match current(state, id) {
-            Some(EntryAnswer::Discard(Some(land))) => lands.push(land),
+            // Show and Tell has already collected both choices. For
+            // multiple returns to the same player (Yorion), spend the
+            // chosen land before building that player's next menu.
+            Some(EntryAnswer::Discard(Some(land))) => {
+                if AbilitySourceContractV4::capture(state, land.source) != land {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        land.source,
+                    ));
+                    return false;
+                }
+                crate::engine::commit_discarded_card(state, land.source);
+                if crate::step_bound_v1::work_exceeded_v1(state)
+                    || entry_checkpoint_in_flight_v1(state)
+                    || state.engine.halted.is_some()
+                {
+                    return false;
+                }
+            }
             Some(EntryAnswer::Discard(None)) => {
                 *event = ProposedEvent::zone_change(id, Zone::Graveyard)
             }
             _ => return false,
-        }
-    }
-    // The batch has chosen every destination before anyone pays.
-    for land in lands {
-        if AbilitySourceContractV4::capture(state, land.source) != land {
-            state.engine.halted = Some((
-                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                land.source,
-            ));
-            return false;
-        }
-        crate::engine::commit_discarded_card(state, land.source);
-        if crate::step_bound_v1::work_exceeded_v1(state)
-            || entry_checkpoint_in_flight_v1(state)
-            || state.engine.halted.is_some()
-        {
-            return false;
         }
     }
     true

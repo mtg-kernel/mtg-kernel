@@ -427,3 +427,49 @@ fn issue1764_return_from_portable_hole_waits_in_exile() {
         check_return(state, owner, mox, land);
     }
 }
+
+#[test]
+fn issue1764_yorion_return_cannot_discard_the_same_land_twice() {
+    for actor in [P0, P1] {
+        let mut state = turn_of(actor);
+        let cards = [MOX, MOX].map(|name| put(&mut state, actor, name, Zone::Battlefield));
+        let land = put(&mut state, actor, "Forest", Zone::Hand);
+        let yorion = put(&mut state, actor, "Yorion, Sky Nomad", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W, ManaColor::U], 3);
+        cast(&mut state, yorion, &[]);
+        for card in cards {
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { .. })
+            ));
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(card)));
+        }
+        if let Some(Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        }) = settle(&mut state)
+        {
+            act(&mut state, Action::FinishEffectSelection);
+        }
+        settled(&mut state);
+        run_until(&mut state, |s| s.step == Step::End, |_, _| None);
+        let (owner, first) = asked(&mut state);
+        assert_eq!(owner, actor);
+        assert!(cards.contains(&first));
+        let second = cards.into_iter().find(|&id| id != first).unwrap();
+        answer(&mut state, actor, first, true);
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseEffectOption {
+            source, player, option_count: 1
+        }) if source == second && player == actor)
+        );
+        assert_eq!(zone(&state, land), Zone::Graveyard);
+        assert_eq!(zone(&state, first), Zone::Exile);
+        assert_eq!(zone(&state, second), Zone::Exile);
+        both(&mut state, |s| {
+            act(s, Action::ChooseEffectOption(0));
+            settled(s);
+        });
+        assert_eq!(zone(&state, first), Zone::Battlefield);
+        assert_eq!(zone(&state, second), Zone::Graveyard);
+    }
+}

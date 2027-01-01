@@ -4574,7 +4574,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
 ) -> Result<ObservationV6> {
     crate::elenda_public_v52::require_legacy_visible(state, Some(acting_player))
         .map_err(RlContractError)?;
-    build_policy_observation_v6(PolicyObservationBuildV5 {
+    let mut observation = build_policy_observation_v6(PolicyObservationBuildV5 {
         state,
         surface,
         acting_player,
@@ -4583,7 +4583,9 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
         substep_index,
         substep_count,
         text_mode: ObservationTextModeV2::FlatForbiddenElided,
-    })
+    })?;
+    entry_library_v1(state, acting_player, &mut observation.extensions, false);
+    Ok(observation)
 }
 
 /// Cube always uses flat text. Its observation and both action/scoring
@@ -4634,7 +4636,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
-    cube_entry_library_v1(state, acting_player, &mut observation.extensions);
+    entry_library_v1(state, acting_player, &mut observation.extensions, true);
     Ok(observation)
 }
 
@@ -6979,11 +6981,13 @@ pub(crate) fn policy_observation_extensions_v6(
     state: &GameState,
     acting_player: PlayerId,
 ) -> Result<PolicyObservationExtensionsV6> {
-    policy_observation_extensions_with_text_v6(
+    let mut extensions = policy_observation_extensions_with_text_v6(
         state,
         acting_player,
         ObservationTextModeV2::FlatForbiddenElided,
-    )
+    )?;
+    entry_library_v1(state, acting_player, &mut extensions, false);
+    Ok(extensions)
 }
 
 pub(crate) fn policy_observation_extensions_cube_v1(
@@ -7012,18 +7016,19 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
-    cube_entry_library_v1(state, acting_player, &mut extensions);
+    entry_library_v1(state, acting_player, &mut extensions, true);
     Ok(extensions)
 }
 
-/// Keep the entrant selected with Tinker visible to its chooser alone,
+/// Keep the entrant selected with a search visible to its chooser alone,
 /// without its library position. Printed Mox Diamond offers its discard
-/// menu on every Cube route. Copy entry stays scoped to FlatV9 (B38).
+/// menu in ordinary flat sessions too. Copy entry stays scoped to Cube FlatV9 (B38).
 /// An entrant already visible in known library cards keeps its known row.
-fn cube_entry_library_v1(
+fn entry_library_v1(
     state: &GameState,
     acting_player: PlayerId,
     extensions: &mut PolicyObservationExtensionsV6,
+    cube: bool,
 ) {
     if extensions.decision_local_library.is_some() {
         return;
@@ -7037,7 +7042,7 @@ fn cube_entry_library_v1(
             return;
         }
         (card, menu.player)
-    } else if crate::flat_policy_v6::in_v9_scope_v1() {
+    } else if cube && crate::flat_policy_v6::in_v9_scope_v1() {
         let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
             return;
         };
