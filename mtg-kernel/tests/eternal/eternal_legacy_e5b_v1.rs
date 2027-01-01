@@ -4583,9 +4583,12 @@ fn issue1823_force_of_vigor(state: &mut GameState, player: PlayerId, targets: [O
     cast(state, force, &targets.map(Target::Object));
 }
 
-/// Force of Vigor destroys Lion Sash and the creature it is attached to. It was
-/// attached right before both left, so it was no Cat creature (603.10a), whichever
-/// of them moves first.
+/// The opponent's overloaded Vandalblast destroys Lion Sash and the creature it is
+/// attached to in one batch. The Sash was attached right before both left, so it
+/// was no Cat creature (603.10a), whichever of them moves first.
+///
+/// Force of Vigor and the cost of Bolas's Citadel move their permanents one by one.
+/// If the host goes first there, Ajani still asks, as before.
 #[test]
 fn issue1823_ajani_does_not_ask_when_lion_sash_dies_with_its_host() {
     for player in [P0, P1] {
@@ -4595,12 +4598,34 @@ fn issue1823_ajani_does_not_ask_when_lion_sash_dies_with_its_host() {
                 let mut state = islands_for(player);
                 let (ajani, sash, host) =
                     issue1823_attached_sash(&mut state, player, "Myr Enforcer");
-                let targets = if host_first {
-                    [host, sash]
-                } else {
-                    [sash, host]
-                };
-                issue1823_force_of_vigor(&mut state, player, targets);
+                if !host_first {
+                    let battlefield = &mut state.players[player.index()].battlefield;
+                    battlefield.retain(|&card| card != host);
+                    battlefield.push(host);
+                }
+                // The overloaded form is a sorcery.
+                let caster = player.opponent();
+                run_until(
+                    &mut state,
+                    |state| {
+                        state.active_player == caster
+                            && state.priority_player == caster
+                            && state.step == Step::Main1
+                            && state.stack.is_empty()
+                    },
+                    |_, _| None,
+                );
+                let blast = put(&mut state, caster, "Vandalblast", Zone::Hand);
+                pool(&mut state, caster, &[ManaColor::R], 4);
+                act(&mut state, Action::CastSpell(blast));
+                match next(&mut state) {
+                    Decision::ChooseSpellMode { legal_modes, .. } => {
+                        assert!(legal_modes.contains(&1), "{context}");
+                        act(&mut state, Action::ChooseSpellMode(1));
+                    }
+                    other => panic!("{context}: {other:?}"),
+                }
+                assert!(!engine::object_has_type(&state, sash, CardType::Creature));
                 assert_eq!(issue1823_asks(&mut state, ajani, saved), 0, "{context}");
                 for card in [sash, host] {
                     assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
