@@ -669,7 +669,8 @@ mod stolen_explorer {
                 let thief = player.opponent();
                 let (mut state, scout) = trigger_on_the_stack(player, false, CREW);
                 let own = state.players[player.index()].library.clone();
-                for card in state.players[thief.index()].library.to_vec() {
+                let library = state.players[thief.index()].library.clone();
+                for card in library {
                     event::propose_and_commit(
                         &mut state,
                         ProposedEvent::zone_change(card, Zone::Exile),
