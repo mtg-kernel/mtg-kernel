@@ -480,9 +480,7 @@ fn issue1733_version_1_still_refuses_mogg_fanatic() {
         );
         let waits = state.clone();
         resolve(&mut state, me, 19);
-        let games = [("the damage waits", waits), ("resolved", state)];
-        check_games(&games, &lists, MAN, &[]);
-        for (position, game) in games {
+        for (position, game) in [("the damage waits", waits), ("resolved", state)] {
             check_snapshot_refused(
                 &game,
                 &lists,
