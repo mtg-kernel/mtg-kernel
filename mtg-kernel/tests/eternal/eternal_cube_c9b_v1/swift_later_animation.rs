@@ -302,17 +302,16 @@ fn issue1821_a_later_robot_dies_as_a_creature() {
 }
 
 /// The same position as an older program saved it: without the record, and with the
-/// timestamp of the record still free.
+/// timestamp of the record still free. Everything else that is saved stays.
 fn older_save(state: &GameState, field: &str) -> GameState {
     let mut saved = serde_json::to_value(state).unwrap();
-    let c9b = saved["eternal_v1"]
-        .as_object_mut()
-        .unwrap()
-        .remove("c9b")
-        .unwrap();
-    let c9b = c9b.as_object().unwrap();
-    assert_eq!(c9b.keys().collect::<Vec<_>>(), [field]);
-    let row = c9b[field][0].as_array().unwrap();
+    let eternal = saved["eternal_v1"].as_object_mut().unwrap();
+    let c9b = eternal["c9b"].as_object_mut().unwrap();
+    let rows = c9b.remove(field).unwrap();
+    if c9b.is_empty() {
+        eternal.remove("c9b");
+    }
+    let row = rows[0].as_array().unwrap();
     let timestamp = row.last().unwrap().as_u64().unwrap();
     assert_eq!(state.engine.next_effect_timestamp, timestamp + 1);
     saved["engine"]["next_effect_timestamp"] = timestamp.into();
@@ -321,7 +320,9 @@ fn older_save(state: &GameState, field: &str) -> GameState {
     assert_eq!(serde_json::to_value(&older).unwrap(), saved);
     let mut cleared = state.clone();
     cleared.engine.next_effect_timestamp = timestamp;
-    cleared.eternal_v1.as_mut().unwrap().c9b = Default::default();
+    let c9b = &mut cleared.eternal_v1.as_mut().unwrap().c9b;
+    c9b.karn_after_reconfig.clear();
+    c9b.robots_after_reconfig.clear();
     assert_eq!(older.state_hash(), cleared.state_hash());
     assert_ne!(older.state_hash(), state.state_hash());
     older
@@ -355,35 +356,55 @@ fn issue1821_an_older_save_keeps_the_aura_in_front() {
         assert_vehicle(&older, angler);
         karn_animates(&mut older, me, angler);
         assert_animated(&older, angler, &[Subtype::Vehicle], 7);
+
+        // Figure of Destiny's own record was there before, and stays.
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let figure = put(&mut state, me, "Figure of Destiny", Zone::Battlefield);
+        pool(&mut state, me, &[ManaColor::R], 0);
+        activate(&mut state, figure, 0, &[]);
+        settled(&mut state);
+        reconfigure(&mut state, me, figure);
+        emblem_targets(&mut state, figure);
+        let mut older = older_save(&state, "robots_after_reconfig");
+        let c9b = &older.eternal_v1.as_ref().unwrap().c9b;
+        assert_eq!(c9b.figure_forms.len(), 1);
+        assert_vehicle(&older, figure);
+        emblem_targets(&mut older, figure);
+        assert_animated(&older, figure, ROBOT, 6);
     }
 }
 
 /// A record without the animation that it belongs to can only come from an edited save.
-/// It does nothing.
+/// It does nothing, with the Aura or without it. Karn's records belong to one player.
 #[test]
 fn issue1821_a_record_without_its_animation_does_nothing() {
     for me in [P0, P1] {
         let mut state = start(me);
         emblem(&mut state, me);
-        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
-        reconfigure(&mut state, me, host);
+        // Printed 5/5, and 7/7 through Karn.
+        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
+        let swift = reconfigure(&mut state, me, angler);
         let mut robot = state.clone();
-        emblem_targets(&mut robot, host);
+        emblem_targets(&mut robot, angler);
         robot.eternal_v1.as_mut().unwrap().vintage.robots.clear();
-        karn_animates(&mut state, me, host);
-        state
-            .eternal_v1
-            .as_mut()
-            .unwrap()
-            .vintage
-            .karn_animated
-            .clear();
-        for state in [robot, state] {
-            for state in both(&state) {
+        karn_animates(&mut state, me, angler);
+        let mut ended = state.clone();
+        let vintage = &mut ended.eternal_v1.as_mut().unwrap().vintage;
+        vintage.karn_animated.clear();
+        // The other player's Karn has no record here, so the Aura stays in front.
+        let mut theirs = state;
+        let vintage = &mut theirs.eternal_v1.as_mut().unwrap().vintage;
+        vintage.karn_animated[0].1 = me.opponent();
+        for (state, bare) in [(robot, 8), (ended, 5), (theirs, 7)] {
+            for mut state in both(&state) {
                 assert!(serde_json::to_value(&state).unwrap()["eternal_v1"]
                     .get("c9b")
                     .is_some());
-                assert_vehicle(&state, host);
+                assert_vehicle(&state, angler);
+                disenchant(&mut state, me, swift);
+                assert!(is(&state, angler, CardType::Creature));
+                assert_eq!(power_toughness(&state, angler), (bare, bare));
             }
         }
     }
@@ -450,6 +471,67 @@ fn issue1821_karn_after_the_aura_has_left_is_newer_than_the_robot() {
                 pass_until(&mut state, |state| state.active_player == me);
                 assert_animated(&state, angler, &[Subtype::Robot], 3);
             }
+        }
+    }
+}
+
+/// The other way round: Karn has a record, the Aura is gone, and the emblem comes later.
+/// The Robot is a 0/0 with three counters, also while Karn's effect lasts. Imprisoned in
+/// the Moon and Mycosynth Lattice make Gurmag Angler a noncreature artifact for a while,
+/// or the emblem would only add counters.
+#[test]
+fn issue1821_a_robot_after_the_aura_has_left_is_newer_than_karn() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
+        let swift = reconfigure(&mut state, me, angler);
+        karn_animates(&mut state, me, angler);
+        disenchant(&mut state, me, swift);
+        let target = [Target::Object(angler)];
+        let moon = enter(
+            &mut state,
+            me,
+            "Imprisoned in the Moon",
+            (&[ManaColor::U], 2),
+            &target,
+        );
+        enter(&mut state, me, "Mycosynth Lattice", (&[], 6), &[]);
+        for mut state in both(&state) {
+            emblem_targets(&mut state, angler);
+            disenchant(&mut state, me, moon);
+            for mut state in both(&state) {
+                assert_eq!(power_toughness(&state, angler), (3, 3));
+                assert_animated(&state, angler, &[Subtype::Robot], 3);
+                pass_until(&mut state, |state| state.active_player != me);
+                pass_until(&mut state, |state| state.active_player == me);
+                assert_animated(&state, angler, &[Subtype::Robot], 3);
+            }
+        }
+    }
+}
+
+/// An earlier Unable to Scream: the Robot replaces its Toy and its 0/2, also after the
+/// Aura has left.
+#[test]
+fn issue1821_a_robot_replaces_an_earlier_toy() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
+        let target = [Target::Object(host)];
+        enter(
+            &mut state,
+            me,
+            "Unable to Scream",
+            (&[ManaColor::U], 0),
+            &target,
+        );
+        let swift = reconfigure(&mut state, me, host);
+        emblem_targets(&mut state, host);
+        for mut state in both(&state) {
+            disenchant(&mut state, me, swift);
+            assert_animated(&state, host, &[Subtype::Robot], 3);
         }
     }
 }
