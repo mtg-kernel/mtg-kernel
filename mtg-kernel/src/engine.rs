@@ -5308,10 +5308,7 @@ fn validate_physical_spell_cast_origin(
         .is_some_and(|pending| pending.spell == item.source)
         || mandatory_cast_cost_v1::linked_placeholder(state, item)?
         || match mandatory_cast_cost_v1::cast_in_payment(state, item)? {
-            Some(
-                mandatory_cast_cost_v1::CastInPaymentV1::Genuine(_)
-                | mandatory_cast_cost_v1::CastInPaymentV1::ResolvingChild,
-            ) => true,
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(_)) => true,
             // Only the first check of a loaded game goes on. The driver replays
             // the same operation next, counts it and stops at the same limit.
             Some(mandatory_cast_cost_v1::CastInPaymentV1::StepLimit) => {
