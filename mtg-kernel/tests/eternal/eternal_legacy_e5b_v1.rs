@@ -4435,7 +4435,7 @@ fn issue1823_ajani_does_not_ask_when_a_planeswalker_that_was_a_cat_dies() {
 #[test]
 fn issue1823_ajani_asks_once_when_the_planeswalker_and_a_cat_die_together() {
     for player in [P0, P1] {
-        for cat_first in [false, true] {
+        for (cat_first, saved) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut state, avenger, ajani, cat) = two_ajanis_and_a_cat(player);
             next(&mut state);
             let mut dying = vec![
@@ -4446,16 +4446,8 @@ fn issue1823_ajani_asks_once_when_the_planeswalker_and_a_cat_die_together() {
                 dying.reverse();
             }
             event::propose_and_commit_batch(&mut state, dying);
-            let mut asked = 0;
-            settle_with(&mut state, |_, decision| match decision {
-                Decision::ChooseEffectOption { source, .. } => {
-                    assert_eq!(source, ajani);
-                    asked += 1;
-                    Action::ChooseEffectOption(1)
-                }
-                other => panic!("unexpected {other:?}"),
-            });
-            assert_eq!(asked, 1, "{player:?}, cat first {cat_first}");
+            let asked = issue1823_asks(&mut state, ajani, saved);
+            assert_eq!(asked, 1, "{player:?}, cat first {cat_first}, saved {saved}");
             assert_eq!(zone(&state, avenger), Zone::Graveyard);
             assert_eq!(state.objects.get(ajani).v4.face_index, 0);
         }
@@ -4529,6 +4521,137 @@ fn issue1823_ajani_does_not_ask_when_an_attached_lion_sash_dies() {
                 });
                 assert_eq!(asked, usize::from(!attached), "{context}");
                 assert_eq!(zone(&state, sash), Zone::Graveyard, "{context}");
+            }
+        }
+    }
+}
+
+/// Plays on until nothing waits and returns how often `ajani` asked, declining
+/// each time. With `saved`, the game is saved and loaded before every decision.
+fn issue1823_asks(state: &mut GameState, ajani: ObjectId, saved: bool) -> usize {
+    let mut asked = 0;
+    for _ in 0..200 {
+        if saved {
+            *state = reload(state);
+        }
+        let action = match next(state) {
+            Decision::ChooseEffectOption {
+                source,
+                option_count,
+                ..
+            } => {
+                assert_eq!((source, option_count), (ajani, 2));
+                asked += 1;
+                Action::ChooseEffectOption(1)
+            }
+            Decision::CastSpellOrPass { .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                return asked;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("the game never settled");
+}
+
+/// `player` has Ajani and attaches Lion Sash to `host`. Returns Ajani, the Sash
+/// and the host.
+fn issue1823_attached_sash(
+    state: &mut GameState,
+    player: PlayerId,
+    host: &str,
+) -> (ObjectId, ObjectId, ObjectId) {
+    let host = put(state, player, host, Zone::Battlefield);
+    let sash = put(state, player, "Lion Sash", Zone::Battlefield);
+    let ajani = put(state, player, "Ajani, Nacatl Pariah", Zone::Battlefield);
+    pool(state, player, &[], 2);
+    activate(state, sash, 1, &[Target::Object(host)]);
+    settled(state);
+    assert!(!engine::object_has_type(state, sash, CardType::Creature));
+    (ajani, sash, host)
+}
+
+/// The opponent of `player` casts Force of Vigor at both `targets`, and it waits.
+fn issue1823_force_of_vigor(state: &mut GameState, player: PlayerId, targets: [ObjectId; 2]) {
+    let caster = player.opponent();
+    run_until(state, |state| state.priority_player == caster, |_, _| None);
+    let force = put(state, caster, "Force of Vigor", Zone::Hand);
+    pool(state, caster, &[ManaColor::G, ManaColor::G], 2);
+    cast(state, force, &targets.map(Target::Object));
+}
+
+/// Force of Vigor destroys Lion Sash and the creature it is attached to. It was
+/// attached right before both left, so it was no Cat creature (603.10a), whichever
+/// of them moves first.
+#[test]
+fn issue1823_ajani_does_not_ask_when_lion_sash_dies_with_its_host() {
+    for player in [P0, P1] {
+        for host_first in [true, false] {
+            for saved in [false, true] {
+                let context = format!("{player:?}, host first {host_first}, saved {saved}");
+                let mut state = islands_for(player);
+                let (ajani, sash, host) =
+                    issue1823_attached_sash(&mut state, player, "Myr Enforcer");
+                let targets = if host_first {
+                    [host, sash]
+                } else {
+                    [sash, host]
+                };
+                issue1823_force_of_vigor(&mut state, player, targets);
+                assert_eq!(issue1823_asks(&mut state, ajani, saved), 0, "{context}");
+                for card in [sash, host] {
+                    assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// Swift Reconfiguration on another creature says nothing about Lion Sash or
+/// Ajani, Nacatl Avenger. They don't count, whether the Aura or its host leaves at
+/// the same moment.
+#[test]
+fn issue1823_ajani_ignores_swift_reconfiguration_on_another_permanent() {
+    for player in [P0, P1] {
+        for aura_leaves in [true, false] {
+            for reversed in [false, true] {
+                for saved in [false, true] {
+                    let context =
+                        format!("{player:?}, aura {aura_leaves}, {reversed}, saved {saved}");
+                    let mut state = islands_for(player);
+                    let avenger = returned_transformed(&mut state, player, "Ajani, Nacatl Pariah");
+                    let angler = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+                    let (ajani, sash, _) =
+                        issue1823_attached_sash(&mut state, player, "Llanowar Elves");
+                    let swift = put(&mut state, player, "Swift Reconfiguration", Zone::Hand);
+                    pool(&mut state, player, &[ManaColor::W], 0);
+                    cast(&mut state, swift, &[Target::Object(angler)]);
+                    settled(&mut state);
+                    let mut leaving = if aura_leaves {
+                        [sash, swift]
+                    } else {
+                        [avenger, angler]
+                    };
+                    if reversed {
+                        leaving.reverse();
+                    }
+                    if aura_leaves {
+                        issue1823_force_of_vigor(&mut state, player, leaving);
+                    } else {
+                        let moves = leaving
+                            .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
+                            .to_vec();
+                        event::propose_and_commit_batch(&mut state, moves);
+                    }
+                    assert_eq!(issue1823_asks(&mut state, ajani, saved), 0, "{context}");
+                    for card in leaving {
+                        assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
+                    }
+                    assert_eq!(zone(&state, swift), Zone::Graveyard, "{context}");
+                }
             }
         }
     }

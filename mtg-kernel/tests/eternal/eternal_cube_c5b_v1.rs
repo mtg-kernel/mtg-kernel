@@ -1635,6 +1635,160 @@ fn issue1823_titania_ignores_a_front_that_became_a_vehicle() {
     }
 }
 
+/// Abhorrent Oculus manifests a card with a land on its back. Face down it is a
+/// 2/2 creature and nothing else (708.2a), so sacrificing it to Goblin Bombardment
+/// is no land for Titania.
+#[test]
+fn issue1823_titania_ignores_a_face_down_card_with_a_land_on_its_back() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let opponent = me.opponent();
+                let mut state = issue1823_game(me);
+                put(&mut state, me, "Abhorrent Oculus", Zone::Battlefield);
+                let bombardment = put(&mut state, me, "Goblin Bombardment", Zone::Battlefield);
+                for _ in 0..2 {
+                    put(&mut state, me, name, Zone::Library);
+                }
+                pass_until(&mut state, |state| {
+                    state.active_player == opponent
+                        && state.step == Step::Main1
+                        && state.priority_player == me
+                });
+                let hidden: Vec<ObjectId> = state.players[me.index()]
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .filter(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+                    .collect();
+                assert_eq!(hidden.len(), 1, "{context}");
+                assert_eq!(state.objects.get(hidden[0]).card_def, id(name), "{context}");
+                act(&mut state, Action::ActivateAbility(bombardment, 0));
+                for _ in 0..2 {
+                    match next(&mut state) {
+                        Decision::ChooseTargets { .. } => {
+                            act(&mut state, Action::ChooseTarget(Target::Player(opponent)));
+                        }
+                        Decision::ChooseCostTargets { candidates, .. } => {
+                            assert!(candidates.contains(&hidden[0]), "{context}");
+                            act(&mut state, Action::ChooseCostTarget(hidden[0]));
+                        }
+                        other => panic!("{context}: {other:?}"),
+                    }
+                }
+                issue1823_finish(&mut state, saved);
+                assert_eq!(zone(&state, hidden[0]), Zone::Graveyard, "{context}");
+                assert_eq!(life(&state, opponent), 19, "{context}");
+                assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+            }
+        }
+    }
+}
+
+/// Witch Enchanter is a copy of Enduring Curiosity through Assimilation Aegis and
+/// dies. It comes back as itself, but as an enchantment and nothing else. That is
+/// no land for Titania when Disenchant destroys it.
+#[test]
+fn issue1823_titania_ignores_a_front_that_came_back_as_an_enchantment() {
+    for me in [P0, P1] {
+        for saved in [false, true] {
+            let context = format!("{me:?}, saved {saved}");
+            let mut state = issue1823_game(me);
+            let witch = put(&mut state, me, WITCH, Zone::Battlefield);
+            let curiosity = put(
+                &mut state,
+                me.opponent(),
+                "Enduring Curiosity",
+                Zone::Battlefield,
+            );
+            let aegis = put(&mut state, me, "Assimilation Aegis", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::U, ManaColor::W], 1);
+            cast(&mut state, aegis, &[]);
+            settle_choosing(&mut state, curiosity);
+            assert_eq!(zone(&state, curiosity), Zone::Exile, "{context}");
+            pool(&mut state, me, &[ManaColor::W; 2], 0);
+            activate(&mut state, aegis, 0, &[Target::Object(witch)]);
+            settled(&mut state);
+            assert_eq!(state.objects.get(witch).card_def, id("Enduring Curiosity"));
+            to_graveyard(&mut state, witch);
+            settled(&mut state);
+            let live = state.objects.get(witch);
+            assert_eq!(
+                (live.zone, live.card_def),
+                (Zone::Battlefield, id(WITCH)),
+                "{context}"
+            );
+            for (card_type, expected) in [
+                (CardType::Enchantment, true),
+                (CardType::Creature, false),
+                (CardType::Land, false),
+            ] {
+                assert_eq!(
+                    engine::object_has_type(&state, witch, card_type),
+                    expected,
+                    "{context}"
+                );
+            }
+            let disenchant = put(&mut state, me, "Disenchant", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::W], 1);
+            cast(&mut state, disenchant, &[Target::Object(witch)]);
+            issue1823_finish(&mut state, saved);
+            assert_eq!(zone(&state, witch), Zone::Graveyard, "{context}");
+            assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+        }
+    }
+}
+
+/// The history says which face of Witch Enchanter left only if its controller has
+/// a Titania that sees it. So no other game's history changes.
+#[test]
+fn issue1823_only_a_land_side_that_titania_sees_notes_its_face() {
+    for me in [P0, P1] {
+        for (titania, expected) in [(None, 0), (Some(me), 1), (Some(me.opponent()), 0)] {
+            for batch in [false, true] {
+                let context = format!("{me:?}, {titania:?}, batch {batch}");
+                let mut state = plains();
+                state.active_player = me;
+                state.priority_player = me;
+                if let Some(player) = titania {
+                    put(&mut state, player, TITANIA, Zone::Battlefield);
+                }
+                let land = issue1823_land_side(&mut state, me, WITCH);
+                let front = put(&mut state, me, WITCH, Zone::Battlefield);
+                issue1823_finish(&mut state, false);
+                if batch {
+                    let moves = [front, land]
+                        .map(|card| ProposedEvent::zone_change(card, Zone::Graveyard))
+                        .to_vec();
+                    event::propose_and_commit_batch(&mut state, moves);
+                } else {
+                    to_graveyard(&mut state, front);
+                    to_graveyard(&mut state, land);
+                }
+                let notes = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            mtg_kernel::event::CommittedEvent::LeftBattlefieldFaceV1 { .. }
+                        )
+                    })
+                    .count();
+                assert_eq!(notes, expected, "{context}");
+                issue1823_finish(&mut state, false);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, expected),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
 // ---- Otharri, Suns' Glory ------------------------------------------------------------
 
 fn experience(state: &GameState, player: PlayerId) -> u32 {

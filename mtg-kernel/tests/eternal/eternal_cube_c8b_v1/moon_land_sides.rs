@@ -18,11 +18,14 @@ const SMASHING: &str = "Shatterskull Smashing";
 const ERUPTION: &str = "Sundering Eruption";
 const STUPOR: &str = "Sink into Stupor";
 const ENCHANTER: &str = "Witch Enchanter";
+const TRAWLER: &str = "Boggart Trawler";
+const BRIDGEWORKS: &str = "Bridgeworks Battle";
 
 /// A Moon, whether the player of the land controls it, and the modal card. The
 /// first six are plays of Legacy Red Stompy and Legacy 8-Cast, alone or against
-/// each other. For the last one, Legacy Sneak and Show names the opponent's land.
-const PLAYS: [(&str, bool, &str); 7] = [
+/// each other. For the seventh, Legacy Sneak and Show names the opponent's land.
+/// The last two are the other land sides with the same question.
+const PLAYS: [(&str, bool, &str); 9] = [
     (BLOOD, true, SMASHING),
     (BLOOD, false, ERUPTION),
     (MAGUS, true, ERUPTION),
@@ -30,6 +33,8 @@ const PLAYS: [(&str, bool, &str); 7] = [
     (HARBINGER, true, STUPOR),
     (HARBINGER, false, STUPOR),
     (ALPINE, false, ENCHANTER),
+    (BLOOD, false, TRAWLER),
+    (MAGUS, false, BRIDGEWORKS),
 ];
 
 fn main_phase(actor: PlayerId) -> GameState {
@@ -149,6 +154,48 @@ fn issue1752_a_land_side_enters_untapped_under_a_moon() {
                         assert!(!state.objects.get(land).tapped);
                         assert_eq!(life(state, actor), before);
                     });
+                });
+            }
+        }
+    }
+}
+
+/// Root Maze: "Artifacts and lands enter the battlefield tapped." That still taps
+/// a land side under Blood Moon, without the question about life. In an older save
+/// that is at the question, no answer untaps the land or costs life.
+#[test]
+fn issue1752_root_maze_still_taps_a_land_side_under_a_moon() {
+    for actor in [P0, P1] {
+        for card in [TRAWLER, SMASHING] {
+            let mut state = under_a_moon(actor, BLOOD, false, land_side(card));
+            put(&mut state, actor.opponent(), "Root Maze", Zone::Battlefield);
+            let land = put(&mut state, actor, card, Zone::Hand);
+            let check = |state: &mut GameState| {
+                assert!(matches!(
+                    next(state),
+                    Decision::CastSpellOrPass { player, .. } if player == actor
+                ));
+                let live = state.objects.get(land);
+                assert_eq!((live.zone, live.v4.face_index), (Zone::Battlefield, 1));
+                assert!(live.tapped, "{actor:?}, {card}");
+                assert_eq!(life(state, actor), 20, "{actor:?}, {card}");
+            };
+            act(&mut state, Action::PlayLand(land));
+            let mut asked = state.clone();
+            replay(state, check);
+
+            let entering = ObjectLinkV4 {
+                object: land,
+                zone_change_count: asked.objects.get(land).zone_change_count,
+            };
+            let eternal = asked.eternal_v1.get_or_insert_with(Default::default);
+            let e3 = eternal.e3.get_or_insert_with(Default::default);
+            e3.springs_entering = vec![entering];
+            expect_life_question(&mut asked, actor, land, 2);
+            for option in [0, 1] {
+                replay(asked.clone(), |state| {
+                    act(state, Action::ChooseEffectOption(option));
+                    check(state);
                 });
             }
         }
