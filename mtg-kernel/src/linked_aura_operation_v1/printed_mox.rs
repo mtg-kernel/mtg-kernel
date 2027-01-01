@@ -15,7 +15,7 @@ pub(super) fn waiting(state: &GameState) -> bool {
     if !cfg!(feature = "eternal-fixtures") {
         return false;
     }
-    use crate::effect::{EffectOp, PendingEffectChoice};
+    use crate::effect::{EffectFrame, EffectOp, LibrarySearchDestinationV1, PendingEffectChoice};
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_legacy_e5b_v1::E5bOpV1;
     use crate::eternal_legacy_e8a_v1::E8aOpV1;
@@ -53,10 +53,20 @@ pub(super) fn waiting(state: &GameState) -> bool {
             }
         }
     }
-    // A search can finish on the last pick or on an explicit finish.
-    // Inspect only the cards the pending choice could actually move.
+    let Some(pending) = state.engine.pending_effect.as_ref() else {
+        return false;
+    };
+    // The last pick clears the choice. On the next advance Tinker and
+    // Urza's Saga move the selected card from the saved search frame.
     matches!(
-        state.engine.pending_effect.as_ref().and_then(|p| p.choice.as_ref()),
+        pending.frames.last(),
+        Some(EffectFrame::SearchLibraryCardsToDestination {
+            destination: LibrarySearchDestinationV1::Battlefield { .. },
+            selected,
+            ..
+        }) if selected.iter().any(|card| mox(card.object))
+    ) || matches!(
+        pending.choice.as_ref(),
         Some(PendingEffectChoice::SelectTargets { selected, legal, .. })
             if selected.iter().chain(legal).any(|candidate| target(&candidate.target))
     )

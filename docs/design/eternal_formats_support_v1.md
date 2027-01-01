@@ -227,6 +227,9 @@ New, each built once in the first wave that needs it:
   Life from the Loam's dredge 3 is E7b's dredge (`eternal_vintage_e7b_v1::dredge`), and
   Sphere of Resistance's tax shares E7b's spell-tax hook. A printed Mox Diamond
   asks for a land before it moves, including when Phelia returns it from exile.
+  Tinker and Urza's Saga record the selected card in a search frame. When
+  that frame resumes, the Mox is still in the library for the discard
+  question. Only the chooser gets a reference to it, without its position.
   The controller can discard a land to let it enter. Otherwise it goes
   straight to its owner's graveyard or stays there.
   Only replacement effects already present can change that destination.
