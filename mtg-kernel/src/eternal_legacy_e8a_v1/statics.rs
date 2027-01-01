@@ -78,6 +78,19 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
 
 // ---- Harbinger of the Seas ------------------------------------------------------------
 
+/// A recorded Moon or Harbinger sets types in layer 4, before it can lose
+/// abilities in layer 6 (613.1d, 613.1f, 613.6). A face-down permanent
+/// already lacks that text in layer 1.
+pub(crate) fn land_type_source_name(state: &GameState, link: ObjectLinkV4) -> Option<&'static str> {
+    if !link_live_in(state, link, Zone::Battlefield) {
+        return None;
+    }
+    let live = state.objects.get(link.object);
+    let def = CARD_DEFS.get(usize::from(live.card_def))?;
+    (live.v4.face_index == 0 && live.v4.face_down_v1.is_none() && def.is_executable())
+        .then_some(def.name)
+}
+
 /// The timestamp of the latest Harbinger of the Seas whose ability applies,
 /// if `object` is a nonbasic land it makes an Island.
 fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
@@ -87,10 +100,7 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
     }
     e8a.harbingers
         .iter()
-        .filter(|(link, _)| {
-            link_live_in(state, *link, Zone::Battlefield)
-                && active_named(state, link.object, HARBINGER_OF_THE_SEAS)
-        })
+        .filter(|(link, _)| land_type_source_name(state, *link) == Some(HARBINGER_OF_THE_SEAS))
         .map(|(_, timestamp)| *timestamp)
         .max()
 }
@@ -339,6 +349,10 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         return COLORS.to_vec();
     }
     if let Some((_, _, color)) = land_type_setter(state, object) {
+        // The land keeps its type even when layer 6 takes the intrinsic tap.
+        if !crate::continuous_characteristics_v1::land_type_mana_survives(state, object) {
+            return Vec::new();
+        }
         return vec![color];
     }
     if active_named(state, object, VALGAVOTHS_LAIR) {
