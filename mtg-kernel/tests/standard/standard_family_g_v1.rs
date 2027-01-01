@@ -14,6 +14,8 @@ use mtg_kernel::trigger;
 
 #[path = "../common/color_targets_v1.rs"]
 mod color_targets_v1;
+#[path = "standard_family_g_v1/shared_deaths.rs"]
+mod shared_deaths;
 
 /// Name, subtypes, power/toughness, keywords and trigger count.
 #[allow(clippy::type_complexity)]

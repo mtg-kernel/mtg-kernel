@@ -1263,7 +1263,14 @@ pub(crate) fn copy_base_power_toughness(state: &GameState, object: ObjectId) -> 
 
 /// Captures last-known copiable values immediately before a nontoken Vaultborn
 /// Tyrant dies (before any `end_copy_before_departure` unwinds a copy).
-pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone: Zone) {
+/// `abilities_removed_before`: whether it had lost its abilities before the
+/// first member of its group moved, if that was asked (603.10a).
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    object: ObjectId,
+    to_zone: Zone,
+    abilities_removed_before: Option<bool>,
+) {
     if !cfg!(feature = "eternal-fixtures") || to_zone != Zone::Graveyard {
         return;
     }
@@ -1279,7 +1286,9 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone:
     {
         return;
     }
-    if !crate::continuous_characteristics_v1::printed_abilities_active(state, object) {
+    if abilities_removed_before.unwrap_or_else(|| {
+        !crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+    }) {
         return;
     }
     let link = live_link(state, object);

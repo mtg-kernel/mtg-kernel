@@ -4825,7 +4825,10 @@ fn commit_with_frozen_ability_loss(
     {
         return;
     }
-    // Checked above, and nothing since then changed the state.
+    // Checked above, and nothing since then changed the state. A linked
+    // operation that owned the event has replayed it without the answer: its
+    // saved form has no place for one. That takes an operation that became
+    // possible only after the current step began. Any other owns the whole step.
     commit_with_ability_lki(state, event, abilities_removed_before, None);
 }
 
@@ -7328,7 +7331,12 @@ fn materialize_event_v1(
                 }
                 #[cfg(feature = "eternal-fixtures")]
                 if from == Zone::Battlefield {
-                    crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
+                    crate::eternal_cube_c8b_v1::before_departure(
+                        state,
+                        z.object,
+                        z.to_zone,
+                        abilities_removed_before,
+                    );
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, true);
                     crate::copy_order_v1::unwind_before_departure(state, z.object);
@@ -7387,7 +7395,12 @@ fn materialize_event_v1(
                         z.to_zone,
                         departure_power,
                     );
-                    crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
+                    crate::eternal_cube_c8b_v1::before_departure(
+                        state,
+                        z.object,
+                        z.to_zone,
+                        abilities_removed_before,
+                    );
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, false);
                     crate::copy_order_v1::unwind_before_departure(state, z.object);

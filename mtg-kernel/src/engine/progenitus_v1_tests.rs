@@ -638,8 +638,11 @@ fn paid_source_control_suppression_and_independent_hidden_worlds_remain_native_b
 
 /// #1796. Deaths in one check are one event (704.3, 603.10a): Solemn Simulacrum
 /// has no death trigger, and Progenitus no replacement, if the creature that took
-/// their abilities dies with them, whichever moves first. The suppression links
-/// are explicit native primitives: this catalog has no Tishana's Tidebinder.
+/// their abilities dies with them, whichever moves first.
+///
+/// A control of the stored link, not a board that a game can reach: the links are
+/// placed by hand. No build has both Solemn and Tishana's Tidebinder, and nothing
+/// of Progenitus can be countered by one.
 #[test]
 fn issue1796_shared_deaths_look_back_to_the_suppressor_both_orders_and_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {
