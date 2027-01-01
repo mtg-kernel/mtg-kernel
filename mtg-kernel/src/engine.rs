@@ -42119,6 +42119,9 @@ pub(crate) fn retarget_spell_targets_v1(
     }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before)
         .map_err(StopV1::into_native_v1)?;
+    // Before the targeting events: their check also reads the casualty or
+    // replicate trigger of this spell, which has to name it as it is now.
+    chandra_copy_v1::follow_original(state, &before);
     log_final_targeting_events(state, stack_item)?;
     // Even a player target can cross on a crime marker. The paid binding
     // must not be looked up and hashed again after that charge.
@@ -42129,9 +42132,7 @@ pub(crate) fn retarget_spell_targets_v1(
         state,
         stack_item,
         paid_portent,
-    )?;
-    chandra_copy_v1::follow_original(state, &before);
-    Ok(())
+    )
 }
 
 /// The legal targets `player` could choose for `spec`, with `source` as the
