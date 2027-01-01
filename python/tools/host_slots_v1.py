@@ -148,7 +148,7 @@ CPU_BINDING_ENV = "MTG_CPU_BINDING_V1"
 CANONICAL_ROOT = "C:/mtg-node/host-lock" if os.name == "nt" else "/mnt/c/mtg-node/host-lock"
 PRIORITIES = ("normal", "below_normal", "idle")
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
-MUTEX_TIMEOUT_SECONDS = 30.0
+MUTEX_TIMEOUT_SECONDS = 45.0  # longer than the stale limit: whoever comes to a mutex without an owner outlasts it
 FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
 TIMED_VACATE_SECONDS = 60.0
@@ -787,13 +787,85 @@ def ci_floor_cores(config: dict) -> list[int]:
     return config["cores"][-count:] if count else []
 
 
+class _HeldSignals:
+    """Keeps SIGINT and SIGTERM for later, and delivers them at the end. Their handlers raise wherever the program is.
+    Raised inside the mutex, that would leave it behind with a live owner: this process would then wait for itself
+    before it could release its claim, and every other runner with it. One that waits too long ends its own command."""
+
+    def __init__(self):
+        self.keeping, self.kept, self.found = False, [], {}
+        self.delivery = map(signal.raise_signal, self.kept)    # takes each signal once, even if its handler raises
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handler = signal.getsignal(sig)
+            if handler in (None, signal.SIG_IGN):          # None: not set from Python, so it could not be put back
+                continue
+            self.found[sig] = handler
+            try:
+                signal.signal(sig, self._receive)
+            except ValueError:                             # not the main thread, the only one that handlers run in
+                return
+        self.keeping = True
+
+    def _receive(self, signum, frame):
+        """Keep it, or do what the handler found here would do. So it does no harm if it stays installed because a
+        signal raised before every handler was replaced or put back."""
+        handler = self.found[signum]
+        if self.keeping:
+            if signum not in self.kept:
+                self.kept.append(signum)
+        elif callable(handler):
+            handler(signum, frame)
+        else:                                              # the system's default: it ends the process
+            signal.signal(signum, handler)
+            signal.raise_signal(signum)
+
+    def deliver(self):
+        """Put the handlers back and run them for what came, each of the two signals once. They usually raise."""
+        try:
+            self.keeping = False
+            self._put_back()
+            list(self.delivery)
+        finally:                                               # the rest, after one of them or a new one raised
+            list(self.delivery)
+
+    def _put_back(self):
+        """Not in `deliver`: Python leaves the jump at the end of a loop out of the `try` around it, and it runs handlers
+        there."""
+        for sig, handler in self.found.items():
+            if signal.getsignal(sig) == self._receive:         # never in another thread
+                signal.signal(sig, handler)
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_now(descriptor: int) -> None:
+        """Lock the file for this process until it closes it or ends; OSError while another one has it."""
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+
+    def _lock_now(descriptor: int) -> None:
+        """Lock the file for this process until it closes it or ends; OSError while another one has it."""
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class Mutex:
     """A short-held directory mutex over the slot records (mkdir is atomic on both platforms).
     A holder that is absent by pid and creation time, or that never recorded itself within
-    MUTEX_STALE_SECONDS, is broken."""
+    MUTEX_STALE_SECONDS, is broken. SIGINT and SIGTERM wait until it is released."""
 
     def __init__(self):
         self.path = slots_dir() / ".mutex"
+
+    def _make(self):
+        """One try. A process that waits for another holder can still be interrupted."""
+        self.signals = _HeldSignals()
+        try:
+            self.path.mkdir()
+        except BaseException:
+            self.signals.deliver()
+            raise
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -801,16 +873,12 @@ class Mutex:
         pid, creation = self_identity()
         while True:
             try:
-                self.path.mkdir()
+                self._make()
             except FileExistsError:
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
                 if self._stale():
-                    stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
-                    try:
-                        os.rename(self.path, stale)
-                        shutil.rmtree(stale, ignore_errors=True)
-                    except OSError:
+                    if not self._break():
                         time.sleep(0.05)
                     continue
                 time.sleep(0.05)
@@ -824,8 +892,36 @@ class Mutex:
                     raise
                 time.sleep(0.05)
                 continue
-            write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            try:
+                write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            except FileNotFoundError:      # it stood still for so long that a waiter removed its mutex: what is there
+                self.signals.deliver()     # now belongs to somebody else
+                raise
+            except BaseException:
+                self.__exit__()
+                raise
             return self
+
+    def _break(self) -> bool:
+        """Remove a mutex that its holder left behind; False if the caller should pause before its next try. One
+        process at a time, and it looks again first: by now another waiter can have removed the mutex, and the one
+        at this path belongs to a new holder."""
+        signals, guard = _HeldSignals(), None
+        try:
+            # Read only is enough for the lock, and the file can belong to another user.
+            guard = os.open(self.path.with_name(".mutex.breaking"), os.O_RDONLY | os.O_CREAT, 0o666)
+            _lock_now(guard)
+            if self._stale():
+                stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
+                os.rename(self.path, stale)
+                shutil.rmtree(stale, ignore_errors=True)
+            return True
+        except OSError:
+            return False
+        finally:
+            if guard is not None:
+                os.close(guard)
+            signals.deliver()
 
     def _stale(self) -> bool:
         owner = read_json(self.path / "owner.json")
@@ -838,13 +934,16 @@ class Mutex:
 
     def __exit__(self, *_):
         try:
-            (self.path / "owner.json").unlink()
-        except OSError:
-            pass
-        try:
-            self.path.rmdir()
-        except OSError:
-            shutil.rmtree(self.path, ignore_errors=True)
+            try:
+                (self.path / "owner.json").unlink()
+            except OSError:
+                pass
+            try:
+                self.path.rmdir()
+            except OSError:
+                shutil.rmtree(self.path, ignore_errors=True)
+        finally:
+            self.signals.deliver()
 
 
 def timed_state() -> dict:
@@ -1802,12 +1901,14 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         # engine (the #427 one included) judge it by the zero-delay rule only, so all agree on the first eligible.
         request["backfill_policy"] = BACKFILL_POLICY if on_overdue != "flag" else 0
         request["on_overdue"] = on_overdue
-    with Mutex():
-        ticket = _ticket_path(queue_class, claim_id)
-        write_json(ticket, request)
-    queued_mono = time.monotonic()
-    backfill = None
+    backfill = ticket = share = code = None
+    publishing = False      # from here on, the claim and the lending marker with this id are this run's own
+    ended_helpers = []
     try:
+        with Mutex():
+            ticket = _ticket_path(queue_class, claim_id)
+            write_json(ticket, request)
+        queued_mono = time.monotonic()
         while True:
             with Mutex():
                 # An unreadable claim or earlier ticket blocks admission. Backfill also needs
@@ -1870,6 +1971,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                     # The locked decision itself can outlast the wait. Check before the first
                     # admission write, including a lender's marker or a backfill's delay debit.
                     check_wait_deadline()
+                    publishing = True
                     if lent(record):
                         _set_lending_marker(claim_id, True)
                     if delay_window is not None:
@@ -1885,20 +1987,9 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                 raise Refused("worker exited while waiting for CPU slots")
             check_wait_deadline()
             time.sleep(poll_seconds())
-    except BaseException:
-        with Mutex():
-            try:
-                ticket.unlink()
-            except OSError:
-                pass
-        raise
-    share = None
-    if shared:
-        share = {"guaranteed": record["guaranteed"], "max_cores": cores_wanted, "pool": core_pool}
-        cores = record["cores"]
-    code = None
-    ended_helpers = []
-    try:
+        if shared:
+            share = {"guaranteed": record["guaranteed"], "max_cores": cores_wanted, "pool": core_pool}
+            cores = record["cores"]
         if on_claim is not None:
             on_claim({"id": claim_id, "cores": cores, **({"backfill": True} if backfill else {}),
                       **({"guaranteed": share["guaranteed"]} if share else {})})
@@ -1910,15 +2001,19 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                                 overdue=limit, ended_helpers=ended_helpers)
         return code
     finally:
-        with Mutex():
-            try:
-                claim.unlink()
-            except OSError:
-                pass
-            if shared:
-                _set_lending_marker(claim_id, False)
-            extra = {"ended_helpers": ended_helpers, "ended_helper_count": len(ended_helpers)} if ended_helpers else {}
-            _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code, **extra)
+        if ticket is not None:
+            with Mutex():
+                for path in (ticket, claim) if publishing else (ticket,):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                if publishing:
+                    if shared:
+                        _set_lending_marker(claim_id, False)
+                    extra = ({"ended_helpers": ended_helpers, "ended_helper_count": len(ended_helpers)}
+                             if ended_helpers else {})
+                    _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code, **extra)
 
 
 def _check_placement(core_pool, pool_reason, shared: bool, min_cores, background: bool, adopting: bool,
