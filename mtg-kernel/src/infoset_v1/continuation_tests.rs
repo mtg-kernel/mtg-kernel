@@ -3802,11 +3802,12 @@ mod row_hashes {
             assert_eq!(state.stack.len(), 1);
             for (mode, export) in EXPORT_MODES {
                 for viewer in [PlayerId::P0, PlayerId::P1] {
-                    // The opponent cast Bolt. Only its owner can follow the
-                    // returned card without the hand visibility check.
+                    // Standstill still names the earlier Bolt in the
+                    // opponent's hand. Even v4 flags that reference under
+                    // the reveal rule before checking same-name moves.
                     let (code, detail) = match mode {
                         "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
-                        _ if viewer == me => after_a_return(mode),
+                        _ if viewer == me => after_a_reveal(mode),
                         _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
                     };
                     assert_export_refused(
