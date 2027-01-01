@@ -733,9 +733,10 @@ pub(crate) fn delayed_triggers(
 /// As each turn begins the stack is empty, so the records of incarnations
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
-/// left the stack. A phased-out Alpine Moon hasn't left and keeps its name
-/// (702.26d). A permanent that only became a copy of one loses it: a copy until
-/// end of turn no longer is one then, and Absorbing Man can be a new copy next.
+/// left the stack. A phased-out Spirit or Alpine Moon hasn't left (702.26d): the
+/// one stays a Spirit, and the other keeps its name. A permanent that only became
+/// a copy of Alpine Moon loses the name: a copy until end of turn no longer is one
+/// then, and Absorbing Man can be a new copy next.
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -772,7 +773,7 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .spirits
         .iter()
         .copied()
-        .filter(|&(entry, _)| link_live_in(state, entry, Zone::Battlefield))
+        .filter(|&(entry, _)| battlefield_incarnation_holds(state, entry))
         .collect::<Vec<_>>();
     let honey_triggered = s1g
         .honey_triggered

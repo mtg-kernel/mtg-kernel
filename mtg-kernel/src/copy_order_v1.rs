@@ -191,13 +191,16 @@ pub(crate) fn curie_copy_is_newest(state: &GameState, object: ObjectId) -> Optio
     Some(copies(state, object)?.last() == Some(&CopyKindV1::Curie))
 }
 
-/// Whether a newer copy hides that `object` entered the battlefield as a copy.
-/// Saheeli's copy doesn't count: what she adds is saved in the same place.
+/// Whether a newer copy hides what `object`'s saved exceptions add, or that it
+/// entered the battlefield as a copy. Saheeli's copy doesn't count: what she adds
+/// is saved in the same place. Neither does Stage's if the exceptions are its own.
 pub(crate) fn covers_entry_copy(state: &GameState, object: ObjectId) -> bool {
     match copies(state, object) {
-        Some(copies) => copies
-            .last()
-            .is_some_and(|&newest| newest != CopyKindV1::Saheeli),
+        Some(copies) => copies.last().is_some_and(|&newest| match newest {
+            CopyKindV1::Saheeli => false,
+            CopyKindV1::Stage => crate::eternal_cube_c8b_v1::has_entry_exceptions(state, object),
+            _ => true,
+        }),
         // An older save without the order: only Absorbing Man's copy hides it,
         // as before.
         None => crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object),
@@ -264,7 +267,12 @@ pub(crate) fn start(state: &mut GameState, host: ObjectLinkV4, kind: CopyKindV1)
         if kind != CopyKindV1::Stage {
             crate::eternal_legacy_e7a_v1::end_stage_copy(state, host);
         }
-        return start_lasting(state, host);
+        let ordered = layers(state, host).is_some();
+        let kept = start_lasting(state, host);
+        if ordered {
+            crate::eternal_cube_c8b_v1::end_stage_exceptions(state, host.object);
+        }
+        return kept;
     }
     let Some(mut copies) = layers(state, host) else {
         // An older save: every kind keeps the one record it has.

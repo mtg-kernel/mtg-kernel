@@ -1340,7 +1340,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
+            let exceptions = crate::copy_entry_v1::copiable_exceptions(state, land);
             become_copy(state, stage, CopyKindV1::Stage, copied, face);
+            crate::eternal_cube_c8b_v1::install_stage_exceptions(state, stage, exceptions);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {

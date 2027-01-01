@@ -134,12 +134,18 @@ class CheckedInTableTests(unittest.TestCase):
         self.assertEqual(sorted(recorded), sorted(units))
         plan = integration.shard_plan(units, 8, recorded, default)
         self.assertEqual(placed(plan), sorted(units))
-        # An isolated test is the heaviest thing in its shard, which is the point of isolating it.
+        # An isolated test recorded as slow is the heaviest thing in its shard, which is the point of
+        # isolating it. A test isolated only to keep its module's command line under MAX_COMMAND
+        # keeps the minimum of one second and may share a shard with anything.
+        slow = 0
         for module, names in isolated.items():
             for name in names:
                 unit = f"{module}::{name}"
                 (shard,) = [members for members in plan if unit in members]
-                self.assertEqual(max(shard, key=lambda member: recorded[member]), unit)
+                if recorded[unit] > 1:
+                    slow += 1
+                    self.assertEqual(max(shard, key=lambda member: recorded[member]), unit)
+        self.assertGreaterEqual(slow, 2)
 
 
 class UnitTests(unittest.TestCase):

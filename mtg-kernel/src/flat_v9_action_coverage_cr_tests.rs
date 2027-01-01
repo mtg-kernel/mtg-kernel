@@ -1104,8 +1104,15 @@ fn sculler_countered_v1(actor: PlayerId) -> RunV1 {
 /// the face-down card's identity. Returns the state at the actor's first main
 /// phase, and the manifested permanent.
 fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
+    manifest_with_journal_v1(actor, card, false)
+}
+
+fn manifest_with_journal_v1(actor: PlayerId, card: &str, reveals: bool) -> (GameState, ObjectId) {
     let opponent = actor.opponent();
     let mut state = cube_ready_v1(opponent);
+    if reveals {
+        state.reveal_meaning_v3.enable();
+    }
     let top = put(&mut state, opponent, card, Zone::Library);
     let library = &mut state.players[opponent.index()].library;
     library.retain(|object| *object != top);
@@ -1167,6 +1174,205 @@ fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
         "the opponent manifested the fixture's card"
     );
     (state, manifested)
+}
+
+/// FlatV9 exports the non-looker's observation. Infoset v2 and v3 refuse
+/// the active face-down permanent in exactly the same words in both games.
+fn ornament_view_v1(run: &RunV1, card: ObjectId) -> (Vec<ActionSemanticV1>, serde_json::Value) {
+    let state = run.state();
+    assert!(state.objects.get(card).v4.face_down_v1.is_some());
+    let decision = decision_v1(&run.session);
+    assert_eq!(player_of_v1(decision.acting_player), run.actor);
+    check_manifest_refusal(state, run.actor);
+    let export = run.session.flat_v9_observation_json_v1(decision).unwrap();
+    (run.session.actor_visible_semantics_v9().unwrap(), export)
+}
+
+fn check_manifest_refusal(state: &GameState, viewer: PlayerId) {
+    use crate::infoset_v1::{
+        export_reveal_v4, export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1,
+    };
+    let mut lists = [Vec::new(), Vec::new()];
+    for (_, object) in state.objects.iter() {
+        if !object.v4.is_token {
+            lists[object.owner.index()].push(object.card_def);
+        }
+    }
+    for list in &mut lists {
+        list.sort_unstable();
+    }
+    let input = ExportInputV1 {
+        state,
+        journal: state.observation_journal.notes(),
+        viewer,
+        decklists: [&lists[0], &lists[1]],
+        marks: None,
+    };
+    let mut results = vec![export_v2(&input), export_v3(&input)];
+    if state.reveal_meaning_v3.enabled() {
+        results.push(export_reveal_v4(&input));
+    }
+    for result in results {
+        assert_eq!(
+            result.unwrap_err(),
+            ExportErrorV1::refuse(
+                RefusalCodeV1::R2,
+                "active face-down object is not representable in infoset v2",
+            )
+        );
+    }
+}
+
+/// Reconstruct the older driver's record at the first dredge prompt. It
+/// counted printed definitions, even for an opponent's nameless manifest.
+/// Only a full save has this record. The non-looker gets no v2-v4 payload.
+fn check_older_ornament_draw(hidden: &str, bottom: &str) {
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+    const ORNAMENT: &str = "Bonder's Ornament";
+    for actor in SEATS {
+        let other = actor.opponent();
+        let (mut state, _) = manifest_with_journal_v1(actor, hidden, true);
+        put(&mut state, other, bottom, Zone::Library);
+        let source = put(&mut state, actor, ORNAMENT, Zone::Battlefield);
+        let thug = put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+        add_mana_v1(&mut state, actor, &[(ManaColor::C, 4)]);
+        assert!(state.players[actor.index()].library.len() >= 4);
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        drive_v1(&mut state, |_, decision| match decision {
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            Decision::ChooseEffectTargets {
+                player,
+                legal_targets,
+                ..
+            } if *player == actor && *legal_targets == [Target::Object(thug)] => None,
+            other => panic!("expected the Thug dredge prompt, got {other:?}"),
+        });
+        let prompt = engine::advance_until_decision(&mut state);
+        let hands = |s: &GameState| SEATS.map(|p| s.players[p.index()].hand.len());
+        let before = hands(&state);
+        assert!(state.reveal_meaning_v3.enabled());
+        check_manifest_refusal(&state, actor);
+
+        let mut records = 0;
+        for event in state.engine.event_history.iter_mut() {
+            let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                continue;
+            };
+            if let JournalV1::BonderResolutionV1 {
+                first, eligible, ..
+            } = &mut **journal
+            {
+                assert_eq!(*first, actor);
+                assert!(eligible[actor.index()]);
+                eligible[other.index()] = hidden == ORNAMENT;
+                records += 1;
+            }
+        }
+        assert_eq!(records, 1);
+        check_manifest_refusal(&state, actor);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut loaded: GameState = serde_json::from_slice(&bytes).unwrap();
+        let answer = Action::ChooseEffectTarget(Target::Object(thug));
+        if hidden == ORNAMENT {
+            let mechanic = engine::UnsupportedMechanic::InvalidEffectContinuation;
+            assert_eq!(
+                engine::advance_until_decision(&mut loaded),
+                Decision::Halted { mechanic, source }
+            );
+            assert!(engine::step(&mut loaded, answer).is_err());
+            assert_eq!(loaded.engine.halted.take(), Some((mechanic, source)));
+            assert!(serde_json::to_vec(&loaded).unwrap() == bytes);
+        } else {
+            assert_eq!(engine::advance_until_decision(&mut loaded), prompt);
+            engine::step(&mut loaded, answer).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut loaded),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(loaded.objects.get(thug).zone, Zone::Hand);
+            let after = hands(&loaded);
+            assert_eq!(after[actor.index()], before[actor.index()] + 1);
+            assert_eq!(after[other.index()], before[other.index()]);
+        }
+    }
+}
+
+#[test]
+fn issue1872_older_full_save_with_a_manifested_ornament_stops_at_dredge() {
+    check_older_ornament_draw("Bonder's Ornament", "Forest");
+}
+
+#[test]
+fn issue1872_older_full_save_with_a_manifested_forest_resumes_at_dredge() {
+    check_older_ornament_draw("Forest", "Bonder's Ornament");
+}
+
+/// The activating player sees the same menu and exported observation whether
+/// Oculus manifested an Ornament or a Forest. The other card is still hidden
+/// in the library, so the public decklists are the same too.
+fn check_manifested_ornament_v1(phased: bool) {
+    const ORNAMENT: &str = "Bonder's Ornament";
+    for actor in SEATS {
+        let other = actor.opponent();
+        let games = [(ORNAMENT, "Forest"), ("Forest", ORNAMENT)].map(|(hidden, bottom)| {
+            let (mut state, manifest) = manifested_state_v1(actor, hidden);
+            put(&mut state, other, bottom, Zone::Library);
+            let source = put(&mut state, actor, ORNAMENT, Zone::Battlefield);
+            add_mana_v1(&mut state, actor, &[(ManaColor::C, 4)]);
+            let charm = phased.then(|| {
+                add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+                put(&mut state, actor, "Vision Charm", Zone::Hand)
+            });
+            let mut run = RunV1::cube(label_v1("manifest-ornament", actor), actor, state);
+            run.take("activate Ornament", activate_v1(source, Some(0)));
+            if let Some(charm) = charm {
+                run.take("cast Vision Charm", cast_v1(charm));
+                run.take("phase out an artifact", |row| {
+                    matches!(row, ActionSemanticV1::ChooseSpellMode { mode_index: 2, .. })
+                });
+                run.take("phase out the Ornament", object_target_v1(source));
+                run.take("pass", is_pass_v1);
+                run.take("pass", is_pass_v1);
+            }
+            let phased_out = crate::state::object_is_phased_out(run.state(), source);
+            assert_eq!(phased_out, phased);
+            assert_eq!(run.state().stack.len(), 1);
+            assert_eq!(run.state().stack[0].source, source);
+
+            let bytes = serde_json::to_vec(run.state()).unwrap();
+            let state = serde_json::from_slice(&bytes).unwrap();
+            let loaded = RunV1::cube(label_v1("loaded-ornament", actor), actor, state);
+            [run, loaded].map(|mut run| {
+                let waiting = ornament_view_v1(&run, manifest);
+                let hands = |run: &RunV1| {
+                    [actor, other].map(|seat| run.state().players[seat.index()].hand.len())
+                };
+                let [mine, theirs] = hands(&run);
+                run.settle(|_, _| None);
+                assert_eq!(hands(&run), [mine + usize::from(!phased), theirs]);
+                let menus: Vec<_> = run
+                    .visits
+                    .iter()
+                    .filter(|visit| visit.seat == "actor")
+                    .map(|visit| visit.menu_sha256.clone())
+                    .collect();
+                (waiting, menus, ornament_view_v1(&run, manifest))
+            })
+        });
+        assert_eq!(games[0], games[1], "{actor:?}, phased {phased}");
+    }
+}
+
+#[test]
+fn issue1872_a_manifested_ornament_does_not_draw_when_the_source_phases_out() {
+    check_manifested_ornament_v1(true);
+}
+
+#[test]
+fn issue1872_only_the_face_up_ornament_draws() {
+    check_manifested_ornament_v1(false);
 }
 
 /// A run's label for the manifested `card`: the base label for the keys'
@@ -1512,6 +1718,161 @@ fn flat_v9_cr_r3_face_down_attacker_encodes_for_the_defender() {
         }
     }
     assert_face_down_substitution_v1(manifest_attacker_v1);
+}
+
+/// #1716: an Aura card that manifest dread put onto the battlefield stays
+/// there face down, attacks and can be blocked. Every decision encodes and
+/// survives its rebuilds, and the defender sees the same as with a Forest.
+#[test]
+fn issue1716_flat_v9_reads_a_manifested_aura_card_like_any_other() {
+    for actor in SEATS {
+        let forest = manifest_attacker_v1(actor, "Forest");
+        let face_down = face_down_views_v1(&forest);
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let run = manifest_attacker_v1(actor, card);
+            assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
+            if let Some((step, failure)) = run.invariance.first() {
+                panic!("{card}, step {step}: {failure}\n{}", run.text());
+            }
+            // The rest shows the card face up in its owner's graveyard.
+            let mut views = seat_digests_v1(&run, "actor");
+            views.truncate(face_down.len());
+            assert_eq!(views, face_down, "{}\n{}", run.text(), forest.text());
+        }
+    }
+}
+
+/// #1716: the same plays, saved and loaded at every decision of both players. The
+/// loaded game asks the same player the same, and FlatV9 reads it the same, also where
+/// an older encoder reads the decision too.
+#[test]
+fn issue1716_flat_v9_reads_a_manifested_aura_card_the_same_after_every_load() {
+    for actor in SEATS {
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let played = manifest_attacker_v1(actor, card);
+            let (mut state, manifested) = manifested_state_v1(actor, card);
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let label = manifest_label_v1("cr-r3-manifest-loaded", card, actor);
+            let mut run = RunV1::cube(label, actor, state);
+            // The questions while the card was face down, by player.
+            let mut face_down = Vec::new();
+            for visit in &played.visits {
+                assert_eq!(run.visit(), OutcomeV1::Encodes, "{}", run.text());
+                let now = run.visits.last().unwrap();
+                assert_eq!(now.menu_sha256, visit.menu_sha256, "{}", run.text());
+                let bytes = serde_json::to_vec(run.state()).unwrap();
+                let saved: GameState = serde_json::from_slice(&bytes).unwrap();
+                let loaded = rebuilt_at_v1(&run.session, saved, &[], &now.substeps).unwrap();
+                let asked = [&run.session, &loaded].map(|session| {
+                    let asked = decision_v1(session);
+                    (
+                        asked.acting_player,
+                        asked.substep_index,
+                        asked.substep_count,
+                    )
+                });
+                assert_eq!(asked[0], asked[1], "{}", run.text());
+                assert_eq!(
+                    loaded.diagnostic_current_action_semantics().unwrap(),
+                    run.menu()
+                );
+                let digest = imported_digest_v1(&loaded).unwrap();
+                assert_eq!(now.digest.as_ref(), Some(&digest), "{}", run.text());
+
+                let shown = run.state().objects.get(manifested);
+                if shown.zone == Zone::Battlefield && shown.v4.face_down_v1.is_some() {
+                    face_down.push((now.seat, now.menu.clone()));
+                }
+                if let Some(answer) = visit.answer {
+                    run.answer(usize::try_from(answer).unwrap());
+                }
+            }
+            let asked = |seat: &str, kind: &str| {
+                face_down
+                    .iter()
+                    .any(|(player, menu)| *player == seat && menu.contains(kind))
+            };
+            assert!(
+                asked("opponent", "choose_attacker_inclusion"),
+                "{face_down:?}"
+            );
+            assert!(asked("actor", "choose_blocker_inclusion"), "{face_down:?}");
+        }
+    }
+}
+
+/// A question, its menu, and the digest of FlatV9's input for it.
+type AskedV1 = (
+    crate::rl_session::FastActorDecisionV1,
+    Vec<ActionSemanticV1>,
+    String,
+);
+
+/// The play of `manifest_attacker_v1` while `card` is face down, saved and loaded
+/// at every decision: what the loaded games ask the actor, and what they ask the
+/// opponent, who looked at the card.
+fn loaded_manifest_views_v1(actor: PlayerId, card: &str) -> [Vec<AskedV1>; 2] {
+    let played = manifest_attacker_v1(actor, card);
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    let label = manifest_label_v1("cr-r3-manifest-twins", card, actor);
+    let mut run = RunV1::cube(label, actor, state);
+    let [mut actors, mut opponents] = [Vec::new(), Vec::new()];
+    for visit in &played.visits {
+        assert_eq!(run.visit(), OutcomeV1::Encodes, "{}", run.text());
+        let now = run.visits.last().unwrap();
+        let bytes = serde_json::to_vec(run.state()).unwrap();
+        let saved: GameState = serde_json::from_slice(&bytes).unwrap();
+        let hidden = saved.objects.get(manifested);
+        if hidden.zone != Zone::Battlefield || hidden.v4.face_down_v1.is_none() {
+            break;
+        }
+        // Each save has its own hidden card.
+        assert_eq!(
+            Some(hidden.card_def),
+            crate::card_def::card_id_by_name(card)
+        );
+        let loaded = rebuilt_at_v1(&run.session, saved, &[], &now.substeps).unwrap();
+        let asked = (
+            decision_v1(&loaded),
+            loaded.diagnostic_current_action_semantics().unwrap(),
+            imported_digest_v1(&loaded).unwrap(),
+        );
+        if now.seat == "actor" {
+            actors.push(asked);
+        } else {
+            opponents.push(asked);
+        }
+        if let Some(answer) = visit.answer {
+            run.answer(usize::try_from(answer).unwrap());
+        }
+    }
+    [actors, opponents]
+}
+
+/// #1716: two games that differ only in the face-down card, an Aura card or a Forest,
+/// both saved and loaded at every decision. The loaded games ask the player who never
+/// saw the card the same questions, with the same menus and the same input for FlatV9.
+#[test]
+fn issue1716_flat_v9_reads_loaded_games_with_different_face_down_cards_the_same() {
+    for actor in SEATS {
+        let forest = loaded_manifest_views_v1(actor, "Forest");
+        assert!(
+            forest[0].iter().any(|(_, menu, _)| menu
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::ChooseBlockerInclusion { .. }))),
+            "{actor:?} is asked to block the face-down card"
+        );
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let aura = loaded_manifest_views_v1(actor, card);
+            assert_eq!(aura[0].len(), forest[0].len(), "{card}, {actor:?}");
+            for (at, (aura, forest)) in aura[0].iter().zip(&forest[0]).enumerate() {
+                assert_eq!(aura, forest, "{card}, {actor:?}, decision {at}");
+            }
+            // The opponent looked at the card, so their input may tell the two apart.
+            assert_ne!(aura[1], forest[1], "{card}, {actor:?}");
+        }
+    }
 }
 
 /// Round-5 delta review, finding 1, where B21 runs: the defender holds two

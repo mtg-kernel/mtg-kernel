@@ -4097,8 +4097,8 @@ mod cast_x_routes {
 
         // If Bloodletter is exiled in response while Fire Covenant is still on
         // the stack, genuine restore still accepts X = 3 / lost = 6, while
-        // forging X = 3 -> X = 6 and stripping the departed Bloodletter link
-        // is refused.
+        // forging X = 3 -> X = 6 is refused: the departed Bloodletter doubled
+        // the payment, so 6 life is not X = 6.
         let mut after_removal = restore(&state);
         pool(&mut after_removal, P0, &[ManaColor::W], 0);
         cast(&mut after_removal, swords, &[Target::Object(bloodletter)]);
@@ -4123,14 +4123,7 @@ mod cast_x_routes {
         top.v4.target_contracts = vec![wall_contract; 6];
         for event in forged_after_removal.engine.event_history.iter_mut() {
             match event {
-                event::CommittedEvent::CastLifeXPaidV1 {
-                    amount,
-                    bloodletters,
-                    ..
-                } => {
-                    *amount = 6;
-                    bloodletters.clear();
-                }
+                event::CommittedEvent::CastLifeXPaidV1 { amount, .. } => *amount = 6,
                 event::CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.spell == covenant =>
                 {
@@ -4171,14 +4164,7 @@ mod cast_x_routes {
         top.v4.target_contracts = vec![wall_contract; 6];
         for event in forged_after_dd.engine.event_history.iter_mut() {
             match event {
-                event::CommittedEvent::CastLifeXPaidV1 {
-                    amount,
-                    bloodletters,
-                    ..
-                } => {
-                    *amount = 6;
-                    bloodletters.clear();
-                }
+                event::CommittedEvent::CastLifeXPaidV1 { amount, .. } => *amount = 6,
                 event::CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.spell == covenant =>
                 {
@@ -4290,14 +4276,7 @@ mod cast_x_routes {
         top.v4.target_contracts = vec![wall_contract; 6];
         for event in forged_stolen.engine.event_history.iter_mut() {
             match event {
-                event::CommittedEvent::CastLifeXPaidV1 {
-                    amount,
-                    bloodletters,
-                    ..
-                } => {
-                    *amount = 6;
-                    bloodletters.clear();
-                }
+                event::CommittedEvent::CastLifeXPaidV1 { amount, .. } => *amount = 6,
                 event::CommittedEvent::PublishedCastIdentityV1 { receipt }
                     if receipt.spell == covenant =>
                 {
