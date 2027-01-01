@@ -495,20 +495,20 @@ class AdmissionTests(QueueCase):
         self.assertFalse(list(self.folder.glob("*.retry")))
         self.assertFalse(self.rows())
 
+    def lose_capacity(self, lane, work, cores, wrapped, *, claim_id, on_claim, **kwargs):
+        self.cpu(claim_id)
+        try:
+            on_claim({"id": claim_id, "cores": self.cpus[:1]})
+            self.lock.mkdir()
+            with patch.dict(os.environ, {slots.CLAIM_ENV: claim_id}):
+                return queue.main(wrapped[4:])
+        finally:
+            (self.folder / f"claim-{claim_id}.json").unlink()
+
     def test_immediate_capacity_loss_after_grant_reports_no_launch_without_retry(self):
         token = uuid.uuid4().hex
-
-        def enter(lane, work, cores, wrapped, *, claim_id, on_claim, **kwargs):
-            self.cpu(claim_id)
-            try:
-                on_claim({"id": claim_id, "cores": self.cpus[:1]})
-                self.lock.mkdir()
-                with patch.dict(os.environ, {slots.CLAIM_ENV: claim_id}):
-                    return queue.main(wrapped[4:])
-            finally:
-                (self.folder / f"claim-{claim_id}.json").unlink()
-
-        with patch.object(slots, "run", side_effect=enter) as run, patch.object(queue, "report") as events, \
+        with patch.object(slots, "run", side_effect=self.lose_capacity) as run, \
+                patch.object(queue, "report") as events, \
                 patch.object(queue.subprocess, "Popen") as start:
             cmd = self.cli("--no-room-token", token, "--build-jobs", "1")
             self.assertEqual(queue.main(cmd[4:]), slots.EXIT_HELD)
@@ -728,23 +728,19 @@ class AdmissionTests(QueueCase):
         transaction = queue.transaction
         token = uuid.uuid4().hex
 
-        def with_loss(*args, claim_id, on_claim, **kwargs):
-            self.cpu(claim_id)
-            on_claim(dict(id=claim_id, cores=self.cpus[:1]))
-            (self.folder / f"claim-{claim_id}.json").unlink()
-            slots.write_json(queue.retry_path(token), dict(id=claim_id, reason="busy"))
-            return slots.EXIT_HELD
-
         def locked(*, timeout=5):
-            if queue.retry_path(token).exists():
+            if any(self.folder.glob("*.retry")):
                 raise sqlite3.OperationalError("database is locked")
             return transaction(timeout=timeout)
 
-        with patch.object(slots, "run", side_effect=with_loss) as run, patch.object(queue, "report") as events, \
+        with patch.object(slots, "run", side_effect=self.lose_capacity) as run, \
+                patch.object(queue, "report") as events, \
                 patch.object(queue, "transaction", side_effect=locked):
-            self.assertEqual(queue.main(self.cli("--no-room-token", token)[4:]), slots.EXIT_REFUSED)
+            cmd = self.cli("--no-room-token", token, "--build-jobs", "1")
+            self.assertEqual(queue.main(cmd[4:]), slots.EXIT_REFUSED)
         run.assert_called_once()
         self.assertEqual(self.rows()[0]["active"], 1)
+        self.assertEqual(len(list(self.folder.glob("*.retry"))), 1)
         self.assertIn("refused", events.call_args.kwargs)
         self.assertFalse(any("not_started" in call.kwargs for call in events.call_args_list))
 
