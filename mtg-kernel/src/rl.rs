@@ -12696,6 +12696,14 @@ fn public_card_v2_non_soul_fields(
     } else {
         require_legacy_public_counter_schema(state, id)?;
     }
+    // The first grant follows all printed activations in the saved action.
+    // A face-down card has no public printed slots (708.2), even if the
+    // Equipment has since moved away.
+    let hidden_grant_slot = object
+        .v4
+        .face_down_v1
+        .and_then(|_| CARD_DEFS.get(usize::from(object.card_def)))
+        .map(|def| def.activated_abilities.len());
     Ok(CardPublicV2 {
         stable: card_ref(state, id)?,
         card_name: if object.v4.face_down_v1.is_some() {
@@ -12752,7 +12760,13 @@ fn public_card_v2_non_soul_fields(
             .iter()
             .map(|entry| AbilityUsePublicV4 {
                 ability_kind: entry.ability_kind,
-                ability_index: entry.ability_index,
+                ability_index: if entry.ability_kind == crate::state::AbilityKindV4::Activated
+                    && hidden_grant_slot == Some(usize::from(entry.ability_index))
+                {
+                    0
+                } else {
+                    entry.ability_index
+                },
                 uses: entry.uses,
             })
             .collect(),

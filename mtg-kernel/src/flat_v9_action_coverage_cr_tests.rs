@@ -1104,8 +1104,15 @@ fn sculler_countered_v1(actor: PlayerId) -> RunV1 {
 /// the face-down card's identity. Returns the state at the actor's first main
 /// phase, and the manifested permanent.
 fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
+    manifest_with_journal_v1(actor, card, false)
+}
+
+fn manifest_with_journal_v1(actor: PlayerId, card: &str, reveals: bool) -> (GameState, ObjectId) {
     let opponent = actor.opponent();
     let mut state = cube_ready_v1(opponent);
+    if reveals {
+        state.reveal_meaning_v3.enable();
+    }
     let top = put(&mut state, opponent, card, Zone::Library);
     let library = &mut state.players[opponent.index()].library;
     library.retain(|object| *object != top);
@@ -1172,12 +1179,19 @@ fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
 /// FlatV9 exports the non-looker's observation. Infoset v2 and v3 refuse
 /// the active face-down permanent in exactly the same words in both games.
 fn ornament_view_v1(run: &RunV1, card: ObjectId) -> (Vec<ActionSemanticV1>, serde_json::Value) {
-    use crate::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
-
     let state = run.state();
     assert!(state.objects.get(card).v4.face_down_v1.is_some());
     let decision = decision_v1(&run.session);
     assert_eq!(player_of_v1(decision.acting_player), run.actor);
+    check_manifest_refusal(state, run.actor);
+    let export = run.session.flat_v9_observation_json_v1(decision).unwrap();
+    (run.session.actor_visible_semantics_v9().unwrap(), export)
+}
+
+fn check_manifest_refusal(state: &GameState, viewer: PlayerId) {
+    use crate::infoset_v1::{
+        export_reveal_v4, export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1,
+    };
     let mut lists = [Vec::new(), Vec::new()];
     for (_, object) in state.objects.iter() {
         if !object.v4.is_token {
@@ -1190,11 +1204,15 @@ fn ornament_view_v1(run: &RunV1, card: ObjectId) -> (Vec<ActionSemanticV1>, serd
     let input = ExportInputV1 {
         state,
         journal: state.observation_journal.notes(),
-        viewer: run.actor,
+        viewer,
         decklists: [&lists[0], &lists[1]],
         marks: None,
     };
-    for result in [export_v2(&input), export_v3(&input)] {
+    let mut results = vec![export_v2(&input), export_v3(&input)];
+    if state.reveal_meaning_v3.enabled() {
+        results.push(export_reveal_v4(&input));
+    }
+    for result in results {
         assert_eq!(
             result.unwrap_err(),
             ExportErrorV1::refuse(
@@ -1203,8 +1221,92 @@ fn ornament_view_v1(run: &RunV1, card: ObjectId) -> (Vec<ActionSemanticV1>, serd
             )
         );
     }
-    let export = run.session.flat_v9_observation_json_v1(decision).unwrap();
-    (run.session.actor_visible_semantics_v9().unwrap(), export)
+}
+
+/// Reconstruct the older driver's record at the first dredge prompt. It
+/// counted printed definitions, even for an opponent's nameless manifest.
+/// Only a full save has this record. The non-looker gets no v2-v4 payload.
+fn check_older_ornament_draw(hidden: &str, bottom: &str) {
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent;
+    use crate::state::Target;
+    const ORNAMENT: &str = "Bonder's Ornament";
+    for actor in SEATS {
+        let other = actor.opponent();
+        let (mut state, _) = manifest_with_journal_v1(actor, hidden, true);
+        put(&mut state, other, bottom, Zone::Library);
+        let source = put(&mut state, actor, ORNAMENT, Zone::Battlefield);
+        let thug = put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+        add_mana_v1(&mut state, actor, &[(ManaColor::C, 4)]);
+        assert!(state.players[actor.index()].library.len() >= 4);
+        engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        drive_v1(&mut state, |_, decision| match decision {
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            Decision::ChooseEffectTargets {
+                player,
+                legal_targets,
+                ..
+            } if *player == actor && *legal_targets == [Target::Object(thug)] => None,
+            other => panic!("expected the Thug dredge prompt, got {other:?}"),
+        });
+        let prompt = engine::advance_until_decision(&mut state);
+        let hands = |s: &GameState| SEATS.map(|p| s.players[p.index()].hand.len());
+        let before = hands(&state);
+        assert!(state.reveal_meaning_v3.enabled());
+        check_manifest_refusal(&state, actor);
+
+        let mut records = 0;
+        for event in state.engine.event_history.iter_mut() {
+            let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                continue;
+            };
+            if let JournalV1::BonderResolutionV1 {
+                first, eligible, ..
+            } = &mut **journal
+            {
+                assert_eq!(*first, actor);
+                assert!(eligible[actor.index()]);
+                eligible[other.index()] = hidden == ORNAMENT;
+                records += 1;
+            }
+        }
+        assert_eq!(records, 1);
+        check_manifest_refusal(&state, actor);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let mut loaded: GameState = serde_json::from_slice(&bytes).unwrap();
+        let answer = Action::ChooseEffectTarget(Target::Object(thug));
+        if hidden == ORNAMENT {
+            let mechanic = engine::UnsupportedMechanic::InvalidEffectContinuation;
+            assert_eq!(
+                engine::advance_until_decision(&mut loaded),
+                Decision::Halted { mechanic, source }
+            );
+            assert!(engine::step(&mut loaded, answer).is_err());
+            assert_eq!(loaded.engine.halted.take(), Some((mechanic, source)));
+            assert!(serde_json::to_vec(&loaded).unwrap() == bytes);
+        } else {
+            assert_eq!(engine::advance_until_decision(&mut loaded), prompt);
+            engine::step(&mut loaded, answer).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut loaded),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(loaded.objects.get(thug).zone, Zone::Hand);
+            let after = hands(&loaded);
+            assert_eq!(after[actor.index()], before[actor.index()] + 1);
+            assert_eq!(after[other.index()], before[other.index()]);
+        }
+    }
+}
+
+#[test]
+fn issue1872_older_full_save_with_a_manifested_ornament_stops_at_dredge() {
+    check_older_ornament_draw("Bonder's Ornament", "Forest");
+}
+
+#[test]
+fn issue1872_older_full_save_with_a_manifested_forest_resumes_at_dredge() {
+    check_older_ornament_draw("Forest", "Bonder's Ornament");
 }
 
 /// The activating player sees the same menu and exported observation whether

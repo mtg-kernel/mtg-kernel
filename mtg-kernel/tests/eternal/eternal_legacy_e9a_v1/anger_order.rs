@@ -254,8 +254,13 @@ fn issue1749_an_older_save_that_asks_whom_a_creature_without_haste_attacks_stops
             eternal.e7a.dress_downs.push((link, timestamp));
             let answer = Action::ChooseAttackTarget(Target::Object(oko));
             for mut old in [scene.state.clone(), reload(&scene.state)] {
-                let answered = engine::step(&mut old.clone(), answer.clone());
+                let mut direct = old.clone();
+                let answered = engine::step(&mut direct, answer.clone());
                 assert_eq!(answered.is_ok(), legal);
+                if !legal {
+                    assert_eq!(direct.engine.combat, old.engine.combat);
+                    assert!(!direct.objects.get(attacker).tapped);
+                }
                 let decision = engine::advance_until_decision(&mut old);
                 if legal {
                     assert_eq!(decision, question);
