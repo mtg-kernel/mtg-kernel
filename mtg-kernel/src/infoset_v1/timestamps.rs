@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 /// The first timestamp of every game here. No other number in a saved game
 /// comes near it, so one that was not replaced can be found by its value.
-const FIRST: u64 = 1 << 40;
+pub(super) const FIRST: u64 = 1 << 40;
 
 const G: (ManaColor, u8) = (ManaColor::G, 1);
 const U: (ManaColor, u8) = (ManaColor::U, 1);
@@ -118,7 +118,7 @@ fn largest_number(value: &Value, below: u64) -> u64 {
 
 /// Exports the game for both players in every mode, and hands over each
 /// exported game. None may hold a number that was a timestamp before.
-fn each_export(
+pub(super) fn each_export(
     state: &GameState,
     lists: &[Vec<u16>; 2],
     mut check: impl FnMut(&InfosetV1, PlayerId, &str),
@@ -139,7 +139,7 @@ fn each_export(
 /// The exported game after a payload round trip. The payload has to import. The
 /// game is read from its bytes, because a session passes by itself wherever a
 /// player can do nothing else.
-fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
+pub(super) fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
     let payload = PayloadV1::new(out, &import_template(), viewer, 0).expect("fresh surface");
     let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
     if let Err(e) = payload.import() {
