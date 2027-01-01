@@ -1924,37 +1924,92 @@ class CompanionTests(unittest.TestCase):
 
 
 class D13Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = "fx-d13-panel-d0"
+        stage1, self.outs = synth.write_prep_set(
+            self.root, "d13", "d13", f"{self.base}-prep-panel", range(2), DECL_SHA)
+        panel = read_plans.assemble_panel(
+            "d13", "test", read_sets.load_manifest(stage1), 0, self.outs,
+            pins=synth.PINS, builders={r: dict(synth.UNIFORM) for r in ("b1_last", "initial", "k1_last")},
+            **synth.DEALER)
+        text = read_plans.serialize(panel)
+        directory = self.root / "test" / "v1" / f"{self.base}-panel"
+        directory.mkdir(parents=True)
+        (directory / "panel.json").write_text(text, encoding="utf-8", newline="\n")
+        self.digest = hashlib.sha256(text.encode()).hexdigest()
+
+    def _pilot(self, ordinal, outcome, *, interrupted=False):
+        mark = {"kind": "pilot", "label": f"pilot-{ordinal}", "ordinal": ordinal}
+        plans = [synth.plan("d13", u, mark=mark, prep=self.outs[u]) for u in range(2)]
+        played = plans[:1] if interrupted else plans
+        execution = {"records": {p["pod_index"]: synth.record(p, outcome) for p in played},
+                     "ended": "interrupted" if interrupted else "complete"}
+        set_dir = synth.write_plan_set(
+            self.root, "d13", f"{self.base}-pilot-{ordinal}", plans, DECL_SHA, executions=[execution],
+            units=[0, 2], panel_sha256=self.digest, prep_set=f"test/v1/{self.base}-prep-panel/exec-0")
+        return read_sets.open_plan_set(set_dir, DECL_SHA, pool=synth.POOL, constants=synth.CONST,
+                                      pinned_panel=self.digest)
+
+    def _read(self, *pilots):
+        decl = decl_with(**{"d13.panel_sha256": self.digest})
+        return readers.run_read(decl, DECL_SHA, "d13", 0, list(pilots))
+
     def test_panel_contrasts_and_agreement(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            base = "fx-d13-panel-d0"
-            stage1, outs = synth.write_prep_set(root, "d13", "d13", f"{base}-prep-panel", range(0, 2), DECL_SHA)
-            panel = read_plans.assemble_panel("d13", "test", read_sets.load_manifest(stage1), 0, outs,
-                                              pins=synth.PINS, builders={r: dict(synth.UNIFORM) for r in
-                                                                         ("b1_last", "initial", "k1_last")},
-                                              **synth.DEALER)
-            text = read_plans.serialize(panel)
-            (root / "test" / "v1" / f"{base}-panel").mkdir(parents=True)
-            (root / "test" / "v1" / f"{base}-panel" / "panel.json").write_text(text, encoding="utf-8", newline="\n")
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            opened = []
-            for ordinal, x_wins in ((0, True), (1, False)):
-                mark = {"kind": "pilot", "label": f"pilot-{ordinal}", "ordinal": ordinal}
-                plans = [synth.plan("d13", u, mark=mark, prep=outs[u]) for u in range(2)]
-                outcome = (lambda xw: lambda p, g, pos: ("win" if xw else "loss") if g["game"] % 2 == 0 else "draw")(x_wins)
-                set_dir = synth.write_plan_set(
-                    root, "d13", f"{base}-pilot-{ordinal}", plans, DECL_SHA,
-                    executions=[{"records": {p["pod_index"]: synth.record(p, outcome) for p in plans}}],
-                    units=[0, 2], panel_sha256=digest, prep_set=f"test/v1/{base}-prep-panel/exec-0")
-                opened.append(read_sets.open_plan_set(set_dir, DECL_SHA, pool=synth.POOL, constants=synth.CONST,
-                                                      pinned_panel=digest))
-            report = readers.run_read(decl_with(**{"d13.panel_sha256": digest}), DECL_SHA, "d13", 0, opened)
-            first = report["pilots"][0]["contrasts"]
-            self.assertEqual(set(first), {"current_initial", "k1_last_b1_last", "candidate_stated"})
-            self.assertEqual(exact(first["candidate_stated"]["drop"]["estimate"]), F(1, 2))
-            self.assertEqual(exact(report["pilots"][1]["contrasts"]["current_initial"]["drop"]["estimate"]), F(-1, 2))
-            self.assertEqual(report["agreement"][0], {"pilots": [0, 1], "contrast": "current_initial",
-                                                      "same_sign": 0, "jointly_defined": 32})
+        left = self._pilot(0, lambda p, g, pos: "win" if g["game"] % 2 == 0 else "draw")
+        right = self._pilot(1, lambda p, g, pos: "loss" if g["game"] % 2 == 0 else "draw")
+        report = self._read(left, right)
+        first = report["pilots"][0]["contrasts"]
+        self.assertEqual(set(first), {"current_initial", "k1_last_b1_last", "candidate_stated"})
+        self.assertEqual(exact(first["candidate_stated"]["drop"]["estimate"]), F(1, 2))
+        self.assertEqual(exact(report["pilots"][1]["contrasts"]["current_initial"]["drop"]["estimate"]), F(-1, 2))
+        self.assertEqual(report["agreement"][0], {"pilots": [0, 1], "contrast": "current_initial",
+                                                  "same_sign": 0, "jointly_defined": 32})
+
+    def test_shared_pod_indices_count_every_pilot_in_either_order(self):
+        def draws(p, g, pos):
+            if p["pod_index"] == 0 and g["game"] == 0:
+                return "draw", {"kind": "natural", "winner_seat": None, "reason": "synthetic"}, None, 8193
+            return "draw"
+
+        finished = self._pilot(0, draws)
+        halted = self._pilot(1, lambda p, g, pos: "halt")
+        for pair in ((finished, halted), (halted, finished)):
+            with self.subTest(first=pair[0]["manifest"]["set"]):
+                report = self._read(*pair)
+                self.assertEqual(report["games"], {"played": 768, "completed": 384, "halted": 384})
+                self.assertIsNone(report["verdict"])
+                self.assertEqual(report["a2_3"]["by_stop_kind"], {"decision_cap": 384})
+                self.assertEqual(report["a2_3"]["completed_over_8192"], 1)
+                self.assertTrue(report["a2_1_warning"])
+                for pilot in report["pilots"]:
+                    totals = pilot["denominators"].values()
+                    self.assertEqual(sum(d["games_planned"] for d in totals), 384)
+                    expected = 384 if pilot["mark"]["ordinal"] == 0 else 0
+                    self.assertEqual(sum(d["games_completed"] for d in totals), expected)
+
+    def test_interrupted_pilot_preserves_other_pilot_and_unplayed_pods(self):
+        finished = self._pilot(0, lambda p, g, pos: "draw")
+        partial = self._pilot(1, lambda p, g, pos: "halt", interrupted=True)
+        for pair in ((finished, partial), (partial, finished)):
+            with self.subTest(first=pair[0]["manifest"]["set"]):
+                report = self._read(*pair)
+                self.assertEqual(report["games"], {"planned": 768, "played": 576, "unplayed": 192,
+                                                   "completed": 384, "halted": 192})
+                self.assertEqual((report["verdict"], report["void"]), ("void", partial["void"]))
+                self.assertEqual(report["a2_3"]["by_stop_kind"], {"decision_cap": 192})
+
+    def test_all_pilots_halted(self):
+        report = self._read(*(self._pilot(i, lambda p, g, pos: "halt") for i in range(2)))
+        self.assertEqual((report["verdict"], report["void"]), ("void", "all games halted"))
+        self.assertEqual(report["games"], {"played": 768, "completed": 0, "halted": 768})
+
+    def test_same_pilot_cannot_count_twice(self):
+        pilot = self._pilot(0, lambda p, g, pos: "draw")
+        with self.assertRaisesRegex(readers.ReadError, "pilot"):
+            self._read(pilot, pilot)
 
 
 # ---------------------------------------------------------------------------------------------
