@@ -204,9 +204,100 @@ fn issue1796_deaths_one_after_the_other_follow_the_tidebinder() {
     }
 }
 
+/// The same when one spell destroys both: Wrath of God.
+#[test]
+fn issue1796_a_wrath_that_destroys_both_looks_back_too() {
+    for owner in SEATS {
+        for tidebinder_first in [true, false] {
+            for strips in [true, false] {
+                let (state, innocence, tidebinder) =
+                    innocence_meets_tidebinder(owner, owner.opponent(), tidebinder_first, strips);
+                for mut state in [reload(&state), state] {
+                    let case =
+                        format!("{owner:?} tidebinder_first={tidebinder_first} strips={strips}");
+                    let wrath = put(&mut state, owner, "Wrath of God", Zone::Hand);
+                    run_until(&mut state, priority_for(owner));
+                    pool(&mut state, owner, &[ManaColor::W, ManaColor::W], 2);
+                    act(&mut state, Action::CastSpell(wrath));
+                    settle(&mut state);
+                    assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
+                    assert_returned(&mut state, innocence, !strips, &case);
+                }
+            }
+        }
+    }
+}
+
+/// Vaultborn Tyrant leaves a token copy when it dies, made from a record of what
+/// it was. The Tidebinder counters its entry trigger and Toxic Deluge kills both:
+/// no token, and no such record either.
+#[test]
+fn issue1796_a_stripped_tyrant_leaves_no_token_and_no_record() {
+    const TYRANT: &str = "Vaultborn Tyrant";
+    for owner in SEATS {
+        let caster = owner.opponent();
+        for tidebinder_first in [true, false] {
+            for strips in [true, false] {
+                let mut state = main_of(owner);
+                let early =
+                    tidebinder_first.then(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                let tyrant = put(&mut state, owner, TYRANT, Zone::Hand);
+                let tidebinder =
+                    early.unwrap_or_else(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                pool(&mut state, owner, &[ManaColor::G, ManaColor::G], 5);
+                act(&mut state, Action::CastSpell(tyrant));
+                run_until(&mut state, |state, _| {
+                    zone(state, tyrant) == Zone::Battlefield && !state.stack.is_empty()
+                });
+                let entry = state.stack.last().unwrap();
+                assert_eq!(entry.source, tyrant);
+                let entry = entry.v4.stack_item_id;
+                tidebinder_enters(&mut state, caster, tidebinder, strips.then_some(entry));
+
+                for mut state in [reload(&state), state] {
+                    let case =
+                        format!("{owner:?} tidebinder_first={tidebinder_first} strips={strips}");
+                    let deluge = put(&mut state, owner, "Toxic Deluge", Zone::Hand);
+                    run_until(&mut state, priority_for(owner));
+                    pool(&mut state, owner, &[ManaColor::B], 2);
+                    act(&mut state, Action::CastSpell(deluge));
+                    let choice = next(&mut state);
+                    assert!(
+                        matches!(choice, Decision::ChooseEffectOption { option_count, .. }
+                            if option_count > 6),
+                        "the life to pay: {choice:?}"
+                    );
+                    act(&mut state, Action::ChooseEffectOption(6));
+                    run_until(&mut state, |state, _| {
+                        zone(state, tyrant) != Zone::Battlefield
+                    });
+                    assert_eq!(zone(&state, tyrant), Zone::Graveyard, "{case}");
+                    assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
+                    let kept = usize::from(!strips);
+                    assert_eq!(triggers_of(&state, tyrant), kept, "{case}");
+                    let cube = state.eternal_v1.as_ref().map(|eternal| &eternal.c8b);
+                    let records = cube.map_or(0, |cube| cube.death_lki.len());
+                    assert_eq!(records, kept, "{case}");
+                    // Toxic Deluge doesn't shrink what enters later (611.2c).
+                    settle(&mut state);
+                    let battlefield = &state.players[owner.index()].battlefield;
+                    let tokens = battlefield
+                        .iter()
+                        .filter(|&&object| state.objects.get(object).card_def == id(TYRANT))
+                        .count();
+                    assert_eq!(tokens, kept, "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// Blightsteel Colossus is shuffled into its owner's library instead, unless it
-/// had lost that ability just before. It has no ability that the Tidebinder can
-/// counter, so the link is placed by hand.
+/// had lost that ability just before.
+///
+/// A control of the stored link, not a board that a game can reach: Blightsteel
+/// has no ability that the Tidebinder can counter, so the link and the damage are
+/// placed by hand.
 #[test]
 fn issue1796_blightsteel_still_looks_back_to_before_the_shared_death() {
     for owner in SEATS {
@@ -233,17 +324,21 @@ fn issue1796_blightsteel_still_looks_back_to_before_the_shared_death() {
                 }
                 state.objects.get_mut(tidebinder).damage = 2;
                 state.objects.get_mut(colossus).counters.minus1_minus1 = 11;
-                mtg_kernel::trigger::sba_fixed_point(&mut state);
-                let case =
-                    format!("{owner:?} tidebinder_first={tidebinder_first} stripped={stripped}");
-                assert_eq!(state.engine.halted, None, "{case}");
-                assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
                 let expected = if stripped {
                     Zone::Graveyard
                 } else {
                     Zone::Library
                 };
-                assert_eq!(zone(&state, colossus), expected, "{case}");
+                for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                    mtg_kernel::trigger::sba_fixed_point(&mut state);
+                    let case = format!(
+                        "{owner:?} tidebinder_first={tidebinder_first} stripped={stripped} \
+                         restored={restored}"
+                    );
+                    assert_eq!(state.engine.halted, None, "{case}");
+                    assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
+                    assert_eq!(zone(&state, colossus), expected, "{case}");
+                }
             }
         }
     }
