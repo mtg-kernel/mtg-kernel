@@ -280,9 +280,9 @@ fn issue1449_exports_keep_a_chosen_color_beside_a_painter_without_one() {
     }
 }
 
-/// A Dress Down that wasn't cast can have entered together with the Painter. So the
-/// game still asks late, and an export at that question asks the same player. It is
-/// refused only where one at the question of an ordinary Painter is refused too.
+/// This pins the late prompt kept since December (`1449-conditions-1.md`, line 62).
+/// Dress Down entered from hand before this Painter was cast, so CR 614.12a
+/// gives it no choice. The export follows the engine's known limitation.
 #[test]
 fn issue1449_an_export_at_an_owed_question_still_asks() {
     for me in SEATS {
