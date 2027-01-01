@@ -422,13 +422,10 @@ enum WardGrantStart {
 /// abilities, gives it. A later effect that removes all abilities of `host`
 /// takes the ward (613.7).
 ///
-/// Only the plain removals of [`sure_removal_timestamp`] count, and only if
-/// they are surely later. The game still keeps some removals that have ended
-/// (#1603), an older save can hold more (#1502), and the game doesn't know every
-/// timestamp (#1541). Any other removal takes no ward, and never changes what a
-/// plain one does.
+/// Compare the recorded removals with each grant separately. Keep the ward
+/// when the order is unknown, for example for some copies (#1541).
 pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: ObjectId) -> bool {
-    let Some(removed_at) = sure_removal_timestamp(state, host) else {
+    let Some(removed_at) = ward_removal_timestamp(state, host) else {
         return true;
     };
     match ward_grant_start(state, source) {
@@ -438,18 +435,11 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
     }
 }
 
-/// The latest plain removal that surely takes the abilities of `host`: Unable
-/// to Scream, Witness Protection, Dress Down, or Azure Beastbinder's effect. A
-/// face-down `host` has none here, so that nothing depends on the card it
-/// hides.
-///
-/// Three others don't count yet. A game saved under rules 91 can still hold
-/// the effect of a Tishana's Tidebinder that phased out, which ended it, and
-/// nothing in the save shows that. A game saved before #1502 was repaired can
-/// still hold the effect of a Wondrous Wasp that phased out and came back. A
-/// game imported from an older infoset export can hold a wrong time for Oko's
-/// (#1711).
-fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+/// The latest removal that reaches granted ward on this face-up permanent.
+/// Use the same live suppression links as for printed abilities. Phasing out
+/// retires both Tidebinder and Wasp links permanently (702.26f). Old saves
+/// can still contain a stale link or an out-of-order Elk timestamp.
+fn ward_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state
         .objects
         .try_get(host)
@@ -463,7 +453,8 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|&&aura| aura != host && removal_aura_applies(state, aura, link))
         .filter_map(|&aura| state.objects.get(aura).v4.layer_timestamp)
-        .max();
+        .max()
+        .max(crate::standard_creatures_v1::removal_timestamp(state, host));
     let Some(eternal) = state
         .eternal_v1
         .as_ref()
@@ -485,7 +476,12 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|(dress, _)| is_creature && dress_down_applies(state, *dress))
         .filter_map(|(dress, _)| state.objects.get(dress.object).v4.layer_timestamp);
-    beastbinders.chain(dress_downs).chain(latest).max()
+    beastbinders
+        .chain(dress_downs)
+        .chain(latest)
+        .chain(crate::eternal_cube_c7c_v1::removal_timestamp(state, host))
+        .chain(crate::eternal_e5a_v1::statics::removal_timestamp(state, host))
+        .max()
 }
 
 /// Whether `aura` is Unable to Scream or Witness Protection, is attached to
