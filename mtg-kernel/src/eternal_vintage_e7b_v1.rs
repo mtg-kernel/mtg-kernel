@@ -2236,8 +2236,10 @@ fn give_back(own: &[Target], chosen: &mut [Target]) {
 /// candidate while it is still legal, so keeping it is a choice too.
 ///
 /// Commandeer itself is a candidate beside others (#1346): it is still on the
-/// stack. Alone it isn't offered. It leaves before the spell resolves, so the
-/// spell would do as little with it as with the target that it keeps.
+/// stack. If no other target is legal, it isn't offered and the slot keeps its
+/// own target, except in the case below. This is a limit: if the kept target
+/// becomes legal again before the spell resolves, the spell hits it. Commandeer
+/// as the target would have left by then.
 ///
 /// A slot can't keep a target that an earlier slot was given if the spell has
 /// to have different ones, such as Force of Vigor (CR 115.3). Then Commandeer is
