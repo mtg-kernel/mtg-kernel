@@ -921,6 +921,7 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if !animated.contains(&(link, controller)) {
                 animated.push((link, controller));
             }
+            crate::eternal_cube_c9b_v1::note_karn_animation(state, object, controller);
         }
         VintageOpV1::TezzeretUntapTargetV1 => {
             let Some(object) = legal_object_target(ctx, state) else {
@@ -964,6 +965,7 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     ids.insert(position, robot);
                 }
                 vintage_state(state).robots.push(link);
+                crate::eternal_cube_c9b_v1::note_robot(state, object);
             }
         }
         VintageOpV1::SagaGainsAbilityV1 { level } => {
