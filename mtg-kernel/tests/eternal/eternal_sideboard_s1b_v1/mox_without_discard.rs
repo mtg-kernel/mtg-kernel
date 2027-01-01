@@ -349,6 +349,56 @@ fn issue1764_voidwalker_cast_asks_the_new_controller_before_entry() {
     }
 }
 
+#[test]
+fn issue1764_phelia_gets_a_counter_only_when_the_mox_returns_under_her_control() {
+    for (actor, owner) in SEATS {
+        let mut state = turn_of(actor);
+        let phelia = put(
+            &mut state,
+            actor,
+            "Phelia, Exuberant Shepherd",
+            Zone::Battlefield,
+        );
+        let mox = put(&mut state, owner, MOX, Zone::Battlefield);
+        let land = put(&mut state, owner, "Forest", Zone::Hand);
+        attack_with(&mut state, vec![phelia], |_, decision| match decision {
+            Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(mox))),
+            _ => None,
+        });
+        assert_eq!(zone(&state, mox), Zone::Exile);
+        let generation = state.objects.get(mox).zone_change_count;
+        pass_until(&mut state, |s| s.step == Step::End);
+        assert_eq!(asked(&mut state), (owner, mox));
+        for discard in [false, true] {
+            let mut branch = state.clone();
+            both(&mut branch, |game| {
+                assert_eq!(asked(game), (owner, mox));
+                assert_eq!(zone(game, mox), Zone::Exile);
+                assert_eq!(game.objects.get(phelia).counters.plus1_plus1, 0);
+                act(game, Action::ChooseEffectOption(u16::from(discard)));
+                settled(game);
+                assert_eq!(game.objects.get(mox).zone_change_count, generation + 1);
+                assert_eq!(
+                    zone(game, mox),
+                    if discard {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    }
+                );
+                assert_eq!(
+                    zone(game, land),
+                    if discard { Zone::Graveyard } else { Zone::Hand }
+                );
+                assert_eq!(
+                    game.objects.get(phelia).counters.plus1_plus1,
+                    i32::from(discard && owner == actor)
+                );
+            });
+        }
+    }
+}
+
 fn check_return(mut state: GameState, owner: PlayerId, mox: ObjectId, land: ObjectId) {
     assert_eq!(asked(&mut state), (owner, mox));
     assert_eq!(zone(&state, mox), Zone::Exile);
