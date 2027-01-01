@@ -511,27 +511,34 @@ fn issue1821_a_robot_after_the_aura_has_left_is_newer_than_karn() {
     }
 }
 
-/// An earlier Unable to Scream: the Robot replaces its Toy and its 0/2, also after the
-/// Aura has left.
+/// Nissa's +1 made the Forest an Elemental, and that effect lasts. The later Robot
+/// replaces this creature type and keeps the land type, also after the Aura has left.
+/// The Forest has three counters from each of the two.
 #[test]
-fn issue1821_a_robot_replaces_an_earlier_toy() {
+fn issue1821_a_robot_replaces_an_earlier_elemental() {
     for me in [P0, P1] {
         let mut state = start(me);
         emblem(&mut state, me);
-        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
-        let target = [Target::Object(host)];
-        enter(
+        let forest = put(&mut state, me, "Forest", Zone::Battlefield);
+        let nissa = enter(
             &mut state,
             me,
-            "Unable to Scream",
-            (&[ManaColor::U], 0),
-            &target,
+            "Nissa, Who Shakes the World",
+            (&[ManaColor::G, ManaColor::G], 3),
+            &[],
         );
-        let swift = reconfigure(&mut state, me, host);
-        emblem_targets(&mut state, host);
+        activate(&mut state, nissa, 0, &[Target::Object(forest)]);
+        settled(&mut state);
+        assert_subtypes(&state, forest, &[Subtype::Forest, Subtype::Elemental]);
+        let swift = reconfigure(&mut state, me, forest);
+        emblem_targets(&mut state, forest);
         for mut state in both(&state) {
             disenchant(&mut state, me, swift);
-            assert_animated(&state, host, &[Subtype::Robot], 3);
+            for card_type in [CardType::Artifact, CardType::Creature, CardType::Land] {
+                assert!(is(&state, forest, card_type));
+            }
+            assert_subtypes(&state, forest, &[Subtype::Forest, Subtype::Robot]);
+            assert_eq!(power_toughness(&state, forest), (6, 6));
         }
     }
 }
