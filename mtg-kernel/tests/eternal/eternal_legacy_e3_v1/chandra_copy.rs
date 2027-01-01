@@ -1152,6 +1152,43 @@ fn issue1699_a_copy_of_monstrous_emergence_uses_the_creature_of_the_original() {
 }
 
 #[test]
+fn issue1699_monstrous_emergence_and_its_copy_use_an_animated_lands_power() {
+    for caster in [P0, P1] {
+        let (mut game, _) = with_chandra(caster);
+        let factory = put(&mut game, caster, "Mishra's Factory", Zone::Battlefield);
+        pool(&mut game, caster, &[], 1);
+        activate(&mut game, factory, 0, &[]);
+        settled(&mut game);
+        put(&mut game, caster, "Sacred Cat", Zone::Battlefield);
+        let victim = put(
+            &mut game,
+            caster.opponent(),
+            "Myr Enforcer",
+            Zone::Battlefield,
+        );
+        let emergence = put(&mut game, caster, "Monstrous Emergence", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::G], 1);
+        cast(&mut game, emergence, &[Target::Object(victim)]);
+        assert!(
+            matches!(next(&mut game), Decision::ChooseCostTargets { candidates, .. }
+            if candidates.contains(&factory))
+        );
+        act(&mut game, Action::ChooseCostTarget(factory));
+        priority(&mut game);
+        assert_eq!(game.stack[0].v4.paid_cost_refs[0].object, factory);
+        compare_replay(game, |state, reload| {
+            resolve_copy_trigger(state, emergence, reload);
+            pass_until(state, |s| s.stack.len() == 1);
+            assert_eq!(state.objects.get(victim).damage, 2, "the copy");
+            checkpoint(state, reload);
+            settled(state);
+            assert_eq!(state.objects.get(victim).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(emergence).zone, Zone::Graveyard);
+        });
+    }
+}
+
+#[test]
 fn issue1699_a_copy_of_grab_the_prize_uses_the_card_discarded_for_the_original() {
     for caster in [P0, P1] {
         for (name, damage) in [("Lightning Bolt", 2), ("Mountain", 0)] {
