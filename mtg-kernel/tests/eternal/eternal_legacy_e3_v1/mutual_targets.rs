@@ -390,20 +390,26 @@ fn countered_bolt(caster: PlayerId, name: &str) -> (GameState, ObjectId, ObjectI
     (state, bolt, counter)
 }
 
-/// Misdirection is still on the stack while it resolves (CR 608.2n), so it can
-/// turn a Counterspell to itself. No other spell is there, so it has to. The
-/// Counterspell finds it gone and does nothing.
-#[test]
-fn issue1346_misdirection_turns_a_counterspell_to_itself() {
+/// `caster` turns the spell that is aimed at their Lightning Bolt to `changer`
+/// itself, which is still on the stack while it resolves (CR 608.2n). That spell
+/// finds it gone and does nothing.
+fn turns_a_counterspell_to_itself(changer: &str) {
     for caster in [P0, P1] {
         for name in ["Counterspell", "Arcane Denial"] {
             let (game, bolt, counter) = countered_bolt(caster, name);
+            // Commandeer also takes the spell, and may leave its target.
+            let (holder, others) = if changer == "Commandeer" {
+                (caster, vec![Target::Object(bolt)])
+            } else {
+                (caster.opponent(), vec![])
+            };
             compare_replay(game, |state, reload| {
-                let (offered, can_finish) =
-                    menu(state, caster, "Misdirection", counter).expect("a target menu");
+                let (mut offered, can_finish) =
+                    menu(state, caster, changer, counter).expect("a target menu");
                 let turning = state.stack.last().unwrap().source;
                 let itself = Target::Object(turning);
-                assert_eq!((offered, can_finish), (vec![itself], false), "{name}");
+                assert_eq!((offered.pop(), can_finish), (Some(itself), false), "{name}");
+                assert_eq!(offered, others, "{name}");
                 let chosen = StackTargetContractV4::of_object(state, turning);
                 shown(state);
                 checkpoint(state, reload);
@@ -411,7 +417,7 @@ fn issue1346_misdirection_turns_a_counterspell_to_itself() {
                 priority(state);
                 assert_eq!(zone(state, turning), Zone::Graveyard);
                 let turned = row(state, counter);
-                assert_eq!(turned.controller, caster.opponent());
+                assert_eq!(turned.controller, holder);
                 assert_eq!(turned.targets, [itself]);
                 assert_eq!(turned.v4.target_contracts, [chosen]);
                 shown(state);
@@ -424,4 +430,15 @@ fn issue1346_misdirection_turns_a_counterspell_to_itself() {
             });
         }
     }
+}
+
+/// No other spell is there, so Misdirection has to take itself.
+#[test]
+fn issue1346_misdirection_turns_a_counterspell_to_itself() {
+    turns_a_counterspell_to_itself("Misdirection");
+}
+
+#[test]
+fn issue1346_commandeer_turns_a_counterspell_to_itself() {
+    turns_a_counterspell_to_itself("Commandeer");
 }

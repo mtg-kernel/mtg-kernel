@@ -2222,6 +2222,10 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 /// keeps its own and is not offered: that target may be in no zone, and then no
 /// player could be shown it (#1353). Otherwise the current target stays a
 /// candidate while it is still legal, so keeping it is a choice too.
+///
+/// Commandeer itself is a candidate beside others (#1346): it is still on the
+/// stack. Alone it isn't offered. It leaves before the spell resolves, so the
+/// spell would do as little with it as with the target that it keeps.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
@@ -2241,11 +2245,19 @@ fn stage_retarget_slot(
                 chosen.push(*current.ok_or("the retargeted spell lost a target")?);
                 slot = slot.saturating_add(1);
             }
-            Some(legal) => break legal,
+            Some(legal) => {
+                let with_itself = crate::engine::with_resolving_row_v1(
+                    state,
+                    &continuation.resolving_item,
+                    |state| crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen),
+                );
+                break with_itself.unwrap_or(legal);
+            }
             None => {
                 // The spell left the stack or has no more slots.
                 if !chosen.is_empty() {
-                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen, None)?;
+                    let resolving = Some(&continuation.resolving_item);
+                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen, resolving)?;
                 }
                 return Ok(false);
             }
