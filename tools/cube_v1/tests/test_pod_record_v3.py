@@ -176,6 +176,26 @@ class PodRecordV3Tests(unittest.TestCase):
             with self.subTest(names=names), self.assertRaisesRegex(pod_record.RecordError, "unknown version"):
                 pod_record.validate_record({**rec_v3, **names})
 
+    def test_panic_reports_source_but_only_the_cap_charges_the_card(self):
+        plan = synth.plan("aa", 0, mirror=0)
+
+        def outcome(p, g, pos):
+            if g["game"] == 0:
+                return "halt", {"kind": "panic", "message": "synthetic"}, 1, 10
+            if g["game"] == 1:
+                return "halt", {"kind": "decision_cap"}, 2, 16384
+            return "draw"
+
+        rec_v2 = synth.record(plan, outcome)
+        for rec in (rec_v2, _upgrade_record_to_v3(rec_v2)):
+            with self.subTest(schema=rec["schema"]):
+                pod_record.validate_record(rec)
+                pid = plan["pod_index"]
+                counts, _ = readers._halts_and_lengths("aa", {pid: rec}, {pid: plan}, {pid: rec["games"]})
+                self.assertEqual(counts["by_stop_kind"], {"panic": 1, "decision_cap": 1})
+                self.assertEqual(counts["by_last_action_source"], {"1": 1, "2": 1})
+                self.assertEqual(counts["by_card_charged"], {"2": 1})
+
     def test_readers_halts_and_lengths_emits_v3_breakdowns_and_preserves_v2(self):
         plan = synth.plan("aa", 0, mirror=0)
         rec_v2 = synth.record(plan, lambda _p, _g, _f: "draw")
