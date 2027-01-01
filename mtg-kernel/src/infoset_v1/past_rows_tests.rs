@@ -720,6 +720,173 @@ fn issue1734_a_choice_expires_when_timetwister_shuffles_away_the_permanent() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn twist(state: &mut GameState, me: PlayerId) {
+    let twister = in_hand(state, me, "Timetwister");
+    cast(
+        state,
+        me,
+        twister,
+        &[(ManaColor::U, 1), (ManaColor::C, 2)],
+        &[],
+    );
+}
+
+/// Each hand after Timetwister has six Forests and one copy in the same
+/// position. Even the caster saw the same draws. Only the shuffle knows
+/// whether that copy is the one that had a name.
+fn paired_draws(state: &GameState, me: PlayerId, first: ObjectId) -> [GameState; 2] {
+    let name = shown(state, first);
+    let mut seen = std::collections::BTreeMap::new();
+    for seed in 1..=128 {
+        let mut game = state.clone();
+        game.resample_future_randomness_for_search_v3(seed);
+        twist(&mut game, me);
+        let cards = all_in_hand(&game, me, name);
+        let &[drawn] = cards.as_slice() else { continue };
+        let hand = &game.players[me.index()].hand;
+        let slot = hand.iter().position(|&id| id == drawn).unwrap();
+        if let Some(other) = seen.remove(&(slot, drawn != first)) {
+            return if drawn == first {
+                [game, other]
+            } else {
+                [other, game]
+            };
+        }
+        seen.insert((slot, drawn == first), game);
+    }
+    panic!("no paired draws for {name}, {me:?}");
+}
+
+/// Leave the spell on the stack for the opponent's decision.
+fn pass_with_spell(state: &mut GameState, me: PlayerId, card: ObjectId) {
+    advance_until_decision(state);
+    act(state, Action::Pass).unwrap();
+    let next = advance_until_decision(state);
+    assert!(matches!(next, Decision::CastSpellOrPass { player, .. } if player == me.opponent()));
+    assert_eq!(state.stack.last().unwrap().source, card);
+}
+
+#[test]
+fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
+    let white = [(ManaColor::W, 1), (ManaColor::C, 2)];
+    for me in BOTH {
+        for (name, path, mana) in [
+            ("Disruptor Flute", "/eternal_v1/s1a/flute_names", &TWO[..]),
+            (
+                "Anointed Peacekeeper",
+                "/eternal_v1/vintage/chosen_names",
+                &white[..],
+            ),
+            (
+                "Pithing Needle",
+                "/eternal_v1/lurrus/needle_names",
+                &ONE[..],
+            ),
+            (
+                "Phyrexian Revoker",
+                "/eternal_v1/e7b/revoker_names",
+                &TWO[..],
+            ),
+        ] {
+            let (mut state, lists) = deal(me, &[name, name, "Timetwister"], &[]);
+            let first = in_hand(&state, me, name);
+            cast(&mut state, me, first, mana, &[]);
+            put(&mut state, first, Zone::Graveyard);
+            settle(&mut state, &[]);
+            let mut games = paired_draws(&state, me, first);
+            let label = format!("{name} on the stack, {me:?}");
+            for game in &mut games {
+                let card = in_hand(game, me, name);
+                float(game, me, mana);
+                act(game, Action::CastSpell(card)).unwrap();
+                pass_with_spell(game, me, card);
+                assert_eq!(rows_at(game, path), 1, "{label}");
+            }
+            for viewer in [me.opponent(), me] {
+                for (mode, export) in EXPORT_MODES {
+                    let at = format!("{label}, {viewer:?}, {mode}");
+                    let [a, b] = games.each_ref().map(|game| {
+                        export(&token_input(game, viewer, &lists)).map(|out| {
+                            assert_eq!(rows_at(&out.state, path), 0, "{at}");
+                            out.bytes
+                        })
+                    });
+                    assert!(
+                        a == b,
+                        "{at}: different exports, {:?} vs {:?}",
+                        a.as_ref().err(),
+                        b.as_ref().err()
+                    );
+                    if mode != "v1" {
+                        a.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1734_explosives_on_the_stack_does_not_need_its_old_charge_count() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[EXPLOSIVES, "Timetwister"], &[]);
+        let card = in_hand(&state, me, EXPLOSIVES);
+        cast_explosives(&mut state, me, card, &[ManaColor::R]);
+        activate(&mut state, me, card, &TWO, &[]);
+        assert_eq!(state.objects.get(card).zone, Zone::Graveyard);
+        twist(&mut state, me);
+        while state.objects.get(card).zone == Zone::Library {
+            propose_and_commit(&mut state, ProposedEvent::draw(me));
+        }
+        assert_eq!(state.objects.get(card).zone, Zone::Hand);
+        float(&mut state, me, &RED);
+        act(&mut state, Action::CastSpell(card)).unwrap();
+        advance_until_decision(&mut state);
+        act(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        pass_with_spell(&mut state, me, card);
+        assert_eq!(rows_at(&state, "/eternal_v1/s1b/explosives"), 1);
+        check_exports(
+            &state,
+            &lists,
+            "Explosives cast again",
+            Next::Priority,
+            |mode, _| mode != "v1",
+        );
+    }
+}
+
+#[test]
+fn issue1734_a_shuffled_chrome_mox_loses_its_imprint() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &["Chrome Mox", BOLT, "Timetwister"], &[]);
+        let mox = in_hand(&state, me, "Chrome Mox");
+        let bolt = in_hand(&state, me, BOLT);
+        cast(&mut state, me, mox, &[], &[bolt]);
+        assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+        let path = "/eternal_v1/e3/imprints";
+        for viewer in BOTH {
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                let id = super::copied_permanent::number(&out, mox).unwrap();
+                let colors = crate::eternal_cards_v1::e3::imprint_mana_colors(&out.state, id);
+                assert_eq!(colors, [ManaColor::R], "{me:?}, {mode}, {viewer:?}");
+            }
+        }
+        put(&mut state, mox, Zone::Graveyard);
+        settle(&mut state, &[]);
+        twist(&mut state, me);
+        assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+        assert_eq!(rows_at(&state, path), 1);
+        check_exports(
+            &state,
+            &lists,
+            "Chrome Mox shuffled away",
+            Next::Priority,
+            |mode, _| mode != "v1",
+        );
+    }
+}
+
 /// Only Forests remain in the caster's hand and library. Both views can
 /// therefore discard the first two cards and compare the result of resolving
 /// the spell, including its move to exile.
