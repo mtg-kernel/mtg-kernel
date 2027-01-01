@@ -773,6 +773,89 @@ fn companion_exempt_v1(
         })
 }
 
+/// In the older modes keep the reveal guard except for a public producer
+/// return whose name the viewer's transcript clears of eventless moves.
+/// A missing transcript, or an aborted cast of any copy, keeps the guard.
+fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut ProjectionV1) {
+    let producer = |def| {
+        matches!(
+            card_name(def),
+            "Recurring Nightmare" | "Oath of Druids" | "Animate Dead"
+        )
+    };
+    if !projection.revealed.iter().copied().any(producer) {
+        return;
+    }
+    let Ok(evidence) = reveal_evidence_v4(input, RevealSourceV4::State) else {
+        return;
+    };
+    let history = &input.state.engine.event_history;
+    let returns: BTreeSet<_> = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange])
+        .filter_map(|(at, event)| {
+            let crate::event::CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Hand,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            if !projection.event_observed[at].contains(object) {
+                return None;
+            }
+            let def = own_card_v1(input.state, *object);
+            projection
+                .entries
+                .contains(&(projection.event_items[at], def))
+                .then_some(def)
+        })
+        .collect();
+    projection.revealed.retain(|&def| {
+        !producer(def)
+            || evidence
+                .possible_eventless_moves
+                .iter()
+                .any(|&other| card_name(other) == card_name(def))
+            || !returns.contains(&def)
+    });
+}
+
+/// The public return of a waiting source supplies one name in hand.
+/// A later unidentified put-back or same-name departure breaks this
+/// proof. Never consult the actual occupants of the hidden hand.
+fn returned_source_in_hand(
+    state: &GameState,
+    projection: &ProjectionV1,
+    id: ObjectId,
+) -> Option<u32> {
+    let end = projection.last_span(id)?.end?;
+    let def = own_card_v1(state, id);
+    (end.entered
+        && end.from == Zone::Battlefield
+        && end.zone == Zone::Hand
+        && projection.entries.contains(&(end.item, def))
+        && !projection
+            .departures
+            .iter()
+            .any(|&(item, other)| item > end.item && card_name(other) == card_name(def))
+        && !projection.transfers.iter().any(|t| {
+            t.item > end.item
+                && t.owner == state.objects.get(id).owner
+                && t.dir == super::projection::TransferDirV1::PutBack
+        })
+        && waiting_rows_v1(state)
+            .filter_map(|row| row.v4.ability_source_contract)
+            .any(|source| {
+                source.source == id
+                    && source.zone_change_count.checked_add(1) == Some(end.last_gen)
+                    && source.card_def == def
+                    && matches!(card_name(def), "Recurring Nightmare" | "Oath of Druids")
+            }))
+    .then_some(end.last_gen)
+}
+
 /// The outcome of amendment 43.8's `same_name_hand` tests over the live
 /// references (amendment 43.10 and lead ruling 19).
 #[derive(Debug, Default)]
@@ -2152,15 +2235,15 @@ fn standstill_sacrifices_v1(state: &GameState) -> impl Iterator<Item = (usize, [
 /// that was sacrificed for its own damage, and Standstill's sacrifice. Another
 /// field or the row of the trigger names it, so write it next to the
 /// generation for the walk. Version 1 doesn't, and refuses these games.
-/// The proof of another permanent, such as Absorbing Man, reaches further
-/// back than any link here, so its games stay refused in every version.
 fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
     use crate::event::CommittedEvent as E;
     let kinds = [crate::event_history_v1::EventKindV1::FixedDamageDepartureV3];
     let departures = state.engine.event_history.of_kinds_v2(&kinds);
     let departures = departures.filter_map(|(at, event)| match event {
         E::FixedDamageDepartureV3 { departure }
-            if card_name(departure.facts.source.card_def) == "Mogg Fanatic" =>
+            if card_name(departure.facts.source.card_def) == "Mogg Fanatic"
+                || (card_name(departure.facts.source.card_def) == "Goblin Bombardment"
+                    && departure.snapshot.name == crate::eternal_cube_c8c_v1::ABSORBING_MAN) =>
         {
             let row = "/FixedDamageDepartureV3/departure/snapshot";
             Some((at, row, departure.facts.source.source))
@@ -2196,8 +2279,9 @@ fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, Object
         .flatten()
 }
 
-/// Mogg Fanatic was sacrificed for its own damage. For the rest of the game
-/// the engine compares the saved permanent, its sacrifice and departure, the
+/// Mogg Fanatic or a copy of Goblin Bombardment was sacrificed for its
+/// own damage. The engine keeps comparing the saved permanent, its
+/// sacrifice and departure, the
 /// ability as it was paid for and the ability as it left the stack. Both
 /// copies of the ability name the target too. All of this was public.
 fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
@@ -2232,6 +2316,24 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
         let mut rows = vec![saved_at];
         rows.extend((saved_at + 1..at).filter(leaves));
         rows.extend(&abilities);
+        // Absorbing Man's payment also proves the copy that was active
+        // when he left. Keep the application, the saved printing and the
+        // last battlefield form with this incarnation, even after resolution.
+        let copying = card_name(source.card_def) == "Goblin Bombardment";
+        if copying {
+            let applied = history.of_kinds_v2(&[K::CopyEntryProvenanceV1]);
+            rows.extend(applied.filter_map(|(i, event)| {
+                let E::CopyEntryProvenanceV1 { journal } = event else {
+                    return None;
+                };
+                matches!(&**journal, crate::copy_entry_v1::ProvenanceV1::AbsorbingCopyApplied { host, .. }
+                    if i < saved_at && (host.object, host.zone_change_count) == (card, g)).then_some(i)
+            }));
+            rows.extend((saved_at + 1..at).filter(|&i| {
+                matches!(&history[i], E::LeftBattlefieldCopyV1 { source, .. }
+                    if (source.source, source.zone_change_count) == (card, g))
+            }));
+        }
         let targets = item
             .v4
             .target_contracts
@@ -2252,7 +2354,16 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
                 .extend(targets.map(|(target, _)| (at, target)));
             continue;
         }
-        links.keep_together(export, (card, g), &rows, 1);
+        links.keep_card(
+            export,
+            (card, g),
+            &RecordCardV1 {
+                rows,
+                last: g,
+                moves: 1,
+                copy: copying.then_some(g),
+            },
+        );
         for target in targets {
             links.keep_together(export, target, &abilities, 0);
         }
@@ -2527,6 +2638,110 @@ fn export_versioned(
     }
     let state = input.state;
     require_curator_legacy_absence(state)?;
+    let pending = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_deref();
+    let hand_choice = pending.and_then(|pending| {
+        use crate::linked_aura_operation_v1::GeneralChoiceV36;
+        match &pending.choice {
+            GeneralChoiceV36::ShowAndTellV1 { choice, .. }
+                if visibility_v2 && choice.physical.is_none() =>
+            {
+                Some((pending, choice.player))
+            }
+            _ => None,
+        }
+    });
+    if let Some((pending, chooser)) = hand_choice {
+        crate::linked_aura_operation_v1::validate(state).map_err(record_refusal_v1)?;
+        // Project the world before resolution. The live checkpoint
+        // contains both hands, the earlier player's private answer
+        // and a digest of the original world. None can be copied.
+        let origin = ExportInputV1 {
+            state: &pending.original,
+            journal: pending.original.observation_journal.notes(),
+            viewer: input.viewer,
+            decklists: input.decklists,
+            marks: input.marks,
+        };
+        let mut out = export_canonical(&origin, options, true, recovery_v3, reveal_source)?;
+        replay_show_choice(&mut out, pending, chooser, input.viewer).map_err(record_refusal_v1)?;
+        let labels: Vec<_> = out.handles.iter().map(HandleV1::label).collect();
+        out.bytes = canonical_bytes_with_schema(&out.state, &labels, out.schema);
+        out.sha256 = format!("{:x}", Sha256::digest(&out.bytes));
+        return Ok(out);
+    }
+    export_canonical(input, options, visibility_v2, recovery_v3, reveal_source)
+}
+
+/// Let the engine issue its own checkpoint in the projected game. The
+/// active player chooses first if eligible. Reapply only the viewer's own
+/// answer, otherwise decline. An empty projected menu is skipped as usual.
+fn replay_show_choice(
+    out: &mut InfosetV1,
+    pending: &crate::eternal_sideboard_s1b_v1::meddling_mage_entry::CheckpointV1,
+    chooser: PlayerId,
+    viewer: PlayerId,
+) -> Result<(), String> {
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::linked_aura_operation_v1::{
+        self as linked, GeneralAnswerV36, GeneralChoiceV36, OperationV1,
+    };
+    let state = &mut out.state;
+    match &pending.operation {
+        OperationV1::Advance => {}
+        OperationV1::Step(Action::Pass) => {
+            crate::engine::issue_standing_decision_v1(state)?;
+            step(state, Action::Pass)?;
+        }
+        _ => return Err("Show and Tell did not start with priority passing".into()),
+    }
+    let first = advance_until_decision(state);
+    if matches!(first, Decision::ChooseEffectTargets { player, .. } if player == state.active_player && player != chooser)
+    {
+        let selected = match pending.answers.as_slice() {
+            [GeneralAnswerV36::ShowAndTellV1 { choice, selected }] if choice.player == viewer => {
+                selected.map(|source| source.source)
+            }
+            _ => None,
+        };
+        let action = match selected {
+            Some(id) => {
+                let slot = out
+                    .tracked_natives
+                    .iter()
+                    .position(|&native| native == id)
+                    .ok_or("Show and Tell lost the viewer's card")?;
+                Action::ChooseEffectTarget(Target::Object(ObjectId(slot as u32)))
+            }
+            None => Action::FinishEffectSelection,
+        };
+        step(state, action)?;
+        advance_until_decision(state);
+    }
+    let current = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_ref();
+    if !matches!(current.map(|p| &p.choice), Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. })
+        if choice.physical.is_none() && choice.player == chooser)
+    {
+        return Err("Show and Tell has no matching choice in the projected hand".into());
+    }
+    linked::validate(state)
+}
+
+fn export_canonical(
+    input: &ExportInputV1<'_>,
+    options: ExportOptionsV1,
+    visibility_v2: bool,
+    recovery_v3: bool,
+    reveal_source: Option<RevealSourceV4<'_>>,
+) -> Result<InfosetV1, ExportErrorV1> {
+    let state = input.state;
     let reveal_evidence_v4 = reveal_source
         .map(|source| reveal_evidence_v4(input, source))
         .transpose()?;
@@ -2707,6 +2922,8 @@ fn export_versioned(
         projection
             .revealed
             .clone_from(&evidence.possible_eventless_moves);
+    } else if visibility_v2 {
+        public_producer_returns(input, &mut projection);
     }
     // Version 1 refuses all these games, with or without equal cards.
     if visibility_v2
@@ -3171,11 +3388,30 @@ fn export_versioned(
             bound_names.extend(std::iter::repeat_n(def, count));
         }
     }
-    if reveal_evidence_v4.is_some() && pinned_defs(opp).iter().any(|id| bound_names.contains(id)) {
-        return Err(refuse(
-            RefusalCodeV1::R7,
-            "reveal-name bound overlaps an unresolved physical pin",
-        ));
+    let mut known_pins = BTreeMap::new();
+    if reveal_evidence_v4.is_some() {
+        for &id in &pinned_untracked {
+            let object = state.objects.get(id);
+            if object.owner != opp || !bound_names.contains(&object.card_def) {
+                continue;
+            }
+            let Some(g) = returned_source_in_hand(state, &projection, id) else {
+                return Err(refuse(
+                    RefusalCodeV1::R7,
+                    "reveal-name bound overlaps an unresolved physical pin",
+                ));
+            };
+            known_pins.insert(id, g);
+        }
+        // Each proven pin has already been subtracted from the refill pool.
+        for &id in known_pins.keys() {
+            if let Some(i) = bound_names
+                .iter()
+                .position(|&def| def == own_card_v1(state, id))
+            {
+                bound_names.swap_remove(i);
+            }
+        }
     }
     for f in projection
         .hand_facts
@@ -3324,6 +3560,12 @@ fn export_versioned(
             .ok_or_else(|| refuse(RefusalCodeV1::R7, "no feasible joint pin allocation"))?
     };
     for ((id, pin), zone) in opp_pins.iter().zip(&pin_inputs).zip(&zones) {
+        if known_pins.contains_key(id) && *zone != Zone::Hand {
+            return Err(refuse(
+                RefusalCodeV1::R7,
+                "a known return must occupy a hand slot",
+            ));
+        }
         pin_zone.insert(*id, (*zone, u32::from(*zone != pin.last_zone)));
     }
     for id in pinned_untracked
@@ -3441,7 +3683,7 @@ fn export_versioned(
             let (known_name, pinned) = match fills[i] {
                 FillV1::Pin { object, .. } => {
                     new_id.insert(object, handles.len() as u32);
-                    (false, true)
+                    (known_pins.contains_key(&object), true)
                 }
                 FillV1::KnownName(_) => (true, false),
                 FillV1::Refill(_) => (false, false),
@@ -4147,7 +4389,14 @@ fn export_versioned(
         });
     }
     for (i, f) in fills.iter().enumerate() {
-        if let FillV1::KnownName(_) = f {
+        if let FillV1::Pin { object, .. } = f {
+            if let Some(&g) = known_pins.get(object) {
+                hand_knowledge[v.index()][opp.index()].push(HandKnowledgeEntry {
+                    object: ObjectId(slot_id[i]),
+                    zone_change_count: phi(*object, g).unwrap_or(1),
+                });
+            }
+        } else if let FillV1::KnownName(_) = f {
             hand_knowledge[v.index()][opp.index()].push(HandKnowledgeEntry {
                 object: ObjectId(slot_id[i]),
                 zone_change_count: 1,
