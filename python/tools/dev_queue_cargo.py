@@ -31,7 +31,10 @@ def validate(command: list[str], jobs: int, cached: bool) -> None:
     if not jobs or not args or args[0] not in ("build", "check", "test", "clippy"):
         raise ValueError("specify --build-jobs for a direct cargo build, check, test or clippy")
     for arg in args:
-        if arg.split("=", 1)[0] in ("--jobs", "--config") or re.fullmatch(r"-[a-zA-Z]*j.*", arg):
+        # -F and -p consume the rest of a short option cluster as their
+        # value. A j before the value still overrides the worker limit.
+        short = re.split("[Fp]", arg, maxsplit=1)[0]
+        if arg.split("=", 1)[0] in ("--jobs", "--config") or re.match(r"-[a-zA-Z]*j", short):
             raise ValueError("use --build-jobs instead of overriding Cargo jobs")
     if not {"--locked", "--frozen"}.intersection(args):
         raise ValueError("Cargo commands must use --locked or --frozen")

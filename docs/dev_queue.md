@@ -54,6 +54,20 @@ attempts, including failed checks, interrupted work and waiting. A fast
 admission or a cache hit alone says nothing about the test result. Before
 launch, `no_room` is exit 3 and `refused` is exit 6. A child can also return
 those codes, so keep the events with its output.
+
+Allow the enclosing shell time for the queue wait, runtime, physical
+return and cleanup. A supervisor can wait up to 30 seconds for a ledger
+writer after returning its CPUs. Keep it running through cleanup.
+If the final ledger write fails, `cleanup_failed` carries the request ID
+and exit status instead of `released`. Preserve the output and ask the
+operator to reconcile the hold. An exit without a matching release does
+not establish cleanup. Never resubmit a command on that basis.
+
+An I/O error publishing an optional cache receipt after a successful
+postflight emits `cache_error` without replacing the command's result.
+Check the receipt before relying on reuse. A changed input during a run
+still invalidates the result.
+
 An immediate-mode wrapper can pass `--no-room-token` with a fresh
 `uuid.uuid4().hex` for each call. Treat exit 3 as a capacity refusal only
 when the same invocation emits a JSON event with `no_room` and the exact

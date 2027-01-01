@@ -361,6 +361,7 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
     pid, born = slots.self_identity()
     acquired = expires = None
     returned = False
+    result = cleanup_error = None
     reason = None
 
     def check_wait():
@@ -406,7 +407,14 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                 if code == slots.EXIT_HELD and token and present(retry_path(token)):
                     return code
                 if args.cargo_cache and code == 0 and time.monotonic() < expires:
-                    cargo.publish(limits.cargo_cache, key)
+                    # The command and its postflight succeeded. Only optional
+                    # publication remains. Do not turn an I/O error here into
+                    # an apparent test failure or a reason to run it twice.
+                    try:
+                        cargo.publish(limits.cargo_cache, key)
+                    except OSError as exc:
+                        report(cache_error=key, reason=str(exc))
+                result = code
                 break
             except Busy as exc:
                 if acquired is not None:
@@ -421,11 +429,20 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
     finally:
         # A CPU supervisor that did not return cannot prove its entire tree
         # is gone. Keep any active reservation for explicit inspection.
-        with transaction() as db:
-            db.execute("DELETE FROM requests WHERE id=? AND (active=0 OR ?)", (key, returned))
-    report(released=key, exit_code=code, run_seconds=round(time.monotonic() - acquired, 3),
-           total_seconds=round(time.monotonic() - started, 3))
-    return code
+        try:
+            # The CPU mutex is no longer held. Allow a transient ledger
+            # writer to finish without extending any admission or job limit.
+            with transaction(timeout=30.0 if returned else 5.0) as db:
+                db.execute("DELETE FROM requests WHERE id=? AND (active=0 OR ?)", (key, returned))
+        except (sqlite3.Error, OSError) as exc:
+            if result is None:
+                # A prelaunch retry requires positive proof of cleanup.
+                raise
+            cleanup_error = str(exc)
+    end = time.monotonic()
+    event = dict(released=key) if cleanup_error is None else dict(cleanup_failed=key, reason=cleanup_error)
+    report(**event, exit_code=result, run_seconds=round(end - acquired, 3), total_seconds=round(end - started, 3))
+    return result
 
 
 @contextmanager

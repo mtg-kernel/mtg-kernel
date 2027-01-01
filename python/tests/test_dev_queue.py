@@ -698,6 +698,56 @@ class AdmissionTests(QueueCase):
             self.assertEqual(slots.EXIT_HELD, queue.main(self.cli()[4:]))
         self.assertEqual([], self.rows())
 
+    def test_final_ledger_lock_preserves_status_and_leaves_hold(self):
+        transaction = queue.transaction
+        completed = []
+
+        def finish(*args, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            on_claim(dict(id=claim_id, cores=self.cpus[:1]))
+            (self.folder / f"claim-{claim_id}.json").unlink()
+            completed.append(claim_id)
+            return 19
+
+        def locked(*, timeout=5):
+            if completed:
+                self.assertEqual(timeout, 30)
+                raise sqlite3.OperationalError("database is locked")
+            return transaction(timeout=timeout)
+
+        with patch.object(slots, "run", side_effect=finish), patch.object(queue, "report") as events, \
+                patch.object(queue, "transaction", side_effect=locked):
+            self.assertEqual(queue.main(self.cli()[4:]), 19)
+        key, = completed
+        self.assertEqual([(row["id"], row["active"]) for row in self.rows()], [(key, 1)])
+        last = events.call_args.kwargs
+        self.assertEqual((last["cleanup_failed"], last["exit_code"]), (key, 19))
+        self.assertNotIn("released", last)
+
+    def test_no_retry_if_prelaunch_grant_could_not_be_released(self):
+        transaction = queue.transaction
+        token = uuid.uuid4().hex
+
+        def with_loss(*args, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            on_claim(dict(id=claim_id, cores=self.cpus[:1]))
+            (self.folder / f"claim-{claim_id}.json").unlink()
+            slots.write_json(queue.retry_path(token), dict(id=claim_id, reason="busy"))
+            return slots.EXIT_HELD
+
+        def locked(*, timeout=5):
+            if queue.retry_path(token).exists():
+                raise sqlite3.OperationalError("database is locked")
+            return transaction(timeout=timeout)
+
+        with patch.object(slots, "run", side_effect=with_loss) as run, patch.object(queue, "report") as events, \
+                patch.object(queue, "transaction", side_effect=locked):
+            self.assertEqual(queue.main(self.cli("--no-room-token", token)[4:]), slots.EXIT_REFUSED)
+        run.assert_called_once()
+        self.assertEqual(self.rows()[0]["active"], 1)
+        self.assertIn("refused", events.call_args.kwargs)
+        self.assertFalse(any("not_started" in call.kwargs for call in events.call_args_list))
+
     def test_interrupted_owner_leaves_hold(self):
         def interrupt(*a, claim_id, on_claim, **kw):
             self.cpu(claim_id)
@@ -1066,6 +1116,30 @@ class CargoTests(QueueCase):
             with self.subTest(args=argv), self.assertRaises(ValueError):
                 cargo.validate(argv, jobs, cache)
         cargo.validate(["cargo", "test", "--locked", "--", "-j"], 2, True)
+        for arg in ("-Fjson", "-pjson-utils", "-vFjson", "-vpjson-utils"):
+            cargo.validate(["cargo", "test", "--locked", arg], 1, False)
+        for arg in ("-j4", "-vj2", "-qj", "-vjFjson"):
+            with self.subTest(arg=arg), self.assertRaisesRegex(ValueError, "--build-jobs"):
+                cargo.validate(["cargo", "test", "--locked", arg], 1, False)
+
+    def test_cache_publication_io_error_does_not_replace_success(self):
+        def finish(*args, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            on_claim(dict(id=claim_id, cores=self.cpus[:1]))
+            (self.folder / f"claim-{claim_id}.json").unlink()
+            return 0
+
+        cmd = self.cli("--build-jobs", "1", "--cargo-cache")
+        cmd[cmd.index("--") + 1:] = ["cargo", "test", "--locked"]
+        with patch.object(slots, "run", side_effect=finish) as run, patch.object(queue, "report") as events, \
+                patch.object(cargo, "publish", side_effect=PermissionError("hard link denied")):
+            self.assertEqual(queue.main(cmd[4:]), 0)
+        run.assert_called_once()
+        key = run.call_args.kwargs["claim_id"]
+        events.assert_any_call(cache_error=key, reason="hard link denied")
+        self.assertEqual(events.call_args.kwargs["released"], key)
+        self.assertEqual(events.call_args.kwargs["exit_code"], 0)
+        self.assertEqual(self.rows(), [])
 
     def test_reuse_reexecutes_and_a_failed_run_invalidates(self):
         paths = []
