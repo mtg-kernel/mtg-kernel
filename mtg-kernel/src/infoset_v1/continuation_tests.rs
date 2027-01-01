@@ -6043,17 +6043,24 @@ mod copied_permanent {
         }
     }
 
-    /// Pithing Needle names the back face of the opponent's Tamiyo. Both
-    /// players know the name, so every export keeps it and plays on (#1828).
+    /// The opponent's Tamiyo is a planeswalker and Pithing Needle names that
+    /// face. Both players know the name, so every export keeps it, stops her
+    /// abilities and plays on (#1828).
     #[test]
     fn issue1828_a_named_back_face_stays_in_every_export() {
-        use crate::eternal_lurrus_v1::{needle_menu, ChosenCardNameV1};
+        use crate::eternal_lurrus_v1::{activation_allowed, needle_menu, ChosenCardNameV1};
 
         let [needle, student] = ["Pithing Needle", "Tamiyo, Inquisitive Student"];
         for me in BOTH {
             let (mut state, lists) = deal(me, &[needle], &[student]);
             let tamiyo = in_hand(&state, me.opponent(), student);
             put(&mut state, tamiyo, Zone::Battlefield);
+            for _ in 0..3 {
+                propose_and_commit(&mut state, ProposedEvent::draw(me.opponent()));
+            }
+            settle(&mut state, &[]);
+            assert_eq!(state.objects.get(tamiyo).v4.face_index, 1);
+            assert!(activation_allowed(&state, tamiyo));
             let needle = in_hand(&state, me, needle);
             cast_to_copy_choice(&mut state, me, needle, &[(ManaColor::C, 1)], &[]);
             let back = ChosenCardNameV1::Back { back: def(student) };
@@ -6061,14 +6068,22 @@ mod copied_permanent {
             let option = menu.iter().position(|&name| name == back).unwrap();
             act(&mut state, Action::ChooseEffectOption(option as u16)).unwrap();
             settle(&mut state, &[]);
+            assert!(!activation_allowed(&state, tamiyo));
             let label = format!("a named back face, {me:?}");
-            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            // To Tamiyo's controller's next main phase.
+            check_exports(&state, &lists, &label, Next::Turns(1), |_, _| true);
             for (mode, export) in EXPORT_MODES {
                 for viewer in BOTH {
                     let out = export(&token_input(&state, viewer, &lists)).unwrap();
                     let names = &out.state.eternal_v1.as_ref().unwrap().lurrus.needle_names;
                     let names: Vec<_> = names.iter().map(|&(_, name)| name).collect();
                     assert_eq!(names, [back], "{label}, {mode}, {viewer:?}");
+                    let battlefield = &out.state.players[me.opponent().index()].battlefield;
+                    let [tamiyo] = battlefield.as_slice() else {
+                        panic!("{label}, {mode}, {viewer:?}: {battlefield:?}");
+                    };
+                    assert_eq!(out.state.objects.get(*tamiyo).v4.face_index, 1);
+                    assert!(!activation_allowed(&out.state, *tamiyo));
                 }
             }
         }

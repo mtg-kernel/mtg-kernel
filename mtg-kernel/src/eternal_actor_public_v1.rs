@@ -58,13 +58,15 @@ pub enum EntryOptionV1 {
     CreatureType(Subtype),
     CardName {
         printing: u16,
-        /// Present only for the name of the printing's back face.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        back_face: bool,
     },
     PayLifeToEnterUntapped {
         life: u8,
         pay: bool,
+    },
+    /// The name of the printing's back face. A variant of its own, so a reader
+    /// that doesn't know it refuses it instead of reading the front name.
+    BackFaceName {
+        printing: u16,
     },
 }
 
@@ -134,9 +136,10 @@ pub fn entry_option_v1(
                 .get(index)
                 .ok_or_else(|| RlContractError("missing public card name".into()))?;
             let (printing, back_face) = named_printing(named);
-            EntryOptionV1::CardName {
-                printing,
-                back_face,
+            if back_face {
+                EntryOptionV1::BackFaceName { printing }
+            } else {
+                EntryOptionV1::CardName { printing }
             }
         }
         "Bridgeworks Battle" => {
@@ -677,10 +680,7 @@ mod tests {
             };
             assert_eq!(
                 entry_option_v1(&state, &action, None).unwrap(),
-                Some(EntryOptionV1::CardName {
-                    printing: named,
-                    back_face: false
-                })
+                Some(EntryOptionV1::CardName { printing: named })
             );
             assert!(
                 crate::eternal_lurrus_v1::answer_entry_choice(&mut state, selected as u16).unwrap()
@@ -710,8 +710,24 @@ mod tests {
         }
     }
 
-    /// The name of a back face is told apart from the name of its front, and
-    /// the rows of a front name stay as they were (#1828).
+    /// The public rows as they were before back faces could be named.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    enum OldEntryOption {
+        CreatureType(Subtype),
+        CardName { printing: u16 },
+        PayLifeToEnterUntapped { life: u8, pay: bool },
+    }
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldChosenName {
+        source: CardStableRefV1,
+        named_card_id: u16,
+    }
+
+    /// The name of a back face is told apart from the name of its front. The
+    /// rows of a front name stay as they were, and an older reader refuses
+    /// those of a back name (#1828).
     #[test]
     fn issue1828_a_named_back_face_has_its_own_public_row() {
         use crate::eternal_lurrus_v1::{answer_entry_choice, needle_menu};
@@ -719,7 +735,14 @@ mod tests {
         let battle = crate::card_def::card_id_by_name("Bridgeworks Battle").unwrap();
         for player in [PlayerId::P0, PlayerId::P1] {
             let mut state = ready_state_for(player);
-            put(&mut state, player, "Bridgeworks Battle", Zone::Battlefield);
+            let opponent = player.opponent();
+            let land = put(
+                &mut state,
+                opponent,
+                "Bridgeworks Battle",
+                Zone::Battlefield,
+            );
+            state.objects.get_mut(land).v4.face_index = 1;
             let needle = put(&mut state, player, "Pithing Needle", Zone::Battlefield);
             let count = needle_menu(&state, player).len();
             let mut faces = Vec::new();
@@ -731,12 +754,10 @@ mod tests {
                     option_count: count as u16,
                 };
                 let option = entry_option_v1(&state, &action, None).unwrap().unwrap();
-                let EntryOptionV1::CardName {
-                    printing,
-                    back_face,
-                } = option
-                else {
-                    panic!("expected a card name, got {option:?}");
+                let (printing, back_face) = match option {
+                    EntryOptionV1::CardName { printing } => (printing, false),
+                    EntryOptionV1::BackFaceName { printing } => (printing, true),
+                    other => panic!("expected a card name, got {other:?}"),
                 };
                 if printing != battle {
                     assert!(!back_face);
@@ -753,15 +774,20 @@ mod tests {
                     (row.named_card_id, row.named_back_face),
                     (battle, back_face)
                 );
-                let option = serde_json::to_value(&option).unwrap();
-                let row = serde_json::to_value(row).unwrap();
+                let option = serde_json::to_string(&option).unwrap();
+                let old_option = serde_json::from_str::<OldEntryOption>(&option);
+                let row = serde_json::to_string(row).unwrap();
+                let old_row = serde_json::from_str::<OldChosenName>(&row);
                 if back_face {
-                    assert_eq!(option["CardName"]["back_face"], true);
-                    assert_eq!(row["named_back_face"], true);
+                    assert_eq!(
+                        option,
+                        format!(r#"{{"BackFaceName":{{"printing":{battle}}}}}"#)
+                    );
+                    assert!(old_option.is_err() && old_row.is_err());
                 } else {
-                    let old = serde_json::json!({"CardName": {"printing": battle}});
-                    assert_eq!(option, old);
-                    assert!(row.get("named_back_face").is_none());
+                    assert_eq!(option, format!(r#"{{"CardName":{{"printing":{battle}}}}}"#));
+                    assert!(old_option.is_ok());
+                    assert_eq!(serde_json::to_string(&old_row.unwrap()).unwrap(), row);
                 }
             }
             assert_eq!(faces, [false, true]);

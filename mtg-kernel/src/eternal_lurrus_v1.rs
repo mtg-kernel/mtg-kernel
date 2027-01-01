@@ -1462,7 +1462,8 @@ pub(crate) fn activation_allowed(state: &GameState, source: ObjectId) -> bool {
     !lurrus.needle_names.iter().any(|(needle, named)| {
         link_live_in(state, *needle, Zone::Battlefield)
             && active_named(state, needle.object, PITHING_NEEDLE)
-            && named.name().expect("the chosen name is in the registry") == name
+            // A saved name that no card has stops nothing.
+            && named.name() == Some(name)
     })
 }
 
@@ -1546,13 +1547,13 @@ fn colors_spent(state: &GameState, spell: ObjectId) -> u8 {
 pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
     let mut options: Vec<u16> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
-    for id in visible_definitions(state, player) {
-        let name = CARD_DEFS[usize::from(id)].object_name;
+    for object in visible_objects(state, player) {
+        let name = CARD_DEFS[usize::from(object.card_def)].object_name;
         if name.is_empty() || names.contains(&name) {
             continue;
         }
         names.push(name);
-        options.push(id);
+        options.push(object.card_def);
     }
     options.sort_unstable();
     options
@@ -1560,16 +1561,27 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
 
 /// Every name `player` may choose for a Pithing Needle, in menu order: the
 /// front names, then the back names of the double-faced cards among the same
-/// visible objects, by ascending definition id. A player may choose the name
-/// of either face, and naming one doesn't name the other (201.4). The back
-/// names come last, so each front name keeps its place in the menu.
+/// objects that are in a public zone, by ascending definition id. A player may
+/// choose the name of either face, and naming one doesn't name the other
+/// (201.4). The back names come last, so each front name keeps its place in
+/// the menu. A card in `player`'s hand adds no back name, because the length
+/// of the menu would then tell that the hand holds a double-faced card.
 pub fn needle_menu(state: &GameState, player: PlayerId) -> Vec<ChosenCardNameV1> {
     let mut menu: Vec<ChosenCardNameV1> = needle_name_options(state, player)
         .into_iter()
         .map(ChosenCardNameV1::Front)
         .collect();
     let mut names: Vec<&str> = menu.iter().filter_map(|option| option.name()).collect();
-    let mut backs = visible_definitions(state, player);
+    let mut backs: Vec<u16> = visible_objects(state, player)
+        .into_iter()
+        .filter(|object| {
+            matches!(
+                object.zone,
+                Zone::Battlefield | Zone::Graveyard | Zone::Exile | Zone::Stack
+            )
+        })
+        .map(|object| object.card_def)
+        .collect();
     backs.sort_unstable();
     for back in backs {
         // A token's name isn't a card name.
@@ -1585,9 +1597,9 @@ pub fn needle_menu(state: &GameState, player: PlayerId) -> Vec<ChosenCardNameV1>
     menu
 }
 
-/// The definitions of the objects `player` can see, as
-/// [`needle_name_options`] describes them, with repeats.
-fn visible_definitions(state: &GameState, player: PlayerId) -> Vec<u16> {
+/// The objects `player` can see, as [`needle_name_options`] describes them,
+/// except those without a registered definition. An object can come twice.
+fn visible_objects(state: &GameState, player: PlayerId) -> Vec<&GameObject> {
     let mut objects: Vec<ObjectId> = Vec::new();
     for seat in [PlayerId::P0, PlayerId::P1] {
         objects.extend(state.players[seat.index()].battlefield.iter().copied());
@@ -1600,8 +1612,7 @@ fn visible_definitions(state: &GameState, player: PlayerId) -> Vec<u16> {
         .into_iter()
         .filter_map(|object| state.objects.try_get(object))
         .filter(|live| live.v4.face_down_v1.is_none())
-        .map(|live| live.card_def)
-        .filter(|&id| usize::from(id) < CARD_DEFS.len())
+        .filter(|live| usize::from(live.card_def) < CARD_DEFS.len())
         .collect()
 }
 
