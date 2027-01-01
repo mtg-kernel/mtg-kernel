@@ -395,9 +395,9 @@ fn enter_together(
     }
 }
 
-/// Show and Tell puts a Painter and a Dress Down in together. The Painter had its
-/// ability as it entered (614.12), so it owes a color. The game asks once Dress Down
-/// is gone, as before.
+/// This pins the late prompt kept since December (`1449-conditions-1.md`, line 62).
+/// Show and Tell puts both cards in together, so CR 614.12 requires the color
+/// before either enters. The engine still waits until Dress Down leaves.
 #[test]
 fn issue1449_a_painter_that_enters_together_with_dress_down_still_chooses() {
     for player in [P0, P1] {
