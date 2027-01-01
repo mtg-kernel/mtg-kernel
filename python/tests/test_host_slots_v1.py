@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import StringIO
@@ -849,42 +849,111 @@ class StalledPublicationTests(StalledMutexCase):
             self.assertEqual(list(self.folder.iterdir()), [])
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
-    def refuse_release(self, times):
-        """A patch under which the record cannot be deleted that often, as while a scanner has it open on Windows."""
-        unlink, left = Path.unlink, [times]
+    @contextmanager
+    def pauses(self, meanwhile=None):
+        """A pause only moves the clock, and the list gets its length. `meanwhile` happens during the first one."""
+        pending, lengths = [meanwhile] if meanwhile else [], []
 
-        def refused(path, *args, **kwargs):
-            if path == self.path / "owner.json" and left[0] > 0:
-                left[0] -= 1
+        def sleep(seconds):
+            lengths.append(seconds)
+            self.clock.advance(seconds)
+            if pending:
+                pending.pop()()
+
+        with patch.object(self.clock, "sleep", sleep):
+            yield lengths
+
+    @contextmanager
+    def refused(self, step, seconds):
+        """One step of A's release is refused until the tool has paused for so long: reading the record or deleting it,
+        as while a scanner has it open on Windows, or removing the directory."""
+        target = self.path if step == "rmdir" else self.path / "owner.json"
+        place = slots if step == "read_shared" else Path
+        action, until = getattr(place, step), self.clock.now + seconds
+
+        def refuse(path, *args, **kwargs):
+            if path == target and threading.get_ident() == self.main and self.clock.now < until:
                 raise PermissionError(errno.EACCES, "simulated")
-            unlink(path, *args, **kwargs)
+            return action(path, *args, **kwargs)
 
-        return patch.object(Path, "unlink", refused)
+        with patch.object(place, step, refuse):
+            yield
+
+    def held(self):
+        """A has the mutex, whatever an earlier release left."""
+        shutil.rmtree(self.path, ignore_errors=True)
+        return slots.Mutex().__enter__()
 
     def test_a_release_that_is_refused_for_a_moment_is_tried_again(self):
-        with patch.object(slots.sys, "stderr", StringIO()) as said:
-            with self.refuse_release(5), slots.Mutex():
-                pass
-        self.assertFalse(self.path.exists())
-        self.assertEqual(said.getvalue(), "")
+        for step in ("read_shared", "unlink", "rmdir"):
+            with self.subTest(step=step), patch.object(slots.sys, "stderr", StringIO()) as said:
+                mutex = self.held()
+                with self.pauses() as pauses, self.refused(step, 0.3):
+                    mutex.__exit__()
+                self.assertFalse(self.path.exists())
+                self.assertGreater(sum(pauses), 0.299)
+                self.assertEqual(said.getvalue(), "")
 
-    def test_a_release_that_stays_refused_says_what_to_remove_and_does_not_raise(self):
+    def test_a_release_that_stays_refused_says_so_and_does_not_raise(self):
         for stderr in (StringIO(), None):
             with self.subTest(stderr=stderr), patch.object(slots.sys, "stderr", stderr), \
                     patch.object(slots.sys, "stdout", StringIO()) as stdout:
-                started = self.clock.monotonic()
-                with self.refuse_release(10 ** 9), slots.Mutex():
-                    pass
-                self.assertLess(self.clock.monotonic() - started, 2 * slots.FILE_RETRY_SECONDS)
+                mutex = self.held()
+                with self.pauses() as pauses, self.refused("unlink", 10 ** 9):
+                    mutex.__exit__()
+                self.assertGreater(sum(pauses), slots.FILE_RETRY_SECONDS - 0.001)
+                self.assertLess(sum(pauses), 2 * slots.FILE_RETRY_SECONDS)
                 self.assertEqual(stdout.getvalue(), "")
                 if stderr is not None:
                     self.assertEqual(stderr.getvalue().count("\n"), 1)
-                    for part in (str(self.path), "owner.json", str(os.getpid()), "simulated"):
+                    for part in (str(self.path), str(os.getpid()), "simulated", "Do not delete"):
                         self.assertIn(part, stderr.getvalue())
             self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
             self.assertEqual(self.owner(), self.A)
-            (self.path / "owner.json").unlink()
-            self.path.rmdir()
+
+    def test_a_directory_that_cannot_be_removed_at_a_release_is_left_after_about_a_second(self):
+        with patch.object(slots.sys, "stderr", StringIO()) as said, self.pauses() as pauses, \
+                self.refused("rmdir", 10 ** 9), slots.Mutex():
+            pass
+        self.assertEqual(list(self.path.iterdir()), [])
+        self.assertGreater(sum(pauses), slots.FILE_RETRY_SECONDS - 0.001)
+        self.assertLess(sum(pauses), 2 * slots.FILE_RETRY_SECONDS)
+        self.assertEqual(said.getvalue(), "")                # the mutex has no holder: a waiter removes it later
+
+    def taken_during_a_pause(self):
+        """A person removes the mutex although A is still releasing it, and B takes it."""
+        shutil.rmtree(self.path)
+        self.holder = self.elsewhere(slots.Mutex().__enter__)
+        self.assertIsInstance(self.holder, slots.Mutex)
+        self.clock.advance(1)                                # nothing is refused any more
+
+    def test_a_release_leaves_the_record_of_another_holder_alone(self):
+        for step in ("read_shared", "unlink", "rmdir"):
+            with self.subTest(step=step), patch.object(slots.sys, "stderr", StringIO()) as said:
+                mutex = self.held()
+                with self.pauses(self.taken_during_a_pause), self.refused(step, 0.5):
+                    mutex.__exit__()
+                self.assertEqual(said.getvalue(), "")
+                self.assert_b_alone_until_it_releases()
+
+    def test_a_release_deletes_only_one_record(self):
+        """Another thread of the same process writes an equal one."""
+        mutex = self.held()
+        with patch.object(self, "B", self.A):
+            with self.pauses(self.taken_during_a_pause), self.refused("rmdir", 0.5):
+                mutex.__exit__()
+            self.assert_b_alone_until_it_releases()
+
+    def test_a_release_without_its_record_removes_only_an_empty_directory(self):
+        for record in (None, b"", b"{}"):
+            with self.subTest(record=record), self.pauses() as pauses:
+                mutex = self.held()
+                (self.path / "owner.json").unlink()
+                if record is not None:
+                    (self.path / "owner.json").write_bytes(record)
+                mutex.__exit__()
+                self.assertEqual(self.path.exists(), record is not None)
+                self.assertEqual(pauses, [])
 
 
 class StalledMutexRecoveryTests(StalledMutexCase):
@@ -962,6 +1031,19 @@ class StalledMutexRecoveryTests(StalledMutexCase):
         self.assertEqual(released, [True])
         self.assertEqual([p.name for p in self.folder.iterdir()], [".mutex.breaking"])
 
+    def test_a_removal_also_deletes_old_temporary_files_of_killed_launchers(self):
+        names = (".mutex.0a.tmp", ".mutex.0b.tmp", ".claim-1.json.0c.tmp")
+        for name in names:
+            (self.folder / name).write_text("{", encoding="utf-8")
+        old = self.clock.wall - 2 * slots.MUTEX_TIMEOUT_SECONDS - 60
+        for name in (names[0], names[2]):
+            os.utime(self.folder / name, (old, old))
+        self.path.mkdir()
+        self.expire()
+        with slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertEqual([name for name in names if (self.folder / name).exists()], [names[1], names[2]])
+
     def test_a_damaged_owner_record_is_removed_after_the_stale_limit(self):
         self.path.mkdir()
         (self.path / "owner.json").write_bytes(b"")
@@ -1021,8 +1103,7 @@ class StalledMutexLimitTests(StalledMutexCase):
 
     def test_a_waiter_that_cannot_close_the_directory_waits(self):
         """The right to write can go between the look and the closing record. It is not the waiter's own failure."""
-        for error in (slots.Refused("simulated"), PermissionError(errno.EACCES, "simulated"),
-                      OSError(errno.EXDEV, "simulated")):
+        for error in (PermissionError(errno.EACCES, "simulated"), OSError(errno.EXDEV, "simulated")):
             with self.subTest(error=type(error).__name__):
                 self.path.mkdir(exist_ok=True)
                 self.expire()
@@ -1033,6 +1114,24 @@ class StalledMutexLimitTests(StalledMutexCase):
                 self.assertEqual({call.args[1]["pid"] for call in create.call_args_list}, {slots.NO_PROCESS["pid"]})
                 with slots.Mutex():
                     self.assertEqual(self.owner(), self.A)
+
+    def test_without_hard_links_a_waiter_stops_at_once_with_the_refusal(self):
+        """It could not take the mutex afterwards either."""
+        self.path.mkdir()
+        self.expire()
+        if os.name == "nt":
+            refusal = patch.object(slots, "create_json", side_effect=slots.Refused("no hard links"))
+        else:
+            refusal = patch.object(slots.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "simulated"))
+        started = self.clock.monotonic()
+        with refusal, patch.object(slots.sys, "stderr", StringIO()) as said, \
+                patch.dict(os.environ, {slots.ROOT_ENV: self.temp.name, slots.HOST_ENV: "TESTHOST"}):
+            self.assertEqual(slots.main(["status"]), slots.EXIT_REFUSED)
+        self.assertEqual(self.clock.monotonic(), started)
+        self.assertIn("no hard links", json.loads(said.getvalue())["refused"])
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [".mutex", ".mutex.breaking"])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        self.assertTrue(slots.Mutex()._break())              # the lock for it is free again
 
     def test_an_owner_that_cannot_be_judged_keeps_the_mutex(self):
         """Its process cannot be examined, or the record is a JSON object that names none."""
