@@ -976,11 +976,12 @@ class Mutex:
             signals.deliver()
 
     def _stale(self) -> str | None:
-        """Why the mutex counts as left behind, from one look at its record, or None. "recorded": the record's process
-        is gone, or the record is damaged and older than the stale limit. "unrecorded": there has been none for that
-        long. A record that cannot be read now says nothing about its holder, so the mutex stays."""
+        """Why the mutex counts as left behind, or None. "recorded": the record's process is gone, or the record is
+        damaged and older than the stale limit. "unrecorded": there has been none for that long. A record that cannot
+        be read now says nothing about its holder, so the mutex stays."""
+        record = self.path / "owner.json"
         try:
-            body = read_shared(self.path / "owner.json")
+            body = read_shared(record)
         except FileNotFoundError:
             body = None
         except OSError:
@@ -989,14 +990,17 @@ class Mutex:
             owner = None if body is None else json.loads(body.decode("utf-8"))
         except (ValueError, RecursionError):
             owner = None
-        if isinstance(owner, dict):
-            return "recorded" if process_state(owner.get("pid"), owner.get("creation_time")) == "absent" else None
         try:
-            if time.time() - self.path.stat().st_mtime <= MUTEX_STALE_SECONDS:
+            if isinstance(owner, dict):
+                if process_state(owner.get("pid"), owner.get("creation_time")) != "absent":
+                    return None
+            elif time.time() - self.path.stat().st_mtime <= MUTEX_STALE_SECONDS:
                 return None
+            # Its holder can have released the mutex and ended since the first look, and the record there can be the
+            # next holder's. One that is still there after its process ended stays until somebody in _break removes it.
+            return "unrecorded" if body is None else "recorded" if read_shared(record) == body else None
         except OSError:
             return None
-        return "unrecorded" if body is None else "recorded"
 
     def __exit__(self, *_):
         try:

@@ -764,6 +764,27 @@ class StalledPublicationTests(StalledMutexCase):
         self.assertEqual(late, ["made", "refused"])
         self.assertFalse(self.path.exists())
 
+    def test_a_holder_that_ends_while_it_is_judged_does_not_cost_the_next_one_the_mutex(self):
+        """B has read A's record and stands still before it looks for A's process. A releases the mutex and ends, and a
+        third launcher records itself."""
+        third, state, judged = (2 ** 22 + 13, 103), slots.process_state, []
+        slots.Mutex().__enter__()
+
+        def process_state(pid, creation):
+            if not judged:
+                judged.append((pid, creation))
+                (self.path / "owner.json").unlink()
+                self.path.rmdir()
+                self.alive.symmetric_difference_update({self.A, third})
+                self.path.mkdir()
+                self.write(self.path / "owner.json", {"pid": third[0], "creation_time": third[1]})
+            return state(pid, creation)
+
+        with patch.object(slots, "process_state", process_state):
+            self.elsewhere(slots.Mutex()._break)
+        self.assertEqual(judged, [self.A])
+        self.assertEqual(self.owner(), third)
+
     def test_a_record_that_cannot_be_read_does_not_cost_its_holder_the_mutex(self):
         """B has held the mutex for longer than the stale limit."""
         for error in (OSError(errno.EIO, "simulated"), PermissionError(errno.EACCES, "simulated")):
