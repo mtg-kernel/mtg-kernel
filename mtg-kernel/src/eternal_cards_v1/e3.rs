@@ -858,6 +858,17 @@ pub(crate) fn validate_selection(
     ) {
         crate::eternal_legacy_e8a_v1::validate_legacy_hand_choice(state, pending)?;
     }
+    if matches!(
+        &choice.kind,
+        E3ChoiceKindV1::E7bV1(
+            crate::eternal_vintage_e7b_v1::E7bChoiceV1::RetargetSlotAfterKeptV1 { .. }
+        )
+    ) {
+        if min != choice.min {
+            return Err("Commandeer's prompt after a kept target changed".to_string());
+        }
+        crate::eternal_vintage_e7b_v1::validate_kept_slots(state, pending, choice)?;
+    }
     let mut offered = selected
         .iter()
         .chain(legal)

@@ -4,7 +4,7 @@ use mtg_kernel::effect::EffectOp;
 use mtg_kernel::ids::StackItemId;
 use mtg_kernel::state::StackItem;
 
-fn with_chandra(caster: PlayerId) -> (GameState, ObjectId) {
+pub(super) fn with_chandra(caster: PlayerId) -> (GameState, ObjectId) {
     let mut state = first_main(caster);
     let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
     pool(&mut state, caster, &[ManaColor::R; 2], 4);
@@ -14,7 +14,7 @@ fn with_chandra(caster: PlayerId) -> (GameState, ObjectId) {
     (state, chandra)
 }
 
-fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
+pub(super) fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
     let mut replay = live.clone();
     play(&mut live, false);
     play(&mut replay, true);
@@ -22,7 +22,7 @@ fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
     assert_eq!(live, replay);
 }
 
-fn checkpoint(state: &mut GameState, reload: bool) {
+pub(super) fn checkpoint(state: &mut GameState, reload: bool) {
     if reload {
         let decision = next(state);
         let hash = state.state_hash();
@@ -32,7 +32,7 @@ fn checkpoint(state: &mut GameState, reload: bool) {
     }
 }
 
-fn snapshot(trigger: &StackItem) -> &StackItem {
+pub(super) fn snapshot(trigger: &StackItem) -> &StackItem {
     let Some(EffectOp::CopySpellSnapshot { spell }) = &trigger.inline_effect else {
         panic!("expected Chandra's single copy trigger");
     };
