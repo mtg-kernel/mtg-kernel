@@ -578,6 +578,80 @@ fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
         }
     }
 }
+
+/// CR 502.3, 502.4, 503.1a, 603.3b. The untap and upkeep triggers can resolve
+/// in either order. Check what each one did before passing on the other.
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn fishing_pole_and_arena_resolve_once_in_the_chosen_order() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, host, pole) = fixture(actor);
+        add(&mut state, actor, host, pole);
+        finish(&mut state);
+        let arena = put(&mut state, actor, "Phyrexian Arena", Zone::Battlefield);
+        to_the_opponents_end_step(&mut state, actor);
+        let life = state.players[actor.index()].life;
+        let hand = state.players[actor.index()].hand.len();
+        assert!(state.objects.get(host).tapped);
+
+        for order in [[0, 1], [1, 0]] {
+            let mut live = state.clone();
+            let mut restored = snapshot(&state);
+            for game in [&mut live, &mut restored] {
+                // Stop at the very first decision of the new turn, even a target.
+                let mut decision = next(game);
+                for _ in 0..20 {
+                    if game.active_player == actor {
+                        break;
+                    }
+                    pass(game);
+                    decision = next(game);
+                }
+                assert_eq!((game.active_player, game.step), (actor, Step::Upkeep));
+                let Decision::OrderTriggers { player, pending } = decision else {
+                    panic!("expected the Pole and Arena together, got {decision:?}");
+                };
+                assert_eq!(player, actor);
+                assert!(!game.objects.get(host).tapped);
+                assert!(game.stack.is_empty());
+                assert_eq!(pending.len(), 2);
+                let stack = order.map(|i| pending[i].source);
+                assert!(stack.contains(&pole) && stack.contains(&arena));
+                engine::step(game, Action::OrderTriggers(order.to_vec())).unwrap();
+
+                // CR 603.2c, 117.3b, 117.4. Two passes resolve only the top object.
+                for left in (0..=stack.len()).rev() {
+                    let decision = next(game);
+                    assert!(matches!(
+                        decision,
+                        Decision::CastSpellOrPass { player, .. } if player == actor
+                    ));
+                    assert_eq!(game.step, Step::Upkeep);
+                    let sources: Vec<_> = game.stack.iter().map(|item| item.source).collect();
+                    assert_eq!(sources, stack[..left]);
+                    let caught = stack[left..].contains(&pole);
+                    let drew = stack[left..].contains(&arena);
+                    assert_eq!(fish(game, actor), usize::from(caught));
+                    assert_eq!(game.objects.get(pole).counters.bait, i32::from(!caught));
+                    assert_eq!(game.players[actor.index()].life, life - i32::from(drew));
+                    assert_eq!(
+                        game.players[actor.index()].hand.len(),
+                        hand + usize::from(drew)
+                    );
+                    if left > 0 {
+                        pass(game);
+                        pass(game);
+                    }
+                }
+            }
+            assert_eq!(live, restored);
+        }
+    }
+}
+
 /// #1582. In a save from before that rule the Pole's trigger can be on the
 /// stack in the untap step. When it resolves there, Dazzling Angel sees the
 /// Fish enter and its trigger goes on the stack in the same step, as when the
