@@ -573,7 +573,8 @@ fn terminus_question(
 ) -> (GameState, [Vec<u16>; 2], Vec<ObjectId>) {
     let dress = "Dress Down";
     let theirs = ["Baleful Strix", "Thraben Inspector"];
-    let hand = [&["Terminus", dress][..], mine].concat();
+    // Drawing Terminus first would offer miracle during the opening deal.
+    let hand = [&[dress, "Terminus"][..], mine].concat();
     let (mut state, lists) = deal(me, &hand, &theirs);
     let mut moved = Vec::new();
     for (player, names) in [(me.opponent(), &theirs[..]), (me, mine)] {
