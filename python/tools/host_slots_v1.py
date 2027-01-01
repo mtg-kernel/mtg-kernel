@@ -131,7 +131,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from itertools import product
+from itertools import chain, product
 from math import prod
 from pathlib import Path
 
@@ -892,7 +892,7 @@ class Mutex:
     The directory only reserves the place: whoever creates owner.json in it, which never replaces
     one, is the holder. So a process that stands still between the two and wakes up in the directory
     of the next holder finds the record there and waits like anybody else (#1908). Nobody removes
-    anything but its own record, an empty directory, or a directory whose holder is gone."""
+    anything but its own record, an empty directory, or what a holder or launcher that is gone left."""
 
     def __init__(self):
         self.path = slots_dir() / ".mutex"
@@ -911,6 +911,7 @@ class Mutex:
         deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
         too_late = TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
         pid, creation = self_identity()
+        self.record = {"pid": pid, "creation_time": creation}
         while True:
             try:
                 self._make()
@@ -936,7 +937,7 @@ class Mutex:
                 time.sleep(0.05)
                 continue
             try:
-                create_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+                create_json(self.path / "owner.json", self.record)
             except FileExistsError:        # it stood still, and somebody else is the holder now: wait for it
                 self.signals.deliver()
                 if time.monotonic() > deadline:
@@ -980,13 +981,24 @@ class Mutex:
                 stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
                 os.rename(self.path, stale)
                 shutil.rmtree(stale, ignore_errors=True)
+                self._delete_leftovers()
             return True
-        except (OSError, Refused):         # a waiter waits: what fails here is not its own mutex
+        except OSError:                    # a waiter waits. Without hard links it would wait in vain: that is Refused
             return False
         finally:
             if guard is not None:
                 os.close(guard)
             signals.deliver()
+
+    def _delete_leftovers(self) -> None:
+        """Temporary files of launchers that were killed while they wrote. One that only stands still does not need its
+        file any more: it is past its own time limit."""
+        for path in self.path.parent.glob(f"{self.path.name}.*.tmp"):
+            try:
+                if time.time() - path.stat().st_mtime > 2 * MUTEX_TIMEOUT_SECONDS:
+                    path.unlink()
+            except OSError:
+                pass
 
     def _stale(self) -> str | None:
         """Why the mutex counts as left behind, or None. "recorded": the record's process is gone, or the record is
@@ -1021,28 +1033,51 @@ class Mutex:
             return
         try:
             print(f"host_slots: cannot release {self.path} ({error}). Every launcher waits for it until process "
-                  f"{os.getpid()} ends. To free it now, delete owner.json in it, then the empty folder.",
-                  file=sys.stderr, flush=True)
+                  f"{os.getpid()} ends; the next one then removes it. Do not delete anything in it by hand while any "
+                  "launcher is running: it can belong to the next holder by then.", file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
 
-    def __exit__(self, *_):
-        pauses = retry_pauses()
+    def _is_own(self, body: bytes) -> bool:
         try:
-            while True:                    # again if it is refused, never if it is gone: a new one is somebody else's
+            return json.loads(body.decode("utf-8")) == self.record
+        except (ValueError, RecursionError):
+            return False
+
+    def _release(self) -> None:
+        """Delete the own record, then the empty directory. What is refused is tried again: at once, then with
+        pauses, for about a second in all. Each try looks at the record first, because a person can have removed the
+        mutex during a pause, and the one at this path then belongs to somebody else."""
+        record, gone, pauses = self.path / "owner.json", False, chain([0.0], retry_pauses())
+        while True:
+            try:
                 try:
-                    (self.path / "owner.json").unlink(missing_ok=True)
-                    break
-                except OSError as error:
-                    pause = next(pauses, None)
-                    if pause is None:
-                        self._say_refused(error)
+                    body = read_shared(record)
+                except FileNotFoundError:
+                    gone = True
+                else:
+                    if gone or not self._is_own(body):
                         return
-                    time.sleep(pause)
-            # Without its record the mutex is free, and a process that stood still can already have recorded itself in
-            # it. Then it is not empty and stays.
-            if not self._remove_empty():
-                self._remove_empty()
+                    record.unlink(missing_ok=True)
+                    gone = True
+                # Without its record the mutex is free, and a process that stood still can already have recorded
+                # itself in it. Then it is not empty and stays. On Windows a file that somebody still reads can keep
+                # the directory from being empty for a moment after its deletion.
+                self.path.rmdir()
+                return
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                pause = next(pauses, None)
+                if pause is None:
+                    if not gone:
+                        self._say_refused(error)
+                    return
+            time.sleep(pause)
+
+    def __exit__(self, *_):
+        try:
+            self._release()
         finally:
             self.signals.deliver()
 
