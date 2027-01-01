@@ -55,6 +55,8 @@
 //!   permanent becomes an Artifact Creature - Vehicle until end of turn.
 //!   `karn_after_reconfig` and `robots_after_reconfig` do the same for a later
 //!   animation by Karn, the Great Creator or a Tezzeret, Cruel Captain emblem.
+//!   The Fantasticar's animation ends with the turn as Crew does and shares
+//!   `crewed_after_reconfig`.
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{
@@ -240,8 +242,10 @@ pub struct C9bStateV1 {
     pub crewed_after_reconfig: Vec<(ObjectLinkV4, u64)>,
     /// Permanents under Swift Reconfiguration that Karn, the Great Creator's +1
     /// animated, the player whose next turn ends the effect, and its timestamp.
-    /// An animation without a record is older than the Aura, or comes from a
-    /// save without these records. Swift Reconfiguration wins over both.
+    /// Once a permanent has a record here or below, its next animation gets one
+    /// without the Aura too, so the two stay in order. An animation without a
+    /// record is older than the Aura, or comes from a save without these
+    /// records. Swift Reconfiguration wins over both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub karn_after_reconfig: Vec<(ObjectLinkV4, PlayerId, u64)>,
     /// The same for the Robots of a Tezzeret, Cruel Captain emblem, which last.
@@ -714,8 +718,12 @@ pub(crate) fn swift_reconfiguration_timestamp(state: &GameState, host: ObjectId)
         .max()
 }
 
+/// Whether `object` was crewed after `timestamp`, or is a Fantasticar that
+/// became a creature after it.
 fn crewed_after_timestamp(state: &GameState, object: ObjectId, timestamp: u64) -> bool {
-    if !crate::standard_cards_v1::is_crewed_creature(state, object) {
+    if !crate::standard_cards_v1::is_crewed_creature(state, object)
+        && !crate::eternal_e5a_v1::statics::animated_until_end_of_turn(state, object)
+    {
         return false;
     }
     let Some(c9b) = read_state(state) else {
@@ -732,31 +740,36 @@ fn crewed_after_timestamp(state: &GameState, object: ObjectId, timestamp: u64) -
         .any(|&(link, crew_ts)| link == host && crew_ts > timestamp)
 }
 
-/// When Karn's +1 last animated `object` under Swift Reconfiguration.
+/// The recorded timestamp of Karn's latest animation of `object` that still
+/// lasts.
 fn karn_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
-    let records = &read_state(state)?.karn_after_reconfig;
+    let eternal = state.eternal_v1.as_ref()?;
+    let records = &eternal.c9b.karn_after_reconfig;
     if records.is_empty() {
         return None;
     }
     let host = battlefield_link(state, object)?;
     records
         .iter()
-        .filter(|(link, _, _)| *link == host)
+        .filter(|&&(link, player, _)| {
+            link == host && eternal.vintage.karn_animated.contains(&(link, player))
+        })
         .map(|&(_, _, timestamp)| timestamp)
         .max()
 }
 
-/// When a Tezzeret emblem last made `object` a Robot under Swift
-/// Reconfiguration.
-pub(crate) fn robot_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
-    let records = &read_state(state)?.robots_after_reconfig;
+/// The recorded timestamp at which a Tezzeret emblem last made `object` a
+/// Robot.
+fn robot_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+    let eternal = state.eternal_v1.as_ref()?;
+    let records = &eternal.c9b.robots_after_reconfig;
     if records.is_empty() {
         return None;
     }
     let host = battlefield_link(state, object)?;
     records
         .iter()
-        .find(|(link, _)| *link == host)
+        .find(|&&(link, _)| link == host && eternal.vintage.robots.contains(&link))
         .map(|&(_, timestamp)| timestamp)
 }
 
@@ -808,8 +821,8 @@ pub(crate) fn swift_reconfiguration_type_override(
     Some(false)
 }
 
-/// Apply Oko, Swift Reconfiguration and the Figures in timestamp order
-/// relative to each other and any earlier subtype replacement.
+/// Apply Oko, Swift Reconfiguration, the Figures and a recorded Robot in
+/// timestamp order relative to each other and any earlier subtype replacement.
 pub(crate) fn adjust_subtypes(
     state: &GameState,
     id: ObjectId,
@@ -871,6 +884,16 @@ pub(crate) fn adjust_subtypes(
             }
         }
     }
+    // The Tezzeret emblem's "becomes a 0/0 Robot artifact creature" replaces
+    // the creature types and keeps the other subtypes (205.1b).
+    if let Some(ts) = robot_timestamp(state, id)
+        .filter(|&ts| replacement_timestamp.is_none_or(|other| ts > other))
+        .filter(|_| crate::engine::object_has_type(state, id, CardType::Creature))
+    {
+        subtype_ids.retain(|&sid| !is_creature_subtype_id(sid));
+        subtype_ids.push(Subtype::Robot.stable_id());
+        *replacement_timestamp = Some(ts);
+    }
 }
 
 /// Post-pass CR 205.3d filter when Swift Reconfiguration makes a permanent a
@@ -926,8 +949,9 @@ pub(crate) fn granted_crew_ability(
 }
 
 /// Records the Layer 4 timestamp when a permanent enchanted by Swift
-/// Reconfiguration is crewed, so Crew's later timestamp overrides Swift
-/// Reconfiguration's type-removal until end of turn.
+/// Reconfiguration is crewed, or is a Fantasticar that becomes a creature, so
+/// that later timestamp overrides Swift Reconfiguration's type-removal until
+/// end of turn.
 pub(crate) fn note_crewed(state: &mut GameState, object: ObjectId) {
     if swift_reconfiguration_timestamp(state, object).is_none() {
         return;
@@ -941,13 +965,26 @@ pub(crate) fn note_crewed(state: &mut GameState, object: ObjectId) {
     entries.push((host, timestamp));
 }
 
+/// `object`, if an animation of it needs a record: it is under Swift
+/// Reconfiguration, or an animation of it has one.
+fn link_to_record(state: &GameState, object: ObjectId) -> Option<ObjectLinkV4> {
+    let host = battlefield_link(state, object)?;
+    let recorded = read_state(state).is_some_and(|c9b| {
+        c9b.karn_after_reconfig
+            .iter()
+            .any(|&(link, _, _)| link == host)
+            || c9b
+                .robots_after_reconfig
+                .iter()
+                .any(|&(link, _)| link == host)
+    });
+    (recorded || swift_reconfiguration_timestamp(state, object).is_some()).then_some(host)
+}
+
 /// Records when `player`'s Karn animates a permanent under Swift
 /// Reconfiguration: the later type change wins (613.7).
 pub(crate) fn note_karn_animation(state: &mut GameState, object: ObjectId, player: PlayerId) {
-    if swift_reconfiguration_timestamp(state, object).is_none() {
-        return;
-    }
-    let Some(host) = battlefield_link(state, object) else {
+    let Some(host) = link_to_record(state, object) else {
         return;
     };
     let timestamp = crate::engine::next_timestamp(state);
@@ -958,10 +995,7 @@ pub(crate) fn note_karn_animation(state: &mut GameState, object: ObjectId, playe
 
 /// The same for a Tezzeret emblem's Robot.
 pub(crate) fn note_robot(state: &mut GameState, object: ObjectId) {
-    if swift_reconfiguration_timestamp(state, object).is_none() {
-        return;
-    }
-    let Some(host) = battlefield_link(state, object) else {
+    let Some(host) = link_to_record(state, object) else {
         return;
     };
     let timestamp = crate::engine::next_timestamp(state);
@@ -1559,8 +1593,8 @@ pub(crate) fn apply_entry(state: &mut GameState, object: ObjectId) {
 /// 2. Prunes incarnation-scoped C9b records (`figure_forms`, `level_counters`,
 ///    `serra_granted_dies`, `crewed_after_reconfig`, `serra_pending_entries`)
 ///    for the departing incarnation. `karn_after_reconfig` and
-///    `robots_after_reconfig` stay until the next turn begins: what looks back at
-///    the permanent reads afterwards that it was a creature (603.10a).
+///    `robots_after_reconfig` stay until the next turn begins: `event` records
+///    the last known creature after this hook and before the move (603.10a).
 pub(crate) fn note_departure(state: &mut GameState, object: ObjectId, from: Zone, to: Zone) {
     if read_state(state).is_none_or(C9bStateV1::is_empty) {
         return;

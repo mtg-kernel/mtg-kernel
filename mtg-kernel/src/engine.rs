@@ -38064,16 +38064,6 @@ fn effective_subtype_ids_inner(
             subtype_ids.push(card_def::Subtype::Elemental.stable_id());
         }
     }
-    // A Tezzeret, Cruel Captain emblem's Robot under an older Swift
-    // Reconfiguration, which replaced the stored creature types.
-    #[cfg(feature = "eternal-fixtures")]
-    if let Some(timestamp) = crate::eternal_cube_c9b_v1::robot_timestamp(state, id) {
-        if object_has_type(state, id, CardType::Creature)
-            && replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
-        {
-            subtype_ids.push(card_def::Subtype::Robot.stable_id());
-        }
-    }
     // Grist, the Hunger Tide CDA: Insect outside the battlefield (wave C9c).
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_cube_c9c_v1::is_nonbattlefield_grist(state, id) {
