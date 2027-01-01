@@ -2341,7 +2341,7 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
             _ => {}
         }
     }
-    let single_choice = choices.len() == 1;
+    let single_choice = single_mana_choice_v1(player, source, state, choices.len());
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
         if let Action::ActivateManaAbilityWithTwoCostTargetsV1(_, choice, [first, second]) = action
         {
@@ -13429,14 +13429,17 @@ fn effect_mana_plan(
         {
             continue;
         }
-        let choices = available_mana_ability_choices(player, id, state);
+        // Badgermole Cub's {G} is no reason to leave a color out. Whether it
+        // surely fits is decided when the plan is paid (#1619).
+        let mut choices = ManaColorSetV1::new();
+        mana_ability_choices_into(player, id, state, &mut choices, OutputRoomV1::Ignored);
         if choices.is_empty() {
             continue;
         }
         treasure_ids.push(id);
         sources.push(mana::ManaSource {
             id,
-            choices,
+            choices: choices.as_slice().to_vec(),
             yield_per_tap: 1,
             #[cfg(feature = "eternal-fixtures")]
             granted_colors: 0,
@@ -13531,11 +13534,32 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    // Decided once, before anything changes. The offer doesn't depend on it.
+    #[cfg(feature = "eternal-fixtures")]
+    let cubs_fit =
+        replaced_mana_v1::cub_mana_surely_fits(state, player, &plan.ordinary, &plan.treasures);
     for (id, color) in plan.treasures {
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
-        let activated =
-            activate_mana_ability_for_with_checkpoint(state, player, id, color, &[], false);
+        #[cfg(feature = "eternal-fixtures")]
+        let activation = if cubs_fit {
+            ManaActivationV1::Ordinary
+        } else {
+            ManaActivationV1::WithoutCubs
+        };
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let activation = ManaActivationV1::Ordinary;
+        let activated = crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
+            activate_mana_ability_for_with_checkpoint_scoped(
+                state,
+                player,
+                id,
+                color,
+                &[],
+                false,
+                activation,
+            )
+        });
         crate::step_bound_v1::crossed_v1(state)?;
         if activated.is_err() {
             return Ok(false);
@@ -20556,12 +20580,12 @@ fn rich_mana_ability_amount_for_source_v1(
     rich_mana_ability_amount(amount, player, state)
 }
 
+/// Whether `rich` can be activated, apart from the mana in its cost.
 fn rich_mana_ability_is_payable(
     player: PlayerId,
     source: ObjectId,
     ability_index: u16,
     rich: ManaAbilityDef,
-    mana_cost: Option<Cost>,
     state: &GameState,
 ) -> bool {
     let object = state.objects.get(source);
@@ -20576,11 +20600,6 @@ fn rich_mana_ability_is_payable(
     }) {
         return false;
     }
-    if mana_cost.is_some_and(|cost| {
-        mana::can_pay_excluding_source(&cost, 0, player, state, source).is_none()
-    }) {
-        return false;
-    }
     match rich.cost {
         ManaAbilityCostDef::TapSelf | ManaAbilityCostDef::TapAndSacrificeSelf => {
             !(object.tapped || creature_summoning_sick(state, source, def))
@@ -20592,9 +20611,12 @@ fn rich_mana_ability_is_payable(
                     state.players[player.index()].life,
                 )
         }
-        ManaAbilityCostDef::SacrificeSelf
-        | ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf
-        | ManaAbilityCostDef::None => true,
+        // Tinder Wall's and the Eldrazi tokens' costs have no tap symbol.
+        ManaAbilityCostDef::SacrificeSelf => {
+            !is_lotus_petal_cost(def, rich.cost)
+                || !(object.tapped || creature_summoning_sick(state, source, def))
+        }
+        ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf | ManaAbilityCostDef::None => true,
         ManaAbilityCostDef::DiscardHandAndSacrificeSelfV1 => {
             crate::eternal_cards_v1::e3::instant_speed_mana_ability_allowed(state, player)
         }
@@ -20685,7 +20707,8 @@ pub(crate) fn two_object_mana_cost_choices(
     source: ObjectId,
 ) -> ManaColorSetV1 {
     let mut choices = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices);
+    let room = OutputRoomV1::Required;
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices, room);
     let object = state.objects.get(source);
     let printed = card_def::CARD_DEFS[usize::from(object.card_def)]
         .primary_mana_ability_choices(object.mana_choice_color());
@@ -21065,22 +21088,89 @@ pub(crate) fn available_mana_ability_choices_into(
     state: &GameState,
     out: &mut ManaColorSetV1,
 ) -> Vec<ReplacedManaChoiceV1> {
-    available_mana_ability_choices_unreplaced_into(player, source, state, out);
+    mana_ability_choices_into(player, source, state, out, OutputRoomV1::Required)
+}
+
+/// What a list of colors does with one that has no room in the pool because
+/// of the {G} that Badgermole Cub adds when the source is sacrificed for its
+/// own mana (#1619), or because the ability's own mana cost can't make room
+/// for what it adds (#1661).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputRoomV1 {
+    /// Leave it out.
+    Required,
+    /// Keep it, to see the colors the source has with room in the pool.
+    Ignored,
+}
+
+fn mana_ability_choices_into(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    out: &mut ManaColorSetV1,
+    room: OutputRoomV1,
+) -> Vec<ReplacedManaChoiceV1> {
+    available_mana_ability_choices_unreplaced_into(player, source, state, out, room);
     #[cfg(feature = "eternal-fixtures")]
-    if let Some(menu) = replaced_mana_v1::menu(state, player, source, out) {
+    if let Some(menu) = replaced_mana_v1::menu(state, player, source, out, room) {
         *out = menu.colors;
         return menu.into_alternatives();
     }
     Vec::new()
 }
 
-/// `available_mana_ability_choices_into` before any replacement of the mana
-/// a land produces.
+/// An upper limit for the permanents that see a source leave to pay its own
+/// cost. Its departure can bring back cards that it exiled.
+fn most_permanents_v1(state: &GameState) -> usize {
+    let battlefields = state.players.iter().map(|seat| seat.battlefield.len());
+    battlefields.sum::<usize>() + state.exile.len()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MANA_CHOICE_RECOUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `source`, which now offers `offered` colors, takes the mana action
+/// that names no color. It does if it has exactly one color.
+///
+/// A color that is left out only for want of room (`OutputRoomV1`) still
+/// counts. So the actions that remain keep their form while the pool fills
+/// up, and an answer from before stays valid (#1619). With room for all the
+/// {G} that Badgermole Cubs could add, no color is left out for that, and
+/// nothing is counted a second time.
+pub(crate) fn single_mana_choice_v1(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    offered: usize,
+) -> bool {
+    if offered != 1 {
+        return false;
+    }
+    // Each permanent adds at most one {G}, and an ability that sacrifices its
+    // own source makes at most three mana.
+    let green = state.players[player.index()].mana_pool[ManaColor::G.pool_index()];
+    if !cfg!(feature = "eternal-fixtures")
+        || usize::from(green) + most_permanents_v1(state) + 3 <= usize::from(u8::MAX)
+    {
+        return true;
+    }
+    #[cfg(test)]
+    MANA_CHOICE_RECOUNTS.set(MANA_CHOICE_RECOUNTS.get() + 1);
+    let mut all = ManaColorSetV1::new();
+    mana_ability_choices_into(player, source, state, &mut all, OutputRoomV1::Ignored);
+    all.len() == 1
+}
+
+/// `mana_ability_choices_into` before any replacement of the mana a land
+/// produces.
 fn available_mana_ability_choices_unreplaced_into(
     player: PlayerId,
     source: ObjectId,
     state: &GameState,
     out: &mut ManaColorSetV1,
+    room: OutputRoomV1,
 ) {
     *out = ManaColorSetV1::new();
     let Some(object) = state.objects.try_get(source) else {
@@ -21165,7 +21255,7 @@ fn available_mana_ability_choices_unreplaced_into(
     let mut primary = ManaColorSetV1::new();
     def.primary_mana_ability_choices_into(object.mana_choice_color(), &mut primary);
     let primary_payable = if let Some(rich) = def.mana_ability_def {
-        rich_mana_ability_is_payable(player, source, 0, rich, None, state)
+        rich_mana_ability_is_payable(player, source, 0, rich, state)
     } else {
         !(object.tapped || creature_summoning_sick(state, source, def))
     };
@@ -21231,6 +21321,21 @@ fn available_mana_ability_choices_unreplaced_into(
                     {
                         continue;
                     }
+                    if room == OutputRoomV1::Required
+                        && mana_payment_with_room(
+                            player,
+                            source,
+                            def,
+                            rich,
+                            &Cost::zero(),
+                            &mana::PaymentPlan::default(),
+                            color,
+                            state,
+                        )
+                        .is_none()
+                    {
+                        continue;
+                    }
                 }
             } else {
                 let fits = match def.conditional_tap_yield {
@@ -21273,20 +21378,24 @@ fn available_mana_ability_choices_unreplaced_into(
             .copied()
             .flatten()
             .is_none_or(|condition| mana_ability_condition_holds(player, source, condition, state));
-        if condition_holds
+        let mana_cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
+            state,
+            source,
+            additional.mana_cost,
+        );
+        let payment = if condition_holds
             && rich_mana_ability_is_payable(
                 player,
                 source,
                 primary_ability_count + index,
                 additional.ability,
-                Some(crate::eternal_cube_c4a_v1::reduce_artifact_activation(
-                    state,
-                    source,
-                    additional.mana_cost,
-                )),
                 state,
-            )
-        {
+            ) {
+            mana::can_pay_excluding_source(&mana_cost, 0, player, state, source)
+        } else {
+            None
+        };
+        if let Some(payment) = payment {
             if let ManaAbilityAmountDef::FixedColorsV1(colors) = additional.ability.amount {
                 if additional.mana_cost.generic == 0
                     && additional.mana_cost.pips.is_empty()
@@ -21306,7 +21415,21 @@ fn available_mana_ability_choices_unreplaced_into(
                     *out = ManaColorSetV1::new();
                     return;
                 }
-                out.push(color);
+                if room == OutputRoomV1::Ignored
+                    || mana_payment_with_room(
+                        player,
+                        source,
+                        def,
+                        additional.ability,
+                        &mana_cost,
+                        &payment,
+                        color,
+                        state,
+                    )
+                    .is_some()
+                {
+                    out.push(color);
+                }
             }
         }
     }
@@ -21522,6 +21645,109 @@ fn tap_output_will_be_replaced(
     }
 }
 
+/// Lotus Petal's cost is "{T}, Sacrifice this artifact". Its definition
+/// leaves out the {T}, so the checks for a tap symbol add it by name.
+fn is_lotus_petal_cost(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    cost == ManaAbilityCostDef::SacrificeSelf && def.name == "Lotus Petal"
+}
+
+/// The payment for the mana cost of `ability` that leaves room in the pool
+/// for all the mana it makes for `color`: `usual`, or if that leaves too
+/// little, one that spends more floating mana of the full color. None if
+/// neither does. The list of colors and the activation both ask this.
+///
+/// It covers a source that is tapped and sacrificed for its own mana, where
+/// Badgermole Cub adds {G} for a creature (#1619), and paid abilities like
+/// Prophetic Prism's (#1661). Any other ability gets `usual`, and the
+/// caller's own checks decide. That includes the paid ability of a land.
+#[allow(clippy::too_many_arguments)]
+fn mana_payment_with_room<'a>(
+    player: PlayerId,
+    source: ObjectId,
+    def: &card_def::CardDef,
+    ability: ManaAbilityDef,
+    mana_cost: &Cost,
+    usual: &'a mana::PaymentPlan,
+    color: ManaColor,
+    state: &GameState,
+) -> Option<std::borrow::Cow<'a, mana::PaymentPlan>> {
+    let usual = std::borrow::Cow::Borrowed(usual);
+    let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf
+        || is_lotus_petal_cost(def, ability.cost);
+    let paid = mana_cost.generic != 0 && !object_has_type(state, source, CardType::Land);
+    if !sacrificed && !paid {
+        return Some(usual);
+    }
+    let mut incoming = [0; 6];
+    if let ManaAbilityAmountDef::FixedColorsV1(colors) = ability.amount {
+        for color in colors {
+            incoming[color.pool_index()] += 1;
+        }
+    } else {
+        let Ok(amount) =
+            rich_mana_ability_amount_for_source_v1(ability.amount, player, source, state)
+        else {
+            return Some(usual);
+        };
+        incoming[color.pool_index()] = usize::from(amount);
+    }
+    let floating = state.players[player.index()].mana_pool;
+    let cap = usize::from(u8::MAX);
+    // Each permanent adds at most one mana to each tap. With that much room,
+    // don't look for the ones that do.
+    let most = (usual.taps.len() + 1) * most_permanents_v1(state);
+    if (0..6).all(|index| {
+        usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index] + most
+            <= cap
+    }) {
+        return Some(usual);
+    }
+    let made = incoming.iter().sum::<usize>();
+    // Mana that nothing makes triggers nothing (106.12a). The menu for
+    // replaced mana checks its own output.
+    if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
+        return Some(usual);
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    let left = {
+        let bonus = if sacrificed {
+            replaced_mana_v1::sacrificed_tap_bonus(state, player, source)
+        } else if mana_ability_cost_taps_source(ability.cost) {
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
+        } else {
+            [0; 6]
+        };
+        if !paid && bonus == [0; 6] {
+            return Some(usual);
+        }
+        for (amount, extra) in incoming.iter_mut().zip(bonus) {
+            *amount += extra;
+        }
+        replaced_mana_v1::pool_after_payment(state, player, &usual)
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let left: [usize; 6] = {
+        if !paid {
+            return Some(usual);
+        }
+        std::array::from_fn(|index| {
+            usize::from(floating[index]) + usize::from(usual.surplus[index])
+                - usize::from(usual.pool_used[index])
+        })
+    };
+    if left
+        .into_iter()
+        .zip(incoming)
+        .all(|(amount, extra)| amount + extra <= cap)
+    {
+        return Some(usual);
+    }
+    if !mana_cost.pips.is_empty() {
+        return None;
+    }
+    mana::pay_generic_with_room(mana_cost.generic, floating, incoming).map(std::borrow::Cow::Owned)
+}
+
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
 /// for mana" (106.12). Tapping two other permanents is not the symbol.
 #[cfg(feature = "eternal-fixtures")]
@@ -21535,6 +21761,12 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
             | ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
             | ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_)
     )
+}
+
+/// `mana_ability_cost_taps_source` for an ability of `def`.
+#[cfg(feature = "eternal-fixtures")]
+fn mana_ability_taps_source(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    mana_ability_cost_taps_source(cost) || is_lotus_petal_cost(def, cost)
 }
 
 fn tap_output_fits(
@@ -21609,6 +21841,10 @@ fn activate_granted_tap_v1(
 enum ManaActivationV1 {
     Ordinary,
     Replaced(ReplacedManaAbilityV1),
+    /// Pays for an effect that has no sure room for the {G} of Badgermole
+    /// Cubs, so they add none for this source (#1619).
+    #[cfg(feature = "eternal-fixtures")]
+    WithoutCubs,
     #[cfg(feature = "popular-202612-fixtures")]
     TabletDouble,
 }
@@ -21623,7 +21859,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     activation: ManaActivationV1,
 ) -> Result<(), String> {
     let mut raw = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+    #[cfg(feature = "eternal-fixtures")]
+    let without_cubs = matches!(activation, ManaActivationV1::WithoutCubs);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let without_cubs = false;
+    let room = if without_cubs {
+        OutputRoomV1::Ignored
+    } else {
+        OutputRoomV1::Required
+    };
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw, room);
     // Preserve the chosen ability for costs, restrictions and use counts.
     // Replace only its production, before any independent mana triggers.
     #[cfg(feature = "popular-202612-fixtures")]
@@ -21634,7 +21879,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     };
     #[cfg(feature = "eternal-fixtures")]
     let (choice, output, replaced_output) = if let Some(menu) =
-        replaced_mana_v1::menu(state, player, source, &raw).filter(|_| cost_targets.len() != 2)
+        replaced_mana_v1::menu(state, player, source, &raw, room)
+            .filter(|_| cost_targets.len() != 2)
     {
         let (original, replacement) = menu.resolve(choice, replaced, cost_targets)?;
         (
@@ -21787,6 +22033,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     // A zero yield gives a replacement nothing to change and does not
     // trigger other permanents' mana abilities (CR 106.12a).
     let empty_tap;
+    // Whether this taps a creature for mana. Read before the source can be
+    // sacrificed for its own ability.
+    #[cfg(feature = "eternal-fixtures")]
+    let mut creature_tapped = false;
     if let Some(rich) = rich {
         let legal_cost_targets = unreplaced_mana_cost_targets(player, source, choice, state);
         match rich.cost {
@@ -21827,8 +22077,20 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                     source,
                     ability.mana_cost,
                 );
-                mana::can_pay_excluding_source(&cost, 0, player, state, source)
-                    .ok_or_else(|| "additional mana-ability cost became unpayable".to_string())
+                let usual = mana::can_pay_excluding_source(&cost, 0, player, state, source)
+                    .ok_or_else(|| "additional mana-ability cost became unpayable".to_string())?;
+                mana_payment_with_room(
+                    player,
+                    source,
+                    definition,
+                    ability.ability,
+                    &cost,
+                    &usual,
+                    choice,
+                    state,
+                )
+                .map(std::borrow::Cow::into_owned)
+                .ok_or_else(|| "mana ability result exceeds the pool capacity".to_string())
             })
             .transpose()?;
 
@@ -21959,6 +22221,13 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        if amount > 0 || bundle.as_ref().is_some_and(|colors| !colors.is_empty()) {
+            creature_tapped = !without_cubs
+                && mana_ability_taps_source(definition, rich.cost)
+                && object_has_type(state, source, CardType::Creature);
         }
 
         match rich.cost {
@@ -22176,12 +22445,21 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     #[cfg(feature = "eternal-fixtures")]
     if !empty_tap
         && cost_targets.len() != 2
-        && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost))
+        && rich.is_none_or(|r| mana_ability_taps_source(definition, r.cost))
     {
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
         // Each tap observer may itself be the crossing: no use record, trigger,
         // priority or activation write follows it (`step_bound_v1`).
-        if state.objects.get(source).tapped {
+        if creature_tapped
+            && state.objects.get(source).zone_change_count != source_zone_change_count
+        {
+            // The source was sacrificed for its own mana. Only Badgermole Cub
+            // still sees that a creature was tapped (#1619).
+            crate::eternal_cube_c9a_v1::after_creature_sacrificed_for_mana(state, player, source);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
+        } else if state.objects.get(source).tapped {
             crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
@@ -39776,12 +40054,12 @@ pub(crate) fn step_without_linked_aura_v1(
                 }
                 return activate_mana_ability_for(state, p, id, ManaColor::R, None);
             }
-            let [choice] = choices.as_slice() else {
+            if !single_mana_choice_v1(p, id, state, choices.len()) {
                 return Err(format!(
                     "{id} requires an explicit mana choice from {choices:?}"
                 ));
-            };
-            activate_mana_ability_for(state, p, id, *choice, None)
+            }
+            activate_mana_ability_for(state, p, id, choices[0], None)
         }
         Action::ActivateManaAbilityChoice(id, choice) => {
             let p = state.priority_player;
@@ -39792,7 +40070,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     activate_mana_ability_for_with_checkpoint_scoped(state, p, id, choice, &[], true, ManaActivationV1::TabletDouble)
                 });
             }
-            if choices.len() < 2 {
+            if choices.is_empty() || single_mana_choice_v1(p, id, state, choices.len()) {
                 return Err(format!(
                     "{id} is a single-color source and uses ActivateManaAbility"
                 ));

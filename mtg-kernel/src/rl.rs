@@ -16759,7 +16759,7 @@ pub(crate) fn for_each_mana_action(
     mut emit: impl FnMut(ActionSemanticV1, Action) -> Result<()>,
 ) -> Result<()> {
     let (mut choices, replaced) = engine::mana_activation_choices_v1(player, source, state);
-    let single_choice = choices.len() == 1;
+    let single_choice = engine::single_mana_choice_v1(player, source, state, choices.len());
     // Tablet's one-color outputs differ in both amount and restriction.
     #[cfg(feature = "popular-202612-fixtures")]
     let single_choice = if crate::popular_w07_v1::tablet_choice(state, source, &choices) {

@@ -2878,7 +2878,6 @@ fn permits_creature_ability(
 /// If the usual generic payment would leave too little room for a tap
 /// and its triggers, reserve the necessary ordinary debits first. Spending
 /// a tagged unit never frees a slot in the ordinary pool.
-#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn pay_generic_with_room(
     mut generic: u8,
     pool: [u8; 6],

@@ -201,10 +201,53 @@ fn deep_shadow_taps_for_black_and_deals_controller_damage() {
     assert_eq!(lethal.players[0].mana_pool[ManaColor::B.pool_index()], 1);
 }
 
+/// The cost is "{T}, Sacrifice Lotus Petal", so only an untapped Petal makes
+/// mana (#1618). Summoning sickness doesn't stop it: it isn't a creature.
 #[test]
-fn lotus_petal_sacrifices_from_tapped_state_for_any_color_except_colorless() {
+fn lotus_petal_sacrifices_only_untapped_for_any_color_except_colorless() {
+    // A fresh untapped Petal: its rows in order with their exact ids, and
+    // the mana that each of them makes.
+    let mut fresh = ready_main1();
+    let petal = put_object(&mut fresh, "Lotus Petal", Zone::Battlefield, false, false);
+    let rows: Vec<_> = mana_candidates(&fresh, petal)
+        .into_iter()
+        .map(|row| match row.record.semantic {
+            ActionSemanticV1::ActivateManaAbility {
+                mana_choice: Some(choice),
+                cost_target: None,
+                ..
+            } => (choice, row.record.stable_id),
+            other => panic!("unexpected Lotus Petal action: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (ManaColor::W, "legal-action-v4:654dd8318b7f8c95".to_string()),
+            (ManaColor::U, "legal-action-v4:75ba2631948bf157".to_string()),
+            (ManaColor::B, "legal-action-v4:d501ed31ca8305ca".to_string()),
+            (ManaColor::R, "legal-action-v4:4a6a5d317c03517a".to_string()),
+            (ManaColor::G, "legal-action-v4:ef0c6831d9475025".to_string()),
+        ]
+    );
+    for (choice, _) in rows {
+        let mut paid = fresh.clone();
+        crate::issue_v1::step(&mut paid, Action::ActivateManaAbilityChoice(petal, choice)).unwrap();
+        let mut pool = [0; 6];
+        pool[choice.pool_index()] = 1;
+        assert_eq!(paid.players[0].mana_pool, pool);
+        assert_eq!(paid.objects.get(petal).zone, Zone::Graveyard);
+    }
+
     let mut state = ready_main1();
     let petal = put_object(&mut state, "Lotus Petal", Zone::Battlefield, true, true);
+    assert!(mana_candidates(&state, petal).is_empty());
+    assert!(crate::issue_v1::step(
+        &mut state.clone(),
+        Action::ActivateManaAbilityChoice(petal, ManaColor::R)
+    )
+    .is_err());
+    state.objects.get_mut(petal).tapped = false;
     assert!(mana::gather_sources(PlayerId::P0, &state)
         .iter()
         .all(|source| source.id != petal));
