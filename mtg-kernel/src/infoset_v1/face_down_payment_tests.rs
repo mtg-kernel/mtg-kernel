@@ -1126,6 +1126,24 @@ mod eternal {
         }
     }
 
+    /// Deal four cards each. Every possible opposing hand after import
+    /// includes a Bolt, even before the next draw. With the red mana from
+    /// attack_and_boast, priority stops after the boast resolves, before
+    /// the Bombardiers can deal their two combat damage.
+    fn boast_with_four_cards(me: PlayerId, hand: [&str; 4]) -> (GameState, [Vec<u16>; 2]) {
+        let mine = [&hand[..], &["Forest"]].concat();
+        let theirs = [
+            "Lightning Bolt",
+            "Lightning Bolt",
+            "Island",
+            "Island",
+            "Island",
+        ];
+        let lists = super::super::life_payment::decks(me, &mine, &theirs);
+        let draws = [&ALTERNATE_THREE[..], &ALTERNATE_THREE[..2]].concat();
+        (copy_game_starting(&lists, &draws, me), lists)
+    }
+
     /// Saheeli makes a Sol Ring a copy of Hollow One until end of turn. It
     /// counts 5 while that lasts, and 1 again two turns later.
     #[test]
@@ -1134,7 +1152,7 @@ mod eternal {
         for me in SEATS {
             for ended in [false, true] {
                 let mine = ["Hollow One", "Sol Ring", SAHEELI, BOMBARDIERS];
-                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let (mut state, lists) = boast_with_four_cards(me, mine);
                 let [hollow, ring, saheeli, attacker] =
                     mine.map(|name| hand_card(&state, me, def(name)));
                 for card in [hollow, ring] {
@@ -1185,7 +1203,7 @@ mod eternal {
         for me in SEATS {
             for back in [Back::Turned, Back::Token, Back::Servo, Back::Image] {
                 let mine = [FABLE, "Phantasmal Image", SAHEELI, BOMBARDIERS];
-                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let (mut state, lists) = boast_with_four_cards(me, mine);
                 let [fable, image, saheeli, attacker] =
                     mine.map(|name| hand_card(&state, me, def(name)));
                 let turned = ProposedEvent::transformed_battlefield_return(fable, 1, me);
