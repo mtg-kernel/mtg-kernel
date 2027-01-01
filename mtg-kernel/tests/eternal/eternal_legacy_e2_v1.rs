@@ -1814,26 +1814,34 @@ fn issue1828_pithing_needle_offers_the_back_face_of_a_card_in_a_graveyard() {
     }
 }
 
-/// The source of an ability on the stack is back in its owner's hand when the
-/// Needle enters. Its back name isn't offered from there.
+/// The source of an ability on the stack is in its owner's hand or library when
+/// the Needle enters. Its front name is offered as before, its back name isn't.
 #[test]
-fn issue1828_a_source_that_went_to_a_hand_adds_no_back_name() {
+fn issue1828_a_source_that_went_to_a_hidden_zone_adds_no_back_name() {
     let jace = "Jace, Vryn's Prodigy";
     for me in [P0, P1] {
-        for owner in [P0, P1] {
+        for (owner, hidden) in [
+            (P0, Zone::Hand),
+            (P0, Zone::Library),
+            (P1, Zone::Hand),
+            (P1, Zone::Library),
+        ] {
             let mut state = islands();
             state.active_player = owner;
             state.priority_player = owner;
             let source = put(&mut state, owner, jace, Zone::Battlefield);
             let needle = put(&mut state, me, "Pithing Needle", Zone::Hand);
             activate(&mut state, source, 0, &[]);
-            for (card, zone) in [(source, Zone::Hand), (needle, Zone::Battlefield)] {
-                event::propose_and_commit(&mut state, ProposedEvent::zone_change(card, zone));
-            }
+            priority(&mut state);
             assert_eq!(state.stack.len(), 1);
+            for (card, zone) in [(source, hidden), (needle, Zone::Battlefield)] {
+                event::propose_and_commit(&mut state, ProposedEvent::zone_change(card, zone));
+                assert_eq!(state.objects.get(card).zone, zone);
+            }
             let count = names_offered(&mut state, me);
+            assert_eq!(state.stack.len(), 1, "the ability still waits");
             let menu = menu_names(&state, count);
-            assert!(!menu.contains(&names_of(jace)[1]), "{me:?}: {menu:?}");
+            assert_eq!(menu, front_names(jace), "{me:?}: {owner:?}'s {hidden:?}");
         }
     }
 }

@@ -936,10 +936,24 @@ pub(super) fn check_exports(
     next: Next,
     wanted: impl Fn(&str, PlayerId) -> bool,
 ) {
+    check_exports_and(native, lists, label, next, wanted, |_, _| {});
+}
+
+/// As [`check_exports`]. `after` also checks the game itself and each loaded
+/// and each renumbered export, where `next` ends.
+fn check_exports_and(
+    native: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    next: Next,
+    wanted: impl Fn(&str, PlayerId) -> bool,
+    after: impl Fn(&mut FastActorSessionV1, &str),
+) {
     let template = import_template();
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
+    after(&mut original, label);
     #[cfg(feature = "eternal-fixtures")]
     let mut renumbered = [false; 2];
     for (mode, export) in EXPORT_MODES {
@@ -957,6 +971,7 @@ pub(super) fn check_exports(
             let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
             play(&mut imported, next, &at);
             assert_same_outcome(next, imported.game_state(), original.game_state(), &at);
+            after(&mut imported, &at);
             if matches!(next, Next::Retarget | Next::Target) {
                 let mut altered = native.clone();
                 change_retarget(&mut altered);
@@ -1020,6 +1035,7 @@ pub(super) fn check_exports(
                     let at = format!("{at}, B21 {seed}");
                     play(&mut session, next, &at);
                     assert_same_outcome(next, session.game_state(), original.game_state(), &at);
+                    after(&mut session, &at);
                 }
             }
         }
@@ -6043,47 +6059,84 @@ mod copied_permanent {
         }
     }
 
-    /// The opponent's Tamiyo is a planeswalker and Pithing Needle names that
-    /// face. Both players know the name, so every export keeps it, stops her
-    /// abilities and plays on (#1828).
+    /// The opponent's Tamiyo is a planeswalker. Pithing Needle names that face
+    /// and stops her abilities, or names her front face and doesn't. Both
+    /// players know the name, so it holds in every export: as it is, loaded
+    /// from its bytes, and renumbered. Each loaded game plays on to the main
+    /// phase in which her controller could use her (#1828).
     #[test]
     fn issue1828_a_named_back_face_stays_in_every_export() {
         use crate::eternal_lurrus_v1::{activation_allowed, needle_menu, ChosenCardNameV1};
 
         let [needle, student] = ["Pithing Needle", "Tamiyo, Inquisitive Student"];
         for me in BOTH {
+            let opponent = me.opponent();
+            // The only permanent of the opponent, who plays no land.
+            let tamiyo_in = |state: &GameState, at: &str| {
+                let battlefield = &state.players[opponent.index()].battlefield;
+                let [tamiyo] = battlefield.as_slice() else {
+                    panic!("{at}: {battlefield:?}");
+                };
+                assert_eq!(state.objects.get(*tamiyo).v4.face_index, 1, "{at}");
+                *tamiyo
+            };
             let (mut state, lists) = deal(me, &[needle], &[student]);
-            let tamiyo = in_hand(&state, me.opponent(), student);
+            let tamiyo = in_hand(&state, opponent, student);
             put(&mut state, tamiyo, Zone::Battlefield);
-            for _ in 0..3 {
-                propose_and_commit(&mut state, ProposedEvent::draw(me.opponent()));
+            // The opponent's third draw of a turn. The hands were dealt in the
+            // first turn, so it has to be a later one.
+            pass_turns(&mut state, 1, &[]);
+            for _ in 0..2 {
+                propose_and_commit(&mut state, ProposedEvent::draw(opponent));
             }
             settle(&mut state, &[]);
-            assert_eq!(state.objects.get(tamiyo).v4.face_index, 1);
-            assert!(activation_allowed(&state, tamiyo));
+            assert_eq!(tamiyo_in(&state, "after three draws"), tamiyo);
+            pass_turns(&mut state, 1, &[]);
             let needle = in_hand(&state, me, needle);
             cast_to_copy_choice(&mut state, me, needle, &[(ManaColor::C, 1)], &[]);
-            let back = ChosenCardNameV1::Back { back: def(student) };
-            let menu = needle_menu(&state, me);
-            let option = menu.iter().position(|&name| name == back).unwrap();
-            act(&mut state, Action::ChooseEffectOption(option as u16)).unwrap();
-            settle(&mut state, &[]);
-            assert!(!activation_allowed(&state, tamiyo));
-            let label = format!("a named back face, {me:?}");
-            // To Tamiyo's controller's next main phase.
-            check_exports(&state, &lists, &label, Next::Turns(1), |_, _| true);
-            for (mode, export) in EXPORT_MODES {
-                for viewer in BOTH {
-                    let out = export(&token_input(&state, viewer, &lists)).unwrap();
-                    let names = &out.state.eternal_v1.as_ref().unwrap().lurrus.needle_names;
-                    let names: Vec<_> = names.iter().map(|&(_, name)| name).collect();
-                    assert_eq!(names, [back], "{label}, {mode}, {viewer:?}");
-                    let battlefield = &out.state.players[me.opponent().index()].battlefield;
-                    let [tamiyo] = battlefield.as_slice() else {
-                        panic!("{label}, {mode}, {viewer:?}: {battlefield:?}");
-                    };
-                    assert_eq!(out.state.objects.get(*tamiyo).v4.face_index, 1);
-                    assert!(!activation_allowed(&out.state, *tamiyo));
+            let student = def(student);
+            for (name, usable) in [
+                (ChosenCardNameV1::Back { back: student }, false),
+                (ChosenCardNameV1::Front(student), true),
+            ] {
+                let mut state = state.clone();
+                let menu = needle_menu(&state, me);
+                let option = menu.iter().position(|&offered| offered == name).unwrap();
+                act(&mut state, Action::ChooseEffectOption(option as u16)).unwrap();
+                settle(&mut state, &[]);
+                assert_eq!(activation_allowed(&state, tamiyo), usable);
+                let label = format!("{name:?} named, {me:?}");
+                check_exports_and(
+                    &state,
+                    &lists,
+                    &label,
+                    Next::Turns(1),
+                    |_, _| true,
+                    |session, at| {
+                        let state = session.game_state();
+                        let turn = (state.active_player, state.step);
+                        assert_eq!(turn, (opponent, Step::Main1), "{at}");
+                        let tamiyo = tamiyo_in(state, at);
+                        assert_eq!(activation_allowed(state, tamiyo), usable, "{at}");
+                        let menu = session.diagnostic_current_action_semantics().unwrap();
+                        // All her abilities are loyalty abilities.
+                        let offered = menu.iter().any(|action| {
+                            matches!(action, Semantic::ActivateAbility { source, .. }
+                                if source.arena_id == tamiyo.0)
+                        });
+                        assert_eq!(offered, usable, "{at}: {menu:?}");
+                    },
+                );
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in BOTH {
+                        let at = format!("{label}, {mode}, {viewer:?}");
+                        let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                        let names = &out.state.eternal_v1.as_ref().unwrap().lurrus.needle_names;
+                        let names: Vec<_> = names.iter().map(|&(_, name)| name).collect();
+                        assert_eq!(names, [name], "{at}");
+                        let tamiyo = tamiyo_in(&out.state, &at);
+                        assert_eq!(activation_allowed(&out.state, tamiyo), usable, "{at}");
+                    }
                 }
             }
         }
