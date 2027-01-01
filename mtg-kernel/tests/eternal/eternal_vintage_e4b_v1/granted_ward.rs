@@ -764,6 +764,11 @@ fn issue1600_the_wondrous_wasp_takes_ward_until_it_phases_out() {
             assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
             phase_out(&mut state, them, wasp);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            play_to(&mut state, me, Step::Main1, me);
+            assert!(!in_play(&state, wasp), "still phased out");
+            play_to(&mut state, them, Step::Main1, them);
+            assert!(in_play(&state, wasp), "phased in");
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }

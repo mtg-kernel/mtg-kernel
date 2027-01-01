@@ -3541,9 +3541,7 @@ mod phased_out_tidebinder {
         lists[owner.index()].extend([id("Island"); 4]);
         // Whatever an export puts in the rival's hidden hand, it is a Bolt.
         lists[rival.index()].extend([id("Lightning Bolt"); 4]);
-        // The Wasp has no flash.
-        let active = if remover == WASP { rival } else { owner };
-        let mut state = copy_game_starting(&lists, &draws, active);
+        let mut state = copy_game_starting(&lists, &draws, owner);
         // A removal that kept its old time would look newer in an export.
         state.engine.next_effect_timestamp = FIRST;
 
@@ -3558,8 +3556,9 @@ mod phased_out_tidebinder {
                 counter_with_tidebinder(&mut state, rival);
             }
             WASP => {
+                wait_for(&mut state, rival, 0);
                 let wasp = hand_card(&state, rival, id(WASP));
-                pool(&mut state, rival, &[ManaColor::U], 2);
+                pool(&mut state, rival, &[ManaColor::U], 1);
                 act(&mut state, Action::CastSpell(wasp));
                 for _ in 0..2 {
                     act(&mut state, Action::Pass);
