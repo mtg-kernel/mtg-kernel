@@ -61,9 +61,10 @@ use crate::mana::{self, Cost, ManaColor, ManaColorSetV1};
 use crate::state::{
     stack_target_contract_is_structurally_valid, AbilityKindV4, AbilitySourceContractV4,
     CastMethodV4, FinalizedCastBindingV1, GameState, InitiativeTriggerKindV1,
-    MadnessOfferSourceContractV4, ObjectLinkV4, ObjectStateV4, PaidCostRefV4, SpellCastOriginV4,
-    SpellCastRouteV4, SpellCopyOriginV4, StackItem, StackItemKind, StackSourceContractV4,
-    StackStateV4, StackTargetContractV4, Step, Target, Zone,
+    MadnessOfferSourceContractV4, ObjectLinkV4, ObjectStateV4, PaidCharacteristicsV1,
+    PaidCostRefV4, PaidPermanentV1, SpellCastOriginV4, SpellCastRouteV4, SpellCopyOriginV4,
+    StackItem, StackItemKind, StackSourceContractV4, StackStateV4, StackTargetContractV4, Step,
+    Target, Zone,
 };
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
@@ -34483,10 +34484,8 @@ fn run_step_entry_action_after(
 }
 
 fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
-    object.v4.animation_timestamp.is_some()
-        && card_def::CARD_DEFS[object.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
+    crate::continuous_characteristics_v1::own_animation(object)
+        .is_some_and(|(_, animation, _)| animation.until_end_of_turn)
 }
 
 // Also used on a private copy for historical Pauper scorer inputs. Keep
@@ -34505,6 +34504,7 @@ fn clear_cleanup_characteristics_v1(state: &mut GameState) {
         obj.v4.melira_protection_v1 = None;
         if animation_expires_at_cleanup(obj) {
             obj.v4.animation_timestamp = None;
+            obj.v4.animation_source_v1 = None;
         }
     }
 }
@@ -37307,7 +37307,22 @@ fn effective_subtype_ids_inner(
                         .map(|subtype| subtype.stable_id())
                         .collect()
                 } else {
-                    object.v4.effective_subtype_ids.clone()
+                    let mut types = object.v4.effective_subtype_ids.clone();
+                    // Becoming a Construct Hero artifact creature replaces
+                    // the copied creature types, but keeps other types (205.1b).
+                    if object.v4.animation_source_v1.is_some()
+                        && crate::continuous_characteristics_v1::own_animation(object).is_some_and(
+                            |(source, _, _)| {
+                                source.name == crate::eternal_cube_c4c_v1::IRON_MAN_ARMOR
+                            },
+                        )
+                    {
+                        types.retain(|&ty| {
+                            !card_def::Subtype::from_stable_id(ty)
+                                .is_some_and(card_def::Subtype::is_native_creature_type)
+                        });
+                    }
+                    types
                 }
             },
             |(characteristics, _)| vec![characteristics.subtype.stable_id()],
@@ -37350,6 +37365,14 @@ fn effective_subtype_ids_inner(
         if (!cfg!(feature = "eternal-fixtures") && override_effect.is_none())
             || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
+            // Zoetic Glyph adds Golem. A resolved animation's earlier
+            // creature types survive unless a type replacement intervened.
+            if let Some((_, own, at)) = crate::continuous_characteristics_v1::own_animation(object)
+            {
+                if at < timestamp && replacement_timestamp.is_none_or(|replaced| at > replaced) {
+                    subtype_ids.extend(own.subtypes.iter().map(|subtype| subtype.stable_id()));
+                }
+            }
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
         }
     }
@@ -43941,7 +43964,16 @@ fn finalize_owned_cast_in_scope(
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
-    let face_down = FaceDownPayersV1::before_payment(state, pending.controller);
+    let paid_for = || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0));
+    let face_down = FaceDownPayersV1::before_payment(
+        state,
+        pending.controller,
+        object_cost_chosen
+            .iter()
+            .chain(&optional_cost_objects)
+            .copied(),
+        paid_for,
+    );
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
     // The payment may be the crossing: the cast ends there, with no receipt,
     // stack contract or publication after it (`step_bound_v1`).
@@ -44131,12 +44163,7 @@ fn finalize_owned_cast_in_scope(
     );
     paid_cost_refs.extend(chosen_creature_cost);
     // No spell's cost exiles a permanent.
-    face_down.mark_payments(
-        state,
-        || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0)),
-        &[],
-        &mut paid_cost_refs,
-    );
+    face_down.mark_payments(state, paid_for, &[], &mut paid_cost_refs);
     HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
@@ -45160,9 +45187,18 @@ fn freeze_activation_source(
     } else {
         None
     };
+    let face_down = FaceDownPayersV1::before_payment(
+        state,
+        pending.controller,
+        pending
+            .object_cost_chosen
+            .iter()
+            .map(|chosen| chosen.object),
+        || Some((ability.effect)()),
+    );
     FrozenActivationSource {
         ability,
-        face_down: FaceDownPayersV1::before_payment(state, pending.controller),
+        face_down,
         source,
         granted_by,
         fixed_departure: None,
@@ -45186,12 +45222,76 @@ fn freeze_activation_source(
 /// while a cost is being paid.
 struct FaceDownPayersV1 {
     stays: Vec<ObjectLinkV4>,
+    /// Each face-up permanent that was chosen for the cost. Empty unless what is
+    /// paid for reads a paid mana value.
+    face_up: Vec<FaceUpPayerV1>,
     /// Where the payment's own events begin in the history.
     history_start: usize,
 }
 
+/// A face-up permanent right before it pays a cost.
+struct FaceUpPayerV1 {
+    stay: ObjectLinkV4,
+    was: PaidCharacteristicsV1,
+    /// The card whose back it showed, if `was` has the front's mana value for it.
+    back_of: Option<u16>,
+}
+
+impl FaceUpPayerV1 {
+    fn capture(state: &GameState, object: ObjectId) -> Self {
+        let live = state.objects.get(object);
+        // The back of a modal card has a mana value of its own.
+        #[cfg(feature = "eternal-fixtures")]
+        let modal = crate::eternal_cards_v1::e3::back_face_mana_value(state, object).is_some();
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let modal = false;
+        Self {
+            stay: ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+            was: PaidCharacteristicsV1 {
+                mana_value: object_mana_value(state, object),
+                artifact: object_has_type(state, object, CardType::Artifact),
+            },
+            back_of: (live.v4.face_index == 1 && !modal).then_some(live.card_def),
+        }
+    }
+
+    /// What it last was, now that its card is `card_def` again. The back of a card
+    /// that isn't modal has the front's mana value, but a copy of that back has 0
+    /// (202.3b). `object_mana_value` doesn't tell them apart. Here the card does:
+    /// a copy is another card again.
+    fn last_known(&self, card_def: u16) -> PaidCharacteristicsV1 {
+        let mut last = self.was;
+        if self.back_of.is_some_and(|shown| shown != card_def) {
+            last.mana_value = 0;
+        }
+        last
+    }
+}
+
 impl FaceDownPayersV1 {
-    fn before_payment(state: &GameState, payer: PlayerId) -> Self {
+    /// `chosen` is what the payer chose for the cost, and `paid_for` the effect
+    /// that is paid for.
+    fn before_payment(
+        state: &GameState,
+        payer: PlayerId,
+        chosen: impl Iterator<Item = ObjectId>,
+        paid_for: impl FnOnce() -> Option<EffectOp>,
+    ) -> Self {
+        let mut chosen = chosen
+            .filter(|&object| {
+                let live = state.objects.get(object);
+                live.zone == Zone::Battlefield && live.v4.face_down_v1.is_none()
+            })
+            .peekable();
+        let read = chosen.peek().is_some()
+            && paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
+        let face_up = chosen
+            .filter(|_| read)
+            .map(|object| FaceUpPayerV1::capture(state, object))
+            .collect();
         let stays = state.players[payer.index()]
             .battlefield
             .iter()
@@ -45205,6 +45305,7 @@ impl FaceDownPayersV1 {
             .collect();
         Self {
             stays,
+            face_up,
             history_start: state.engine.event_history.len(),
         }
     }
@@ -45216,6 +45317,9 @@ impl FaceDownPayersV1 {
     /// exile (`exiled`), whatever that was paid for. A tapped, returned or
     /// later moved permanent isn't marked. Being in exile alone proves nothing:
     /// a replacement can exile what a cost returns.
+    ///
+    /// A face-up permanent isn't marked. If the cost sacrificed it for such a
+    /// reader and its card says anything else now, the payment gets what it was.
     fn mark_payments(
         &self,
         state: &GameState,
@@ -45223,18 +45327,17 @@ impl FaceDownPayersV1 {
         exiled: &[ObjectLinkV4],
         paid_cost_refs: &mut [PaidCostRefV4],
     ) {
-        if self.stays.is_empty() {
+        if self.stays.is_empty() && self.face_up.is_empty() {
             return;
         }
         // A new reader of a paid mana value has to be added to
         // `reads_paid_mana_value`, or it reads the printed card again.
         let marks_sacrifices = paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
         for paid in paid_cost_refs {
-            let Some(stay) = self.stays.iter().find(|stay| {
-                stay.object == paid.object
-                    && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
-            }) else {
-                continue;
+            let (object_paid, generation) = (paid.object, paid.zone_change_count);
+            let ended = |stay: &ObjectLinkV4| {
+                stay.object == object_paid
+                    && stay.zone_change_count.checked_add(1) == Some(generation)
             };
             let sacrificed = || {
                 state
@@ -45244,28 +45347,36 @@ impl FaceDownPayersV1 {
                     .iter()
                     .any(|event| {
                         matches!(event, CommittedEvent::Sacrificed { object, .. }
-                            if *object == paid.object)
+                            if *object == object_paid)
                     })
             };
-            if (paid.zone == Zone::Exile && exiled.contains(stay))
-                || (marks_sacrifices && sacrifice_destination(paid.zone) && sacrificed())
-            {
-                paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            let read = marks_sacrifices && sacrifice_destination(paid.zone);
+            if let Some(stay) = self.stays.iter().find(|stay| ended(stay)) {
+                if (paid.zone == Zone::Exile && exiled.contains(stay)) || (read && sacrificed()) {
+                    paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+                }
+            } else if let Some(payer) = self.face_up.iter().find(|payer| ended(&payer.stay)) {
+                let last = payer.last_known(paid.card_def);
+                if read && paid.card_characteristics() != Some(last) && sacrificed() {
+                    paid.permanent_v1 = PaidPermanentV1(Some(last));
+                }
             }
         }
     }
 }
 
-/// The marked payments of one spell or ability, held back while an operation
-/// runs that a save may replay (`linked_aura_operation_v1`). A question in that
-/// operation is then saved as in an earlier version. The marks are written when
-/// the operation is over. Nothing reads them before: that takes a resolution,
-/// and both players pass first.
+/// The marked payments of one spell or ability, and those that say what a
+/// face-up permanent was, held back while an operation runs that a save may
+/// replay (`linked_aura_operation_v1`). A question in that operation is then
+/// saved as in an earlier version. Both are written when the operation is over.
+/// Nothing reads them before: that takes a resolution, and both players pass
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldFaceDownPaymentsV1 {
     stack_item_id: StackItemId,
-    /// The marked records, each by its object as the cost left it.
-    paid: Vec<ObjectLinkV4>,
+    /// These records, each by its object as the cost left it, with what it says
+    /// of a face-up permanent. Empty means that the permanent was face down.
+    paid: Vec<(ObjectLinkV4, PaidPermanentV1)>,
 }
 
 impl HeldFaceDownPaymentsV1 {
@@ -45281,11 +45392,14 @@ impl HeldFaceDownPaymentsV1 {
         }
         let mut paid = Vec::new();
         for reference in paid_cost_refs {
-            if !std::mem::take(&mut reference.face_down_v1).is_empty() {
-                paid.push(ObjectLinkV4 {
+            let face_down = std::mem::take(&mut reference.face_down_v1);
+            let permanent = std::mem::take(&mut reference.permanent_v1);
+            if !face_down.is_empty() || !permanent.is_empty() {
+                let link = ObjectLinkV4 {
                     object: reference.object,
                     zone_change_count: reference.zone_change_count,
-                });
+                };
+                paid.push((link, permanent));
             }
         }
         if !paid.is_empty() {
@@ -45306,8 +45420,9 @@ impl HeldFaceDownPaymentsV1 {
                 object: reference.object,
                 zone_change_count: reference.zone_change_count,
             };
-            if self.paid.contains(&marked) {
-                reference.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            if let Some((_, permanent)) = self.paid.iter().find(|(link, _)| *link == marked) {
+                reference.face_down_v1 = crate::state::FaceDownPaidV1(permanent.is_empty());
+                reference.permanent_v1 = *permanent;
             }
         }
     }

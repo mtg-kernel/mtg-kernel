@@ -659,6 +659,7 @@ fn verify_paid(
         visible_to_mask: 3,
         power_lki: None,
         face_down_v1: Default::default(),
+        permanent_v1: Default::default(),
     };
     if source_tap.reference != expected_source
         || source_tap.face_down_disguised.is_some()

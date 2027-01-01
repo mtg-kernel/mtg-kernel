@@ -5554,13 +5554,10 @@ fn commit_with_entry_batch_and_source_color(
         }
         | CommittedEvent::CreateToken { object, .. }
             if state.objects.get(*object).v4.face_index == 0
-                && (!season_entry_active
-                    || state.objects.get(*object).v4.face_down_v1.is_none())
+                && state.objects.get(*object).v4.face_down_v1.is_none()
                 && crate::card_def::CARD_DEFS[usize::from(state.objects.get(*object).card_def)]
                     .saga
-                    .is_some()
-                && (matches!(&committed, CommittedEvent::ZoneChange { .. })
-                    || season_entry_active) =>
+                    .is_some() =>
         {
             Some(*object)
         }

@@ -3029,7 +3029,7 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
                 def.types_for_face(live.v4.face_index)
                     .contains(&CardType::Creature)
-                    || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
+                    || crate::continuous_characteristics_v1::own_animation(live).is_some()
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)

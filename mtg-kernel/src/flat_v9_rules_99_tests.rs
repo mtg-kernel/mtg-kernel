@@ -141,6 +141,36 @@ fn issue1651_flat_v9_reads_a_scions_mana_live_and_loaded() {
     }
 }
 
+/// The two Rings have the same name, but only the animated one can attack.
+#[test]
+fn issue1663_flat_v9_offers_only_the_animated_ring_as_an_attacker() {
+    for actor in SEATS {
+        let mut state = cube_ready_v1(actor);
+        let host = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let model = put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        let walker = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+        let mut run = RunV1::cube(label_v1("animated-ring", actor), actor, state);
+        run.take("cast the planeswalker", cast_v1(walker));
+        run.settle(|_, _| None);
+        run.take("make a creature", activate_v1(host, Some(0)));
+        run.settle(|_, _| None);
+        run.take("copy an artifact", activate_v1(walker, Some(0)));
+        for target in [host, model] {
+            run.take("choose artifact", object_target_v1(target));
+        }
+        run.finish_if_offered();
+        run.settle(|_, _| None);
+        shows(&run, host, "Sol Ring");
+        assert!(!engine::object_has_type(
+            run.state(),
+            model,
+            crate::card_def::CardType::Creature
+        ));
+        attacks_for(&mut run, host, 2);
+    }
+}
+
 /// `run`'s actor casts Phyrexian Metamorph, and it copies `model`.
 fn metamorph_copies(run: &mut RunV1, metamorph: ObjectId, model: ObjectId) {
     run.take("cast Phyrexian Metamorph", cast_v1(metamorph));
