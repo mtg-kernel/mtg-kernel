@@ -9,6 +9,7 @@ use mtg_kernel::card_def::{
 };
 use mtg_kernel::engine::{self, Action, CostKind, Decision, OptionalCostChoice};
 use mtg_kernel::eternal_pauper_pf1c_v1::hallow_shield_count;
+use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::limited_session_v1::{CustomCardCountV1, CustomDeckV1};
 use mtg_kernel::mana::{ManaColor, Pip};
@@ -4269,6 +4270,199 @@ fn monstrous_emergence_retrace_reveals_the_creature_land_it_discards() {
     assert_eq!(state.objects.get(target).damage, 1);
     assert_eq!(zone(&state, land), Zone::Graveyard);
     assert_eq!(zone(&state, spell), Zone::Graveyard);
+}
+
+/// Creatures without a creature on the front of the card, and their power.
+const ISSUE1826_CREATURES: [(&str, i32); 3] = [
+    ("Fable of the Mirror-Breaker", 2),
+    ("Mishra's Factory", 2),
+    ("Smuggler's Copter", 3),
+];
+
+/// Makes `name` a creature for `player` and returns it. Reflection of
+/// Kiki-Jiki enters with its back face up, Mishra's Factory animates and
+/// `crew` crews Smuggler's Copter.
+fn issue1826_creature(
+    state: &mut GameState,
+    player: PlayerId,
+    name: &str,
+    crew: ObjectId,
+) -> ObjectId {
+    let creature = if name == "Fable of the Mirror-Breaker" {
+        let card = put(state, player, name, Zone::Exile);
+        event::propose_and_commit(
+            state,
+            ProposedEvent::transformed_battlefield_return(card, 1, player),
+        );
+        card
+    } else {
+        put(state, player, name, Zone::Battlefield)
+    };
+    match name {
+        "Mishra's Factory" => {
+            pool(state, player, &[], 1);
+            activate(state, creature, 0, &[]);
+            settled(state);
+        }
+        "Smuggler's Copter" => {
+            activate(state, creature, 0, &[Target::Object(crew)]);
+            act(state, Action::FinishEffectSelection);
+            settled(state);
+        }
+        _ => {}
+    }
+    assert!(engine::object_has_type(state, creature, CardType::Creature));
+    creature
+}
+
+/// `actor` casts Monstrous Emergence at an opposing Gurmag Angler and chooses
+/// `name`, a creature with `power`. The spell waits. Returns the game, the
+/// spell, the Angler and the chosen creature.
+fn issue1826_emergence(
+    actor: PlayerId,
+    name: &str,
+    power: i32,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let creature = issue1826_creature(&mut state, actor, name, elves);
+    let angler = put(
+        &mut state,
+        actor.opponent(),
+        "Gurmag Angler",
+        Zone::Battlefield,
+    );
+    let spell = put(&mut state, actor, "Monstrous Emergence", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::G], 1);
+    cast(&mut state, spell, &[Target::Object(angler)]);
+    payment_pick(
+        &mut state,
+        CostKind::ChooseCreatureOrRevealCreature,
+        creature,
+    );
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == actor
+    ));
+    assert_eq!(state.players[actor.index()].mana_pool, [0; 6], "{name}");
+    assert_eq!(state.stack.len(), 1, "{name}");
+    let chosen = *state.stack[0].v4.paid_cost_refs.last().unwrap();
+    assert_eq!(
+        (chosen.object, chosen.zone, chosen.power_lki),
+        (creature, Zone::Battlefield, Some(power)),
+        "{name}"
+    );
+    (state, spell, angler, creature)
+}
+
+/// Saves `state` as JSON and loads it. The loaded game must ask what the live
+/// one asks.
+fn issue1826_reloaded(state: &mut GameState) -> GameState {
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut restored), next(state));
+    assert_eq!(restored.state_hash(), state.state_hash());
+    restored
+}
+
+/// Casts Monstrous Emergence with `name`, and checks the damage it deals. Both
+/// seats, live and reloaded while the spell waits. With `dies`, the opponent
+/// kills the chosen creature with Lightning Bolt first.
+fn issue1826_check_emergence(name: &str, power: i32, dies: bool) {
+    assert!(!def(name).has_type(CardType::Creature), "{name}");
+    for actor in [P0, P1] {
+        let context = format!("{name}, {actor:?}");
+        let (mut state, spell, angler, creature) = issue1826_emergence(actor, name, power);
+        let place = if dies {
+            let opponent = actor.opponent();
+            let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::R], 0);
+            pass_priority(&mut state, actor);
+            cast(&mut state, bolt, &[Target::Object(creature)]);
+            pass_priority(&mut state, opponent);
+            pass_priority(&mut state, actor);
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.stack.len(), 1, "{context}");
+            Zone::Graveyard
+        } else {
+            Zone::Battlefield
+        };
+        assert_eq!(zone(&state, creature), place, "{context}");
+        let restored = issue1826_reloaded(&mut state);
+        for mut game in [state, restored] {
+            settled(&mut game);
+            assert_eq!(issue1826_damage(&game, angler), power, "{context}");
+            assert_eq!(zone(&game, creature), place, "{context}");
+            assert_eq!(zone(&game, spell), Zone::Graveyard, "{context}");
+        }
+    }
+}
+
+fn issue1826_damage(state: &GameState, object: ObjectId) -> i32 {
+    i32::try_from(state.objects.get(object).damage).unwrap()
+}
+
+/// A back face with a creature on it counts, although the front isn't one.
+#[test]
+fn issue1826_monstrous_emergence_uses_a_creature_on_the_back_face() {
+    issue1826_check_emergence("Fable of the Mirror-Breaker", 2, false);
+}
+
+#[test]
+fn issue1826_monstrous_emergence_uses_a_crewed_vehicle() {
+    issue1826_check_emergence("Smuggler's Copter", 3, false);
+}
+
+/// If the chosen creature dies before the spell resolves, the damage is the
+/// power it last had (608.2h).
+#[test]
+fn issue1826_monstrous_emergence_uses_the_last_power_of_a_creature_that_died() {
+    for (name, power) in ISSUE1826_CREATURES {
+        issue1826_check_emergence(name, power, true);
+    }
+}
+
+/// A card revealed from the hand still has to be a creature card, and only
+/// its front counts there (712.6a).
+#[test]
+fn issue1826_monstrous_emergence_still_reveals_only_a_creature_card() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let angler = put(
+            &mut state,
+            actor.opponent(),
+            "Gurmag Angler",
+            Zone::Battlefield,
+        );
+        for (name, _) in ISSUE1826_CREATURES {
+            put(&mut state, actor, name, Zone::Hand);
+        }
+        let spell = put(&mut state, actor, "Monstrous Emergence", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G], 1);
+        assert!(!castable(&mut state, spell), "{actor:?}");
+
+        // Boggart Trawler is a 3/1 creature on the front and a land on the
+        // back. It is the only choice, so the game takes it without asking.
+        let trawler = put(&mut state, actor, "Boggart Trawler", Zone::Hand);
+        cast(&mut state, spell, &[Target::Object(angler)]);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        let chosen = *state.stack[0].v4.paid_cost_refs.last().unwrap();
+        assert_eq!(
+            (chosen.object, chosen.zone, chosen.power_lki),
+            (trawler, Zone::Hand, Some(3)),
+            "{actor:?}"
+        );
+        let restored = issue1826_reloaded(&mut state);
+        for mut game in [state, restored] {
+            settled(&mut game);
+            assert_eq!(issue1826_damage(&game, angler), 3, "{actor:?}");
+            assert_eq!(zone(&game, trawler), Zone::Hand, "{actor:?}");
+        }
+    }
 }
 
 /// P0's schema 5 policy observation of `state` under the public shroud
