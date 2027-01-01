@@ -854,21 +854,42 @@ fn issue1738_a_sacrificed_land_side_can_stop_volraths_shapeshifter() {
 const LAIR: &str = "Mad Wizard's Lair";
 const CONQUEROR: &str = "Etali, Primal Conqueror";
 
-/// Lets the trigger of `name` resolve for `me`, who controls `land`, with Crop
-/// Rotation and `other` among its cards. Returns the game at the question which
-/// card to cast, or after the trigger if nobody is asked, with the two cards,
-/// the land and the cards on offer. With `saved` the game is loaded from a save
-/// at every decision.
+/// What `me` controls beside the land of [`free_cast`].
+#[derive(Clone, Copy, Debug)]
+enum Beside {
+    Nothing,
+    /// This card lies face down.
+    FaceDown(&'static str),
+    /// Dryad Arbor is Oko's Elk and no land.
+    Elk,
+}
+
+/// Lets the trigger of `name` resolve for `me`, who controls `land` and what is
+/// `beside` it, with Crop Rotation and `other` among its cards. Returns the game
+/// at the question which card to cast, or after the trigger if nobody is asked,
+/// with the two cards, the land and the cards on offer. With `saved` the game is
+/// loaded from a save at every decision.
 fn free_cast(
     name: &str,
     me: PlayerId,
     land: &str,
+    beside: Beside,
     other: &str,
     saved: bool,
 ) -> (GameState, [ObjectId; 3], Option<Vec<ObjectId>>) {
-    let label = format!("{name}, {me:?}, {land}, {other}, saved: {saved}");
+    let label = format!("{name}, {me:?}, {land}, {beside:?}, {other}, saved: {saved}");
     let mut state = main_phase(me);
     let land = permanent(&mut state, me, land);
+    match beside {
+        Beside::Nothing => {}
+        Beside::FaceDown(card) => {
+            face_down(&mut state, me, card);
+        }
+        Beside::Elk => {
+            let arbor = put(&mut state, me, "Dryad Arbor", Zone::Battlefield);
+            make_elk(&mut state, me, arbor);
+        }
+    }
     let crop = put(&mut state, me, CROP, Zone::Library);
     let (owner, source) = if name == LAIR {
         // The last room but one of the Dungeon of the Mad Mage.
@@ -910,27 +931,37 @@ fn free_cast(
     panic!("{label}: the trigger never finished");
 }
 
-/// With only the land side of Shatterskull Smashing in play, `name` doesn't
+/// If the land side of Shatterskull Smashing is the only land, `name` doesn't
 /// offer Crop Rotation (a limit, see `needs_a_land_side_to_cast_v1`). Nobody is
-/// asked, the trigger finishes, and the cards stay in `zone`. With a Forest Crop
-/// Rotation is offered, and the game goes on after either answer.
-fn finishes_with_only_a_land_side(name: &str, zone: Zone) {
+/// asked, the trigger finishes, and the cards stay in `zone`.
+fn nobody_is_asked(name: &str, beside: Beside, zone: Zone) {
     for (me, saved) in SEATS
         .into_iter()
         .flat_map(|me| [false, true].map(|saved| (me, saved)))
     {
         for other in ["Stifle", "Island"] {
-            let label = format!("{name}, {me:?}, {other}, saved: {saved}");
-            let (state, cards, asked) = free_cast(name, me, LAND_SIDE, other, saved);
+            let label = format!("{name}, {me:?}, {beside:?}, {other}, saved: {saved}");
+            let (state, cards, asked) = free_cast(name, me, LAND_SIDE, beside, other, saved);
             assert_eq!(asked, None, "{label}");
             let zones = cards.map(|card| state.objects.get(card).zone);
             assert_eq!(zones, [zone, zone, Zone::Battlefield], "{label}");
             let completed = &state.players[me.index()].dungeon.completed_dungeons;
             assert_eq!(completed.len(), usize::from(name == LAIR), "{label}");
         }
+    }
+}
 
+/// With a Forest Crop Rotation is offered, and the game goes on after either
+/// answer.
+fn finishes_with_only_a_land_side(name: &str, zone: Zone) {
+    nobody_is_asked(name, Beside::Nothing, zone);
+    for (me, saved) in SEATS
+        .into_iter()
+        .flat_map(|me| [false, true].map(|saved| (me, saved)))
+    {
         let label = format!("{name}, {me:?}, Forest, saved: {saved}");
-        let (state, [crop, ..], asked) = free_cast(name, me, "Forest", "Island", saved);
+        let (state, [crop, ..], asked) =
+            free_cast(name, me, "Forest", Beside::Nothing, "Island", saved);
         assert_eq!(asked, Some(vec![crop]), "{label}");
         goes_on(&state, &[crop], &label);
     }
@@ -944,4 +975,23 @@ fn issue1738_etali_finishes_with_only_a_land_side() {
 #[test]
 fn issue1738_mad_wizards_lair_finishes_with_only_a_land_side() {
     finishes_with_only_a_land_side(LAIR, Zone::Hand);
+}
+
+/// A face-down card is no land, whatever it is. If a Forest counted there, the
+/// question would show that it is one, and with Stifle the game would stop.
+#[test]
+fn issue1738_a_face_down_card_beside_a_land_side_changes_no_question() {
+    for (name, zone) in [(CONQUEROR, Zone::Exile), (LAIR, Zone::Hand)] {
+        for hidden in ["Forest", BOLT] {
+            nobody_is_asked(name, Beside::FaceDown(hidden), zone);
+        }
+    }
+}
+
+/// The same for a printed land that is an Elk now.
+#[test]
+fn issue1738_a_land_that_became_an_elk_beside_a_land_side_changes_no_question() {
+    for (name, zone) in [(CONQUEROR, Zone::Exile), (LAIR, Zone::Hand)] {
+        nobody_is_asked(name, Beside::Elk, zone);
+    }
 }
