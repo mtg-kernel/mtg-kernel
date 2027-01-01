@@ -679,6 +679,82 @@ fn issue1734_old_rows_do_not_tell_which_of_two_equal_cards_they_mean() {
     }
 }
 
+/// Strip Mine destroys Multiversal Passage and Timetwister shuffles it
+/// away. The chosen type matters only while that land is in play. The
+/// same is true of the names chosen for Flute and Peacekeeper.
+#[test]
+fn issue1734_a_choice_expires_when_timetwister_shuffles_away_the_permanent() {
+    let mut failures = Vec::new();
+    for me in BOTH {
+        for (name, path) in [
+            ("Multiversal Passage", "/eternal_v1/c2a/passage_types"),
+            ("Disruptor Flute", "/eternal_v1/s1a/flute_names"),
+            ("Anointed Peacekeeper", "/eternal_v1/vintage/chosen_names"),
+        ] {
+            let (mut state, lists) = deal(me, &[name, "Timetwister"], &["Strip Mine"]);
+            let card = in_hand(&state, me, name);
+            let strip = in_hand(&state, me.opponent(), "Strip Mine");
+            let land = name == "Multiversal Passage";
+            if land {
+                put(&mut state, strip, Zone::Battlefield);
+                act(&mut state, Action::PlayLand(card)).unwrap();
+                settle(&mut state, &[]);
+            } else {
+                let white = [(ManaColor::W, 1), (ManaColor::C, 2)];
+                let mana = if name == "Disruptor Flute" {
+                    &TWO[..]
+                } else {
+                    &white[..]
+                };
+                cast(&mut state, me, card, mana, &[]);
+            }
+            let label = format!("{name}, {me:?}");
+            assert_eq!(state.objects.get(card).zone, Zone::Battlefield, "{label}");
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            let live = state.clone();
+            if land {
+                act(&mut state, Action::Pass).unwrap();
+                advance_until_decision(&mut state);
+                activate(&mut state, me.opponent(), strip, &[], &[card]);
+            } else {
+                put(&mut state, card, Zone::Graveyard);
+                settle(&mut state, &[]);
+            }
+            assert_eq!(state.objects.get(card).zone, Zone::Graveyard, "{label}");
+            let twister = in_hand(&state, me, "Timetwister");
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 2)];
+            cast(&mut state, me, twister, &mana, &[]);
+            assert!(matches!(
+                state.objects.get(card).zone,
+                Zone::Library | Zone::Hand
+            ));
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            for (game, expected) in [(&live, 1), (&state, 0)] {
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    for viewer in BOTH {
+                        let at = format!("{label}, expected {expected} rows, {mode}, {viewer:?}");
+                        match export(&token_input(game, viewer, &lists)) {
+                            Ok(out) => {
+                                let found = rows_at(&out.state, path);
+                                if found != expected {
+                                    failures.push(format!("{at}: got {found}"));
+                                }
+                            }
+                            Err(error) => failures.push(format!("{at}: {error:?}")),
+                        }
+                    }
+                }
+            }
+            if failures.is_empty() {
+                check_exports(&state, &lists, &label, Next::Priority, |mode, _| {
+                    mode != "v1"
+                });
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Only Forests remain in the caster's hand and library. Both views can
 /// therefore discard the first two cards and compare the result of resolving
 /// the spell, including its move to exile.
