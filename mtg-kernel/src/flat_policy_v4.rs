@@ -907,17 +907,54 @@ mod tests {
         ([state, passed], paid)
     }
 
+    /// The object and relation rows that the first flat encoder shows to
+    /// `viewer`, who has priority.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_first_rows(
+        state: &crate::state::GameState,
+        viewer: PlayerId,
+    ) -> (
+        Vec<crate::flat_policy_v1::FlatObjectCoreV1>,
+        Vec<crate::flat_policy_v1::FlatRelationV1>,
+    ) {
+        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatScoringOwnedBuffersV1};
+
+        let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        let FastActorResponseV1::Decision(current) = session.current_response() else {
+            panic!("expected a decision");
+        };
+        assert_eq!(current.acting_player as usize, viewer.index());
+        let (mut objects, mut relations) = (Vec::new(), Vec::new());
+        session
+            .encode_current_flat_scoring_decision_owned_v1(
+                current,
+                &mut FlatDecisionEncoderV1::default(),
+                &mut FlatScoringOwnedBuffersV1 {
+                    objects: &mut objects,
+                    relations: &mut relations,
+                    object_subtypes: &mut Vec::new(),
+                    ability_uses: &mut Vec::new(),
+                    goads: &mut Vec::new(),
+                    completed_dungeons: &mut Vec::new(),
+                    effect_subtype_changes: &mut Vec::new(),
+                    context_path_elements: &mut Vec::new(),
+                    actions: &mut Vec::new(),
+                    action_refs: &mut Vec::new(),
+                },
+            )
+            .unwrap();
+        (objects, relations)
+    }
+
     /// How many paid cards both flat encoders show to `viewer`. A card that is
     /// still where the payment put it has a single row, so this counts the
     /// relations from a spell to its payment.
     #[cfg(feature = "eternal-fixtures")]
     fn issue1654_paid_relations(state: &crate::state::GameState, viewer: PlayerId) -> [usize; 2] {
-        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatRelationRoleV1};
+        use crate::flat_policy_v1::FlatRelationRoleV1;
         use crate::flat_policy_v2::FlatRelationRoleV2;
 
-        let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
-        let seen = crate::rl::observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
-        let (_, first) = FlatDecisionEncoderV1::rows_for_test(&seen);
+        let (_, first) = issue1654_first_rows(state, viewer);
         let mut encoder = FlatDecisionEncoderV4::default();
         let (second, _) = issue567_encode(state.clone(), viewer, &mut encoder);
         let first = first
@@ -938,7 +975,6 @@ mod tests {
     #[test]
     fn issue567_a_payment_shuffled_into_a_library_stays_hidden() {
         use crate::event::{propose_and_commit, ProposedEvent};
-        use crate::flat_policy_v1::FlatDecisionEncoderV1;
         use crate::policy_surface_v5::PolicySurfaceV5;
         use crate::rl::{observe_policy_v5, observe_policy_v6, observe_v2};
         use crate::state::{GameState, Zone};
@@ -950,7 +986,7 @@ mod tests {
             let harness = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
             let v5 = observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
             let v6 = observe_policy_v6(state, &surface, viewer, 0, 0, 0, 1).unwrap();
-            let rows = FlatDecisionEncoderV1::rows_for_test(&v5);
+            let rows = issue1654_first_rows(state, viewer);
             let mut encoder = FlatDecisionEncoderV4::default();
             let tensor = issue567_tensor(state.clone(), viewer, &mut encoder);
             let text = [
