@@ -65,13 +65,13 @@ fn reconfigure(state: &mut GameState, player: PlayerId, host: ObjectId) -> Objec
     swift
 }
 
-/// `player`, who has priority, destroys `aura`.
-fn disenchant(state: &mut GameState, player: PlayerId, aura: ObjectId) {
+/// `player`, who has priority, destroys `target`.
+fn disenchant(state: &mut GameState, player: PlayerId, target: ObjectId) {
     let spell = put(state, player, "Disenchant", Zone::Hand);
     pool(state, player, &[ManaColor::W], 1);
-    cast(state, spell, &[Target::Object(aura)]);
+    cast(state, spell, &[Target::Object(target)]);
     settled(state);
-    assert_eq!(zone(state, aura), Zone::Graveyard);
+    assert_eq!(zone(state, target), Zone::Graveyard);
 }
 
 /// `me` has the emblem from Tezzeret's -7, and three Moxen.
@@ -264,6 +264,32 @@ fn issue1821_each_animation_keeps_its_own_place_between_two_auras() {
                 pass_until(&mut state, |state| state.active_player == me);
                 assert_vehicle(&state, host);
             }
+        }
+    }
+}
+
+/// Goblin Sharpshooter untaps whenever a creature dies. The Robot was one, the Vehicle
+/// before it wasn't. The record of the animation is gone by the next turn.
+#[test]
+fn issue1821_a_later_robot_dies_as_a_creature() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let sharpshooter = put(&mut state, me, "Goblin Sharpshooter", Zone::Battlefield);
+        state.objects.get_mut(sharpshooter).tapped = true;
+        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
+        reconfigure(&mut state, me, host);
+        let mut vehicle = state.clone();
+        disenchant(&mut vehicle, me, host);
+        assert!(vehicle.objects.get(sharpshooter).tapped);
+
+        emblem_targets(&mut state, host);
+        for mut state in both(&state) {
+            disenchant(&mut state, me, host);
+            assert!(!state.objects.get(sharpshooter).tapped);
+            pass_until(&mut state, |state| state.active_player != me);
+            let saved = serde_json::to_value(&state).unwrap();
+            assert!(saved["eternal_v1"].get("c9b").is_none());
         }
     }
 }

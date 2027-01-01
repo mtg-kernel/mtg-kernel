@@ -1557,9 +1557,10 @@ pub(crate) fn apply_entry(state: &mut GameState, object: ObjectId) {
 ///    into a graveyard from the battlefield while its granted ability is still
 ///    active (not removed by a later Dress Down / Oko / Wasp).
 /// 2. Prunes incarnation-scoped C9b records (`figure_forms`, `level_counters`,
-///    `serra_granted_dies`, `crewed_after_reconfig`, `karn_after_reconfig`,
-///    `robots_after_reconfig`, `serra_pending_entries`)
-///    for the departing incarnation.
+///    `serra_granted_dies`, `crewed_after_reconfig`, `serra_pending_entries`)
+///    for the departing incarnation. `karn_after_reconfig` and
+///    `robots_after_reconfig` stay until the next turn begins: what looks back at
+///    the permanent reads afterwards that it was a creature (603.10a).
 pub(crate) fn note_departure(state: &mut GameState, object: ObjectId, from: Zone, to: Zone) {
     if read_state(state).is_none_or(C9bStateV1::is_empty) {
         return;
@@ -1611,10 +1612,6 @@ pub(crate) fn note_departure(state: &mut GameState, object: ObjectId, from: Zone
             c9b.serra_granted_dies
                 .retain(|entry| entry.permanent != link);
             c9b.crewed_after_reconfig
-                .retain(|(entry, _)| *entry != link);
-            c9b.karn_after_reconfig
-                .retain(|(entry, _, _)| *entry != link);
-            c9b.robots_after_reconfig
                 .retain(|(entry, _)| *entry != link);
         }
     } else if from == Zone::Stack && to != Zone::Battlefield {
@@ -1718,6 +1715,25 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
                 .collect()
         })
         .unwrap_or_default();
+    let holds = |link| crate::state::battlefield_incarnation_holds(state, link);
+    let keep_karn: Vec<(ObjectLinkV4, PlayerId, u64)> = read_state(state)
+        .map(|c9b| {
+            c9b.karn_after_reconfig
+                .iter()
+                .copied()
+                .filter(|&(link, controller, _)| controller != player && holds(link))
+                .collect()
+        })
+        .unwrap_or_default();
+    let keep_robots: Vec<(ObjectLinkV4, u64)> = read_state(state)
+        .map(|c9b| {
+            c9b.robots_after_reconfig
+                .iter()
+                .copied()
+                .filter(|&(link, _)| holds(link))
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(eternal) = state.eternal_v1.as_mut() {
         let c9b = &mut eternal.c9b;
         c9b.figure_forms = keep_figure;
@@ -1727,8 +1743,8 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
         c9b.serra_pending_entries = keep_pending;
         c9b.serra_granted_dies = keep_dies;
         c9b.crewed_after_reconfig.clear();
-        c9b.karn_after_reconfig
-            .retain(|&(_, controller, _)| controller != player);
+        c9b.karn_after_reconfig = keep_karn;
+        c9b.robots_after_reconfig = keep_robots;
     }
 }
 
