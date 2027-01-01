@@ -54,6 +54,12 @@ attempts, including failed checks, interrupted work and waiting. A fast
 admission or a cache hit alone says nothing about the test result. Before
 launch, `no_room` is exit 3 and `refused` is exit 6. A child can also return
 those codes, so keep the events with its output.
+An immediate-mode wrapper can pass `--no-room-token` with a fresh
+`uuid.uuid4().hex` for each call. Treat exit 3 as a capacity refusal only
+when the same invocation emits a JSON event with `no_room` and the exact
+`not_started` token on standard error. This also covers capacity lost
+between grant and dispatch. No automatic retry occurs. A missing token or
+a real command's exit 3 is never evidence of a prelaunch refusal.
 On Linux a negative `exit_code` identifies the terminating signal. The
 launcher propagates that signal to its own caller after cleanup.
 On Windows the release event preserves the complete unsigned 32-bit status.

@@ -1,6 +1,7 @@
 """Ordinary development queue. Never use a live registry, compiler lock or checkout."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -28,6 +29,14 @@ import dev_queue_cargo as cargo
 import dev_queue_resources as resources
 import host_slots_v1 as slots
 from dev_queue_resources import Busy, Demand, MIB, Policy
+
+
+def evidence(line):
+    # Keep these platform-specific results in the tail of long CI shard logs.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        atexit.register(print, line)
+    else:
+        print(line)
 
 
 class QueueCase(unittest.TestCase):
@@ -313,6 +322,29 @@ class AdmissionTests(QueueCase):
         self.assertFalse(list(self.folder.glob("*.retry")))
         self.assertFalse(self.rows())
 
+    def test_immediate_capacity_loss_after_grant_reports_no_launch_without_retry(self):
+        token = uuid.uuid4().hex
+
+        def enter(lane, work, cores, wrapped, *, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            try:
+                on_claim({"id": claim_id, "cores": self.cpus[:1]})
+                self.lock.mkdir()
+                with patch.dict(os.environ, {slots.CLAIM_ENV: claim_id}):
+                    return queue.main(wrapped[4:])
+            finally:
+                (self.folder / f"claim-{claim_id}.json").unlink()
+
+        with patch.object(slots, "run", side_effect=enter) as run, patch.object(queue, "report") as events, \
+                patch.object(queue.subprocess, "Popen") as start:
+            cmd = self.cli("--no-room-token", token, "--build-jobs", "1")
+            self.assertEqual(queue.main(cmd[4:]), slots.EXIT_HELD)
+            run.assert_called_once()
+            start.assert_not_called()
+            events.assert_called_with(no_room="external compiler lock", not_started=token)
+        self.assertFalse(list(self.folder.glob("*.retry")))
+        self.assertFalse(self.rows())
+
     def test_expired_cpu_grant_and_stop_after_admission(self):
         key = uuid.uuid4().hex
         self.cpu(key, deadline_mono=time.monotonic() - 1)
@@ -586,9 +618,27 @@ class ProcessTests(QueueCase):
 
     def test_placement_and_wait_options_cannot_weaken_bounds(self):
         with patch.object(slots, "run") as run:
-            for flags in (("--core-pool", "0"), ("--pool-reason", "isolation"), ("--wait",)):
+            for flags in (("--core-pool", "0"), ("--pool-reason", "isolation"), ("--wait",),
+                          ("--no-room-token", ""), ("--no-room-token", uuid.uuid4().hex, "--wait-timeout", "1")):
                 self.assertEqual(queue.main(self.cli(*flags)[4:]), slots.EXIT_REFUSED)
             run.assert_not_called()
+
+    def test_only_a_real_prelaunch_capacity_refusal_returns_the_callers_token(self):
+        token = uuid.uuid4().hex
+        cmd = self.cli("--no-room-token", token, "--build-jobs", "1",
+                       script="open('ran', 'a').write('X'); raise SystemExit(3)")
+        self.lock.mkdir()
+        held = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(held.returncode, 3, held.stderr)
+        self.assertEqual(json.loads(held.stderr)["not_started"], token)
+        self.assertFalse((self.root / "ran").exists())
+        self.lock.rmdir()
+        cmd[cmd.index("--no-room-token") + 1] = uuid.uuid4().hex
+        ran = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(ran.returncode, 3, ran.stderr)
+        self.assertNotIn("not_started", ran.stderr)
+        self.assertEqual((self.root / "ran").read_bytes(), b"X")
+        self.assertFalse(self.rows())
 
     def test_broken_progress_pipe_cannot_change_process_exit(self):
         for options in ((), ("--wait-timeout", "10")):
@@ -620,6 +670,7 @@ class ProcessTests(QueueCase):
             self.assertIn("STOP present", result.stderr)
             self.assertFalse((repo / "ran").exists())
             self.assertFalse(self.rows())
+        evidence("dev queue linux STOP after symlink traversal, both paths blocked")
 
     @unittest.skipUnless(os.name == "nt", "Windows native process status")
     def test_native_windows_status_through_each_supervisor(self):
@@ -676,8 +727,8 @@ queue.finish(queue.main())
         if os.name == "nt":
             self.assertNotEqual(grants[0]["supervisor"], grants[1]["supervisor"])
         self.assertEqual(json.loads(result.stdout), [last])
-        print(f"dev queue {sys.platform} CPU retry {first} to {last}, actual {result.stdout.strip()}")
         self.assertFalse(self.rows())
+        evidence(f"dev queue {sys.platform} CPU retry {first} to {last}, actual {result.stdout.strip()}")
 
     @unittest.skipUnless(sys.platform == "linux", "POSIX signal exit semantics")
     def test_signal_and_normal_exit_stay_distinct(self):
@@ -688,6 +739,7 @@ queue.finish(queue.main())
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(json.loads(result.stderr.splitlines()[-1])["exit_code"], expected)
             self.assertFalse(self.rows())
+        evidence("dev queue linux SIGTERM and normal exit 241 preserved")
 
     def test_cross_checkout_and_child_status(self):
         for code in (0, slots.EXIT_HELD, 19):
@@ -897,10 +949,11 @@ class CargoTests(QueueCase):
         command = self.cli("--build-jobs", "1", "--cargo-cache")
         command[command.index("--max-seconds") + 1] = "90"
         command[command.index("--") + 1:] = [
-            "cargo", "test", "--lib", "--offline", "--locked", "--", "--exact", "count"]
+            "cargo", "test", "--lib", "--offline", "--locked", "--message-format=json", "--", "--exact", "count"]
         command[command.index("--ram-mib") + 1] = "1024"
         command[command.index("--commit-mib") + 1] = "1024"
         command[command.index("--write-mib") + 1] = "work=128"
+        receipts = []
         for index, expected in enumerate([b"A", b"AA", b"AAA", b"AAAA", b"AAAAB"]):
             if index == 4:
                 source.write_text(program.replace('b"A"', 'b"B"'), encoding="utf-8")
@@ -914,8 +967,14 @@ class CargoTests(QueueCase):
             events = [json.loads(line) for line in run.stderr.splitlines() if line.startswith('{"')]
             target, = (event for event in events if "cargo_target" in event)
             self.assertEqual(target["verified_reuse"], index in (1, 2))
-            self.assertEqual("Compiling queue_smoke" in run.stderr, index not in (1, 2), run.stderr)
+            # CI forces terminal colors. Read Cargo's artifact decision
+            # directly instead of parsing a localized, colored progress line.
+            messages = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{"')]
+            fresh = [m["fresh"] for m in messages if m.get("reason") == "compiler-artifact"
+                     and m["target"]["name"] == "queue_smoke" and m["profile"]["test"]]
+            self.assertEqual(fresh, [index in (1, 2)], run.stdout)
             self.assertEqual(events[-1]["exit_code"], run.returncode)
-            print(f"dev queue offline Cargo {index + 1}: {expected!r}, exit {run.returncode}, "
-                  f"reuse {target['verified_reuse']}, {events[-1]['total_seconds']}s")
+            receipts.append(f"dev queue offline Cargo {index + 1}: {expected!r}, exit {run.returncode}, "
+                            f"reuse {target['verified_reuse']}, fresh {fresh[0]}, {events[-1]['total_seconds']}s")
             self.assertFalse(self.rows())
+        evidence("\n".join(receipts))

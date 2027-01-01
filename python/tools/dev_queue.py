@@ -296,6 +296,8 @@ def schedule(args, demand, command, argv, attempt=None):
         raise ValueError("wait timeout must be finite and nonnegative")
     if args.wait and not args.wait_timeout:
         raise ValueError("--wait requires a positive --wait-timeout")
+    if args.no_room_token is not None and (args.wait_timeout or not ID.fullmatch(args.no_room_token)):
+        raise ValueError("--no-room-token needs 32 lowercase hex digits and immediate mode")
     if (args.core_pool is None) != (args.pool_reason is None):
         raise ValueError("use --core-pool and --pool-reason together")
     if not 0 < args.max_seconds <= slots.BACKFILL_MAX_SECONDS:
@@ -312,9 +314,9 @@ def schedule(args, demand, command, argv, attempt=None):
     deadline = started + args.wait_timeout if args.wait_timeout else None
     key = uuid.uuid4().hex
     while True:
-        token = uuid.uuid4().hex if deadline is not None else ""
+        token = uuid.uuid4().hex if deadline is not None or args.no_room_token else ""
         context = dict(digest=digest, started=started, key=key, token=token)
-        if token and needs_supervisor():
+        if deadline is not None and needs_supervisor():
             context["parent"] = slots.self_identity()
             worker = [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
                       "_supervise", json.dumps(context), *argv]
@@ -331,6 +333,10 @@ def schedule(args, demand, command, argv, attempt=None):
         if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
             raise slots.Refused("invalid prelaunch receipt")
         path.unlink()
+        if deadline is None:
+            # Immediate mode never retries. Only dispatch can attest that
+            # the grant was returned without starting the requested command.
+            raise slots.NoRoom(receipt["reason"])
         # The supervisor has returned the full tree and its resources.
         # Requeue with a new ID without resetting the original deadline.
         previous, key = key, uuid.uuid4().hex
@@ -459,6 +465,7 @@ def main(argv=None):
         parser.add_argument("--build-jobs", default=0, type=int)
         parser.add_argument("--max-seconds", required=True, type=float)
         parser.add_argument("--wait-timeout", default=0, type=float, help="queue seconds, default no wait")
+        parser.add_argument("--no-room-token", help="unique 32-hex reference for an immediate capacity refusal")
         # Every stage inherits the submitting directory. Preserve the kernel's
         # path traversal, including '..' following a symlink and later retargets.
         parser.add_argument("--stop-file", action="append", default=[])
@@ -479,7 +486,13 @@ def main(argv=None):
             command = slots.child_command(argv[sep + 1:])
             target = os.path.normcase(str(Path.cwd().resolve())) if cargo.is_cargo(command) else None
             demand = Demand(args.ram_mib, args.commit_mib, writes, args.build_jobs, target)
-            return schedule(args, demand, command, argv, attempt)
+            try:
+                return schedule(args, demand, command, argv, attempt)
+            except slots.NoRoom as exc:
+                if args.no_room_token is None:
+                    raise
+                report(no_room=str(exc), not_started=args.no_room_token)
+                return slots.EXIT_HELD
     except (Busy, slots.NoRoom) as exc:
         report(no_room=str(exc))
         return slots.EXIT_HELD
