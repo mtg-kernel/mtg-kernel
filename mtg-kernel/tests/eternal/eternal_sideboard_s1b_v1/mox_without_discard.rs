@@ -348,3 +348,82 @@ fn issue1764_voidwalker_cast_asks_the_new_controller_before_entry() {
         }
     }
 }
+
+fn check_return(mut state: GameState, owner: PlayerId, mox: ObjectId, land: ObjectId) {
+    assert_eq!(asked(&mut state), (owner, mox));
+    assert_eq!(zone(&state, mox), Zone::Exile);
+    let generation = state.objects.get(mox).zone_change_count;
+    for discard in [false, true] {
+        let mut branch = state.clone();
+        answer(&mut branch, owner, mox, discard);
+        both(&mut branch, settled);
+        assert_eq!(branch.objects.get(mox).zone_change_count, generation + 1);
+        assert_eq!(
+            zone(&branch, mox),
+            if discard {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            }
+        );
+        assert_eq!(
+            zone(&branch, land),
+            if discard { Zone::Graveyard } else { Zone::Hand }
+        );
+    }
+}
+
+#[test]
+fn issue1764_return_from_displacer_kitten_waits_in_exile() {
+    for actor in [P0, P1] {
+        let mut state = turn_of(actor);
+        put(&mut state, actor, "Displacer Kitten", Zone::Battlefield);
+        let mox = put(&mut state, actor, MOX, Zone::Battlefield);
+        let land = put(&mut state, actor, "Forest", Zone::Hand);
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor.opponent())]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseTargets { .. })
+        ));
+        act(&mut state, Action::ChooseTarget(Target::Object(mox)));
+        check_return(state, actor, mox, land);
+    }
+}
+
+#[test]
+fn issue1764_return_from_flickerwisp_waits_in_exile() {
+    for actor in [P0, P1] {
+        let mut state = turn_of(actor);
+        let owner = actor.opponent();
+        let mox = put(&mut state, owner, MOX, Zone::Battlefield);
+        let land = put(&mut state, owner, "Forest", Zone::Hand);
+        let wisp = put(&mut state, actor, "Flickerwisp", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W, ManaColor::W], 1);
+        cast(&mut state, wisp, &[]);
+        settle_target(&mut state, Target::Object(mox));
+        assert_eq!(zone(&state, mox), Zone::Exile);
+        run_until(&mut state, |s| s.step == Step::End, |_, _| None);
+        check_return(state, owner, mox, land);
+    }
+}
+
+#[test]
+fn issue1764_return_from_portable_hole_waits_in_exile() {
+    for actor in [P0, P1] {
+        let mut state = turn_of(actor);
+        let owner = actor.opponent();
+        let mox = put(&mut state, owner, MOX, Zone::Battlefield);
+        let land = put(&mut state, owner, "Forest", Zone::Hand);
+        let hole = put(&mut state, actor, "Portable Hole", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, hole, &[]);
+        settle_target(&mut state, Target::Object(mox));
+        assert_eq!(zone(&state, mox), Zone::Exile);
+        let destroy = put(&mut state, actor, "Disenchant", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, destroy, &[Target::Object(hole)]);
+        check_return(state, owner, mox, land);
+    }
+}
