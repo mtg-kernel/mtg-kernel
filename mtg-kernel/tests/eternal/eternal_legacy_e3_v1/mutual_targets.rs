@@ -23,7 +23,7 @@ fn lives(state: &GameState) -> [i32; 2] {
 
 /// Resolves `actor`'s `name` on `original`. Returns its first target menu and
 /// whether `actor` may finish instead, or `None` if it asks for no target.
-fn menu(
+pub(super) fn menu(
     state: &mut GameState,
     actor: PlayerId,
     name: &str,
@@ -441,4 +441,75 @@ fn issue1346_misdirection_turns_a_counterspell_to_itself() {
 #[test]
 fn issue1346_commandeer_turns_a_counterspell_to_itself() {
     turns_a_counterspell_to_itself("Commandeer");
+}
+
+/// Mindbreak Trap is aimed at two Lightning Bolts, and `caster` counters the
+/// first one. If `caster` then takes the Trap with Commandeer, it can have the
+/// other Bolt and Commandeer as its targets, in either order, but not the Bolt
+/// twice (CR 115.3). It exiles that Bolt.
+#[test]
+fn issue1346_commandeer_is_one_of_two_new_targets() {
+    for (caster, itself_first) in [(P0, false), (P0, true), (P1, false), (P1, true)] {
+        let other = caster.opponent();
+        let mut game = first_main(caster);
+        let [gone, bolt] = [(); 2].map(|()| {
+            let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+            pool(&mut game, caster, &[ManaColor::R], 0);
+            cast(&mut game, bolt, &[Target::Player(other)]);
+            priority(&mut game);
+            bolt
+        });
+        act(&mut game, Action::Pass);
+        let trap = put(&mut game, other, "Mindbreak Trap", Zone::Hand);
+        pool(&mut game, other, &[ManaColor::U; 2], 2);
+        cast(&mut game, trap, &[gone, bolt].map(Target::Object));
+        if matches!(next(&mut game), Decision::ChooseTargets { .. }) {
+            act(&mut game, Action::FinishEffectSelection);
+        }
+        priority(&mut game);
+        act(&mut game, Action::Pass);
+        let counter = put(&mut game, caster, "Counterspell", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::U; 2], 0);
+        cast(&mut game, counter, &[Target::Object(gone)]);
+        pass_until(&mut game, |state| zone(state, counter) == Zone::Graveyard);
+        assert_eq!(zone(&game, gone), Zone::Graveyard);
+        compare_replay(game, |state, reload| {
+            let offered = menu(state, caster, "Commandeer", trap);
+            let turning = state.stack.last().unwrap().source;
+            let [bolt_target, itself] = [bolt, turning].map(Target::Object);
+            assert_eq!(offered, Some((vec![bolt_target, itself], false)));
+            let chosen = StackTargetContractV4::of_object(state, turning);
+            let picks = if itself_first {
+                [itself, bolt_target]
+            } else {
+                [bolt_target, itself]
+            };
+            shown(state);
+            checkpoint(state, reload);
+            act(state, Action::ChooseEffectTarget(picks[0]));
+            match next(state) {
+                Decision::ChooseEffectTargets {
+                    legal_targets,
+                    can_finish,
+                    ..
+                } => assert_eq!((legal_targets, can_finish), (vec![picks[1]], false)),
+                other => panic!("expected the second target: {other:?}"),
+            }
+            shown(state);
+            checkpoint(state, reload);
+            act(state, Action::ChooseEffectTarget(picks[1]));
+            priority(state);
+            assert_eq!(zone(state, turning), Zone::Graveyard);
+            let turned = row(state, trap);
+            assert_eq!(turned.controller, caster);
+            assert_eq!(turned.targets, picks);
+            assert!(turned.v4.target_contracts.contains(&chosen));
+            shown(state);
+            checkpoint(state, reload);
+            settled(state);
+            assert_eq!(zone(state, bolt), Zone::Exile);
+            assert_eq!(zone(state, turning), Zone::Graveyard);
+            assert_eq!(lives(state), [20, 20]);
+        });
+    }
 }

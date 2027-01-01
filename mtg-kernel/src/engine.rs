@@ -42207,9 +42207,41 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
     Some(legal)
 }
 
+/// Whether the next slot after `chosen` can't keep its target, because one of
+/// the new targets `chosen` is the same and the spell can't have it twice
+/// (CR 115.3). Two slots of a spell that may name one object twice don't
+/// exclude each other.
+pub(crate) fn kept_target_is_taken_v1(
+    state: &GameState,
+    stack_item: StackItemId,
+    chosen: &[Target],
+) -> bool {
+    let Some(item) = state
+        .stack
+        .iter()
+        .find(|item| item.v4.stack_item_id == stack_item)
+    else {
+        return false;
+    };
+    let Some(own) = item.targets.get(chosen.len()) else {
+        return false;
+    };
+    let mut pairs = chosen.iter().zip(&item.targets);
+    let Some(taken) = pairs.position(|(new, old)| new == own && new != old) else {
+        return false;
+    };
+    let legal = |chosen: &[Target]| {
+        spell_slot_retarget_candidates_v1(state, stack_item, chosen)
+            .is_some_and(|legal| legal.contains(own))
+    };
+    let mut without = chosen.to_vec();
+    without[taken] = item.targets[taken];
+    !legal(chosen) && legal(&without)
+}
+
 /// Gives the spell `stack_item` the targets `targets` (one per slot),
 /// capturing their incarnations and logging the targeting when they
-/// changed. A target that stays because no other one is legal keeps its
+/// changed. A target that stays although it is no legal choice keeps its
 /// contract: it may have left the stack, and then nothing can be captured
 /// (#1353). `resolving` is the row of the spell that does this, if that spell
 /// can be a new target itself.
@@ -42238,8 +42270,9 @@ pub(crate) fn retarget_spell_targets_v1(
         .enumerate()
         .map(|(slot, (&contract, &target))| {
             let stays = contract.target() == target
+                && resolving.is_none_or(|row| target != Target::Object(row.source))
                 && spell_slot_retarget_candidates_v1(state, stack_item, &targets[..slot])
-                    .is_some_and(|legal| legal.is_empty());
+                    .is_some_and(|legal| !legal.contains(&target));
             if stays {
                 return Ok(contract);
             }
