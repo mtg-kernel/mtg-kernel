@@ -2271,7 +2271,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         # engine (the #427 one included) judge it by the zero-delay rule only, so all agree on the first eligible.
         request["backfill_policy"] = BACKFILL_POLICY if on_overdue != "flag" else 0
         request["on_overdue"] = on_overdue
-    backfill = ticket = share = code = None
+    backfill = ticket = share = code = limit = None
     publishing = False      # from here on, the claim and the lending marker with this id are this run's own
     ended_helpers = []
     try:
@@ -2373,6 +2373,9 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     finally:
         if ticket is not None:
             with Mutex():
+                # The tree may have emptied while the receipt mutex was unavailable.
+                # Use the release lock for one last attempt before unlinking its record.
+                _publish_kill_locked(claim, claim_id, limit)
                 for path in (ticket, claim) if publishing else (ticket,):
                     try:
                         path.unlink()
@@ -2493,24 +2496,36 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     return False
 
 
-def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
-                          share: dict | None = None) -> bool:
-    # A demotion write can fail, or succeed and lose its read-back. On shutdown
-    # only the published class tells us which handoffs the survivor must honor.
+def _interrupted_owner(tree: "Tree", claim: Path, claim_id: str, guard: list[int], share: dict | None) -> dict | None:
+    """Verify ownership and the shared guarantee before changing a survivor's allocation."""
     record = read_json(claim)
     if record is None or record.get("id") != claim_id or _core_list(record.get("cores")) is None:
-        return True
+        return None
     background, shared = record.get("background", False), record.get("shared", False)
     if not isinstance(background, bool) or not isinstance(shared, bool):
-        return True
+        return None
     if share is not None and not shared and not (background and record.get("overdue_action") == "demote"):
+        return None
+    if shared and (share is None or background or _core_list(record.get("guaranteed")) != guard
+                   or not set(guard).issubset(record["cores"]) or not set(guard).issubset(tree.cores)):
+        return None
+    return record
+
+
+def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
+                          share: dict | None = None, *, expired: dict | None = None) -> bool:
+    record = _interrupted_owner(tree, claim, claim_id, guard, share)
+    if record is None:
         return True
-    if shared:
-        # Only the published shared owner may retry a failed give-back. On
-        # failure the drain still protects the union of published and applied cores.
-        if (share is None or background or _core_list(record.get("guaranteed")) != guard
-                or not set(guard).issubset(record["cores"]) or not set(guard).issubset(tree.cores)):
+    if expired is not None:
+        _overdue_step(tree, claim, claim_id, expired, share)
+        # The demotion may have succeeded even if its read-back failed. Honor
+        # the class now on disk before resuming or publishing another drain.
+        record = _interrupted_owner(tree, claim, claim_id, guard, share)
+        if record is None:
             return True
+    background, shared = record.get("background", False), record.get("shared", False)
+    if shared:
         _share_step(tree, claim, claim_id, share, grow=False, draining=True)
     if shared or (background and record.get("overdue_action") != "demote"):
         return _drain_conflict(tree, claim, claim_id, guard, background, shared, True)
@@ -2590,8 +2605,14 @@ def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share
         # Once publication starts, a lost read-back may leave a background
         # record on disk. Retrying the same fields needs no second write.
         fields.update(background=True, draining=False, overdue_at=overdue.setdefault("demote_at", fields["overdue_at"]))
-    if not _update_claim_locked(claim, **fields) and action != "kill":
-        return None           # retried next poll; a kill does not depend on its record
+    elif action == "flag":
+        fields["overdue_at"] = overdue.setdefault("flag_at", fields["overdue_at"])
+    if not _update_claim_locked(claim, **fields):
+        if action != "kill":
+            return None
+        # Termination does not wait for the decision write. Retry its fields
+        # with the result so a lost read-back keeps the original timestamp.
+        overdue["unpublished"] = fields
     if action == "demote" and share is not None and not _record_lends(claim):
         _set_lending_marker(claim_id, False)
     overdue["done"] = True
@@ -2599,6 +2620,18 @@ def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share
         _event("overdue", {"id": claim_id, "cores": tree.cores}, action=action)
     # A kill happens in the caller, outside the admission mutex (it may take up to its timeout).
     return action
+
+
+def _publish_kill_locked(claim: Path, claim_id: str, overdue: dict | None) -> None:
+    """Consume the event once. Only unconfirmed claim fields need another write."""
+    receipt = overdue.get("kill_receipt") if overdue is not None else None
+    if receipt is None:
+        return
+    if "ended" in receipt:
+        _event("overdue", {"id": claim_id, "cores": receipt["cores"]}, action="kill", ended=receipt.pop("ended"))
+    fields = receipt["fields"]
+    if not fields or _update_claim_locked(claim, **fields):
+        del overdue["kill_receipt"]
 
 
 def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str], cwd: str | None,
@@ -2613,6 +2646,9 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
     stopping = kill_pending = kill_started = False
     interrupted = None
 
+    def past_deadline():
+        return overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]
+
     def stop(signum, _frame):
         nonlocal stopping, interrupted
         if not stopping:
@@ -2624,15 +2660,34 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 return
             raise SystemExit(128 + signum)
 
+    def receipt_pending():
+        return overdue is not None and "kill_receipt" in overdue
+
+    def try_receipt():
+        if receipt_pending():
+            try:
+                with Mutex():
+                    _publish_kill_locked(claim, claim_id, overdue)
+            except (OSError, Refused):
+                pass  # keep the result for the next poll, without repeating termination
+
     def dispatch_kill():
         nonlocal kill_started
         # Both the normal and exceptional paths have released the decision mutex.
         kill_started = True
         ended = tree.kill_members()
-        with Mutex():
-            _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
-            if not ended:
-                _update_claim_locked(claim, kill_failed=True)
+        fields = overdue.pop("unpublished", {})
+        if not ended:
+            fields["kill_failed"] = True
+        overdue["kill_receipt"] = {"ended": ended, "cores": list(tree.cores), "fields": fields}
+        try_receipt()
+
+    def poll_members():
+        members = _member_snapshot(tree)
+        if not members:
+            # There is no decision mutex on an unknown or empty snapshot.
+            try_receipt()
+        return members
 
     for sig in previous:
         signal.signal(sig, stop)
@@ -2671,6 +2726,8 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 kill_pending = False
                 if interrupted is not None:
                     raise interrupted
+                if receipt_pending():
+                    continue  # wait for the next poll before retrying the registry
             elif code is not None:
                 # A failed snapshot, including the locked recheck below, retries
                 # on the next poll outside the mutex. A pending kill never waits.
@@ -2682,7 +2739,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                     pass
             # A member seen in this snapshot could spawn another before exiting. Wait for an empty snapshot.
             if code is not None:
-                members = _member_snapshot(tree)
+                members = poll_members()
                 if members is None:
                     continue
                 if not members:
@@ -2691,9 +2748,16 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                     ended = tree.end_idle_helpers(members)
                     if ended_helpers is not None:
                         ended_helpers.extend(ended)
-            with Mutex():
+            with ExitStack() as poll:
+                try:
+                    poll.enter_context(Mutex())
+                except (OSError, Refused):
+                    if receipt_pending():
+                        continue  # a failed retry must not replace the command's status
+                    raise
+                _publish_kill_locked(claim, claim_id, overdue)
                 # The limit covers the whole claim, including descendants left after command exit.
-                if overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]:
+                if past_deadline():
                     # The command or its last helper may have exited while we waited for the mutex.
                     if code is None:
                         code = child.poll()
@@ -2763,19 +2827,30 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
             # After a deadline attempt, retain ownership on either platform.
             if not kill_started:
                 tree.kill()
+            if receipt_pending():
+                time.sleep(poll_seconds())
             while True:
                 # A partial kill can leave a stopped helper. Keep any acknowledged
                 # handoff until the same locked check permits the survivor to run.
                 try:
-                    members = _member_snapshot(tree)
+                    members = poll_members()
                     if members == []:
                         break
                     if members is not None:
                         with Mutex():
-                            if _interrupted_conflict(tree, claim, claim_id, guard, share):
-                                _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
-                            else:
-                                _resume_tree_locked(tree, claim)
+                            _publish_kill_locked(claim, claim_id, overdue)
+                            # An emergency kill already made the one attempt. Flag
+                            # and demote still apply while the survivor holds cores.
+                            expired = overdue if past_deadline() and overdue["action"] != "kill" else None
+                            if expired is not None:
+                                members = _member_snapshot(tree)
+                                if members == []:
+                                    break
+                            if members is not None:
+                                if _interrupted_conflict(tree, claim, claim_id, guard, share, expired=expired):
+                                    _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
+                                else:
+                                    _resume_tree_locked(tree, claim)
                 except (OSError, Refused):
                     pass  # an unavailable registry cannot authorize resume or release
                 time.sleep(poll_seconds())
