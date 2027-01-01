@@ -313,6 +313,91 @@ fn issue1728_pending_choices_and_returned_cards_keep_hidden_hands_private() {
     }
 }
 
+/// Stop at the viewer's hand choice. Count a preceding choice only
+/// when the first player actually had the option to decline.
+fn show_hand_choice(state: &mut GameState, caster: PlayerId, viewer: PlayerId) -> bool {
+    let spell = in_hand(state, caster, SHOW);
+    announce(state, caster, Action::CastSpell(spell), &THREE, &[]);
+    let mut declined = false;
+    for _ in 0..10 {
+        let decision = advance_until_decision(state);
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets { player, .. } if player == viewer => return declined,
+            Decision::ChooseEffectTargets { player, .. } if player == caster && !declined => {
+                declined = true;
+                Action::FinishEffectSelection
+            }
+            other => panic!("expected a Show and Tell hand choice, got {other:?}"),
+        };
+        act(state, action).unwrap();
+    }
+    panic!("Show and Tell never asked {viewer:?}");
+}
+
+/// Change only the unseen hand. Both payloads must let the viewer put
+/// Myr Enforcer onto the battlefield and continue for two turns.
+fn check_show_pair(games: [&GameState; 2], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    let template = import_template();
+    for (mode, export) in &EXPORT_MODES[1..] {
+        let at = format!("{label}, {mode}, {viewer:?}");
+        let [a, b] = games.map(|game| {
+            let out = export(&token_input(game, viewer, lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let card = in_hand(game, viewer, ENFORCER);
+            assert!(number(&out, card).is_some(), "{at}");
+            check_one(game, &out, &template, viewer, &[card])
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            out.bytes
+        });
+        assert!(a == b, "{at}: the hidden hands can be told apart");
+    }
+}
+
+#[test]
+fn issue1728_show_and_tell_hides_a_skipped_choice_and_an_instant() {
+    for me in BOTH {
+        let opponent = me.opponent();
+        // No permanent to offer, or one the caster declines to put in.
+        let mut mine = [
+            SHOW,
+            "Duress",
+            "Dark Ritual",
+            "Brainstorm",
+            "Counterspell",
+            ELVES,
+        ];
+        let (mut skipped, lists) = deal(me, &mine, &[ENFORCER]);
+        mine.swap(1, 5);
+        let mut declined = deal(me, &mine, &[ENFORCER]).0;
+        assert!(!show_hand_choice(&mut skipped, me, opponent));
+        assert!(show_hand_choice(&mut declined, me, opponent));
+        check_show_pair(
+            [&skipped, &declined],
+            &lists,
+            opponent,
+            "skipped or declined",
+        );
+
+        // The opponent has red mana in both games. Only one hand can
+        // respond with Lightning Bolt before Show and Tell resolves.
+        let mut theirs = [
+            ELVES,
+            "Island",
+            "Island",
+            "Island",
+            "Island",
+            "Lightning Bolt",
+        ];
+        let (mut without, lists) = deal(me, &[SHOW, ENFORCER], &theirs);
+        theirs.swap(4, 5);
+        let mut with = deal(me, &[SHOW, ENFORCER], &theirs).0;
+        assert!(!show_hand_choice(&mut without, me, me));
+        assert!(!show_hand_choice(&mut with, me, me));
+        check_show_pair([&without, &with], &lists, me, "with or without an instant");
+    }
+}
+
 /// While Show and Tell waits, both players' exports let it resolve. Each
 /// viewer then puts their own card onto the battlefield; the other player's
 /// hand is not known, so that player declines. The second player cannot
