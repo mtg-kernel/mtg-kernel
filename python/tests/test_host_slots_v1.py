@@ -162,22 +162,23 @@ class SlotMutexDeletionTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_stale_directory_rename_denial_cannot_spin_past_deadline(self):
-        mutex = object.__new__(slots.Mutex)
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        mutex.path = Path(temp.name) / ".mutex"
-        mutex.path.mkdir()
-        with patch.object(slots.os, "rename", side_effect=PermissionError("stale rename denied")) as rename, \
-                patch.object(slots, "self_identity", return_value=(123, "creation")), \
-                patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.01), \
-                patch.object(mutex, "_stale", return_value=True), \
-                patch.object(slots.time, "monotonic", side_effect=[0, 0, 0.02]), \
-                patch.object(slots.time, "sleep"), \
-                patch.object(slots, "create_json") as write:
-            with self.assertRaises(TimeoutError):
-                mutex.__enter__()
-            rename.assert_called_once()
-            self.assertEqual([call.args[1] for call in write.call_args_list], [slots.NO_PROCESS])
+        for verdict, closed in (("unrecorded", True), ("recorded", False)):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as temp:
+                mutex = object.__new__(slots.Mutex)
+                mutex.path = Path(temp) / ".mutex"
+                mutex.path.mkdir()
+                with patch.object(slots.os, "rename", side_effect=PermissionError("stale rename denied")) as rename, \
+                        patch.object(slots, "self_identity", return_value=(123, "creation")), \
+                        patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.01), \
+                        patch.object(mutex, "_stale", return_value=verdict), \
+                        patch.object(slots.time, "monotonic", side_effect=[0, 0, 0.02]), \
+                        patch.object(slots.time, "sleep"), \
+                        patch.object(slots, "create_json") as write:
+                    with self.assertRaises(TimeoutError):
+                        mutex.__enter__()
+                    rename.assert_called_once()
+                    self.assertEqual([call.args for call in write.call_args_list],
+                                     [(mutex.path / "owner.json", slots.NO_PROCESS)] if closed else [])
 
     def test_other_permission_errors_do_not_retry_or_write_an_owner(self):
         for platform_name, winerror in [("posix", 5), ("nt", 87)]:
@@ -518,8 +519,8 @@ class StaleMutexTests(unittest.TestCase):
 
 
 class SlotClock:
-    """Stands in for the tool's `time`. It moves only when a test moves it or the tool sleeps, so a loaded machine never
-    uses up a time limit. Directories are as old as their real times say, and a test makes one old with os.utime."""
+    """Stands in for the tool's `time`. Both of its times move together, and only when a test moves them or the tool
+    sleeps, so a loaded machine never uses up a time limit. A test makes a directory old with os.utime."""
 
     def __init__(self):
         self.now, self.wall, self.lock = 1000.0, time.time(), threading.Lock()
@@ -533,6 +534,7 @@ class SlotClock:
     def advance(self, seconds):
         with self.lock:
             self.now += seconds
+            self.wall += seconds
 
     def sleep(self, seconds):
         time.sleep(seconds)
@@ -560,7 +562,9 @@ class StalledMutexCase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.path, self.write = slots.Mutex().path, slots.create_json
-        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        for sig in (signal.SIGINT, signal.SIGTERM):      # a test can end while A holds the mutex, and its signals
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
     def owner(self):
         record = slots.read_json(self.path / "owner.json")
@@ -816,15 +820,71 @@ class StalledPublicationTests(StalledMutexCase):
             slots.Mutex().__enter__()
         self.assertFalse(self.path.exists())
 
+    def test_a_waiter_does_not_go_on_after_a_removal_that_passed_its_time_limit(self):
+        self.path.mkdir()
+        self.expire()
+        remove = slots.Mutex._break
+
+        def slow(mutex):
+            self.clock.advance(slots.MUTEX_TIMEOUT_SECONDS + 1)
+            return remove(mutex)
+
+        with patch.object(slots.Mutex, "_break", slow), self.assertRaises(TimeoutError):
+            slots.Mutex().__enter__()
+        self.assertFalse(self.path.exists())
+
     @unittest.skipIf(os.name == "nt", "Windows creates the record with a rename")
-    def test_a_system_that_refuses_hard_links_is_named_and_nothing_is_left(self):
-        for code in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS):
+    def test_a_refused_hard_link_is_reported_as_what_is_known_and_nothing_is_left(self):
+        for code, error, text in (
+                (errno.EOPNOTSUPP, slots.Refused, "no hard links"), (errno.ENOSYS, slots.Refused, "no hard links"),
+                (errno.EPERM, OSError, "permission.*or.*hard link"), (errno.EACCES, OSError, "permission.*or.*hard link"),
+                (errno.EXDEV, OSError, "mount.*or.*hard link")):
             with self.subTest(errno=errno.errorcode[code]), \
-                    patch.object(slots.os, "link", side_effect=OSError(code, os.strerror(code))), \
-                    self.assertRaisesRegex(slots.Refused, "hard link"):
-                slots.Mutex().__enter__()
+                    patch.object(slots.os, "link", side_effect=OSError(code, os.strerror(code))):
+                with self.assertRaisesRegex(error, text) as failure:
+                    slots.Mutex().__enter__()
+                if error is OSError:
+                    self.assertEqual(failure.exception.errno, code)
+                    self.assertIn(str(self.path / "owner.json"), str(failure.exception))
             self.assertEqual(list(self.folder.iterdir()), [])
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def refuse_release(self, times):
+        """A patch under which the record cannot be deleted that often, as while a scanner has it open on Windows."""
+        unlink, left = Path.unlink, [times]
+
+        def refused(path, *args, **kwargs):
+            if path == self.path / "owner.json" and left[0] > 0:
+                left[0] -= 1
+                raise PermissionError(errno.EACCES, "simulated")
+            unlink(path, *args, **kwargs)
+
+        return patch.object(Path, "unlink", refused)
+
+    def test_a_release_that_is_refused_for_a_moment_is_tried_again(self):
+        with patch.object(slots.sys, "stderr", StringIO()) as said:
+            with self.refuse_release(5), slots.Mutex():
+                pass
+        self.assertFalse(self.path.exists())
+        self.assertEqual(said.getvalue(), "")
+
+    def test_a_release_that_stays_refused_says_what_to_remove_and_does_not_raise(self):
+        for stderr in (StringIO(), None):
+            with self.subTest(stderr=stderr), patch.object(slots.sys, "stderr", stderr), \
+                    patch.object(slots.sys, "stdout", StringIO()) as stdout:
+                started = self.clock.monotonic()
+                with self.refuse_release(10 ** 9), slots.Mutex():
+                    pass
+                self.assertLess(self.clock.monotonic() - started, 2 * slots.FILE_RETRY_SECONDS)
+                self.assertEqual(stdout.getvalue(), "")
+                if stderr is not None:
+                    self.assertEqual(stderr.getvalue().count("\n"), 1)
+                    for part in (str(self.path), "owner.json", str(os.getpid()), "simulated"):
+                        self.assertIn(part, stderr.getvalue())
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+            self.assertEqual(self.owner(), self.A)
+            (self.path / "owner.json").unlink()
+            self.path.rmdir()
 
 
 class StalledMutexRecoveryTests(StalledMutexCase):
@@ -863,14 +923,21 @@ class StalledMutexRecoveryTests(StalledMutexCase):
         self.assertFalse(self.path.exists())
 
     def test_a_waiter_that_ends_before_the_removal_does_not_start_the_stale_limit_again(self):
-        """It is killed while it writes: a file that is not complete must never count as the record."""
+        """It is killed when its temporary file exists, so nothing deletes that file either."""
         self.path.mkdir()
         self.expire()
-        with patch.object(Path, "write_text", side_effect=KeyboardInterrupt), \
-                patch.object(slots.json, "dump", side_effect=KeyboardInterrupt), \
-                patch.object(slots.os, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        write, written = Path.write_text, []
+
+        def killed(path, *args, **kwargs):
+            write(path, *args, **kwargs)
+            written.append(path)
+            raise KeyboardInterrupt
+
+        with patch.object(Path, "write_text", killed), \
+                patch.object(slots.os, "remove", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             slots.Mutex()._break()
-        self.assertTrue(slots.Mutex()._stale())
+        self.assertEqual([path.exists() for path in written], [True])
+        self.assertEqual(slots.Mutex()._stale(), "unrecorded")
         with slots.Mutex():
             self.assertEqual(self.owner(), self.A)
         self.assertFalse(self.path.exists())
@@ -912,8 +979,14 @@ class StalledMutexLimitTests(StalledMutexCase):
     def test_a_full_disk_leaves_the_directory_as_it_is_until_there_is_space(self):
         self.path.mkdir()
         self.expire()
-        with patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "simulated")):
+
+        def full(path, *_args, **_kwargs):
+            path.touch()                              # there was space for the name, not for the text
+            raise OSError(errno.ENOSPC, "simulated")
+
+        with patch.object(Path, "write_text", full):
             self.assertFalse(slots.Mutex()._break())
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [".mutex", ".mutex.breaking"])
         self.assertEqual(list(self.path.iterdir()), [])
         self.assertTrue(slots.Mutex()._break())
         self.assertFalse(self.path.exists())
@@ -927,12 +1000,54 @@ class StalledMutexLimitTests(StalledMutexCase):
         self.addCleanup(lambda: self.path.exists() and self.path.chmod(0o755))
         if os.access(self.path, os.W_OK):
             self.skipTest("this user may write everywhere")
-        with patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.5), self.assertRaises(TimeoutError):
+        with patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.5), patch.object(slots, "create_json") as create, \
+                self.assertRaises(TimeoutError):
             slots.Mutex().__enter__()
+        create.assert_not_called()
         self.assertEqual(list(self.path.iterdir()), [])
         self.path.chmod(0o755)
         with slots.Mutex():
             self.assertEqual(self.owner(), self.A)
+
+    def test_the_right_to_write_is_judged_for_the_user_the_process_acts_as(self):
+        self.path.mkdir()
+        self.expire()
+        for known in (True, False):
+            with self.subTest(known=known), patch.object(slots.os, "access", return_value=False) as access, \
+                    patch.object(slots.os, "supports_effective_ids", {access} if known else set()):
+                self.assertFalse(slots.Mutex()._break())
+                access.assert_called_once_with(self.path, os.W_OK | os.X_OK, effective_ids=known)
+        self.assertTrue(self.path.exists())
+
+    def test_a_waiter_that_cannot_close_the_directory_waits(self):
+        """The right to write can go between the look and the closing record. It is not the waiter's own failure."""
+        for error in (slots.Refused("simulated"), PermissionError(errno.EACCES, "simulated"),
+                      OSError(errno.EXDEV, "simulated")):
+            with self.subTest(error=type(error).__name__):
+                self.path.mkdir(exist_ok=True)
+                self.expire()
+                with patch.object(slots, "create_json", side_effect=error) as create, \
+                        patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.2), self.assertRaises(TimeoutError):
+                    slots.Mutex().__enter__()
+                self.assertGreater(create.call_count, 1)
+                self.assertEqual({call.args[1]["pid"] for call in create.call_args_list}, {slots.NO_PROCESS["pid"]})
+                with slots.Mutex():
+                    self.assertEqual(self.owner(), self.A)
+
+    def test_an_owner_that_cannot_be_judged_keeps_the_mutex(self):
+        """Its process cannot be examined, or the record is a JSON object that names none."""
+        for record in ({"pid": self.B[0], "creation_time": self.B[1]}, {}):
+            with self.subTest(record=record):
+                self.path.mkdir()
+                self.write(self.path / "owner.json", record)
+                self.expire()
+                unknown = (lambda *_: "unknown") if record else self.real_state
+                with patch.object(slots, "process_state", unknown), \
+                        patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.2), self.assertRaises(TimeoutError):
+                    slots.Mutex().__enter__()
+                self.assertEqual(slots.read_json(self.path / "owner.json"), record)
+                (self.path / "owner.json").unlink()
+                self.path.rmdir()
 
 
 @unittest.skipUnless(sys.platform == "linux", "a real SIGTERM reaches a handler only there")

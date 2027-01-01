@@ -157,7 +157,9 @@ FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file 
 MUTEX_STALE_SECONDS = 30.0
 # An owner record for nobody. No system has this process id, so every user, and every older copy, sees it as absent.
 NO_PROCESS = {"pid": 0xFFFFFFFC, "creation_time": 1}
-NO_HARD_LINKS = (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
+NO_HARD_LINKS = (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
+# These can mean it too, but a missing permission or a mount gives the same.
+PERHAPS_NO_HARD_LINKS = (errno.EPERM, errno.EACCES, errno.EXDEV)
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
 BACKFILL_MAX_SECONDS = 30 * 86400.0
@@ -727,8 +729,12 @@ def create_json(path: Path, value: dict) -> None:
                 if pause is not None:
                     time.sleep(pause)
                 elif os.name != "nt" and error.errno in NO_HARD_LINKS:
-                    raise Refused(f"this system refuses the hard link that {path} needs "
-                                  f"({error.strerror}); host slots cannot work without it") from error
+                    raise Refused(f"this system has no hard links ({error.strerror}), and host slots cannot create "
+                                  f"{path} without one") from error
+                elif os.name != "nt" and error.errno in PERHAPS_NO_HARD_LINKS:
+                    why = (f"{error.strerror} (a permission or a mount is in the way, or this system refuses "
+                           "a hard link from one folder to another)")
+                    raise OSError(error.errno, why, str(tmp), None, str(path)) from error
                 else:
                     raise
     finally:
@@ -912,7 +918,10 @@ class Mutex:
                 if time.monotonic() > deadline:
                     raise too_late
                 if self._stale():
-                    if not self._break():
+                    removed = self._break()
+                    if time.monotonic() > deadline:
+                        raise too_late
+                    if not removed:
                         time.sleep(0.05)
                     continue
                 time.sleep(0.05)
@@ -964,14 +973,15 @@ class Mutex:
                 # being removed, so a record for nobody takes the place. This fails if the holder was faster. If the
                 # removal fails after it, every waiter can try again at once.
                 if why != "recorded":
-                    if not os.access(self.path, os.W_OK | os.X_OK):    # another user's: it cannot be closed, so it stays
-                        return False
+                    if not os.access(self.path, os.W_OK | os.X_OK,
+                                     effective_ids=os.access in os.supports_effective_ids):
+                        return False       # another user's: it cannot be closed, so it stays
                     create_json(self.path / "owner.json", NO_PROCESS)
                 stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
                 os.rename(self.path, stale)
                 shutil.rmtree(stale, ignore_errors=True)
             return True
-        except OSError:
+        except (OSError, Refused):         # a waiter waits: what fails here is not its own mutex
             return False
         finally:
             if guard is not None:
@@ -1005,14 +1015,30 @@ class Mutex:
         except OSError:
             return None
 
-    def __exit__(self, *_):
+    def _say_refused(self, error: OSError) -> None:
+        """The release failed for good. It must not raise: what the mutex protected is done."""
+        if sys.stderr is None:             # print would take the standard output instead
+            return
         try:
-            for _ in range(2):             # again if it is refused, never if it is gone: a new one is somebody else's
+            print(f"host_slots: cannot release {self.path} ({error}). Every launcher waits for it until process "
+                  f"{os.getpid()} ends. To free it now, delete owner.json in it, then the empty folder.",
+                  file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def __exit__(self, *_):
+        pauses = retry_pauses()
+        try:
+            while True:                    # again if it is refused, never if it is gone: a new one is somebody else's
                 try:
                     (self.path / "owner.json").unlink(missing_ok=True)
                     break
-                except OSError:
-                    pass
+                except OSError as error:
+                    pause = next(pauses, None)
+                    if pause is None:
+                        self._say_refused(error)
+                        return
+                    time.sleep(pause)
             # Without its record the mutex is free, and a process that stood still can already have recorded itself in
             # it. Then it is not empty and stays.
             if not self._remove_empty():
