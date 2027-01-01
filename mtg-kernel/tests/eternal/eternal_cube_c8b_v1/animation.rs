@@ -37,12 +37,49 @@ fn issue1663_animated_armor_copies_ring_until_cleanup() {
         live_and_reloaded(state, |state| {
             assert_eq!(engine::effective_name(state, host), "Sol Ring");
             check_armor(state, host, (2, 2), true);
-            assert!(!engine::has_effective_subtype(state, host, Subtype::Equipment));
+            assert!(!engine::has_effective_subtype(
+                state,
+                host,
+                Subtype::Equipment
+            ));
             pass_until(state, |s| s.active_player != actor);
             assert_eq!(engine::effective_name(state, host), ARMOR);
             assert!(!has_type(state, host, CardType::Creature));
             assert!(state.objects.get(host).v4.animation_timestamp.is_none());
             assert!(!keyword(state, host, Keywords::FLYING));
+        });
+    }
+}
+
+/// A timestamp alone cannot tell which card animated itself. Old saves keep
+/// their displayed definition until cleanup, when the original card returns.
+#[test]
+fn issue1663_an_older_save_without_the_animation_source_still_loads() {
+    for actor in [P0, P1] {
+        let (state, host) = armor_as_ring(actor);
+        let json = serde_json::to_string(&state).unwrap();
+        let origin = format!(r#","animation_source_v1":{}"#, id(ARMOR));
+        let old = json.replace(&origin, "");
+        let mut loaded: GameState = serde_json::from_str(&old).unwrap();
+        assert!(!has_type(&loaded, host, CardType::Creature));
+        pass_until(&mut loaded, |s| s.active_player != actor);
+        assert_eq!(engine::effective_name(&loaded, host), ARMOR);
+        assert!(loaded.objects.get(host).v4.animation_timestamp.is_none());
+    }
+}
+
+#[test]
+fn issue1663_armor_animation_replaces_the_copied_creature_types() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let host = put(&mut state, actor, ARMOR, Zone::Battlefield);
+        let model = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        animate(&mut state, actor, host, 2);
+        saheeli_copies(&mut state, saheeli, host, model);
+        live_and_reloaded(state, |state| {
+            check_armor(state, host, (1, 1), true);
+            assert!(!engine::has_effective_subtype(state, host, Subtype::Elf));
+            assert!(engine::has_effective_subtype(state, model, Subtype::Elf));
         });
     }
 }
@@ -81,7 +118,11 @@ fn issue1663_factory_copying_armor_keeps_only_its_factory_animation() {
             assert!(has_type(state, factory, CardType::Artifact));
             assert!(has_type(state, factory, CardType::Creature));
             assert!(!has_type(state, factory, CardType::Land));
-            assert!(engine::has_effective_subtype(state, factory, Subtype::AssemblyWorker));
+            assert!(engine::has_effective_subtype(
+                state,
+                factory,
+                Subtype::AssemblyWorker
+            ));
             for subtype in [Subtype::Construct, Subtype::Hero] {
                 assert!(!engine::has_effective_subtype(state, factory, subtype));
             }
@@ -124,6 +165,38 @@ fn issue1663_metamorph_as_armor_animates_after_dress_down() {
         settled(&mut state);
         animate(&mut state, actor, copy, 2);
         live_and_reloaded(state, |state| check_armor(state, copy, (2, 2), true));
+    }
+}
+
+/// Tidebinder counters the top activation. The older activation then
+/// resolves while the permanent has no printed abilities (#1574).
+#[test]
+fn issue1663_metamorph_gets_the_bonus_when_its_animation_resolves_after_tidebinder() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let model = put(&mut state, actor, ARMOR, Zone::Battlefield);
+        let copy = metamorph_returns_as(&mut state, actor, model);
+        let binder = put(&mut state, actor, "Tishana's Tidebinder", Zone::Hand);
+        pool(&mut state, actor, &[], 4);
+        activate(&mut state, copy, 0, &[]);
+        activate(&mut state, copy, 0, &[]);
+        next(&mut state);
+        assert_eq!(state.stack.len(), 2);
+        let target = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, binder, &[]);
+        let Some(Decision::ChooseTargets { legal_targets, .. }) = settle(&mut state) else {
+            panic!("missing Tidebinder target");
+        };
+        assert!(legal_targets.contains(&target));
+        act(&mut state, Action::ChooseTarget(target));
+        live_and_reloaded(state, |state| {
+            settled(state);
+            assert_eq!(zone(state, copy), Zone::Battlefield);
+            check_armor(state, copy, (2, 2), true);
+            pool(state, actor, &[], 2);
+            assert!(!activatable(state, copy, 0));
+        });
     }
 }
 

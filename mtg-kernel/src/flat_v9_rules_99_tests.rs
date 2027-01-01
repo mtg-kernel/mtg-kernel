@@ -162,7 +162,11 @@ fn issue1663_flat_v9_offers_only_the_animated_ring_as_an_attacker() {
         run.finish_if_offered();
         run.settle(|_, _| None);
         shows(&run, host, "Sol Ring");
-        assert!(!engine::object_has_type(run.state(), model, CardType::Creature));
+        assert!(!engine::object_has_type(
+            run.state(),
+            model,
+            crate::card_def::CardType::Creature
+        ));
         attacks_for(&mut run, host, 2);
     }
 }
