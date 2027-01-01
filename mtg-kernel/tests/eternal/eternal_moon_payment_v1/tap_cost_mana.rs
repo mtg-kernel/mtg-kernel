@@ -410,3 +410,23 @@ fn issue1555_an_old_save_that_taps_a_needed_creature_undoes_the_cast() {
         });
     }
 }
+
+#[test]
+fn issue1555_a_saved_rally_answer_is_refused_before_anything_is_tapped() {
+    for actor in [P0, P1] {
+        let (mut state, rally, creatures) = rally_board(actor, 2, 1);
+        put_all(&mut state, actor.opponent(), "Trinisphere", 1);
+        act(&mut state, Action::CastSpell(rally));
+        // The old driver selected the only mode, then offered both creatures.
+        let cast = state.engine.pending_cast.as_mut().unwrap();
+        cast.cast_mode = Some(engine::CastMode::Alternative);
+        assert!(cast.sacrifice_chosen.is_empty());
+        let mut loaded = reload_mana_game(&state);
+        let answer = Action::ChooseCostTarget(creatures[1]);
+        let error = engine::step(&mut loaded, answer).unwrap_err();
+        assert!(error.contains("advance the driver first"), "{error}");
+        assert_eq!(loaded, state, "refusal must not pay any part of the cost");
+        let start = loaded.engine.event_history.len();
+        check_paid(&mut loaded, actor, rally, start, &creatures[1..], 3);
+    }
+}

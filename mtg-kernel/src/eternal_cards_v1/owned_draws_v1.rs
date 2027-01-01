@@ -603,6 +603,20 @@ pub(crate) fn try_record(
         })
 }
 
+/// Only the draw in progress still checks its source against Minsc's
+/// sacrifice. Both ordinary and extra draws use the same start contract.
+pub(crate) fn minsc_draws_started_at(state: &GameState, sacrifice: usize) -> Option<usize> {
+    let started_at = state.eternal_owned_draw_progress_v1?.started_at;
+    let CommittedEvent::EternalOwnedDrawV1 { journal } =
+        state.engine.event_history.get(started_at)?
+    else {
+        return None;
+    };
+    let (started, _) = journal.start()?;
+    matches!(started.instruction, InstructionV1::Minsc { sacrifice: at } if at == sacrifice)
+        .then_some(started_at)
+}
+
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {
     state
         .engine

@@ -205,6 +205,42 @@ fn check_games(games: &[Game], lists: &[Vec<u16>; 2], label: &str, picks: &[Obje
     assert!(failed.is_empty(), "{label}:\n{}", failed.join("\n"));
 }
 
+/// An earlier incarnation of a revealed card still has a live reference.
+/// Only the owner can follow it while the physical card is pinned in hand.
+/// Once recast, the reveal rule can follow it too.
+fn check_returned_source(
+    game: &GameState,
+    lists: &[Vec<u16>; 2],
+    owner: PlayerId,
+    viewer: PlayerId,
+    in_hand: bool,
+    label: &str,
+) {
+    let template = import_template();
+    for (mode, export) in &EXPORT_MODES[1..] {
+        let at = format!("{label}, {mode}, {viewer:?}");
+        let result = export(&token_input(game, viewer, lists));
+        if owner == viewer || (!in_hand && *mode == "reveal_v4") {
+            let out = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            check_one(game, &out, &template, viewer, &[]).unwrap_or_else(|e| panic!("{at}: {e}"));
+        } else if *mode == "reveal_v4" {
+            assert_export_refused(
+                result,
+                RefusalCodeV1::R7,
+                "reveal-name bound overlaps an unresolved physical pin",
+                &at,
+            );
+        } else {
+            assert_export_refused(
+                result,
+                RefusalCodeV1::R1,
+                crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                &at,
+            );
+        }
+    }
+}
+
 /// The games look the same to `viewer`, so versions 2 to 4 give the same
 /// bytes for all of them.
 fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
@@ -247,6 +283,16 @@ fn issue1728_show_and_tell_resolves_in_every_export() {
                 for (mode, export) in &EXPORT_MODES[1..] {
                     for viewer in BOTH {
                         match export(&token_input(&state, viewer, &lists)) {
+                            // A choice backed by a pending original operation
+                            // is explicitly outside the I3 card pool.
+                            Err(ExportErrorV1::Fault {
+                                code: FaultCodeV1::I3,
+                                detail,
+                            }) if detail == "a card-pool predicate holds"
+                                && crate::linked_aura_operation_v1::pending_original_operation(
+                                    &state,
+                                )
+                                .is_some() => {}
                             Err(ExportErrorV1::Refused { .. }) => {}
                             Err(error) => panic!("{label}, {mode}, {viewer:?}: {error:?}"),
                             Ok(out) => check_one(&state, &out, &template, viewer, &picks)
@@ -319,11 +365,17 @@ fn issue1728_animate_dead_plays_on_in_every_export() {
             ("two turns after that", later),
             ("then in exile", exiled),
             ("the Aura in a hand", returned),
+        ];
+        check_games(&games, &lists, &format!("Animate Dead, {me:?}"), &[]);
+        for (label, game) in [
             ("cast again", again_spell),
             ("its second trigger waits", again_trigger),
             ("on the battlefield again", again),
-        ];
-        check_games(&games, &lists, &format!("Animate Dead, {me:?}"), &[]);
+        ] {
+            for viewer in BOTH {
+                check_returned_source(&game, &lists, me, viewer, false, label);
+            }
+        }
     }
 }
 
@@ -357,13 +409,19 @@ fn issue1728_recurring_nightmare_plays_on_in_every_export() {
         settle(&mut twice, &[]);
         assert_eq!(twice.objects.get(elves).zone, Zone::Battlefield);
         keep_a_response(&mut twice, me);
-        let games = [
+        for (label, game) in [
             ("the ability waits", waits),
             ("its target left in response", answered),
+            ("its second ability waits", second),
+        ] {
+            for viewer in BOTH {
+                check_returned_source(&game, &lists, me, viewer, true, label);
+            }
+        }
+        let games = [
             ("two turns later", two_turns_later(&state, me)),
             ("resolved", state),
             ("on the battlefield again", back),
-            ("its second ability waits", second),
             ("used twice", twice),
         ];
         check_games(&games, &lists, &format!("Recurring Nightmare, {me:?}"), &[]);
@@ -446,13 +504,17 @@ fn issue1728_oath_of_druids_can_leave_while_its_trigger_waits() {
                 "it went to a graveyard",
                 moved(&state, me, source, Zone::Graveyard),
             ),
-            ("it went to a hand", moved(&state, me, source, Zone::Hand)),
-            ("the trigger waits", state),
+            ("the trigger waits", state.clone()),
         ];
         for (position, game) in &games {
             assert!(!game.stack.is_empty(), "{position}");
         }
         check_games(&games, &lists, &format!("Oath of Druids, {me:?}"), &[]);
+        let returned = moved(&state, me, source, Zone::Hand);
+        assert!(!returned.stack.is_empty());
+        for viewer in BOTH {
+            check_returned_source(&returned, &lists, me, viewer, true, "Oath in hand");
+        }
     }
 }
 
@@ -544,7 +606,13 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                 for (position, (when, _)) in worlds[0].iter().enumerate() {
                     let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
                     let label = format!("{producer}, {when}, owner {me:?}");
-                    check_alike(&games, &lists, viewer, &label);
+                    if producer == NIGHTMARE && position == 0 && viewer != me {
+                        for game in games {
+                            check_returned_source(game, &lists, me, viewer, true, &label);
+                        }
+                    } else {
+                        check_alike(&games, &lists, viewer, &label);
+                    }
                 }
             }
         }

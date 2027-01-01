@@ -3478,7 +3478,7 @@ mod phased_out_tidebinder {
             lists[caster.index()].extend([id("Fire Covenant"), id("Dominate")]);
             lists[active.index()].extend([
                 id("Bloodletter of Aclazotz"),
-                id("Llanowar Elves"),
+                id("Sacred Cat"),
                 id("Dominate"),
             ]);
             let drawn = lists.each_ref().map(Vec::len);
@@ -3487,7 +3487,8 @@ mod phased_out_tidebinder {
             }
             let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
             let mut state = copy_game_starting(&lists, &draws, active);
-            let elves = enters(&mut state, active, "Llanowar Elves");
+            // A mana creature would give the second Dominate an extra X choice.
+            let victim = enters(&mut state, active, "Sacred Cat");
             let letter = enters(&mut state, active, "Bloodletter of Aclazotz");
 
             dominates(&mut state, caster, letter);
@@ -3498,7 +3499,7 @@ mod phased_out_tidebinder {
             let covenant = hand_card(&state, caster, id("Fire Covenant"));
             pool(&mut state, caster, &[ManaColor::B, ManaColor::R], 1);
             act(&mut state, Action::CastSpell(covenant));
-            choose(&mut state, Target::Object(elves));
+            choose(&mut state, Target::Object(victim));
             wait_for(&mut state, active, 1);
             assert_eq!(state.players[caster.index()].life, 19);
 

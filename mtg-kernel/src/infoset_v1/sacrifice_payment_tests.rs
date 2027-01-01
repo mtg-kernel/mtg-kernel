@@ -103,7 +103,12 @@ fn minsc_game(me: PlayerId, other: &str) -> (GameState, [Vec<u16>; 2], [ObjectId
     let minsc = in_hand(&state, me, MINSC);
     let mine = in_hand(&state, me, other);
     let theirs = in_hand(&state, me.opponent(), ELVES);
-    put(&mut state, mine, Zone::Battlefield);
+    let zone = if other == "Life from the Loam" {
+        Zone::Graveyard
+    } else {
+        Zone::Battlefield
+    };
+    put(&mut state, mine, zone);
     put(&mut state, theirs, Zone::Battlefield);
     let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
     announce(&mut state, me, Action::CastSpell(minsc), &mana, &[]);
@@ -160,6 +165,28 @@ fn issue1769_minsc_and_boo_play_on_in_every_export() {
             }
             let label = format!("Minsc & Boo, {me:?}, sacrificed Boo: {token}");
             check_games(&games, &lists, &label, &[]);
+        }
+    }
+}
+
+/// Bolt kills Minsc in response to the damage trigger. Its draw still needs
+/// the same source as the sacrifice when the player answers the dredge prompt.
+#[test]
+fn issue1769_minsc_leaves_before_boos_draw_asks_about_dredge() {
+    for me in BOTH {
+        let (mut state, lists, [minsc, boo, loam, elves]) = minsc_game(me, "Life from the Loam");
+        fling(&mut state, me, minsc, boo, elves);
+        let opponent = me.opponent();
+        let bolt = in_hand(&state, opponent, BOLT);
+        act(&mut state, Action::Pass).unwrap();
+        announce(&mut state, opponent, Action::CastSpell(bolt), &[], &[minsc]);
+        fixed_damage::until_the_dredge_question(&mut state, loam);
+        assert_eq!(state.objects.get(minsc).zone, Zone::Graveyard);
+        assert!(state.players[me.index()].library.len() >= 4);
+        let games = [("after Minsc left, while choosing dredge", state)];
+        let answers: [&[ObjectId]; 2] = [&[], &[loam]];
+        for picks in answers {
+            check_games(&games, &lists, &format!("Minsc, {me:?}, {picks:?}"), picks);
         }
     }
 }

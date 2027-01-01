@@ -279,6 +279,7 @@ pub(super) fn selected(
 }
 
 fn eligible(state: &GameState, card_def: u16) -> [bool; 2] {
+    let name = CARD_DEFS[usize::from(card_def)].object_name;
     [PlayerId::P0, PlayerId::P1].map(|player| {
         state
             .players
@@ -288,7 +289,7 @@ fn eligible(state: &GameState, card_def: u16) -> [bool; 2] {
                 let live = state.objects.get(*id);
                 live.zone == Zone::Battlefield
                     && live.controller == player
-                    && live.card_def == card_def
+                    && crate::engine::effective_name(state, *id) == name
             })
     })
 }

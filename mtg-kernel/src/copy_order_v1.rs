@@ -196,10 +196,10 @@ pub(crate) fn curie_copy_is_newest(state: &GameState, object: ObjectId) -> Optio
 /// is saved in the same place. Neither does Stage's if the exceptions are its own.
 pub(crate) fn covers_entry_copy(state: &GameState, object: ObjectId) -> bool {
     match copies(state, object) {
-        Some(copies) => copies.last().is_some_and(|&newest| {
-            newest != CopyKindV1::Saheeli
-                && !(newest == CopyKindV1::Stage
-                    && !crate::eternal_cube_c8b_v1::has_entry_exceptions(state, object))
+        Some(copies) => copies.last().is_some_and(|&newest| match newest {
+            CopyKindV1::Saheeli => false,
+            CopyKindV1::Stage => crate::eternal_cube_c8b_v1::has_entry_exceptions(state, object),
+            _ => true,
         }),
         // An older save without the order: only Absorbing Man's copy hides it,
         // as before.

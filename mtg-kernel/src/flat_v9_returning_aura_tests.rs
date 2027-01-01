@@ -7,9 +7,10 @@
 
 use super::{decision_v1, v9_tensors_v1};
 use crate::engine::{self, Action, Decision};
+use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
-use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::policy_observation_v6::tests::{advance_to_next_main_for, put, ready_state_for};
 use crate::rl::ActionSemanticV1;
 use crate::rl_session::FastActorSessionV1;
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
@@ -125,13 +126,20 @@ fn play(state: &mut GameState, plays: &[Play<'_>], reload: bool) {
     panic!("the plays never settled");
 }
 
-/// The network's input builds for both players, from the game and from a
-/// loaded save of it.
+/// Compare each seat's ordered observation and action menu with the same
+/// seat after a reload. The other seat sees the game after priority passes.
 fn check_input(state: &GameState) {
-    for state in [state.clone(), reloaded(state)] {
+    let input = |session: &FastActorSessionV1| {
+        let decision = decision_v1(session);
+        let observation = session.flat_v9_observation_json_v1(decision).unwrap();
+        let menu = session.actor_visible_semantics_v9().unwrap();
+        let (_, tensor, pairs) = v9_tensors_v1(session).unwrap();
+        (decision.acting_player, observation, menu, tensor, pairs)
+    };
+    let [live, loaded] = [state.clone(), reloaded(state)].map(|state| {
         let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
         let first = decision_v1(&session);
-        v9_tensors_v1(&session).unwrap();
+        let before = input(&session);
         let pass = session
             .diagnostic_current_action_semantics()
             .unwrap()
@@ -142,8 +150,9 @@ fn check_input(state: &GameState) {
             .step(first.episode_id, first.step, pass.try_into().unwrap())
             .unwrap();
         assert_ne!(decision_v1(&session).acting_player, first.acting_player);
-        v9_tensors_v1(&session).unwrap();
-    }
+        [before, input(&session)]
+    });
+    assert_eq!(live, loaded);
 }
 
 #[track_caller]
@@ -361,24 +370,39 @@ fn issue1864_a_returned_aura_with_two_hosts_is_unchanged() {
 /// ability returns the card.
 fn animate_dead_returns(actor: PlayerId, reload: bool, in_graveyard: bool) {
     let opponent = actor.opponent();
-    let mut state = ready(actor);
-    let animate = put(&mut state, opponent, "Animate Dead", Zone::Battlefield);
-    let enchanted = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
-    attach(&mut state, animate, enchanted);
-    let elves = in_graveyard.then(|| put(&mut state, actor, "Llanowar Elves", Zone::Graveyard));
+    let mut state = ready(opponent);
+    let animate = put(&mut state, opponent, "Animate Dead", Zone::Hand);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Graveyard);
+    add_mana(&mut state, opponent, &[(ManaColor::B, 2)]);
+    play(&mut state, &[(opponent, animate, &[elves])], reload);
+    assert_attached(&state, animate, elves);
+    assert_eq!(state.objects.get(elves).controller, opponent);
+
+    advance_to_next_main_for(&mut state, actor);
     let (hole, disenchant) = hole_and_disenchant(&mut state, actor);
     play(&mut state, &[(actor, hole, &[animate])], reload);
     assert_eq!(zone(&state, animate), Zone::Exile);
-    play(&mut state, &[(opponent, disenchant, &[hole])], reload);
-    match elves {
-        Some(elves) => {
-            assert_attached(&state, animate, elves);
-            assert_eq!(state.objects.get(elves).controller, opponent);
-        }
-        None => assert_stays_in_exile(&state, animate),
+    // The leave trigger sacrifices the Elves before the Hole is destroyed.
+    assert!(state.engine.event_history.iter().any(|event| {
+        matches!(event, CommittedEvent::Sacrificed { object, controller_before, .. }
+            if *object == elves && *controller_before == opponent)
+    }));
+    assert_eq!(zone(&state, elves), Zone::Graveyard);
+    assert_eq!(state.players[actor.index()].graveyard, [elves]);
+    if !in_graveyard {
+        let exile = crate::event::ProposedEvent::zone_change(elves, Zone::Exile);
+        crate::event::propose_and_commit(&mut state, exile);
+        assert_eq!(zone(&state, elves), Zone::Exile);
     }
-    assert_eq!(zone(&state, enchanted), Zone::Battlefield);
-    assert!(state.objects.get(enchanted).attachments.is_empty());
+    play(&mut state, &[(opponent, disenchant, &[hole])], reload);
+    assert_eq!(zone(&state, hole), Zone::Graveyard);
+    if in_graveyard {
+        assert_attached(&state, animate, elves);
+        assert_eq!(state.objects.get(elves).controller, opponent);
+    } else {
+        assert_stays_in_exile(&state, animate);
+        assert_eq!(zone(&state, elves), Zone::Exile);
+    }
     check_input(&state);
 }
 
@@ -388,7 +412,7 @@ fn issue1864_a_returned_animate_dead_returns_the_only_creature_card() {
     each(|actor, reload| animate_dead_returns(actor, reload, true));
 }
 
-/// A creature on the battlefield is no host for the entering Animate Dead.
+/// Exiling the sacrificed Elves leaves no creature card for Animate Dead.
 #[test]
 fn issue1864_a_returned_animate_dead_without_a_creature_card_stays_in_exile() {
     each(|actor, reload| animate_dead_returns(actor, reload, false));
@@ -459,7 +483,7 @@ fn issue1864_two_exiling_permanents_that_leave_together_keep_the_aura_apart() {
             let hole = put(&mut state, actor, "Portable Hole", Zone::Hand);
             let binding = put(&mut state, actor, "Leyline Binding", Zone::Hand);
             let upheaval = put(&mut state, actor, "Upheaval", Zone::Hand);
-            add_mana(&mut state, actor, &[(ManaColor::W, 7), (ManaColor::U, 6)]);
+            add_mana(&mut state, actor, &[(ManaColor::W, 7)]);
             let mut exiles: [Play<'_>; 2] = [(actor, hole, &[swift]), (actor, binding, &[angler])];
             if binding_first {
                 exiles.reverse();
@@ -467,6 +491,8 @@ fn issue1864_two_exiling_permanents_that_leave_together_keep_the_aura_apart() {
             play(&mut state, &exiles, reload);
             assert_eq!(zone(&state, swift), Zone::Exile);
             assert_eq!(zone(&state, angler), Zone::Exile);
+            // Reserve both blue mana until Binding's generic cost is paid.
+            add_mana(&mut state, actor, &[(ManaColor::U, 6)]);
             play(&mut state, &[(actor, upheaval, &[])], reload);
             for card in [hole, binding, host] {
                 assert_eq!(zone(&state, card), Zone::Hand);
