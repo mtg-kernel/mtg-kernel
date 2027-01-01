@@ -2245,7 +2245,7 @@ fn stage_retarget_slot(
             None => {
                 // The spell left the stack or has no more slots.
                 if !chosen.is_empty() {
-                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen)?;
+                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen, None)?;
                 }
                 return Ok(false);
             }

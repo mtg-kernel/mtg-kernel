@@ -659,18 +659,23 @@ mod stolen_explorer {
 
     /// Dominate takes a Cenote Scout while its trigger waits, and the new
     /// controller has no library left. The Scout explores for them: no land is
-    /// revealed, so it gets its counter (701.44a), as it did before its
-    /// controller explored. Nobody is asked, and no card is seen.
+    /// revealed, so it gets its counter (701.44a). The top card of the other
+    /// library doesn't matter, also if it is a land. Nobody is asked, and no
+    /// card is seen.
     #[test]
-    fn issue1735_a_stolen_cenote_scout_keeps_its_counter_without_a_library() {
+    fn issue1735_a_stolen_cenote_scout_gets_its_counter_without_a_library() {
         for player in [P0, P1] {
-            for saved in [false, true] {
-                let what = format!("{player:?} saved: {saved}");
+            for (library, saved) in [
+                (CREW, false),
+                (CREW, true),
+                ("Island", false),
+                ("Island", true),
+            ] {
+                let what = format!("{player:?} {library} saved: {saved}");
                 let thief = player.opponent();
-                let (mut state, scout) = trigger_on_the_stack(player, false, CREW);
+                let (mut state, scout) = trigger_on_the_stack(player, false, library);
                 let own = state.players[player.index()].library.clone();
-                let library = state.players[thief.index()].library.clone();
-                for card in library {
+                for card in state.players[thief.index()].library.clone() {
                     event::propose_and_commit(
                         &mut state,
                         ProposedEvent::zone_change(card, Zone::Exile),

@@ -373,3 +373,55 @@ fn issue1346_a_stolen_counterspell_counters_the_one_aimed_at_it() {
         });
     }
 }
+
+/// `caster` casts Lightning Bolt and the other player aims `name` at it.
+/// `caster` has priority. Returns the Bolt and that spell.
+fn countered_bolt(caster: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId) {
+    let other = caster.opponent();
+    let mut state = first_main(caster);
+    let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, caster, &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(other)]);
+    act(&mut state, Action::Pass);
+    let counter = put(&mut state, other, name, Zone::Hand);
+    pool(&mut state, other, &[ManaColor::U; 2], 1);
+    cast(&mut state, counter, &[Target::Object(bolt)]);
+    act(&mut state, Action::Pass);
+    (state, bolt, counter)
+}
+
+/// Misdirection is still on the stack while it resolves (CR 608.2n), so it can
+/// turn a Counterspell to itself. No other spell is there, so it has to. The
+/// Counterspell finds it gone and does nothing.
+#[test]
+fn issue1346_misdirection_turns_a_counterspell_to_itself() {
+    for caster in [P0, P1] {
+        for name in ["Counterspell", "Arcane Denial"] {
+            let (game, bolt, counter) = countered_bolt(caster, name);
+            compare_replay(game, |state, reload| {
+                let (offered, can_finish) =
+                    menu(state, caster, "Misdirection", counter).expect("a target menu");
+                let turning = state.stack.last().unwrap().source;
+                let itself = Target::Object(turning);
+                assert_eq!((offered, can_finish), (vec![itself], false), "{name}");
+                let chosen = StackTargetContractV4::of_object(state, turning);
+                shown(state);
+                checkpoint(state, reload);
+                act(state, Action::ChooseEffectTarget(itself));
+                priority(state);
+                assert_eq!(zone(state, turning), Zone::Graveyard);
+                let turned = row(state, counter);
+                assert_eq!(turned.controller, caster.opponent());
+                assert_eq!(turned.targets, [itself]);
+                assert_eq!(turned.v4.target_contracts, [chosen]);
+                shown(state);
+                checkpoint(state, reload);
+                pass_until(state, |state| zone(state, counter) == Zone::Graveyard);
+                assert_eq!(zone(state, bolt), Zone::Stack);
+                settled(state);
+                assert_eq!(lives(state)[caster.index()], 20);
+                assert_eq!(lives(state)[caster.opponent().index()], 17);
+            });
+        }
+    }
+}
