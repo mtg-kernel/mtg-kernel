@@ -1370,7 +1370,26 @@ fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     run.pass_until("Mox Diamond's entry", |menu| {
         effect_source_v1(menu) == Some(mox)
     });
+    let source = run.state().objects.get(mox);
+    let before = (source.zone, source.zone_change_count);
     run.settle(|_, _| None);
+    let result = run.state().objects.get(mox);
+    use std::io::Write;
+    for v in &run.visits {
+        writeln!(
+            std::io::stderr(),
+            "Mox trace {} {} {} {:?} {:?} {:?} before {:?} after {:?}",
+            run.label,
+            v.step,
+            v.menu,
+            v.answer,
+            v.live,
+            v.digest,
+            before,
+            (result.zone, result.zone_change_count)
+        )
+        .unwrap();
+    }
     run
 }
 
