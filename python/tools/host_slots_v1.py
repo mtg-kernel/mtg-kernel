@@ -794,6 +794,7 @@ class _HeldSignals:
 
     def __init__(self):
         self.keeping, self.kept, self.found = False, [], {}
+        self.delivery = map(signal.raise_signal, self.kept)    # takes each signal once, even if its handler raises
         for sig in (signal.SIGINT, signal.SIGTERM):
             handler = signal.getsignal(sig)
             if handler in (None, signal.SIG_IGN):          # None: not set from Python, so it could not be put back
@@ -810,7 +811,8 @@ class _HeldSignals:
         signal raised before every handler was replaced or put back."""
         handler = self.found[signum]
         if self.keeping:
-            self.kept.append(signum)
+            if signum not in self.kept:
+                self.kept.append(signum)
         elif callable(handler):
             handler(signum, frame)
         else:                                              # the system's default: it ends the process
@@ -818,18 +820,20 @@ class _HeldSignals:
             signal.raise_signal(signum)
 
     def deliver(self):
-        """Put the handlers back and run them for what came, each of the two signals once."""
-        self.keeping = False
-        for sig, handler in self.found.items():
-            if signal.getsignal(sig) == self._receive:     # never in another thread
-                signal.signal(sig, handler)
-        kept, self.kept = list(dict.fromkeys(self.kept)), []
+        """Put the handlers back and run them for what came, each of the two signals once. They usually raise."""
         try:
-            if kept:
-                signal.raise_signal(kept[0])
-        finally:                                           # the first one usually raises
-            if len(kept) == 2:
-                signal.raise_signal(kept[1])
+            self.keeping = False
+            self._put_back()
+            list(self.delivery)
+        finally:                                               # the rest, after one of them or a new one raised
+            list(self.delivery)
+
+    def _put_back(self):
+        """Not in `deliver`: Python leaves the jump at the end of a loop out of the `try` around it, and it runs handlers
+        there."""
+        for sig, handler in self.found.items():
+            if signal.getsignal(sig) == self._receive:         # never in another thread
+                signal.signal(sig, handler)
 
 
 if os.name == "nt":
@@ -890,6 +894,9 @@ class Mutex:
                 continue
             try:
                 write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            except FileNotFoundError:      # it stood still for so long that a waiter removed its mutex: what is there
+                self.signals.deliver()     # now belongs to somebody else
+                raise
             except BaseException:
                 self.__exit__()
                 raise

@@ -325,6 +325,29 @@ class MutexSignalTests(unittest.TestCase):
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     install(sig, stop)
 
+    def test_a_kept_signal_outlives_another_one_that_comes_while_the_handlers_are_put_back(self):
+        got, stop = self.stop_handlers()
+        install = signal.signal
+        for kept, fresh in ((signal.SIGTERM, signal.SIGINT), (signal.SIGINT, signal.SIGTERM)):
+            for number in (3, 4):                    # two are replaced, two are put back
+                with self.subTest(kept=kept, change=number):
+                    changes = []
+                    got.clear()
+
+                    def change(sig, handler):
+                        previous = install(sig, handler)
+                        changes.append(sig)
+                        if len(changes) == number:
+                            signal.raise_signal(fresh)
+                        return previous
+
+                    with patch.object(signal, "signal", change), self.assertRaises(SystemExit), slots.Mutex():
+                        signal.raise_signal(kept)
+                    self.assertEqual(got, [fresh, kept])
+                    self.assertFalse(self.path.exists())
+                    for sig in (signal.SIGINT, signal.SIGTERM):
+                        install(sig, stop)
+
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_the_default_action_ends_the_process_after_the_release(self):
         body = ("import signal\n"
@@ -449,6 +472,22 @@ class StaleMutexTests(unittest.TestCase):
             slots.Mutex().__enter__()
         self.assertTrue(verdicts[0])
         self.assertEqual(slots.read_json(self.path / "owner.json"), {"pid": pid, "creation_time": creation})
+
+    def test_a_holder_that_stood_still_leaves_the_mutex_of_the_next_one_alone(self):
+        """It has made the mutex and stands still before it records itself. A waiter removes the mutex in the meantime."""
+        write, following = slots.write_json, {"pid": 1, "creation_time": 1}
+
+        def write_json(path, value):
+            shutil.rmtree(self.path)
+            try:
+                write(path, value)
+            finally:
+                self.path.mkdir()
+                write(path, following)
+
+        with patch.object(slots, "write_json", write_json), self.assertRaises(FileNotFoundError):
+            slots.Mutex().__enter__()
+        self.assertEqual(slots.read_json(self.path / "owner.json"), following)
 
     def test_one_process_at_a_time_removes_it_and_a_killed_one_does_not_block_the_others(self):
         self.path.mkdir()
