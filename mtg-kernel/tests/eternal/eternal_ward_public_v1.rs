@@ -1616,6 +1616,8 @@ mod positions {
         Nothing,
         /// They exile their hand face down and draw seven cards.
         MemoryJar,
+        /// They manifest the top card of their library.
+        Manifest,
     }
 
     /// An ability of `source` waits on the stack, and `chooser` will answer
@@ -1677,6 +1679,20 @@ mod positions {
                 // The source is drawn again, or it is face down in exile.
                 zones = [Zone::Hand, Zone::Exile];
             }
+            if let Then::Manifest = then {
+                let top = state.players[owner.index()].library[0];
+                let entry = ProposedEvent::zone_change_to_battlefield_under_controller(top, owner);
+                let ProposedEvent::ZoneChange(mut entry) = entry else {
+                    unreachable!("a card enters by a zone change");
+                };
+                entry.battlefield_manifested_v1 = true;
+                propose_and_commit(&mut state, ProposedEvent::ZoneChange(entry));
+                let manifest = state.objects.get(top);
+                assert_eq!(manifest.zone, Zone::Battlefield);
+                assert!(manifest.v4.face_down_v1.is_some());
+                // The source is that card, or it is still in the hand.
+                zones = [Zone::Battlefield, Zone::Hand];
+            }
             let zone = if put_back { zones[0] } else { zones[1] };
             assert_eq!(state.objects.get(source).zone, zone);
             self.play_to_choice(state)
@@ -1710,12 +1726,16 @@ mod positions {
 
         /// The answers don't show where the source is. Each names it as it was
         /// when its ability triggered.
-        fn check_answers_hide_the_source(mut self, bounce: &str) {
+        fn check_answers_hide_the_source(self, bounce: &str) {
+            self.check_answers_after(bounce, &[Then::Nothing, Then::MemoryJar]);
+        }
+
+        fn check_answers_after(mut self, bounce: &str, moves: &[Then]) {
             let shown = card_stable(&self.state, self.source);
             assert_eq!(shown["zone"], json!(Zone::Battlefield));
             for public_shroud in [true, false] {
                 self.state.public_shroud_v1 = public_shroud;
-                for then in [Then::Nothing, Then::MemoryJar] {
+                for &then in moves {
                     let at = format!("{:?}, {then:?}, {public_shroud}", self.chooser);
                     let [put_back, kept] = [true, false].map(|put_back| {
                         let state = self.choice(bounce, then, put_back);
@@ -1824,6 +1844,17 @@ mod positions {
                 assert_eq!(source, &shown, "{chooser:?}");
             }
             waiting.check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// The source came back face down, or another card did. Nobody but its owner
+    /// knows which, and the answers don't tell the other player.
+    #[test]
+    fn issue1687_a_choice_hides_that_its_source_came_back_face_down() {
+        for chooser in [P0, P1] {
+            reanimated(chooser, "Delver of Secrets").check_answers_after("Snap", &[Then::Manifest]);
+            enters_and_asks(chooser, "Archon of Cruelty", 2, 6)
+                .check_answers_after("Snap", &[Then::Manifest]);
         }
     }
 

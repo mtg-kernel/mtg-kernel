@@ -8209,7 +8209,7 @@ pub(crate) fn name_captured_source_v1<'a>(
         .map(|pending| &pending.resolving_item)
         .filter(|item| {
             item.kind != StackItemKind::Spell
-                && (is_in_hidden_zone_v1(state, item.source)
+                && (source_is_hidden_v1(state, item)
                     || item.inline_effect.as_ref().is_some_and(is_ward_payment_v1))
         })
     else {
@@ -8273,15 +8273,27 @@ fn resolving_effect_asks_linked_v1(state: &GameState) -> bool {
             })
 }
 
-/// Whether `object` is in a hand, in a library or face down in exile, where
-/// a player may not know it.
-fn is_in_hidden_zone_v1(state: &GameState, object: ObjectId) -> bool {
+/// Whether the source of `ability` is where a player may not know it: in a
+/// hand, in a library or face down. One that came back face down looks like any
+/// other card. One that is still the same permanent was seen turning face down.
+fn source_is_hidden_v1(state: &GameState, ability: &StackItem) -> bool {
+    let captured = ability
+        .v4
+        .source_contract
+        .map(|source| source.zone_change_count)
+        .or_else(|| {
+            let source = ability.v4.ability_source_contract?;
+            Some(source.zone_change_count)
+        });
     state
         .objects
-        .try_get(object)
+        .try_get(ability.source)
         .is_some_and(|live| match live.zone {
             Zone::Hand | Zone::Library => true,
             Zone::Exile => live.v4.face_down_v1.is_some(),
+            Zone::Battlefield | Zone::Stack => {
+                live.v4.face_down_v1.is_some() && captured != Some(live.zone_change_count)
+            }
             _ => false,
         })
 }
