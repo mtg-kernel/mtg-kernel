@@ -5,6 +5,7 @@
 
 use super::*;
 use mtg_kernel::card_def::Subtype;
+use mtg_kernel::engine::UnsupportedMechanic;
 use mtg_kernel::state::AbilitySourceContractV4;
 
 const IMAGE: &str = "Phantasmal Image";
@@ -140,8 +141,20 @@ fn assert_nameless_copy(state: &GameState, object: ObjectId) {
     }
 }
 
+const BUILDS: [(Build, [&str; 2]); 2] = [(manifested, MANIFESTED), (morphed, MORPHS)];
+
 fn offered(copier: Copier, actor: PlayerId, holder: PlayerId, cards: [&str; 2]) -> AtChoice {
-    let (mut state, original) = manifested(actor, holder, cards);
+    offered_by(manifested, copier, actor, holder, cards)
+}
+
+fn offered_by(
+    build: Build,
+    copier: Copier,
+    actor: PlayerId,
+    holder: PlayerId,
+    cards: [&str; 2],
+) -> AtChoice {
+    let (mut state, original) = build(actor, holder, cards);
     let card = copier.begin(&mut state, actor, original);
     stopped(state, card, original)
 }
@@ -149,76 +162,214 @@ fn offered(copier: Copier, actor: PlayerId, holder: PlayerId, cards: [&str; 2]) 
 /// Two games that differ only in the manifested card stay equal for everybody who may not look
 /// at it. Every answer is also given to a saved and loaded copy of the game.
 fn copies_without_a_trace(copier: Copier) {
-    let [first, second] = MANIFESTED;
-    for (actor, holder) in SEATS {
-        let mut games =
-            [[first, second], [second, first]].map(|cards| offered(copier, actor, holder, cards));
-        let known = differences(&games);
-        assert_same_views(&games);
+    for (build, [first, second]) in BUILDS {
+        for (actor, holder) in SEATS {
+            let mut games = [[first, second], [second, first]]
+                .map(|cards| offered_by(build, copier, actor, holder, cards));
+            let known = differences(&games);
+            assert_same_views(&games);
 
-        for game in &mut games {
-            copier.copy(&mut game.state, game.metamorph, game.original);
-            copier.assert_copy(&game.state, game.metamorph);
-            assert_eq!(game.state.objects.get(game.metamorph).controller, actor);
-            let original = game.state.objects.get(game.original);
-            assert!(original.v4.face_down_v1.is_some());
-        }
-        assert_same_saves(&games, &known);
-        assert_same_views(&games);
+            for game in &mut games {
+                copier.copy(&mut game.state, game.metamorph, game.original);
+                copier.assert_copy(&game.state, game.metamorph);
+                assert_eq!(game.state.objects.get(game.metamorph).controller, actor);
+                let original = game.state.objects.get(game.original);
+                assert!(original.v4.face_down_v1.is_some());
+            }
+            assert_same_saves(&games, &known);
+            assert_same_views(&games);
 
-        for game in &mut games {
-            play_a_round(&mut game.state, actor);
-            copier.assert_copy(&game.state, game.metamorph);
+            for game in &mut games {
+                play_a_round(&mut game.state, actor);
+                copier.assert_copy(&game.state, game.metamorph);
+            }
+            assert_same_saves(&games, &known);
+            assert_same_views(&games);
         }
-        assert_same_saves(&games, &known);
-        assert_same_views(&games);
     }
 }
 
 #[test]
-fn issue1676_phantasmal_image_copies_a_manifested_creature() {
+fn issue1676_phantasmal_image_copies_a_face_down_creature() {
     copies_without_a_trace(Image);
 }
 
 #[test]
-fn issue1677_reanimated_metamorph_copies_a_manifested_creature() {
+fn issue1677_reanimated_metamorph_copies_a_face_down_creature() {
     copies_without_a_trace(Reanimate);
 }
 
 #[test]
-fn issue1677_metamorph_from_show_and_tell_copies_a_manifested_creature() {
+fn issue1677_metamorph_from_show_and_tell_copies_a_face_down_creature() {
     copies_without_a_trace(ShowAndTell);
+}
+
+/// `assert_same_views` compares the exports of two games. Here both succeed, for both players, so
+/// it never compares two refusals.
+#[test]
+fn issue1676_exports_work_before_and_after_the_copy() {
+    let mut refusals = Vec::new();
+    for (build, cards) in BUILDS {
+        for copier in COPIERS {
+            for (actor, holder) in SEATS {
+                let mut game = offered_by(build, copier, actor, holder, cards);
+                let mut check = |game: &AtChoice, when: &str| {
+                    for viewer in [P0, P1] {
+                        for (version, export) in [2, 3].into_iter().zip(game.exports(viewer)) {
+                            if let Err(refusal) = export {
+                                refusals.push(format!(
+                                    "v{version} {} {copier:?} {when}, actor {actor:?}, holder \
+                                     {holder:?}, viewer {viewer:?}: {refusal}",
+                                    cards[0]
+                                ));
+                            }
+                        }
+                    }
+                };
+                check(&game, "at the choice");
+                copier.copy(&mut game.state, game.metamorph, game.original);
+                check(&game, "after the copy");
+                assert_eq!(exile(&mut game.state, game.original), actor);
+                game.decks[actor.index()].push(id("Swords to Plowshares"));
+                check(&game, "without the original");
+            }
+        }
+    }
+    assert!(refusals.is_empty(), "{refusals:#?}");
+}
+
+/// The player with priority exiles `object` with Swords to Plowshares.
+fn exile(state: &mut GameState, object: ObjectId) -> PlayerId {
+    next(state);
+    let player = state.priority_player;
+    let swords = put(state, player, "Swords to Plowshares", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 0);
+    cast(state, swords, &[Target::Object(object)]);
+    assert_eq!(resolve(state), None);
+    assert_eq!(zone(state, object), Zone::Exile);
+    player
 }
 
 /// Turning the original face up or exiling it changes nothing about the copy.
 #[test]
 fn issue1676_copy_stays_when_the_original_turns_up_or_leaves() {
-    for copier in COPIERS {
-        for (actor, holder) in SEATS {
-            for turns_up in [false, true] {
-                let game = offered(copier, actor, holder, ["Baleful Strix", "Suplex"]);
-                let (mut state, card, original) = (game.state, game.metamorph, game.original);
-                copier.copy(&mut state, card, original);
-                if turns_up {
-                    pool(&mut state, holder, &[ManaColor::U, ManaColor::B], 0);
-                    if actor != holder {
-                        answer(&mut state, Action::Pass);
+    let manifested_strix = (
+        manifested as Build,
+        ["Baleful Strix", "Suplex"],
+        vec![ManaColor::U, ManaColor::B],
+        0,
+    );
+    let morphed_angel = (
+        morphed as Build,
+        MORPHS,
+        vec![ManaColor::W, ManaColor::W],
+        2,
+    );
+    for (build, cards, colored, colorless) in [manifested_strix, morphed_angel] {
+        for copier in COPIERS {
+            for (actor, holder) in SEATS {
+                for turns_up in [false, true] {
+                    let game = offered_by(build, copier, actor, holder, cards);
+                    let (mut state, card, original) = (game.state, game.metamorph, game.original);
+                    copier.copy(&mut state, card, original);
+                    if turns_up {
+                        pool(&mut state, holder, &colored, colorless);
+                        if actor != holder {
+                            answer(&mut state, Action::Pass);
+                        }
+                        answer(&mut state, Action::ActivateAbility(original, 255));
+                        assert_eq!(engine::effective_name(&state, original), cards[0]);
+                        copier.assert_copy(&state, card);
                     }
-                    answer(&mut state, Action::ActivateAbility(original, 255));
-                    assert_eq!(engine::effective_name(&state, original), "Baleful Strix");
+                    exile(&mut state, original);
+                    copier.assert_copy(&state, card);
+                    play_a_round(&mut state, actor);
                     copier.assert_copy(&state, card);
                 }
-                next(&mut state);
-                let player = state.priority_player;
-                let swords = put(&mut state, player, "Swords to Plowshares", Zone::Hand);
-                pool(&mut state, player, &[ManaColor::W], 0);
-                cast(&mut state, swords, &[Target::Object(original)]);
-                assert_eq!(resolve(&mut state), None);
-                assert_eq!(zone(&state, original), Zone::Exile);
-                copier.assert_copy(&state, card);
-                play_a_round(&mut state, actor);
-                copier.assert_copy(&state, card);
             }
+        }
+    }
+}
+
+/// Saheeli makes the original a copy of its own copy until the end of the turn. The saved record
+/// of the first copy still fits, because the original has turned face up since.
+#[test]
+fn issue1677_original_may_become_a_copy_of_its_copy() {
+    for player in [P0, P1] {
+        let game = offered(Reanimate, player, player, ["Baleful Strix", "Suplex"]);
+        let (mut state, metamorph, original) = (game.state, game.metamorph, game.original);
+        Reanimate.copy(&mut state, metamorph, original);
+        pool(&mut state, player, &[ManaColor::U, ManaColor::B], 0);
+        answer(&mut state, Action::ActivateAbility(original, 255));
+        let saheeli = put(&mut state, player, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        assert_eq!(resolve(&mut state), None);
+        answer(&mut state, Action::ActivateAbility(saheeli, 0));
+        for target in [original, metamorph] {
+            answer(&mut state, Action::ChooseTarget(Target::Object(target)));
+        }
+        assert_eq!(resolve(&mut state), None);
+        for copy in [original, metamorph] {
+            assert_nameless_copy(&state, copy);
+            assert!(engine::object_has_type(&state, copy, CardType::Artifact));
+        }
+        play_a_round(&mut state, player);
+        assert_eq!(engine::effective_name(&state, original), "Baleful Strix");
+        Reanimate.assert_copy(&state, metamorph);
+    }
+}
+
+/// Echoing Truth returns the permanents with the same name. Without a name there are none.
+#[test]
+fn issue1676_echoing_truth_returns_one_nameless_copy() {
+    for (actor, holder) in SEATS {
+        let game = offered(Image, actor, holder, MANIFESTED);
+        let (mut state, image, original) = (game.state, game.metamorph, game.original);
+        Image.copy(&mut state, image, original);
+        let metamorph = Reanimate.begin(&mut state, actor, original);
+        Reanimate.copy(&mut state, metamorph, original);
+        let truth = put(&mut state, actor, "Echoing Truth", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, truth, &[Target::Object(metamorph)]);
+        assert_eq!(resolve(&mut state), None);
+        assert_eq!(zone(&state, metamorph), Zone::Hand);
+        assert_eq!(zone(&state, original), Zone::Battlefield);
+        Image.assert_copy(&state, image);
+    }
+}
+
+/// A disguised permanent has ward {2}, which a copy has to have too. That is not part of this:
+/// Metamorph still stops the game before it enters, and Image still copies nothing and dies.
+#[test]
+fn issue1677_disguised_original_is_left_as_it_was() {
+    for (actor, holder) in SEATS {
+        for copier in COPIERS {
+            let cards = ["Flourishing Bloom-Kin"; 2];
+            let game = offered_by(morphed, copier, actor, holder, cards);
+            let (mut state, card, original) = (game.state, game.metamorph, game.original);
+            assert_eq!(state.objects.get(original).v4.ward_generic, 2);
+            if copier == Image {
+                copier.copy(&mut state, card, original);
+                assert_eq!(zone(&state, card), Zone::Graveyard);
+                continue;
+            }
+            act(
+                &mut state,
+                Action::ChooseEffectTarget(Target::Object(original)),
+            );
+            let stopped = engine::advance_until_decision(&mut state);
+            assert!(
+                matches!(
+                    stopped,
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        ..
+                    }
+                ),
+                "{stopped:?}"
+            );
+            assert_ne!(zone(&state, card), Zone::Battlefield);
         }
     }
 }
@@ -308,71 +459,79 @@ fn issue1676_copies_of_the_copy_have_no_name_either() {
 #[test]
 fn issue1676_copies_are_cards_when_bargain_looks_for_tokens() {
     for (actor, holder) in SEATS {
-        let game = offered(Image, actor, holder, MANIFESTED);
-        let (mut state, image, original) = (game.state, game.metamorph, game.original);
-        Image.copy(&mut state, image, original);
-        let metamorph = Reanimate.begin(&mut state, actor, original);
-        Reanimate.copy(&mut state, metamorph, original);
+        for second in [Reanimate, ShowAndTell] {
+            let game = offered(Image, actor, holder, MANIFESTED);
+            let (mut state, image, original) = (game.state, game.metamorph, game.original);
+            Image.copy(&mut state, image, original);
+            let metamorph = second.begin(&mut state, actor, original);
+            second.copy(&mut state, metamorph, original);
 
-        let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
-        pool(&mut state, actor, &[ManaColor::B; 3], 1);
-        cast(&mut state, beseech, &[]);
-        let bargain = next(&mut state);
-        assert!(
-            matches!(bargain, Decision::ChooseEffectOption { source, .. } if source == beseech),
-            "{bargain:?}"
-        );
-        answer(&mut state, Action::ChooseEffectOption(1));
-        let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
-            panic!("Bargain asks what to sacrifice");
-        };
-        assert!(candidates.contains(&metamorph));
-        assert!(!candidates.contains(&image));
+            let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B; 3], 1);
+            cast(&mut state, beseech, &[]);
+            let bargain = next(&mut state);
+            assert!(
+                matches!(bargain, Decision::ChooseEffectOption { source, .. } if source == beseech),
+                "{bargain:?}"
+            );
+            answer(&mut state, Action::ChooseEffectOption(1));
+            let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+                panic!("Bargain asks what to sacrifice");
+            };
+            assert!(candidates.contains(&metamorph));
+            assert!(!candidates.contains(&image));
+        }
     }
 }
 
 /// A changed save can name neither the hidden card as the one that was copied, nor a face-up
-/// permanent as the face-down one.
+/// permanent as the face-down one. That is the same after both left.
 #[test]
 fn issue1677_restore_refuses_a_changed_original() {
-    for (actor, holder) in SEATS {
-        let game = offered(Reanimate, actor, holder, MANIFESTED);
-        let (mut state, card, original) = (game.state, game.metamorph, game.original);
-        Reanimate.copy(&mut state, card, original);
-        let oculus = state.players[holder.index()]
-            .battlefield
-            .iter()
-            .copied()
-            .find(|&object| state.objects.get(object).card_def == id("Abhorrent Oculus"))
-            .unwrap();
-        let hidden = AbilitySourceContractV4::capture(&state, original);
-        assert_eq!(hidden.card_def, id(MANIFESTED[0]));
-        let [mut right, mut face_up] =
-            [original, oculus].map(|object| AbilitySourceContractV4::capture(&state, object));
-        right.card_def = id(FORM);
-        face_up.card_def = id(FORM);
-
-        for (copied, loads) in [(right, true), (hidden, false), (face_up, false)] {
-            let mut save = serde_json::to_value(&state).unwrap();
-            let mut receipts = 0;
-            for event in save["engine"]["event_history"].as_array_mut().unwrap() {
-                let Some(journal) = event.pointer_mut("/MeddlingMageEntryV1/journal") else {
-                    continue;
-                };
-                for kind in ["NoncastCopyPrepared", "MetamorphCopied"] {
-                    if let Some(receipt) = journal.get_mut(kind) {
-                        receipt["copy"]["copied"] = serde_json::to_value(copied).unwrap();
-                        receipts += 1;
-                    }
+    for (build, cards) in BUILDS {
+        for (actor, holder) in SEATS {
+            for leave in [false, true] {
+                let game = offered_by(build, Reanimate, actor, holder, cards);
+                let (mut state, card, original) = (game.state, game.metamorph, game.original);
+                Reanimate.copy(&mut state, card, original);
+                let other = put(&mut state, holder, "Baleful Strix", Zone::Battlefield);
+                let contracts = [original, other]
+                    .map(|object| AbilitySourceContractV4::capture(&state, object));
+                let [hidden, mut face_up] = contracts;
+                assert_eq!(hidden.card_def, id(cards[0]));
+                let mut right = hidden;
+                right.card_def = id(FORM);
+                face_up.card_def = id(FORM);
+                if leave {
+                    exile(&mut state, original);
+                    exile(&mut state, other);
+                }
+                for (copied, loads) in [(right, true), (hidden, false), (face_up, false)] {
+                    let passed = pass_with_original(&state, copied);
+                    assert_eq!(passed.is_ok(), loads, "{leave} {copied:?}: {passed:?}");
                 }
             }
-            assert_eq!(receipts, 2);
-            let mut loaded: GameState = serde_json::from_value(save).unwrap();
-            if loads {
-                next(&mut loaded);
-            }
-            let passed = engine::step(&mut loaded, Action::Pass);
-            assert_eq!(passed.is_ok(), loads, "{copied:?}: {passed:?}");
         }
     }
+}
+
+/// Passes priority in a saved and loaded game whose receipts name `copied` as the original.
+fn pass_with_original(state: &GameState, copied: AbilitySourceContractV4) -> Result<(), String> {
+    let mut save = serde_json::to_value(state).unwrap();
+    let mut receipts = 0;
+    for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+        let Some(journal) = event.pointer_mut("/MeddlingMageEntryV1/journal") else {
+            continue;
+        };
+        for kind in ["NoncastCopyPrepared", "MetamorphCopied"] {
+            if let Some(receipt) = journal.get_mut(kind) {
+                receipt["copy"]["copied"] = serde_json::to_value(copied).unwrap();
+                receipts += 1;
+            }
+        }
+    }
+    assert_eq!(receipts, 2);
+    let mut loaded: GameState = serde_json::from_value(save).unwrap();
+    engine::advance_until_decision(&mut loaded);
+    engine::step(&mut loaded, Action::Pass)
 }
