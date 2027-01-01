@@ -116,8 +116,8 @@ fn issue1766_load_accepts_a_copy_of_a_plain_metamorph_that_was_a_copy() {
     for (actor, by_saheeli) in [(P0, true), (P0, false), (P1, true), (P1, false)] {
         let (mut state, saheeli) = with_kiln(actor);
         let plain = plain_metamorph(&mut state, actor);
-        let opponent = actor.opponent();
-        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let owner = if by_saheeli { actor } else { actor.opponent() };
+        let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
         if by_saheeli {
             saheeli_copies(&mut state, saheeli, plain, elves);
             to_next_main(&mut state, actor);

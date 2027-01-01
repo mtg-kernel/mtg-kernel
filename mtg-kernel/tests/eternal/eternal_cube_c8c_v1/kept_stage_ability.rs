@@ -202,6 +202,7 @@ fn issue1557_kept_ability_resolves_after_absorbing_man_has_left() {
         let (mut state, [man, _, sea]) = man_copies_the_land(actor, true);
         pool(&mut state, actor, &[], 2);
         activate(&mut state, man, kept(VOLCANIC), &[Target::Object(sea)]);
+        next(&mut state);
         assert_eq!(state.stack.len(), 1);
         die(&mut state, man);
         let mut loaded = reload(&state);
@@ -304,7 +305,7 @@ fn issue1557_the_mark_survives_a_save_at_every_decision() {
         let mut loaded = reload(&live);
         let mut chosen = Vec::new();
         let mut used = false;
-        for _ in 0..100 {
+        for _ in 0..200 {
             loaded = reload(&loaded);
             let decision = next(&mut live);
             assert_eq!(
@@ -314,7 +315,11 @@ fn issue1557_the_mark_survives_a_save_at_every_decision() {
             );
             assert_eq!(loaded.state_hash(), live.state_hash(), "{actor:?}");
             let shown = live.objects.get(man).card_def;
-            if shown == id(SEA) {
+            if shown == id(SEA)
+                && !live.objects.get(man).tapped
+                && live.active_player == actor
+                && live.step == Step::Main1
+            {
                 break;
             }
             let action = match decision {
@@ -341,6 +346,7 @@ fn issue1557_the_mark_survives_a_save_at_every_decision() {
         assert_eq!(chosen, [stage, sea], "{actor:?}");
         for state in [&live, &loaded] {
             is_a(state, man, SEA);
+            assert!(!state.objects.get(man).tapped);
             assert!(offers_kept(state, man, SEA));
         }
     }
