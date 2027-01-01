@@ -182,7 +182,7 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 /// became. So it never reads one about a card that has been hidden since. When
 /// the same card is played again, most lists replace its old row. A row that
 /// stayed would tell that it was the other one of two equal cards.
-const PAST_ROWS_V1: [&str; 22] = [
+const PAST_ROWS_V1: [&str; 25] = [
     "/standard_v1/class_levels",
     "/standard_v1/crewed_creatures",
     "/standard_v1/hasty_copies",
@@ -190,6 +190,7 @@ const PAST_ROWS_V1: [&str; 22] = [
     "/standard_v1/reflection_delayed_bindings",
     "/standard_v1/crew_members",
     "/eternal_v1/delve_instants_and_sorceries",
+    "/eternal_v1/c2a/passage_types",
     "/eternal_v1/c6b/graveyard_entries",
     "/eternal_v1/c6b/six_casts",
     "/eternal_v1/e3/cavern_types",
@@ -201,7 +202,9 @@ const PAST_ROWS_V1: [&str; 22] = [
     "/eternal_v1/lurrus/needle_names",
     "/eternal_v1/p3b/plague_types",
     "/eternal_v1/pf2c/prototyped_permanents",
+    "/eternal_v1/s1a/flute_names",
     "/eternal_v1/s1g/alpine_names",
+    "/eternal_v1/vintage/chosen_names",
     "/eternal_v1/vintage/saga_abilities",
     "/eternal_v1/vintage/saga_grants",
     "/eternal_v1/vintage/cast_mana",
@@ -252,7 +255,7 @@ pub(super) fn drop_lost_rows(
             continue;
         };
         rows.retain(|row| {
-            let named = [row.get("host"), row.get("spell")];
+            let named = [row.get("host"), row.get("land"), row.get("spell")];
             let parts = [Some(row), row.get(0), row.get(1)];
             let mut parts = named.into_iter().chain(parts).flatten();
             !parts.any(lost)
