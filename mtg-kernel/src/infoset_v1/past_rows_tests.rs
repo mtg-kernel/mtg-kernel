@@ -4,7 +4,7 @@
 //! which hidden card one of them means.
 use super::copied_permanent::{
     activate, cast, cast_explosives, cast_free, check_alike, deal, pass_turns, put, reply,
-    reply_until, settle, shown, BOTH,
+    reply_until, settle, shown, with_loaded_games, BOTH,
 };
 use super::life_payment::in_hand;
 use super::*;
@@ -801,6 +801,33 @@ fn pass_with_spell(state: &mut GameState, me: PlayerId, card: ObjectId) {
     assert_eq!(state.stack.last().unwrap().source, card);
 }
 
+/// A response puts the Raptor in its library and the owner shuffles while
+/// its trigger waits. The trigger still reads the cast from the hand.
+#[test]
+fn issue1734_a_shuffled_raptor_still_exiles_for_its_hand_cast() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &["Amped Raptor"], &[]);
+        let card = in_hand(&state, me, "Amped Raptor");
+        float(&mut state, me, &[(ManaColor::R, 1), (ManaColor::C, 1)]);
+        act(&mut state, Action::CastSpell(card)).unwrap();
+        reply_until(&mut state, &[], |game| {
+            game.objects.get(card).zone == Zone::Battlefield && !game.stack.is_empty()
+        });
+        put(&mut state, card, Zone::Library);
+        state.shuffle_library(me).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.stack.last().unwrap().source, card);
+        assert_eq!(rows_at(&state, "/eternal_v1/e5b/hand_casts"), 1);
+        let label = format!("Amped Raptor, {me:?}");
+        for (at, mut game, _) in with_loaded_games(&state, &lists, &label, []) {
+            assert!(game.exile.is_empty(), "{at}");
+            settle(&mut game, &[]);
+            assert_eq!(crate::eternal_cards_v1::energy(&game, me), 2, "{at}");
+            assert!(!game.exile.is_empty(), "{at}: no cards exiled");
+        }
+    }
+}
+
 #[test]
 fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
     let white = [(ManaColor::W, 1), (ManaColor::C, 2)];
@@ -843,6 +870,12 @@ fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
                     let [a, b] = games.each_ref().map(|game| {
                         export(&token_input(game, viewer, &lists)).map(|out| {
                             assert_eq!(rows_at(&out.state, path), 0, "{at}");
+                            let payload =
+                                PayloadV1::new(&out, &import_template(), viewer, 0).unwrap();
+                            let loaded = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                            let mut played = loaded.game_state().clone();
+                            settle(&mut played, &[]);
+                            assert_eq!(rows_at(&played, path), 1, "{at}");
                             out.bytes
                         })
                     });
@@ -857,6 +890,26 @@ fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn issue1734_waiting_explosives_still_destroy_the_one_mana_creature() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[EXPLOSIVES], &[ELVES]);
+        let elves = enter(&mut state, me.opponent(), ELVES);
+        let card = in_hand(&state, me, EXPLOSIVES);
+        cast_explosives(&mut state, me, card, &[ManaColor::R]);
+        float(&mut state, me, &TWO);
+        act(&mut state, Action::ActivateAbility(card, 0)).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(card).zone, Zone::Graveyard);
+        let label = format!("Explosives waiting, {me:?}");
+        for (at, mut game, [target]) in with_loaded_games(&state, &lists, &label, [elves]) {
+            assert_eq!(game.objects.get(target).zone, Zone::Battlefield, "{at}");
+            settle(&mut game, &[]);
+            assert_eq!(game.objects.get(target).zone, Zone::Graveyard, "{at}");
         }
     }
 }
@@ -903,7 +956,10 @@ fn issue1734_a_shuffled_chrome_mox_loses_its_imprint() {
             for (mode, export) in &EXPORT_MODES[1..] {
                 let out = export(&token_input(&state, viewer, &lists)).unwrap();
                 let id = super::copied_permanent::number(&out, mox).unwrap();
-                let colors = crate::eternal_cards_v1::e3::imprint_mana_colors(&out.state, id);
+                let payload = PayloadV1::new(&out, &import_template(), viewer, 0).unwrap();
+                let loaded = payload.import().unwrap();
+                let colors =
+                    crate::eternal_cards_v1::e3::imprint_mana_colors(loaded.game_state(), id);
                 assert_eq!(colors, [ManaColor::R], "{me:?}, {mode}, {viewer:?}");
             }
         }
