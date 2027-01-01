@@ -82,6 +82,7 @@ fn play_until(run: &mut RunV1, what: &str, ready: impl Fn(&RunV1) -> bool) {
 /// `attacker` is offered as an attacker, attacks alone in the live and in the
 /// loaded game, and deals `damage`.
 fn attacks_for(run: &mut RunV1, attacker: ObjectId, damage: i32) {
+    let turn = run.state().turn_id_v1();
     play_until(run, "the attack", |run| {
         run.menu().iter().any(attack_v1(attacker, true))
     });
@@ -89,6 +90,7 @@ fn attacks_for(run: &mut RunV1, attacker: ObjectId, damage: i32) {
     let mut saved = read_live_and_loaded(run, attacker, row);
     let defender = run.actor.opponent().index();
     for run in [run, &mut saved] {
+        assert_eq!(run.state().turn_id_v1(), turn, "{}", run.text());
         let before = run.state().players[defender].life;
         run.answer(row);
         play_until(run, "the second main phase", |run| {
@@ -187,14 +189,14 @@ fn issue1669_flat_v9_reads_the_legend_choice_of_a_copied_spider_man_live_and_loa
 }
 
 /// `actor`'s main phase with Reflection of Kiki-Jiki, Llanowar Elves, a
-/// Metamorph in hand and mana for it and one more.
-fn with_reflection(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+/// Metamorph and mana for casting it and activating Reflection.
+fn with_reflection(actor: PlayerId, zone: Zone) -> (GameState, ObjectId, ObjectId, ObjectId) {
     let mut state = cube_ready_v1(actor);
     let fable = "Fable of the Mirror-Breaker";
     let fable = put(&mut state, actor, fable, Zone::Battlefield);
     propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
     let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
-    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", zone);
     add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 4)]);
     (state, fable, elves, metamorph)
 }
@@ -216,7 +218,7 @@ fn elf_tokens(run: &RunV1, elves: ObjectId) -> Vec<ObjectId> {
 #[test]
 fn issue1669_flat_v9_reads_a_copied_reflections_ability_live_and_loaded() {
     for actor in SEATS {
-        let (state, fable, elves, metamorph) = with_reflection(actor);
+        let (state, fable, elves, metamorph) = with_reflection(actor, Zone::Hand);
         let mut run = RunV1::cube(label_v1("metamorph-reflection", actor), actor, state);
         metamorph_copies(&mut run, metamorph, fable);
         run.settle(|_, _| None);
@@ -244,24 +246,57 @@ fn issue1669_flat_v9_reads_a_copied_reflections_ability_live_and_loaded() {
     }
 }
 
-/// The haste of Reflection's token is copied too, so a Metamorph of the token
-/// can attack in the turn it enters.
+fn reflection_token(run: &mut RunV1, fable: ObjectId, elves: ObjectId) -> ObjectId {
+    run.take("use Reflection", activate_v1(fable, None));
+    run.take("copy the Elves", object_target_v1(elves));
+    run.finish_if_offered();
+    run.settle(|_, _| None);
+    let tokens = elf_tokens(run, elves);
+    assert_eq!(tokens.len(), 1, "{}", run.text());
+    tokens[0]
+}
+
+/// A cast Metamorph already copied the haste of Reflection's token.
 #[test]
 fn issue1669_flat_v9_reads_a_hasty_metamorphs_attack_live_and_loaded() {
     for actor in SEATS {
-        let (state, fable, elves, metamorph) = with_reflection(actor);
+        let (state, fable, elves, metamorph) = with_reflection(actor, Zone::Hand);
         let mut run = RunV1::cube(label_v1("metamorph-haste", actor), actor, state);
-        run.take("use Reflection", activate_v1(fable, None));
-        run.take("copy the Elves", object_target_v1(elves));
-        run.finish_if_offered();
-        run.settle(|_, _| None);
-        let tokens = elf_tokens(&run, elves);
-        assert_eq!(tokens.len(), 1, "{}", run.text());
-
-        metamorph_copies(&mut run, metamorph, tokens[0]);
+        let token = reflection_token(&mut run, fable, elves);
+        metamorph_copies(&mut run, metamorph, token);
         run.settle(|_, _| None);
         shows(&run, metamorph, "Llanowar Elves");
         assert!(run.state().objects.get(metamorph).summoning_sick);
+        attacks_for(&mut run, metamorph, 1);
+    }
+}
+
+/// Fanatic used to return a Metamorph with just the token's card definition,
+/// losing the haste that Reflection added as part of the copy (707.9a).
+#[test]
+fn issue1669_flat_v9_reads_a_hasty_metamorph_returned_by_fanatic_live_and_loaded() {
+    for actor in SEATS {
+        let (mut state, fable, elves, metamorph) = with_reflection(actor, Zone::Graveyard);
+        let fanatic = put(&mut state, actor, "Metamorphosis Fanatic", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::B, 2)]);
+        let mut run = RunV1::cube(label_v1("fanatic-metamorph-haste", actor), actor, state);
+        let token = reflection_token(&mut run, fable, elves);
+        run.take("cast Metamorphosis Fanatic", cast_v1(fanatic));
+        run.pass_until("Fanatic's target", |menu| {
+            menu.iter().any(object_target_v1(metamorph))
+        });
+        run.take("return Metamorph", object_target_v1(metamorph));
+        run.finish_if_offered();
+        run.pass_until("Metamorph's copy menu", |menu| {
+            menu.iter().any(object_target_v1(token))
+        });
+        run.take("copy the token", object_target_v1(token));
+        run.finish_if_offered();
+        run.settle(|_, _| None);
+        shows(&run, metamorph, "Llanowar Elves");
+        let returned = run.state().objects.get(metamorph);
+        assert_eq!(returned.v4.lifelink_keyword_counters, 1);
+        assert!(returned.summoning_sick);
         attacks_for(&mut run, metamorph, 1);
     }
 }

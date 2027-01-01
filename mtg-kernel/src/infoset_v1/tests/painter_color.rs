@@ -67,8 +67,19 @@ fn disenchant(state: &mut GameState, me: PlayerId, target: ObjectId) -> Decision
     decision
 }
 
-/// The other player casts Dress Down in `me`'s main phase.
-fn opponent_casts_dress_down(state: &mut GameState, me: PlayerId) -> ObjectId {
+type Mark = (usize, usize);
+
+/// The other player casts Dress Down in `me`'s main phase. Keep each
+/// player's priority decision between the two Painter casts so that the
+/// export can tell which of the two left the stack first.
+fn opponent_casts_dress_down(state: &mut GameState, me: PlayerId) -> (ObjectId, [Mark; 2]) {
+    let mark = |s: &GameState| {
+        (
+            s.engine.event_history.len(),
+            s.observation_journal.notes().len(),
+        )
+    };
+    let mut marks = [mark(state); 2];
     let them = me.opponent();
     let dress = hand_card(state, them, id(DRESS));
     act(state, Action::Pass);
@@ -77,9 +88,10 @@ fn opponent_casts_dress_down(state: &mut GameState, me: PlayerId) -> ObjectId {
         matches!(decision, Decision::CastSpellOrPass { player, .. } if player == them),
         "{decision:?}"
     );
+    marks[them.index()] = mark(state);
     cast(state, them, DRESS, &[(U, 1), (C, 1)], None);
     assert_eq!(state.objects.get(dress).zone, Zone::Battlefield);
-    dress
+    (dress, marks)
 }
 
 /// `me`'s Painters in play.
@@ -152,6 +164,7 @@ fn until_dress_down_is_gone(state: &mut GameState) {
 fn each_export(
     state: &GameState,
     lists: &[Vec<u16>; 2],
+    marks: Option<&[Mark; 2]>,
     check: impl Fn(GameState, PlayerId, &str),
 ) -> usize {
     let mut colored = state.clone();
@@ -163,18 +176,20 @@ fn each_export(
     }
     let mut exports = 0;
     for viewer in SEATS {
+        let marks = marks.map(|pair| std::slice::from_ref(&pair[viewer.index()]));
+        let mut input = token_input(state, viewer, lists);
+        let mut control = token_input(&colored, viewer, lists);
+        input.marks = marks;
+        control.marks = marks;
         for (mode, export) in EXPORT_MODES {
             let at = format!("{viewer:?}, {mode}");
-            match export(&token_input(state, viewer, lists)) {
+            match export(&input) {
                 Ok(out) => {
                     let saved = serde_json::to_value(&out.state).unwrap();
                     check(serde_json::from_value(saved).unwrap(), viewer, &at);
                     exports += 1;
                 }
-                Err(error) => assert!(
-                    export(&token_input(&colored, viewer, lists)).is_err(),
-                    "{at}: {error:?}"
-                ),
+                Err(error) => assert!(export(&control).is_err(), "{at}: {error:?}"),
             }
         }
     }
@@ -188,7 +203,7 @@ fn each_export(
 fn issue1449_exports_never_ask_a_painter_cast_under_dress_down() {
     for me in SEATS {
         let (mut state, lists) = game(me);
-        let dress = opponent_casts_dress_down(&mut state, me);
+        let (dress, _) = opponent_casts_dress_down(&mut state, me);
         let decision = cast_painter(&mut state, me);
         assert!(
             matches!(decision, Decision::CastSpellOrPass { .. }),
@@ -196,7 +211,7 @@ fn issue1449_exports_never_ask_a_painter_cast_under_dress_down() {
         );
         assert_eq!(chosen(&state, me), (0, 1));
 
-        let exports = each_export(&state, &lists, |mut game, _, at| {
+        let exports = each_export(&state, &lists, None, |mut game, _, at| {
             asks_nothing(&mut game, at);
             until_dress_down_is_gone(&mut game);
             asks_nothing(&mut game, at);
@@ -207,7 +222,7 @@ fn issue1449_exports_never_ask_a_painter_cast_under_dress_down() {
         let mut later = state.clone();
         until_dress_down_is_gone(&mut later);
         asks_nothing(&mut later, "after the end step");
-        let exports = each_export(&later, &lists, |mut game, _, at| {
+        let exports = each_export(&later, &lists, None, |mut game, _, at| {
             asks_nothing(&mut game, at);
             assert_eq!(chosen(&game, me), (0, 1), "{me:?}, {at}");
         });
@@ -215,7 +230,7 @@ fn issue1449_exports_never_ask_a_painter_cast_under_dress_down() {
 
         disenchant(&mut state, me, dress);
         asks_nothing(&mut state, "after Disenchant");
-        let exports = each_export(&state, &lists, |mut game, viewer, at| {
+        let exports = each_export(&state, &lists, None, |mut game, viewer, at| {
             asks_nothing(&mut game, at);
             assert_eq!(chosen(&game, me), (0, 1), "{me:?}, {at}");
             // The other player can't see the second Painter in `me`'s hand.
@@ -245,9 +260,9 @@ fn issue1449_exports_keep_a_chosen_color_beside_a_painter_without_one() {
         advance_until_decision(&mut state);
         assert_eq!(masks(&state, me), [red]);
 
-        let dress = opponent_casts_dress_down(&mut state, me);
+        let (dress, marks) = opponent_casts_dress_down(&mut state, me);
         cast_painter(&mut state, me);
-        let exports = each_export(&state, &lists, |game, _, at| {
+        let exports = each_export(&state, &lists, Some(&marks), |game, _, at| {
             assert_eq!(chosen(&game, me), (1, 1), "{me:?}, {at}");
             assert_eq!(masks(&game, me), [red, red], "{me:?}, {at}");
         });
@@ -256,7 +271,7 @@ fn issue1449_exports_keep_a_chosen_color_beside_a_painter_without_one() {
         disenchant(&mut state, me, dress);
         asks_nothing(&mut state, "after Disenchant");
         assert_eq!(masks(&state, me), [red, red]);
-        let exports = each_export(&state, &lists, |mut game, _, at| {
+        let exports = each_export(&state, &lists, Some(&marks), |mut game, _, at| {
             asks_nothing(&mut game, at);
             assert_eq!(chosen(&game, me), (1, 1), "{me:?}, {at}");
             assert_eq!(masks(&game, me), [red, red], "{me:?}, {at}");
@@ -359,7 +374,7 @@ fn issue1449_exports_never_ask_a_painter_turned_face_up() {
         asks_nothing(&mut state, "turned face up");
         assert!(state.objects.get(painter).v4.face_down_v1.is_none());
         assert_eq!(chosen(&state, me), (0, 1));
-        each_export(&state, &lists, |mut game, _, at| {
+        each_export(&state, &lists, None, |mut game, _, at| {
             asks_nothing(&mut game, at);
             assert_eq!(chosen(&game, me), (0, 1), "{me:?}, {at}");
         });

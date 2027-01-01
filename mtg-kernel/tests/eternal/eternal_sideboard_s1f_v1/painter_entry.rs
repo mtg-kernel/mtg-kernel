@@ -479,11 +479,16 @@ fn issue1449_a_painter_beside_a_dress_down_without_its_ability_is_asked_as_befor
             activate(&mut state, oko, 1, &[Target::Object(dress)]);
             settled(&mut state);
             let source = early.unwrap_or_else(|| cast_without_ability(&mut state, player));
+            // Oko's Elk is no longer an enchantment or artifact.
+            let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, player, &[R], 0);
+            cast(&mut state, bolt, &[Target::Object(dress)]);
             assert_eq!(
-                disenchant_and_choose(&mut state, true, dress),
+                choices(&mut state, true, None, &[RED]),
                 [(source, 5)],
                 "the Painter first: {painter_first}"
             );
+            assert_eq!(zone(&state, dress), Zone::Graveyard);
         }
     }
 }

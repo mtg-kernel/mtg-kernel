@@ -1752,6 +1752,11 @@ fn minsc_links_v1(
             .and_then(serde_json::from_value)
             .map_err(|error| refuse(RefusalCodeV1::R2, format!("a sacrifice record: {error}")))?;
         links.waiting.insert((at, proof.source.source));
+        if let Some(start) =
+            crate::eternal_cards_v1::owned_draws_v1::minsc_draws_started_at(state, at)
+        {
+            links.waiting.insert((start, proof.source.source));
+        }
         let creature = (proof.creature.source, proof.creature.zone_change_count);
         let rows = [proof.sacrifice_at, proof.move_at, at];
         links.keep_together(export, creature, &rows, 0);
