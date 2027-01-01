@@ -24,9 +24,7 @@ pub(crate) mod targets;
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectOp, ExecCtx, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
-use crate::eternal_legacy_e9a_v1::{
-    active_permanents, battlefield, left_as_creature, link_live_in,
-};
+use crate::eternal_legacy_e9a_v1::{active_permanents, battlefield, left_as_creature};
 use crate::eternal_premodern_p1a_v1::{live_ability_source, queue_trigger};
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
@@ -361,12 +359,13 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
 
 /// As a turn begins the stack is empty, so no ability still needs the
 /// records of incarnations that left the battlefield: their counters,
-/// changes, payments and Minion sizes are dropped.
+/// changes, payments and Minion sizes are dropped. Those of a phased-out
+/// permanent stay (702.26d).
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(p3f) = read_state(state) else {
         return;
     };
-    let live = |host: &ObjectLinkV4| link_live_in(state, *host, Zone::Battlefield);
+    let live = |host: &ObjectLinkV4| crate::state::battlefield_incarnation_holds(state, *host);
     let stale = p3f.minus_two_minus_one.iter().any(|(host, _)| !live(host))
         || p3f.skirges.iter().any(|(host, _)| !live(host))
         || p3f.payments.iter().any(|(host, _)| !live(host))
