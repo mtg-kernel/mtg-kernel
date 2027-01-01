@@ -2817,29 +2817,13 @@ pub(crate) fn delayed_trigger(
     }
 }
 
-/// What `events` tell about `object` from `index` on, up to its next departure
-/// from the battlefield. Several permanents can be sacrificed before the first
-/// of them moves, so the events of others can lie between.
-pub(crate) fn until_departure(
-    events: &[CommittedEvent],
-    index: usize,
-    object: ObjectId,
-) -> impl Iterator<Item = &CommittedEvent> {
-    events[index..].iter().take_while(move |event| {
-        !matches!(event, CommittedEvent::ZoneChange {
-            object: moved,
-            from: Zone::Battlefield,
-            ..
-        } if *moved == object)
-    })
-}
-
 /// Which of `events` are sacrifices of a permanent that was face down, by
 /// index. It was a 2/2 creature without a name, abilities or other types
 /// (708.2a), whatever the card is, and a sacrifice looks back at that
 /// (603.10a).
 ///
-/// Each sacrifice is matched with the same permanent's next departure. The note
+/// Several permanents can be sacrificed before the first of them moves. So
+/// each sacrifice is matched with the same permanent's next departure. The note
 /// that it left without its abilities names the exact stay on the battlefield,
 /// and the manifested record says whether it was face down in that stay. That
 /// record is enough here: only manifesting can turn a land or Heaped Harvest
@@ -2853,16 +2837,25 @@ fn face_down_sacrifices(state: &GameState, events: &[CommittedEvent]) -> Vec<usi
         return Vec::new();
     }
     let was_face_down = |index: usize, sacrificed: ObjectId| {
-        until_departure(events, index, sacrificed).any(|event| {
-            matches!(event, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
-                object,
-                zone_change_count,
-            } if *object == sacrificed
-                && manifested.contains(&ObjectLinkV4 {
-                    object: sacrificed,
-                    zone_change_count: *zone_change_count,
-                }))
-        })
+        events[index..]
+            .iter()
+            .take_while(|event| {
+                !matches!(event, CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    ..
+                } if *object == sacrificed)
+            })
+            .any(|event| {
+                matches!(event, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object,
+                    zone_change_count,
+                } if *object == sacrificed
+                    && manifested.contains(&ObjectLinkV4 {
+                        object: sacrificed,
+                        zone_change_count: *zone_change_count,
+                    }))
+            })
     };
     events
         .iter()
