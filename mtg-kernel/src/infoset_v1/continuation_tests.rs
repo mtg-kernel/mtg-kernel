@@ -1481,6 +1481,41 @@ fn issue1621_a_payment_that_was_an_artifact_for_a_time_exports_and_resumes() {
     }
 }
 
+/// The trigger of a copy waits after the copy has left. An ability that targets
+/// it knows it by the card it copied, and the stack row by the card itself. The
+/// network's input takes both for the same one in every build (#1604).
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1604_a_departed_copys_trigger_matches_its_own_stack_row() {
+    use crate::flat_policy_v6::stack_targets_v1 as stack_targets;
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _, swiftspear) = swiftspear_copies(me, "Enduring Innocence");
+        let death = ProposedEvent::zone_change(swiftspear, Zone::Graveyard);
+        propose_and_commit(&mut state, death);
+        advance_until_decision(&mut state);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the trigger waits: {:?}", state.stack);
+        };
+        let row = row.v4.stack_item_id;
+        let target = crate::rl::stack_item_target_ref(&state, row).unwrap();
+        let TargetRefV1::StackItem { source, .. } = &target else {
+            panic!("expected the trigger: {target:?}");
+        };
+        let public = stack_targets::public_stack_source_v1(&state, 0).unwrap();
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        assert_eq!(source.card_db_id, id("Enduring Innocence"));
+        assert_eq!(public.card_db_id, id("Monastery Swiftspear"));
+        let target_row = Target::StackItem(row);
+        assert!(stack_targets::stack_item_row_matches_v1(
+            &state, &target, target_row
+        ));
+        // A card that it never copied is still another source.
+        let mut other = public.clone();
+        other.card_db_id = id("Troublemaker Ouphe");
+        assert!(!stack_targets::same_incarnation_v1(&state, &other, &public));
+    }
+}
+
 /// The paid Ouphe resolves in the game itself, in a saved copy and in every
 /// export mode that supports the game.
 #[cfg(feature = "standard-magezero-fixtures")]
