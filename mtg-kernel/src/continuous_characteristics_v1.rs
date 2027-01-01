@@ -480,7 +480,9 @@ fn ward_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .chain(dress_downs)
         .chain(latest)
         .chain(crate::eternal_cube_c7c_v1::removal_timestamp(state, host))
-        .chain(crate::eternal_e5a_v1::statics::removal_timestamp(state, host))
+        .chain(crate::eternal_e5a_v1::statics::removal_timestamp(
+            state, host,
+        ))
         .max()
 }
 
