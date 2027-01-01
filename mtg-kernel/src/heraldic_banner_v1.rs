@@ -322,6 +322,7 @@ fn validate_entered(state: &GameState, entered: &EnteredV1, at: usize) -> Result
         match operation.as_ref() {
             crate::linked_aura_operation_v1::OperationV1::Event(event)
             | crate::linked_aura_operation_v1::OperationV1::Commit(event)
+            | crate::linked_aura_operation_v1::OperationV1::CommitLookingBackV1 { event, .. }
                 if *event != choice.proposal =>
             {
                 return Err("Banner entry differs from original direct operation".into());

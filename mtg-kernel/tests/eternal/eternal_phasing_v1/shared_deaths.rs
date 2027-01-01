@@ -4,11 +4,13 @@
 //! trigger when both die together, whichever the game moves first. Enduring
 //! Innocence is in the Vintage Cube with the Tidebinder.
 use super::*;
+use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::standard_creatures_v1::TidebinderSuppressionV1;
 
 const SEATS: [PlayerId; 2] = [P0, P1];
 const TIDEBINDER: &str = "Tishana's Tidebinder";
 const INNOCENCE: &str = "Enduring Innocence";
+const MAGE: &str = "Soul-Scar Mage";
 
 fn zone(state: &GameState, object: ObjectId) -> Zone {
     state.objects.get(object).zone
@@ -60,10 +62,99 @@ fn tidebinder_enters(
     assert_eq!(zone(state, tidebinder), Zone::Battlefield);
 }
 
-/// In `owner`'s first main phase Llanowar Elves enter under their Enduring
-/// Innocence, and `caster` casts Tishana's Tidebinder in response to the draw
-/// trigger. It counters that trigger if `strips`, and otherwise nothing.
-/// `tidebinder_first`: whether the Tidebinder has the lower object number.
+/// In their main phase the owner of `innocence` casts Llanowar Elves, and the
+/// owner of `tidebinder` casts it in response to the draw trigger. It counters that
+/// trigger if `strips`, and otherwise nothing. The stack is empty after it.
+fn draw_meets_tidebinder(
+    state: &mut GameState,
+    innocence: ObjectId,
+    tidebinder: ObjectId,
+    strips: bool,
+) {
+    let [owner, caster] = [innocence, tidebinder].map(|card| state.objects.get(card).owner);
+    let elves = put(state, owner, "Llanowar Elves", Zone::Hand);
+    run_until(state, priority_for(owner));
+    pool(state, owner, &[ManaColor::G], 0);
+    act(state, Action::CastSpell(elves));
+    run_until(state, |state, _| {
+        state.stack.iter().any(|item| item.source == innocence)
+    });
+    let draw = state.stack.last().unwrap();
+    assert_eq!(draw.source, innocence);
+    let draw = draw.v4.stack_item_id;
+    let library = state.players[owner.index()].library.len();
+    tidebinder_enters(state, caster, tidebinder, strips.then_some(draw));
+    assert_eq!(
+        state.players[owner.index()].library.len(),
+        library - usize::from(!strips),
+        "the draw trigger resolves unless it was countered"
+    );
+    assert_eq!(
+        tidebinder_links(state, innocence).len(),
+        usize::from(strips)
+    );
+}
+
+/// The same for the Prowess trigger of `mage`, after Lightning Bolt at the
+/// opponent.
+fn prowess_meets_tidebinder(
+    state: &mut GameState,
+    mage: ObjectId,
+    tidebinder: ObjectId,
+    strips: bool,
+) {
+    let owner = state.objects.get(mage).owner;
+    let caster = owner.opponent();
+    let spell = put(state, owner, "Lightning Bolt", Zone::Hand);
+    run_until(state, priority_for(owner));
+    pool(state, owner, &[ManaColor::R], 0);
+    act(state, Action::CastSpell(spell));
+    run_until(state, |_, decision| {
+        matches!(decision, Decision::ChooseTargets { .. })
+    });
+    act(state, Action::ChooseTarget(Target::Player(caster)));
+    run_until(state, |state, _| {
+        state.stack.iter().any(|item| item.source == mage)
+    });
+    let prowess = state.stack.last().unwrap();
+    assert_eq!(prowess.source, mage);
+    let prowess = prowess.v4.stack_item_id;
+    tidebinder_enters(state, caster, tidebinder, strips.then_some(prowess));
+    assert_eq!(tidebinder_links(state, mage).len(), usize::from(strips));
+}
+
+/// `player` casts Toxic Deluge in their main phase and pays 6 life. Stops at the
+/// first decision after `creature` has left the battlefield.
+fn deluge(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+    let deluge = put(state, player, "Toxic Deluge", Zone::Hand);
+    run_until(state, priority_for(player));
+    pool(state, player, &[ManaColor::B], 2);
+    act(state, Action::CastSpell(deluge));
+    let choice = next(state);
+    assert!(
+        matches!(choice, Decision::ChooseEffectOption { option_count, .. } if option_count > 6),
+        "the life to pay: {choice:?}"
+    );
+    act(state, Action::ChooseEffectOption(6));
+    run_until(state, |state, _| zone(state, creature) != Zone::Battlefield);
+}
+
+/// How often the game's history says that `object` left without its abilities.
+fn recorded_losses(state: &GameState, object: ObjectId) -> usize {
+    let history = state.engine.event_history.iter();
+    history
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object: marked, .. }
+                    if *marked == object
+            )
+        })
+        .count()
+}
+
+/// [`draw_meets_tidebinder`] in `owner`'s first main phase, with `caster`'s
+/// Tidebinder. `tidebinder_first`: whether that has the lower object number.
 /// Returns the game with an empty stack, Innocence and the Tidebinder.
 fn innocence_meets_tidebinder(
     owner: PlayerId,
@@ -76,27 +167,7 @@ fn innocence_meets_tidebinder(
     let innocence = put(&mut state, owner, INNOCENCE, Zone::Battlefield);
     let tidebinder = early.unwrap_or_else(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
     assert_eq!(tidebinder < innocence, tidebinder_first);
-
-    let elves = put(&mut state, owner, "Llanowar Elves", Zone::Hand);
-    pool(&mut state, owner, &[ManaColor::G], 0);
-    act(&mut state, Action::CastSpell(elves));
-    run_until(&mut state, |state, _| {
-        state.stack.iter().any(|item| item.source == innocence)
-    });
-    let draw = state.stack.last().unwrap();
-    assert_eq!(draw.source, innocence);
-    let draw = draw.v4.stack_item_id;
-    let library = state.players[owner.index()].library.len();
-    tidebinder_enters(&mut state, caster, tidebinder, strips.then_some(draw));
-    assert_eq!(
-        state.players[owner.index()].library.len(),
-        library - usize::from(!strips),
-        "the draw trigger resolves unless it was countered"
-    );
-    assert_eq!(
-        tidebinder_links(&state, innocence).len(),
-        usize::from(strips)
-    );
+    draw_meets_tidebinder(&mut state, innocence, tidebinder, strips);
     (state, innocence, tidebinder)
 }
 
@@ -178,8 +249,9 @@ fn issue1796_an_innocence_with_its_abilities_returns_after_a_shared_death() {
     }
 }
 
-/// One after the other: Innocence has its abilities back once the Tidebinder is
-/// gone, and has none while it stays.
+/// Control: one after the other. Innocence has its abilities back once the
+/// Tidebinder is gone, and has none while it stays. This passes without the
+/// repair too, by design: each death is a group of its own.
 #[test]
 fn issue1796_deaths_one_after_the_other_follow_the_tidebinder() {
     for owner in SEATS {
@@ -258,20 +330,7 @@ fn issue1796_a_stripped_tyrant_leaves_no_token_and_no_record() {
                 for mut state in [reload(&state), state] {
                     let case =
                         format!("{owner:?} tidebinder_first={tidebinder_first} strips={strips}");
-                    let deluge = put(&mut state, owner, "Toxic Deluge", Zone::Hand);
-                    run_until(&mut state, priority_for(owner));
-                    pool(&mut state, owner, &[ManaColor::B], 2);
-                    act(&mut state, Action::CastSpell(deluge));
-                    let choice = next(&mut state);
-                    assert!(
-                        matches!(choice, Decision::ChooseEffectOption { option_count, .. }
-                            if option_count > 6),
-                        "the life to pay: {choice:?}"
-                    );
-                    act(&mut state, Action::ChooseEffectOption(6));
-                    run_until(&mut state, |state, _| {
-                        zone(state, tyrant) != Zone::Battlefield
-                    });
+                    deluge(&mut state, owner, tyrant);
                     assert_eq!(zone(&state, tyrant), Zone::Graveyard, "{case}");
                     assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
                     let kept = usize::from(!strips);
@@ -289,6 +348,66 @@ fn issue1796_a_stripped_tyrant_leaves_no_token_and_no_record() {
                     assert_eq!(tokens, kept, "{case}");
                 }
             }
+        }
+    }
+}
+
+/// Soul-Scar Mage gets its abilities back as soon as the Tidebinder leaves. From
+/// then on damage may need an order, so a linked operation commits the Mage's own
+/// death. It keeps the answer from before both deaths, in both object orders.
+#[test]
+fn issue1796_a_stripped_mage_leaves_without_its_abilities_in_both_orders() {
+    for owner in SEATS {
+        let caster = owner.opponent();
+        for tidebinder_first in [true, false] {
+            for strips in [true, false] {
+                let mut state = main_of(owner);
+                let early =
+                    tidebinder_first.then(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                let mage = put(&mut state, owner, MAGE, Zone::Battlefield);
+                let tidebinder =
+                    early.unwrap_or_else(|| put(&mut state, caster, TIDEBINDER, Zone::Hand));
+                assert_eq!(tidebinder < mage, tidebinder_first);
+                prowess_meets_tidebinder(&mut state, mage, tidebinder, strips);
+                for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                    let case = format!(
+                        "{owner:?} tidebinder_first={tidebinder_first} strips={strips} \
+                         restored={restored}"
+                    );
+                    deluge(&mut state, owner, mage);
+                    assert_eq!(zone(&state, mage), Zone::Graveyard, "{case}");
+                    assert_eq!(zone(&state, tidebinder), Zone::Graveyard, "{case}");
+                    let losses = recorded_losses(&state, mage);
+                    assert_eq!(losses, usize::from(strips), "{case}");
+                    assert_eq!(recorded_losses(&state, tidebinder), 0, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same operation commits every other death while the Mage is still there.
+/// A second Tidebinder had stripped Enduring Innocence, which stays dead.
+#[test]
+fn issue1796_an_innocence_beside_a_stripped_mage_stays_dead() {
+    for owner in SEATS {
+        let mut state = main_of(owner);
+        let [first, second] =
+            [(); 2].map(|()| put(&mut state, owner.opponent(), TIDEBINDER, Zone::Hand));
+        let innocence = put(&mut state, owner, INNOCENCE, Zone::Battlefield);
+        let mage = put(&mut state, owner, MAGE, Zone::Battlefield);
+        prowess_meets_tidebinder(&mut state, mage, first, true);
+        draw_meets_tidebinder(&mut state, innocence, second, true);
+        for (mut state, restored) in [(reload(&state), true), (state, false)] {
+            let case = format!("{owner:?} restored={restored}");
+            deluge(&mut state, owner, innocence);
+            for dead in [first, second, innocence, mage] {
+                assert_eq!(zone(&state, dead), Zone::Graveyard, "{case}");
+            }
+            let losses = [innocence, mage].map(|dead| recorded_losses(&state, dead));
+            assert_eq!(losses, [1, 1], "{case}");
+            assert_eq!(triggers_of(&state, innocence), 0, "{case}");
+            assert_returned(&mut state, innocence, false, &case);
         }
     }
 }

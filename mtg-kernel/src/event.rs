@@ -4817,39 +4817,67 @@ fn commit_with_frozen_ability_loss(
         ));
         return;
     }
-    if crate::linked_aura_operation_v1::needs_event_owner(state)
-        && crate::linked_aura_operation_v1::event(
-            state,
-            crate::linked_aura_operation_v1::OperationV1::Commit(event.clone()),
-        )
-    {
-        return;
+    if crate::linked_aura_operation_v1::needs_event_owner(state) {
+        let operation = linked_commit_v1(state, &event, abilities_removed_before);
+        if crate::linked_aura_operation_v1::event(state, operation) {
+            return;
+        }
     }
-    // Checked above, and nothing since then changed the state. A linked
-    // operation that owned the event has replayed it without the answer: its
-    // saved form has no place for one. That takes an operation that became
-    // possible only after the current step began. Any other owns the whole step.
+    // Checked above, and nothing since then changed the state.
     commit_with_ability_lki(state, event, abilities_removed_before, None);
 }
 
-pub(crate) fn commit_without_linked_aura_v1(state: &mut GameState, event: ProposedEvent) {
+/// The linked operation that commits `event`. An earlier member of the group can
+/// make one possible as it leaves: Soul-Scar Mage has its abilities back once
+/// Tishana's Tidebinder is gone. So the operation carries the group's answer, but
+/// only if the state would answer differently by now. In every other case its
+/// saved form stays the plain `Commit`.
+fn linked_commit_v1(
+    state: &GameState,
+    event: &ProposedEvent,
+    abilities_removed_before: Option<bool>,
+) -> crate::linked_aura_operation_v1::OperationV1 {
+    use crate::linked_aura_operation_v1::OperationV1;
+    match (event, abilities_removed_before) {
+        (ProposedEvent::ZoneChange(change), Some(removed))
+            if removed != leaves_without_printed_abilities(state, change.object) =>
+        {
+            OperationV1::CommitLookingBackV1 {
+                event: event.clone(),
+                abilities_removed_before: removed,
+            }
+        }
+        _ => OperationV1::Commit(event.clone()),
+    }
+}
+
+/// `abilities_removed_before`: see [`commit_with_frozen_ability_loss`].
+pub(crate) fn commit_without_linked_aura_v1(
+    state: &mut GameState,
+    event: ProposedEvent,
+    abilities_removed_before: Option<bool>,
+) {
     if refuse_unowned_donated_damage(state, &event) {
         return;
     }
-    commit_after_authority_check(state, event);
+    commit_after_authority_check(state, event, abilities_removed_before);
 }
 
 // The Crystal interpreter's two scalar commit paths have already authenticated
 // the exact removed row or replacement answer before dispatching this event.
 fn commit_crystal_owned_damage(state: &mut GameState, event: ProposedEvent) {
     if donated_historical_damage_source(state, &event).is_some() {
-        commit_after_authority_check(state, event);
+        commit_after_authority_check(state, event, None);
     } else {
         commit(state, event);
     }
 }
 
-fn commit_after_authority_check(state: &mut GameState, event: ProposedEvent) {
+fn commit_after_authority_check(
+    state: &mut GameState,
+    event: ProposedEvent,
+    abilities_removed_before: Option<bool>,
+) {
     if !preflight_wide_life_v59(state, &event) || !preflight_historical_damage_v1(state, &event) {
         return;
     }
@@ -4860,7 +4888,7 @@ fn commit_after_authority_check(state: &mut GameState, event: ProposedEvent) {
         ));
         return;
     }
-    commit_with_ability_lki(state, event, None, None);
+    commit_with_ability_lki(state, event, abilities_removed_before, None);
 }
 
 fn commit_with_ability_lki(

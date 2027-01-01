@@ -89,6 +89,7 @@ fn private_draw_commit_refuses_a_crossed_brainstorm_context() {
                 event::commit_without_linked_aura_v1(
                     scene,
                     event::ProposedEvent::draw(ctx.controller),
+                    None,
                 );
             });
         },

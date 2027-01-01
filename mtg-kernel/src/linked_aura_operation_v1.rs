@@ -30,6 +30,13 @@ pub enum OperationV1 {
     Event(ProposedEvent),
     Batch(Vec<ProposedEvent>),
     Commit(ProposedEvent),
+    /// [`Self::Commit`] of a permanent that leaves in a simultaneous group, when
+    /// an earlier member has changed whether it has its printed abilities. The
+    /// answer from before the group moved counts (603.10a).
+    CommitLookingBackV1 {
+        event: ProposedEvent,
+        abilities_removed_before: bool,
+    },
     Effect {
         op: crate::effect::EffectOp,
         ctx: Box<crate::effect::ExecCtx>,
@@ -1129,7 +1136,18 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::Commit(event) => {
-            crate::event::commit_without_linked_aura_v1(state, event.clone());
+            crate::event::commit_without_linked_aura_v1(state, event.clone(), None);
+            Ok(None)
+        }
+        OperationV1::CommitLookingBackV1 {
+            event,
+            abilities_removed_before,
+        } => {
+            crate::event::commit_without_linked_aura_v1(
+                state,
+                event.clone(),
+                Some(*abilities_removed_before),
+            );
             Ok(None)
         }
     }
@@ -1395,7 +1413,9 @@ fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool
             || mage_entry::choice(state, event, 0, true).is_some()
     };
     match operation {
-        OperationV1::Event(event) | OperationV1::Commit(event) => selected(event),
+        OperationV1::Event(event)
+        | OperationV1::Commit(event)
+        | OperationV1::CommitLookingBackV1 { event, .. } => selected(event),
         OperationV1::Batch(events) => events.iter().any(selected),
         _ => false,
     }
