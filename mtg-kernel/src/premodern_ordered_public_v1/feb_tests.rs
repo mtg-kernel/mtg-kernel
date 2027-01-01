@@ -832,6 +832,115 @@ fn frozen_feb_human_resolves_paid_and_declined_guide_echo_both_seats() {
     }
 }
 
+/// The deck plays Karmic Guide and Brushland together (#1793).
+#[test]
+fn frozen_feb_human_names_the_damaging_tap_that_pays_guide_echo_both_seats() {
+    for seat in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
+        let player = native_seat(seat);
+        let mut owner = main_phase_owner(460_623, seat);
+        let state = &mut owner.inner.game;
+        let guide = stage_deck_card(state, player, "Karmic Guide", Zone::Hand);
+        stage_deck_card(state, player, "Wall of Roots", Zone::Graveyard);
+        let brushland = stage_deck_card(state, player, "Brushland", Zone::Battlefield);
+        let mana = &mut state.players[player.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 2;
+        mana[ManaColor::C.pool_index()] = 3;
+        owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
+        choose_label(&mut owner, seat, "Begin casting Karmic Guide");
+        let echo_published = |state: &GameState| {
+            state.step == Step::Upkeep
+                && state.active_player == player
+                && state.stack.last().is_some_and(|item| item.source == guide)
+        };
+        for _ in 0..96 {
+            if echo_published(&owner.inner.game) {
+                break;
+            }
+            let viewer = acting(&owner);
+            let human = owner.human_current(viewer).unwrap().unwrap();
+            let progress = [
+                "Choose Wall of Roots",
+                "Pass priority",
+                "Attack with none",
+                "Discard ",
+            ];
+            let label = human
+                .actions
+                .iter()
+                .find_map(|row| match row {
+                    FebHumanActionV1::Supported { label, .. }
+                        if progress.iter().any(|prefix| label.starts_with(prefix)) =>
+                    {
+                        Some(label.clone())
+                    }
+                    _ => None,
+                })
+                .expect("native FEB cast, entry, or turn progression");
+            choose_label(&mut owner, viewer, &label);
+        }
+        let state = &mut owner.inner.game;
+        assert!(echo_published(state));
+
+        // One floating {W}: only Brushland's damaging ability adds the other.
+        assert!(!state.objects.get(brushland).tapped);
+        let life = state.players[player.index()].life;
+        let mana = &mut state.players[player.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 1;
+        mana[ManaColor::C.pool_index()] = 3;
+        owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
+        for _ in 0..8 {
+            if owner.inner.game.engine.pending_effect.is_some() {
+                break;
+            }
+            let viewer = acting(&owner);
+            choose_label(&mut owner, viewer, "Pass priority");
+        }
+
+        let pay = "Pay {3}{W}{W} to keep Karmic Guide (Karmic Guide echo, sacrifice if unpaid)";
+        let tap = "Tap Brushland for {W} and take its damage (Karmic Guide echo)";
+        let sacrifice = "Sacrifice Karmic Guide (Karmic Guide echo)";
+        let assert_labels = |owner: &FebSessionV1, expected: [&str; 2]| {
+            let human = owner.human_current(seat).unwrap().unwrap();
+            let expected = expected.iter().enumerate().map(|(native_ordinal, label)| {
+                FebHumanActionV1::Supported {
+                    native_ordinal,
+                    label: (*label).into(),
+                }
+            });
+            assert_eq!(human.actions, expected.collect::<Vec<_>>());
+            assert_wire_matches_native(owner, seat);
+            let other = owner.human_current(player.opponent().into());
+            assert!(other.unwrap().unwrap().actions.is_empty());
+        };
+        assert_labels(&owner, [pay, sacrifice]);
+        choose_label(&mut owner, seat, pay);
+        assert_labels(&owner, [tap, sacrifice]);
+        assert_eq!(owner.inner.game.players[player.index()].life, life);
+        assert!(!owner.inner.game.objects.get(brushland).tapped);
+        choose_label(&mut owner, seat, tap);
+        assert_labels(&owner, [pay, sacrifice]);
+        assert_eq!(owner.inner.game.players[player.index()].life, life - 1);
+        assert!(owner.inner.game.objects.get(brushland).tapped);
+
+        let snapshot = owner.snapshot();
+        for (answer, zone, left) in [
+            (pay, Zone::Battlefield, [0, 0]),
+            (sacrifice, Zone::Graveyard, [2, 3]),
+        ] {
+            owner.restore(&snapshot).unwrap();
+            assert_labels(&owner, [pay, sacrifice]);
+            choose_label(&mut owner, seat, answer);
+            let state = &owner.inner.game;
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(guide).zone, zone);
+            let mana = state.players[player.index()].mana_pool;
+            let pool = [ManaColor::W, ManaColor::C].map(|color| mana[color.pool_index()]);
+            assert_eq!(pool, left);
+            assert_eq!(state.players[player.index()].life, life - 1);
+        }
+    }
+}
+
 #[test]
 fn frozen_feb_human_order_exposes_only_presentation_and_sealed_ordinals() {
     for seat in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
