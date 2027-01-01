@@ -30,6 +30,10 @@ import dev_queue_resources as resources
 import host_slots_v1 as slots
 from dev_queue_resources import Busy, Demand, MIB, Policy
 
+# A Windows venv redirector has its own PID and keeps the initial directory
+# open. Use the interpreter directly where the test depends on either property.
+DIRECT_PYTHON = sys._base_executable if os.name == "nt" else sys.executable
+
 
 def evidence(line):
     # Keep these platform-specific results in the tail of long CI shard logs.
@@ -565,6 +569,7 @@ class ProcessTests(QueueCase):
                            "--on-overdue", "kill", "--core-pool", str(chosen), "--pool-reason", "isolation",
                            "--stop-file", "STOP", script="import os; print(os.getpid()); "
                            "open('private-argument', 'w').close(); raise SystemExit(3)")
+        command[command.index("--") + 1] = DIRECT_PYTHON
         stop = work / "STOP"
         stop.touch()
         result = subprocess.run(command, cwd=self.root, text=True, capture_output=True, timeout=30)
@@ -594,7 +599,8 @@ class ProcessTests(QueueCase):
         key = uuid.uuid4().hex
         path = self.root / f"{key}.json"
         path.write_bytes(b"old")
-        self.cpu(key)
+        # Direct dispatch inherits the test runner's entire CPU affinity.
+        self.cpu(key, cores=self.cpus)
         with queue.transaction() as db:
             self.add(db, key, self.job, active=True)
         with patch.dict(os.environ, {slots.CLAIM_ENV: key}), patch.object(queue, "report") as report:
@@ -604,16 +610,18 @@ class ProcessTests(QueueCase):
         self.assertEqual(path.read_bytes(), b"old")
 
     def test_removed_submitting_directory_cannot_replace_command_outcome(self):
-        for flags in ((), ("--wait-timeout", "10")):
+        for index, flags in enumerate(((), ("--wait-timeout", "10"))):
             with self.subTest(flags=flags):
-                submit = self.root / "temporary submission"
+                submit = self.root / f"temporary submission {index}"
                 submit.mkdir()
                 cmd = self.cli("--cwd", "..", *flags,
-                               script="import os; os.rmdir('temporary submission'); raise SystemExit(19)")
+                               script=f"import os; os.rmdir({submit.name!r}); raise SystemExit(19)")
+                cmd[0] = DIRECT_PYTHON
                 result = subprocess.run(cmd, cwd=submit, text=True, capture_output=True, timeout=30)
                 self.assertFalse(submit.exists(), result.stderr)
                 self.assertEqual(result.returncode, 19, result.stderr)
                 self.assertIn('"exit_code": 19', result.stderr)
+                self.assertIn('"cwd_restore_failed"', result.stderr)
                 self.assertFalse(self.rows())
 
     def test_placement_and_wait_options_cannot_weaken_bounds(self):
