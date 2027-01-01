@@ -27549,7 +27549,10 @@ fn execute_in_departure_scope_v1(
                 ));
                 return Ok(());
             };
-            if !definition.has_type(CardType::Creature) {
+            // A revealed card must be a creature card. On the battlefield
+            // the cost was checked against its types at payment (CR 601.2h),
+            // which can include Creature only through an animation effect.
+            if reference.zone != Zone::Battlefield && !definition.has_type(CardType::Creature) {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,
