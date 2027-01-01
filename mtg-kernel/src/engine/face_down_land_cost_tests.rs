@@ -862,6 +862,8 @@ enum Beside {
     FaceDown(&'static str),
     /// Dryad Arbor is Oko's Elk and no land.
     Elk,
+    /// A Forest was put face down, but it lies face up until the question.
+    OlderForest,
 }
 
 /// Lets the trigger of `name` resolve for `me`, who controls `land` and what is
@@ -888,6 +890,10 @@ fn free_cast(
         Beside::Elk => {
             let arbor = put(&mut state, me, "Dryad Arbor", Zone::Battlefield);
             make_elk(&mut state, me, arbor);
+        }
+        Beside::OlderForest => {
+            let card = face_down(&mut state, me, "Forest");
+            state.objects.get_mut(card).v4.face_down_v1 = None;
         }
     }
     let crop = put(&mut state, me, CROP, Zone::Library);
@@ -994,4 +1000,57 @@ fn issue1738_a_land_that_became_an_elk_beside_a_land_side_changes_no_question() 
     for (name, zone) in [(CONQUEROR, Zone::Exile), (LAIR, Zone::Hand)] {
         nobody_is_asked(name, Beside::Elk, zone);
     }
+}
+
+/// An older game took a face-down Forest for a land here and offered Crop
+/// Rotation. Its save stops with `reason` before an answer counts, also beside a
+/// land side, and the cards stay in `zone`. With a Mountain it goes on.
+fn an_older_question_stops(name: &str, zone: Zone, reason: &str) {
+    for me in SEATS {
+        let face = {
+            let mut state = main_phase(me);
+            let card = face_down(&mut state, me, "Forest");
+            state.objects.get(card).v4.face_down_v1
+        };
+        // Voltaic Key is no land.
+        for other in ["Voltaic Key", LAND_SIDE, "Mountain"] {
+            let label = format!("{name}, {me:?}, {other}");
+            let (mut state, cards, asked) =
+                free_cast(name, me, other, Beside::OlderForest, "Island", false);
+            let crop = cards[0];
+            assert_eq!(asked, Some(vec![crop]), "{label}");
+            for card in state.players[me.index()].battlefield.clone() {
+                if card_names(&state, &[card]) == ["Forest"] {
+                    state.objects.get_mut(card).v4.face_down_v1 = face;
+                }
+            }
+            let mut state = reload(&state);
+            let checked = effect::validate_pending_effect_choice(&state);
+            if other == "Mountain" {
+                assert_eq!(checked, Ok(()), "{label}");
+                goes_on(&state, &[crop], &label);
+                continue;
+            }
+            assert_eq!(checked, Err(reason.to_string()), "{label}");
+            let pick = Action::ChooseEffectTarget(Target::Object(crop));
+            refuses(&mut state, &[pick], &label);
+            let decision = advance_until_decision(&mut state);
+            let halted = matches!(decision, Decision::Halted { .. });
+            assert!(halted, "{label}: {decision:?}");
+            let zones = cards.map(|card| state.objects.get(card).zone);
+            assert_eq!(zones, [zone, zone, Zone::Battlefield], "{label}");
+        }
+    }
+}
+
+#[test]
+fn issue1738_an_older_question_of_etali_stops() {
+    let reason = "exile batch cast choices is not an exact bound-object permutation";
+    an_older_question_stops(CONQUEROR, Zone::Exile, reason);
+}
+
+#[test]
+fn issue1738_an_older_question_of_mad_wizards_lair_stops() {
+    let reason = "Mad Wizard cast menu differs from its actual draws";
+    an_older_question_stops(LAIR, Zone::Hand, reason);
 }
