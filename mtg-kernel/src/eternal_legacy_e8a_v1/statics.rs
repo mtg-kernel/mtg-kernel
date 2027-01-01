@@ -351,7 +351,19 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
 
 // ---- Valgavoth's Lair ---------------------------------------------------------------
 
-/// The Valgavoth's Lair that entered without a chosen color.
+/// A Moon or Harbinger already in play removes the Lair's choice on
+/// entry (305.7, 614.12). Its departure doesn't create a new choice.
+fn lair_entered_without_abilities(state: &GameState, lair: ObjectId) -> bool {
+    use crate::eternal_legacy_e9a_v1::{
+        statics::entered_under_cast_suppressor, BLOOD_MOON, MAGUS_OF_THE_MOON,
+    };
+    [BLOOD_MOON, MAGUS_OF_THE_MOON, HARBINGER_OF_THE_SEAS]
+        .into_iter()
+        .filter_map(crate::card_def::card_id_by_name)
+        .any(|setter| entered_under_cast_suppressor(state, lair, setter))
+}
+
+/// The Valgavoth's Lair that still owes an entry choice.
 pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(VALGAVOTHS_LAIR)?;
     [PlayerId::P0, PlayerId::P1]
@@ -364,6 +376,7 @@ pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
                 && live.v4.face_index == 0
                 && live.v4.chosen_color.is_none()
                 && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+                && !lair_entered_without_abilities(state, object)
         })
 }
 
