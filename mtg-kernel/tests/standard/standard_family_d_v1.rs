@@ -2524,11 +2524,12 @@ fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
             swiftspear,
             CardType::Creature
         ));
+        put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
         let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
         add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
         assert!(castable(&mut state, ouphe));
         crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
-        // Assimilation Aegis can pay, so the question comes.
+        // Two other permanents can pay. With only one the game takes it.
         assert!(matches!(
             next(&mut state),
             Decision::ChooseEffectOption { .. }
@@ -2541,7 +2542,7 @@ fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
             .iter()
             .map(|&id| state.objects.get(id).name.as_str())
             .collect();
-        assert_eq!(names, ["Assimilation Aegis"]);
+        assert_eq!(names, ["Assimilation Aegis", "Great Furnace"]);
         let swiftspear = Action::ChooseCostTarget(swiftspear);
         assert!(crate::issue_v1::step(&mut state, swiftspear).is_err());
     }
