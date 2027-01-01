@@ -621,6 +621,54 @@ fn archon_tax_payment_crossing_stops_the_declaration_at_the_first_attacker() {
     assert!(!crossed.engine.combat.attackers_declared);
 }
 
+/// The same payment with a mana Aura (#1521): one Forest under a black
+/// Utopia Sprawl pays {2}. A crossing at its tap, at its green or at the
+/// Aura's black stops the declaration there, and no mana is spent.
+#[test]
+fn issue1521_aura_mana_crossing_stops_the_declaration_before_it_is_spent() {
+    use ManaColor::{B, G};
+    let mut state = world();
+    let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+    let sprawl = put(&mut state, P0, "Utopia Sprawl", Zone::Battlefield);
+    let host = link(&state, forest);
+    let aura = &mut state.objects.get_mut(sprawl).v4;
+    aura.attached_to = Some(host);
+    aura.chosen_color = Some(B);
+    state.objects.get_mut(forest).attachments.push(sprawl);
+    let attackers = [
+        put(&mut state, P0, "Wild Mongrel", Zone::Battlefield),
+        put(&mut state, P0, "Wild Mongrel", Zone::Battlefield),
+    ];
+    put(&mut state, P1, "Archon of Absolution", Zone::Battlefield);
+    state.step = Step::DeclareAttackers;
+    let made = |color| CommittedEvent::ManaAdded {
+        player: P0,
+        colors: vec![color],
+    };
+    let empty = state.players[0].mana_pool;
+    for (receipt, green, black) in [
+        (CommittedEvent::Tap { object: forest }, 0, 0),
+        (made(G), 1, 0),
+        (made(B), 1, 1),
+    ] {
+        let (fits, crossed) = bounded(
+            &state,
+            attackers[0],
+            |s| apply_declare_attackers(s, attackers.to_vec()),
+            |event| *event == receipt,
+        );
+        assert_eq!(fits.engine.combat.attackers, attackers.to_vec());
+        assert_eq!(fits.players[0].mana_pool, empty);
+        assert!(crossed.objects.get(forest).tapped);
+        assert!(crossed.engine.combat.attackers.is_empty());
+        assert!(!crossed.engine.combat.attackers_declared);
+        let mut pool = empty;
+        pool[G.pool_index()] += green;
+        pool[B.pool_index()] += black;
+        assert_eq!(crossed.players[0].mana_pool, pool, "{receipt:?}");
+    }
+}
+
 // ---- 96b7c8b05: a ninjutsu entry crossing skips the combat scan ---------------
 
 /// Wild Mongrel attacks Karn, Scion of Urza; Fallen Shinobi's ninjutsu

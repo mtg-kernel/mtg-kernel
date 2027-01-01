@@ -54,8 +54,8 @@ fn attack_cost(state: &GameState, attackers: &[ObjectId]) -> Option<u8> {
 /// Whether the active player can pay the cost to attack with `attackers`.
 /// The declaration taps its attackers without vigilance (508.1f) before
 /// the cost is paid (508.1h and 508.1i), so an attacking mana creature
-/// can't pay its own cost and a vigilant one can: the effect-mana check
-/// runs on a copy of the state with those attackers tapped.
+/// can't pay its own cost and a vigilant one can: the check runs on a copy
+/// of the state with those attackers tapped.
 pub(crate) fn can_pay_attack_cost(state: &GameState, attackers: &[ObjectId]) -> bool {
     let Some(cost) = attack_cost(state, attackers) else {
         return false;
@@ -69,14 +69,15 @@ pub(crate) fn can_pay_attack_cost(state: &GameState, attackers: &[ObjectId]) -> 
             tapped.objects.get_mut(attacker).tapped = true;
         }
     }
-    crate::engine::can_pay_effect_mana(state.active_player, &[], cost, &tapped)
+    crate::engine::can_pay_attack_mana(state.active_player, cost, &tapped)
 }
 
 /// Pays the cost to attack with `attackers` after the declaration has
 /// tapped them, with the effect-mana plan (the ordinary mana plan, then
-/// Treasures). The declaration's check found that plan on the same state,
-/// so this returns `Ok(false)` only if that check was skipped. A crossing in
-/// the payment is returned.
+/// Treasures). If that plan can't pay the whole cost, the mana its taps
+/// trigger (Wild Growth) pays the rest. The declaration's check found the
+/// same plan on the same state, so this returns `Ok(false)` only if that
+/// check was skipped. A crossing in the payment is returned.
 pub(crate) fn pay_attack_cost(
     state: &mut GameState,
     attackers: &[ObjectId],
@@ -87,5 +88,5 @@ pub(crate) fn pay_attack_cost(
     if cost == 0 {
         return Ok(true);
     }
-    crate::engine::pay_effect_mana(state.active_player, &[], cost, state)
+    crate::engine::pay_attack_mana(state.active_player, cost, state)
 }
