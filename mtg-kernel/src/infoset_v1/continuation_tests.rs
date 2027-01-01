@@ -1129,6 +1129,14 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "producer_receipt_tests.rs"]
+mod producer_receipts;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "uncast_metamorph_tests.rs"]
+mod uncast_metamorph;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
@@ -2969,7 +2977,8 @@ mod row_hashes {
         /// only passes.
         Passes,
         /// Portent's caster looked at hidden cards, and the history names them.
-        Refused,
+        /// Version 1 has no rule for that and refuses.
+        RefusedByV1,
     }
 
     /// Any decision but a pass gets its last answer.
@@ -3107,29 +3116,32 @@ mod row_hashes {
         step_until(&mut state, |state| !state.stack.is_empty());
         let mut trigger = shot("the trigger waits", &state, me, Next::Through(None));
         for shot in [&mut scheduled, &mut again, &mut trigger] {
-            shot.3 = Other::Refused;
+            shot.3 = Other::RefusedByV1;
         }
         (vec![waits, scheduled, again, trigger], lists)
     }
 
-    /// Once the caster drew a card that Portent showed them, their own view is
-    /// refused too: the history still names all three.
+    /// Once the caster drew a card that Portent showed them, version 1 refuses
+    /// their own view too: the history still names all three. The later versions
+    /// keep a stand-in for each card that the viewer can't follow.
     #[test]
-    fn issue1691_portent_is_refused_after_its_draw() {
+    fn issue1737_portent_exports_after_its_draw() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = portent_shots(me, 0);
             let mut state = shots.last().unwrap().1.clone();
             settle(&mut state);
-            for (mode, export) in EXPORT_MODES {
-                for viewer in [PlayerId::P0, PlayerId::P1] {
-                    assert_export_refused(
-                        export(&token_input(&state, viewer, &lists)),
-                        RefusalCodeV1::R2,
-                        "a EternalOwnedDrawV1 event names a hidden object",
-                        &format!("{me:?}, {mode}, {viewer:?}"),
-                    );
-                }
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export_v1_default(&token_input(&state, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    "a EternalOwnedDrawV1 event names a hidden object",
+                    &format!("{me:?}, v1, {viewer:?}"),
+                );
             }
+            let label = format!("{me:?}, drawn");
+            check_exports(&state, &lists, &label, Next::Priority, |mode, _| {
+                mode != "v1"
+            });
         }
     }
 
@@ -3189,19 +3201,25 @@ mod row_hashes {
     }
 
     /// The row of a finished sacrifice holds a generation without its object.
-    /// Every later export is refused for that, with or without a trigger.
+    /// Version 1 refuses every later export for that.
     const SACRIFICE_DETAIL: &str =
         "generation field `departed_generation` under `SacrificeCompleted` pairs with no object";
 
     #[test]
-    fn issue1691_standstill_is_refused_after_its_sacrifice() {
+    fn issue1691_version_1_refuses_standstill_after_its_sacrifice() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = standstill_shots(me, 0);
             let mut state = shots[0].1.clone();
             settle(&mut state);
             assert!(delayed_trigger_rows_v1(&state).unwrap().is_empty());
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export_v1_default(&token_input(&state, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    SACRIFICE_DETAIL,
+                    &format!("{me:?}, {viewer:?}"),
+                );
+            }
         }
     }
 
@@ -3238,29 +3256,34 @@ mod row_hashes {
         (vec![waits, again], lists)
     }
 
-    /// Phyrexian Metamorph is a copy of the Ornament, and its ability waits. The
-    /// first Ornament is still there.
-    fn copied_ornament(me: PlayerId, theirs: &[&str]) -> (GameState, [Vec<u16>; 2], ObjectId) {
+    /// Phyrexian Metamorph is a copy of the Ornament, and its ability waits, or
+    /// that of the first Ornament if `printed`. The other one is still there.
+    fn copied_ornament(
+        me: PlayerId,
+        theirs: &[&str],
+        printed: bool,
+    ) -> (GameState, [Vec<u16>; 2], ObjectId) {
         let mine = [
             ORNAMENT, METAMORPH, "Island", "Mountain", "Island", "Mountain", "Island",
         ];
         let (mut state, lists) = game(me, &mine, theirs);
         let three = [(ManaColor::C, 3)];
-        cast(&mut state, me, (ORNAMENT, 0), &three, None);
+        let first = cast(&mut state, me, (ORNAMENT, 0), &three, None);
         settle(&mut state);
         let mana = [(ManaColor::U, 1), (ManaColor::C, 3)];
         let metamorph = cast(&mut state, me, (METAMORPH, 0), &mana, None);
         settle(&mut state);
         let ornament = card_id_by_name(ORNAMENT).unwrap();
         assert_eq!(state.objects.get(metamorph).card_def, ornament);
-        activate(&mut state, me, metamorph);
-        (state, lists, metamorph)
+        let source = if printed { first } else { metamorph };
+        activate(&mut state, me, source);
+        (state, lists, source)
     }
 
     /// The opponent destroys the copied Ornament while its ability waits.
     fn metamorph_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let theirs = ["Disenchant", BOLT, "Island", "Island", "Mountain"];
-        let (mut state, lists, metamorph) = copied_ornament(me, &theirs);
+        let (mut state, lists, metamorph) = copied_ornament(me, &theirs, false);
         let stays = shot("the copy stays", &state, me, Next::Through(None));
         pass(&mut state, 1);
         let mana = [(ManaColor::W, 1), (ManaColor::C, 1)];
@@ -3293,22 +3316,32 @@ mod row_hashes {
 
     /// The copied Ornament phases out while its ability waits. Then the
     /// opponent counters the ability, so nobody draws.
-    fn phased_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+    ///
+    /// With `which` 1 the ability resolves instead, and `me` draws for the
+    /// first Ornament. With 2 that one phases out, and `me` draws for the copy.
+    fn phased_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let theirs = ["Vision Charm", "Stifle", BOLT, "Island", "Mountain"];
-        let (mut state, lists, metamorph) = copied_ornament(me, &theirs);
+        let (mut state, lists, source) = copied_ornament(me, &theirs, which == 2);
         let opponent = me.opponent();
         let ability = Target::StackItem(state.stack[0].v4.stack_item_id);
         let blue = [(ManaColor::U, 1)];
         pass(&mut state, 1);
-        let aim = Some(Target::Object(metamorph));
+        let aim = Some(Target::Object(source));
         cast(&mut state, opponent, ("Vision Charm", 0), &blue, aim);
         pass(&mut state, 2);
-        assert!(crate::state::object_is_phased_out(&state, metamorph));
+        assert!(crate::state::object_is_phased_out(&state, source));
+        if which > 0 {
+            assert_eq!(state.stack.len(), 1);
+            let after = settle_drawing(&state, me, 1);
+            assert!(crate::state::object_is_phased_out(&after, source));
+            let resolves = shot("phased out, resolves", &state, me, Next::Through(None));
+            return (vec![resolves], lists);
+        }
         pass(&mut state, 1);
         cast(&mut state, opponent, ("Stifle", 0), &blue, Some(ability));
         assert_eq!(state.stack.len(), 2);
         let after = settle_drawing(&state, me, 0);
-        assert!(crate::state::object_is_phased_out(&after, metamorph));
+        assert!(crate::state::object_is_phased_out(&after, source));
         let countered = shot("phased out", &state, me, Next::Through(None));
         (vec![countered], lists)
     }
@@ -3317,7 +3350,10 @@ mod row_hashes {
     /// Cauldron lends it the ability of Curie. While its own ability waits, it
     /// becomes a copy of a Myr Enforcer with that. Then the opponent destroys
     /// it, and `me` draws for the first Ornament.
-    fn covered_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+    ///
+    /// With `which` 1 nobody destroys it. With 2 all this happens to the first
+    /// Ornament, and `me` draws for the copy.
+    fn covered_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         use super::copied_permanent::{self as copies, deal, pass_turns, play_copy, put};
         const ENFORCER: &str = "Myr Enforcer";
         let mine = [
@@ -3335,10 +3371,11 @@ mod row_hashes {
             [mine[0], mine[1], mine[2], mine[3], mine[4]].map(|name| in_hand(&state, name));
         copies::cast(&mut state, me, ornament, &[(ManaColor::C, 3)], &[]);
         play_copy(&mut state, me, metamorph, ornament);
+        let source = if which == 2 { ornament } else { metamorph };
         // A creature can't pay {T} in the turn it came.
         pass_turns(&mut state, 2, &[]);
         copies::cast(&mut state, me, karn, &[(ManaColor::C, 4)], &[]);
-        copies::activate(&mut state, me, karn, &[], &[metamorph]);
+        copies::activate(&mut state, me, karn, &[], &[source]);
         let enforcer = in_hand(&state, ENFORCER);
         for (card, zone) in [
             (curie, Zone::Graveyard),
@@ -3347,9 +3384,9 @@ mod row_hashes {
         ] {
             put(&mut state, card, zone);
         }
-        copies::activate(&mut state, me, cauldron, &[], &[curie, metamorph]);
-        assert_eq!(state.objects.get(metamorph).counters.plus1_plus1, 1);
-        activate(&mut state, me, metamorph);
+        copies::activate(&mut state, me, cauldron, &[], &[curie, source]);
+        assert_eq!(state.objects.get(source).counters.plus1_plus1, 1);
+        activate(&mut state, me, source);
         float(&mut state, me, &BLUE_AND_ONE);
         let abilities = match advance_until_decision(&mut state) {
             Decision::CastSpellOrPass {
@@ -3359,9 +3396,9 @@ mod row_hashes {
             other => panic!("{other:?}"),
         };
         // The lent ability comes after the Ornament's own.
-        let its = abilities.iter().filter(|ability| ability.0 == metamorph);
+        let its = abilities.iter().filter(|ability| ability.0 == source);
         let lent = its.map(|ability| ability.1).max().unwrap();
-        act(&mut state, Action::ActivateAbility(metamorph, lent)).unwrap();
+        act(&mut state, Action::ActivateAbility(source, lent)).unwrap();
         // The engine still offers every artifact as the cost (#1587). Without
         // that, the Enforcer pays and nobody is asked.
         if let Decision::ChooseCostTargets { .. } = advance_until_decision(&mut state) {
@@ -3370,16 +3407,22 @@ mod row_hashes {
         }
         assert_eq!(state.objects.get(enforcer).zone, Zone::Exile);
         pass(&mut state, 2);
-        let shown = state.objects.get(metamorph).card_def;
+        let shown = state.objects.get(source).card_def;
         assert_eq!(shown, card_id_by_name(ENFORCER).unwrap());
         assert_eq!(state.stack.len(), 1);
+        if which > 0 {
+            let after = settle_drawing(&state, me, 1);
+            assert_eq!(after.objects.get(source).card_def, shown);
+            let resolves = shot("covered, resolves", &state, me, Next::Through(None));
+            return (vec![resolves], lists);
+        }
         pass(&mut state, 1);
         let mana = [(ManaColor::W, 1), (ManaColor::C, 1)];
-        let aim = Some(Target::Object(metamorph));
+        let aim = Some(Target::Object(source));
         cast(&mut state, me.opponent(), ("Disenchant", 0), &mana, aim);
         assert_eq!(state.stack.len(), 2);
         let after = settle_drawing(&state, me, 1);
-        assert_eq!(after.objects.get(metamorph).zone, Zone::Graveyard);
+        assert_eq!(after.objects.get(source).zone, Zone::Graveyard);
         let covered = shot("covered", &state, me, Next::Through(None));
         (vec![covered], lists)
     }
@@ -3448,7 +3491,7 @@ mod row_hashes {
         settle(&mut state);
         let mut done = shot("finished", &state, me, Next::PassTurn);
         if card == PORTENT {
-            done.3 = Other::Refused;
+            done.3 = Other::RefusedByV1;
         }
         (vec![waits, done], lists)
     }
@@ -3472,22 +3515,28 @@ mod row_hashes {
                 match other {
                     Other::Same => check(me.opponent(), next),
                     Other::Passes => check(me.opponent(), Next::Priority),
-                    Other::Refused => {
-                        for (mode, export) in EXPORT_MODES {
-                            assert_export_refused(
-                                export(&token_input(&state, me.opponent(), &lists)),
-                                RefusalCodeV1::R2,
-                                "a EternalOwnedDrawV1 event names a hidden object",
-                                &format!("{at}, {mode}"),
-                            );
-                        }
+                    Other::RefusedByV1 => {
+                        assert_export_refused(
+                            export_v1_default(&token_input(&state, me.opponent(), &lists)),
+                            RefusalCodeV1::R2,
+                            "a EternalOwnedDrawV1 event names a hidden object",
+                            &format!("{at}, v1"),
+                        );
+                        // As with `Passes`, this view doesn't know the hand.
+                        let next = match next {
+                            Next::Through(Some(_)) => Next::Priority,
+                            next => next,
+                        };
+                        check_exports(&state, &lists, &at, next, |mode, seat| {
+                            seat != me && mode != "v1"
+                        });
                     }
                 }
                 let hashes = stored_hashes(&state);
                 assert!(!hashes.is_empty(), "{at}");
                 for &(mode, export) in known {
                     for viewer in [PlayerId::P0, PlayerId::P1] {
-                        if viewer != me && other == Other::Refused {
+                        if viewer != me && other == Other::RefusedByV1 && mode == "v1" {
                             continue;
                         }
                         let out = export(&token_input(&state, viewer, &lists)).unwrap();
@@ -3581,7 +3630,7 @@ mod row_hashes {
                     let (other, journal) = renumbered(&state, seed);
                     for &(mode, export) in known {
                         for viewer in [PlayerId::P0, PlayerId::P1] {
-                            if viewer != me && other_view == Other::Refused {
+                            if viewer != me && other_view == Other::RefusedByV1 && mode == "v1" {
                                 continue;
                             }
                             let at = format!("{me:?}, {name}, {seed}, {mode}, {viewer:?}");
@@ -3614,10 +3663,10 @@ mod row_hashes {
             let (second, _) = play(me, which);
             let viewer = viewer(me);
             for ((name, one, _, other), (_, two, ..)) in first.iter().zip(&second) {
-                if viewer != me && *other == Other::Refused {
-                    continue;
-                }
                 for (mode, export) in EXPORT_MODES {
+                    if viewer != me && *other == Other::RefusedByV1 && mode == "v1" {
+                        continue;
+                    }
                     let bytes = |state: &GameState| {
                         let input = token_input(state, viewer, &lists);
                         export(&input).unwrap().bytes
@@ -3703,8 +3752,8 @@ mod row_hashes {
 
     /// Portent or Arcane Denial goes back to the hand before its trigger. A
     /// link to it would name a card in a hidden zone. The opponent's view is
-    /// refused by the tests that every live reference takes. After Portent it
-    /// is always refused, because the history names the cards its caster saw.
+    /// refused by the tests that every live reference takes. After Portent,
+    /// version 1 refuses it earlier, for the cards that the caster saw.
     #[test]
     fn issue1691_a_returned_spell_with_a_due_trigger_is_refused() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3727,7 +3776,7 @@ mod row_hashes {
                     state.objects.get(spell).zone == Zone::Hand
                 });
                 for (mode, export) in EXPORT_MODES {
-                    let opponent = if name == PORTENT && mode != "reveal_v4" {
+                    let opponent = if name == PORTENT && mode == "v1" {
                         let detail = "a EternalOwnedDrawV1 event names a hidden object";
                         (RefusalCodeV1::R2, detail)
                     } else {
@@ -3748,8 +3797,9 @@ mod row_hashes {
     }
 
     /// Remand triggers Standstill again and returns the first spell to its
-    /// owner's hand. The first trigger still waits below it. The second one has
-    /// made the sacrifice by then, so that is what the export refuses (#1733).
+    /// owner's hand. The first trigger still waits below it, and its rows name
+    /// that spell. The second one has made the sacrifice by then, and version 1
+    /// already refuses that (#1733).
     #[test]
     fn issue1691_a_second_standstill_sacrifice_is_refused_before_its_returned_spell() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3764,8 +3814,20 @@ mod row_hashes {
                 state.objects.get(bolt).zone == Zone::Hand
             });
             assert_eq!(state.stack.len(), 1);
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for (mode, export) in EXPORT_MODES {
+                let (code, detail) = match mode {
+                    "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
+                    _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
+                };
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    assert_export_refused(
+                        export(&token_input(&state, viewer, &lists)),
+                        code,
+                        detail,
+                        &format!("{me:?}, {mode}, {viewer:?}"),
+                    );
+                }
+            }
         }
     }
 
@@ -4248,8 +4310,7 @@ mod row_hashes {
     /// player's Ragavan. The choice between the two comes before the trigger of
     /// the same upkeep is put on the stack. That trigger is the initiative's,
     /// and the Hunter that gave it has died. It resolves, and its player chooses
-    /// the next room. The game doesn't go on from there: an export doesn't keep
-    /// the source in the records of the rooms entered before.
+    /// the next room. The tests of #1838 play on from such a choice.
     #[test]
     fn issue1713_a_trigger_behind_the_legend_rule_resolves() {
         const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
@@ -4384,6 +4445,75 @@ mod row_hashes {
     fn issue1691_a_copied_ornament_under_another_copy_exports_and_resumes() {
         check_shots(covered_shots, 0);
         check_numbers(covered_shots, 0);
+    }
+
+    /// The ability resolves although its source phased out: the copied
+    /// Ornament, then the printed one.
+    #[test]
+    fn issue1872_an_ability_of_a_phased_out_ornament_resolves_and_exports() {
+        for which in [1, 2] {
+            check_shots(phased_shots, which);
+            check_numbers(phased_shots, which);
+        }
+    }
+
+    /// The ability resolves although its source became a copy of a Myr
+    /// Enforcer: the copied Ornament, then the printed one.
+    #[test]
+    fn issue1872_an_ability_of_an_ornament_under_another_copy_resolves_and_exports() {
+        for which in [1, 2] {
+            check_shots(covered_shots, which);
+            check_numbers(covered_shots, which);
+        }
+    }
+
+    /// The copied Ornament phased out or became a copy of something else, and
+    /// the payment of its waiting ability doesn't agree with it. The game still
+    /// halts there.
+    #[test]
+    fn issue1872_a_payment_that_disagrees_with_a_changed_ornament_still_halts() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for play in [phased_shots as Game, covered_shots] {
+                let (shots, _) = play(me, 1);
+                for changed in ["controller", "tap_at", "copy", "printed"] {
+                    let mut state = shots[0].1.clone();
+                    let mut payments = 0;
+                    for event in state.engine.event_history.iter_mut() {
+                        let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                            continue;
+                        };
+                        let mut row = serde_json::to_value(&**journal).unwrap();
+                        let Some(paid) = row.get_mut("BonderPaidV1") else {
+                            continue;
+                        };
+                        match changed {
+                            "controller" => {
+                                let other = serde_json::to_value(me.opponent()).unwrap();
+                                paid["source"]["controller"] = other;
+                            }
+                            "tap_at" => paid["tap_at"] = 0.into(),
+                            "copy" => {
+                                let hash = &mut paid["original"]["Metamorph"]["copy_sha256"];
+                                let first = hash[0].as_u64().unwrap();
+                                hash[0] = (first ^ 1).into();
+                            }
+                            _ => paid["original"] = "Printed".into(),
+                        }
+                        **journal = serde_json::from_value(row).unwrap();
+                        payments += 1;
+                    }
+                    assert_eq!(payments, 1);
+                    let at = format!("{me:?}, {}, {changed}", shots[0].0);
+                    let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                        &import_template(),
+                        state,
+                        0,
+                        None,
+                    );
+                    check_halts(&mut original, &at);
+                }
+            }
+        }
     }
 
     #[test]
@@ -5046,11 +5176,15 @@ mod copied_permanent {
     use crate::state::Step;
 
     const AEGIS: &str = "Assimilation Aegis";
-    const SAHEELI: &str = "Saheeli, Sublime Artificer";
-    const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
-    const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    pub(super) const SAHEELI: &str = "Saheeli, Sublime Artificer";
+    pub(super) const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+    pub(super) const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    /// Version 1 says this of every Metamorph that entered without being
+    /// cast, and every version says it of a name for Meddling Mage.
+    pub(super) const NAMED: &str =
+        "Meddling Mage named entry is unavailable in this infoset export";
     const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
-    const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
+    pub(super) const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
 
     /// What makes the copy.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5083,11 +5217,11 @@ mod copied_permanent {
         }
     }
 
-    fn def(name: &str) -> u16 {
+    pub(super) fn def(name: &str) -> u16 {
         card_id_by_name(name).unwrap()
     }
 
-    fn shown(state: &GameState, id: ObjectId) -> &'static str {
+    pub(super) fn shown(state: &GameState, id: ObjectId) -> &'static str {
         CARD_DEFS[usize::from(state.objects.get(id).card_def)].name
     }
 
@@ -5132,11 +5266,19 @@ mod copied_permanent {
         } else {
             return ALL;
         };
+        let tuple = format!("an unregistered tuple holds an object and numbers under `{field}`");
+        let mut history = state.engine.event_history.iter();
+        let uncast = history.any(|e| matches!(e, CommittedEvent::MeddlingMageEntryV1 { .. }));
+        let (code, detail) = if uncast {
+            (RefusalCodeV1::R3, NAMED)
+        } else {
+            (RefusalCodeV1::R2, tuple.as_str())
+        };
         for viewer in BOTH {
             assert_export_refused(
                 export_v1_default(&token_input(state, viewer, lists)),
-                RefusalCodeV1::R2,
-                &format!("an unregistered tuple holds an object and numbers under `{field}`"),
+                code,
+                detail,
                 &format!("{label}, v1, {viewer:?}"),
             );
         }
@@ -5144,7 +5286,7 @@ mod copied_permanent {
     }
 
     /// The shared check, for the exports in [`modes`].
-    fn check(state: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    pub(super) fn check(state: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
         let known = modes(state, lists, label);
         check_exports(state, lists, label, next, |mode, _| {
             known.iter().any(|(name, _)| *name == mode)
@@ -5153,7 +5295,12 @@ mod copied_permanent {
 
     /// `games` look the same to `viewer`, so each export in [`modes`] has the
     /// same bytes for all of them.
-    fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    pub(super) fn check_alike(
+        games: &[&GameState],
+        lists: &[Vec<u16>; 2],
+        viewer: PlayerId,
+        label: &str,
+    ) {
         let mut first = Vec::new();
         for (index, game) in games.iter().enumerate() {
             for (position, &(mode, export)) in modes(game, lists, label).iter().enumerate() {
@@ -5172,7 +5319,12 @@ mod copied_permanent {
 
     /// `viewer` has lost sight of one of two equal cards. Each export after
     /// version 1 refuses all of `games` in the same words.
-    fn check_lost(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    pub(super) fn check_lost(
+        games: &[&GameState],
+        lists: &[Vec<u16>; 2],
+        viewer: PlayerId,
+        label: &str,
+    ) {
         for game in games {
             let known = modes(game, lists, label).iter();
             for &(mode, export) in known.filter(|(mode, _)| *mode != "v1") {
@@ -5188,7 +5340,7 @@ mod copied_permanent {
 
     /// `state` as it is, and every export of it in [`modes`] as a loaded game.
     /// Each comes with the numbers that `objects` have there.
-    fn with_loaded_games<const N: usize>(
+    pub(super) fn with_loaded_games<const N: usize>(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
@@ -5212,7 +5364,7 @@ mod copied_permanent {
 
     /// Passes, never attacks, keeps triggers in their order, and takes the
     /// first of `picks` that a choice offers, or nothing.
-    fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
+    pub(super) fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
         let pick = |legal: &[Target]| {
             picks
                 .iter()
@@ -5232,15 +5384,27 @@ mod copied_permanent {
             Decision::ChooseTargets { legal_targets, .. } => {
                 pick(legal_targets).map_or(Action::FinishEffectSelection, Action::ChooseTarget)
             }
-            Decision::ChooseEffectTargets { legal_targets, .. } => pick(legal_targets)
-                .map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget),
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            } => match pick(legal_targets) {
+                Some(target) => Action::ChooseEffectTarget(target),
+                None if *can_finish => Action::FinishEffectSelection,
+                // An order that has to be given, as after scry.
+                None => Action::ChooseEffectTarget(legal_targets[0]),
+            },
             other => panic!("no answer for {other:?}"),
         }
     }
 
     /// Replies until a player has priority and `done` holds. Each Pithing
     /// Needle names itself, so that it stops no ability.
-    fn reply_until(state: &mut GameState, picks: &[ObjectId], done: impl Fn(&GameState) -> bool) {
+    pub(super) fn reply_until(
+        state: &mut GameState,
+        picks: &[ObjectId],
+        done: impl Fn(&GameState) -> bool,
+    ) {
         for _ in 0..200 {
             let decision = advance_until_decision(state);
             if matches!(decision, Decision::CastSpellOrPass { .. }) && done(state) {
@@ -5261,7 +5425,7 @@ mod copied_permanent {
         panic!("the game never got there");
     }
 
-    fn settle(state: &mut GameState, picks: &[ObjectId]) {
+    pub(super) fn settle(state: &mut GameState, picks: &[ObjectId]) {
         reply_until(state, picks, |state| state.stack.is_empty());
     }
 
@@ -5340,16 +5504,22 @@ mod copied_permanent {
     }
 
     /// `me` casts `name`, which is free. The game keeps the payment for the
-    /// last spell that was cast. While that names a card that went back to the
-    /// hand, the opponent's exports refuse, copy or not.
-    fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
+    /// last spell that was cast. If that spell was cast again after it went back
+    /// to the hand, the opponent's exports refuse until the next one, copy or
+    /// not.
+    pub(super) fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
         let spell = in_hand(state, me, name);
         cast(state, me, spell, &[], &[]);
     }
 
     /// `me` casts Engineered Explosives for one mana of each of `colors`, and
     /// the game saves how many there were.
-    fn cast_explosives(state: &mut GameState, me: PlayerId, card: ObjectId, colors: &[ManaColor]) {
+    pub(super) fn cast_explosives(
+        state: &mut GameState,
+        me: PlayerId,
+        card: ObjectId,
+        colors: &[ManaColor],
+    ) {
         let mana: Vec<_> = colors.iter().map(|&color| (color, 1)).collect();
         float(state, me, &mana);
         act(state, Action::CastSpell(card)).unwrap();
@@ -5496,7 +5666,7 @@ mod copied_permanent {
     }
 
     /// The number that an export gives `object`, if it shows it.
-    fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
+    pub(super) fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
         let n = out.tracked_natives.iter().position(|&id| id == object)? as u32;
         let at = out.handles.iter().position(|h| *h == HandleV1::C { n })?;
         Some(ObjectId(at as u32))
@@ -5517,7 +5687,7 @@ mod copied_permanent {
     /// - The records of what the permanent was name it as long as it is the
     ///   same permanent. After that they name an unnamed placeholder.
     /// - A placeholder for its cast or an earlier move shows its own card.
-    fn check_records(
+    pub(super) fn check_records(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
@@ -6048,9 +6218,9 @@ mod copied_permanent {
     /// Deluge waits, and later for an opponent who had not seen it before its
     /// cast. That would tell which Needle was cast, so both games are refused
     /// in the same words. An opponent who had seen the Deluge, in exile with
-    /// Reckless Impulse, keeps the older answers once it has resolved: an
-    /// export if the same Needle was cast again, and a refusal if it was the
-    /// other one (#1750).
+    /// Reckless Impulse, gets an export once it has resolved, and always the
+    /// same one: it leaves out the name chosen for a Needle that is back in the
+    /// hand (#1750).
     #[test]
     fn issue1532_a_lost_equal_card_refuses_only_new_exports() {
         let [impulse, needle, chain] = ["Reckless Impulse", "Pithing Needle", "Chain of Vapor"];
@@ -6091,20 +6261,11 @@ mod copied_permanent {
                     check_lost(&games.each_ref(), &lists, me.opponent(), &label);
                     continue;
                 }
-                let [same, other] = &games;
-                check_exports(same, &lists, &label, Next::Priority, |_, viewer| {
-                    viewer != me
-                });
-                for (mode, export) in EXPORT_MODES {
-                    let (code, detail) = match mode {
-                        "reveal_v4" => (
-                            RefusalCodeV1::R1b,
-                            "a live reference may join a later Pithing Needle of its owner",
-                        ),
-                        _ => (RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL),
-                    };
-                    let result = export(&token_input(other, me.opponent(), &lists));
-                    assert_export_refused(result, code, detail, &format!("{label}, {mode}"));
+                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                for state in &games {
+                    check_exports(state, &lists, &label, Next::Priority, |_, viewer| {
+                        viewer != me
+                    });
                 }
             }
         }
@@ -6771,3 +6932,11 @@ mod copied_permanent {
 #[cfg(feature = "standard-magezero-fixtures")]
 #[path = "face_down_payment_tests.rs"]
 mod face_down_payment_tests;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "past_rows_tests.rs"]
+mod past_rows;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "waiting_event_tests.rs"]
+mod waiting_event_tests;

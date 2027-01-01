@@ -17,6 +17,7 @@ use super::{
 };
 use crate::card_def::{CardType, CombatStaticRulesDef, Keywords, Subtype, Supertype, CARD_DEFS};
 use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
+use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::state::{GameObject, GameState, ObjectLinkV4, StackItemKind, Step, Target, Zone};
@@ -106,7 +107,8 @@ pub(crate) fn painter_needs_color_v1(state: &GameState) -> bool {
     deeps_needing_choice(state).is_none() && painter_needing_color(state).is_some()
 }
 
-/// The Painter's Servant that entered without a chosen color.
+/// The Painter's Servant that has its ability and owes the color it chooses as it
+/// enters (614.12).
 pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = painter_id()?;
     battlefield(state).find(|&object| {
@@ -115,7 +117,104 @@ pub(crate) fn painter_needing_color(state: &GameState) -> Option<ObjectId> {
             && live.v4.face_index == 0
             && live.v4.chosen_color.is_none()
             && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+            && !was_turned_face_up(state, object)
+            && !entered_under_dress_down(state, object)
     })
+}
+
+/// Whether `object` was turned face up in its current stay on the battlefield. It
+/// entered face down without its ability, so it had nothing to choose, and turning it
+/// face up is no entry (708.8).
+fn was_turned_face_up(state: &GameState, object: ObjectId) -> bool {
+    let now = state.objects.get(object).zone_change_count;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::TurnedFaceUp])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::TurnedFaceUp { object: turned, zone_change_count }
+                if *turned == object && *zone_change_count == now)
+        })
+}
+
+/// Whether the history shows that `painter` entered while a Dress Down was in play.
+/// It entered without its ability then and chooses no color once that is back
+/// (614.12a).
+///
+/// Only a Dress Down that was cast counts. It enters alone, so it was there before
+/// whatever comes after it in the history. Any other can have entered together with
+/// `painter`, which owes a color then. It also doesn't count if the history can't
+/// tell that it worked at that time: it has lost its own ability, was in play without
+/// it as it left, or is phased out or face down now. `painter` is asked late in all
+/// those cases, as it was before #1449. So is one that returned as an enchantment
+/// that is no creature.
+///
+/// The Dress Downs are counted by their card. An exported game has another object in
+/// the row of an entry than in the row of the departure.
+fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
+    static DRESS_DOWN_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    let Some(dress_down) =
+        *DRESS_DOWN_ID.get_or_init(|| crate::card_def::card_id_by_name("Dress Down"))
+    else {
+        return false;
+    };
+    if state.objects.get(painter).v4.enduring_enchantment_v1 {
+        return false;
+    }
+    let is_dress_down = |object: ObjectId| {
+        state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| live.card_def == dress_down)
+    };
+    // The Dress Downs in play that were cast. One that wasn't can take the place of
+    // one that was as it leaves, but never adds one.
+    let mut in_play = 0_u32;
+    let mut entered_under = false;
+    for (_, event) in state.engine.event_history.of_kinds_v2(&[
+        EventKindV1::ZoneChange,
+        EventKindV1::CreateToken,
+        EventKindV1::PrintedAbilitiesRemovedBeforeZoneChange,
+    ]) {
+        match *event {
+            CommittedEvent::ZoneChange {
+                object,
+                to: Zone::Battlefield,
+                ..
+            }
+            | CommittedEvent::CreateToken { object, .. }
+                if object == painter =>
+            {
+                entered_under = in_play > 0;
+            }
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                to: Zone::Battlefield,
+                ..
+            } if is_dress_down(object) => in_play += 1,
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                ..
+            } if is_dress_down(object) => in_play = in_play.saturating_sub(1),
+            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
+                if is_dress_down(object) =>
+            {
+                entered_under = false;
+            }
+            _ => {}
+        }
+    }
+    entered_under
+        && !state.objects.iter().any(|(object, live)| {
+            live.card_def == dress_down
+                && (crate::state::object_is_phased_out(state, object)
+                    || (live.zone == Zone::Battlefield
+                        && !crate::continuous_characteristics_v1::printed_abilities_active(
+                            state, object,
+                        )))
+        })
 }
 
 // ---- Blood Moon and Magus of the Moon --------------------------------------------------
@@ -158,9 +257,65 @@ pub(crate) fn moon_timestamp(state: &GameState, object: ObjectId) -> Option<u64>
 
 // ---- Keywords -----------------------------------------------------------------------
 
+/// Whether the creature `object` surely lost all abilities after the card `anger`
+/// came to the graveyard, so that it lost Anger's haste, too (613.7).
+///
+/// Anger's effect is as old as that arrival (613.7a, 613.7d). A card in a graveyard
+/// has no saved timestamp, so this compares places in the game's history. Where they
+/// don't settle the order, the answer is no, and the haste stays.
+/// - Dress Down also reaches creatures that enter later. So its own entry counts.
+/// - Oko's +1, Azure Beastbinder, Unable to Scream and Witness Protection reach only
+///   a permanent that is there already. If it entered after Anger's arrival, they
+///   are later than Anger.
+fn abilities_lost_after(state: &GameState, object: ObjectId, anger: ObjectId) -> bool {
+    let dress_down = crate::continuous_characteristics_v1::dress_down_timestamp(state, object)
+        .and_then(|latest| {
+            let e7a = &state.eternal_v1.as_ref()?.e7a;
+            e7a.dress_downs.iter().find(|(_, at)| *at == latest)
+        })
+        .map(|(link, _)| link.object);
+    let from_its_stay = crate::eternal_e5a_v1::statics::removal_timestamp(state, object).is_some()
+        || crate::eternal_sideboard_s1e_v1::removal_timestamp(state, object).is_some()
+        || crate::continuous_characteristics_v1::creature_override(state, object)
+            .is_some_and(|(characteristics, _)| characteristics.loses_abilities);
+    if dress_down.is_none() && !from_its_stay {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let arrival = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved, to, ..
+            } if *moved == anger => Some((at, *to)),
+            _ => None,
+        });
+    let Some((arrived_at, Zone::Graveyard)) = arrival else {
+        return false;
+    };
+    let entered_later = |permanent: ObjectId| {
+        history
+            .range_v2(arrived_at + 1..)
+            .iter()
+            .any(|event| match event {
+                CommittedEvent::ZoneChange {
+                    object: moved,
+                    to: Zone::Battlefield,
+                    ..
+                }
+                | CommittedEvent::CreateToken { object: moved, .. } => *moved == permanent,
+                _ => false,
+            })
+    };
+    dress_down.is_some_and(entered_later) || (from_its_stay && entered_later(object))
+}
+
 /// Anger: "As long as this card is in your graveyard and you control a
 /// Mountain, creatures you control have haste." Whether `object` gains
-/// haste from an Anger.
+/// haste from an Anger. A later loss of all abilities takes it away, and each
+/// Anger is asked by itself.
 pub(crate) fn grants_haste(state: &GameState, object: ObjectId) -> bool {
     static ANGER_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     let Some(anger) = *ANGER_ID.get_or_init(|| crate::card_def::card_id_by_name(ANGER)) else {
@@ -173,14 +328,14 @@ pub(crate) fn grants_haste(state: &GameState, object: ObjectId) -> bool {
         return false;
     }
     let controller = live.controller;
-    let in_graveyard = state.players[controller.index()]
-        .graveyard
+    let is_anger = |card: ObjectId| {
+        let card_live = state.objects.get(card);
+        card_live.card_def == anger && card_live.owner == controller && !card_live.v4.is_token
+    };
+    let graveyard = &state.players[controller.index()].graveyard;
+    graveyard
         .iter()
-        .any(|&card| {
-            let card_live = state.objects.get(card);
-            card_live.card_def == anger && card_live.owner == controller && !card_live.v4.is_token
-        });
-    in_graveyard
+        .any(|&card| is_anger(card) && !abilities_lost_after(state, object, card))
         && crate::engine::object_has_type(state, object, CardType::Creature)
         && battlefield(state).any(|permanent| {
             state.objects.get(permanent).controller == controller

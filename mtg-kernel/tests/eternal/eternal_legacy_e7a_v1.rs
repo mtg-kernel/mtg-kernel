@@ -1956,6 +1956,132 @@ fn abhorrent_oculus_exiles_six_and_manifests_dread_each_opponent_upkeep() {
     assert_eq!(library_len(&state, P0), 18);
 }
 
+/// `player`'s Abhorrent Oculus manifests the Aura card `name` at the
+/// opponent's upkeep, and the Island below it goes to the graveyard. Saved
+/// and loaded at the choice, the game goes on the same way. Returns the game
+/// and the face-down card.
+fn manifest_an_aura_card(player: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let mut state = islands();
+    state.active_player = player;
+    state.priority_player = player;
+    put(&mut state, player, "Abhorrent Oculus", Zone::Battlefield);
+    let card = put(&mut state, player, name, Zone::Library);
+    pass_until(&mut state, |state| state.engine.pending_effect.is_some());
+    assert_eq!(state.step, Step::Upkeep);
+    assert_eq!(state.active_player, player.opponent());
+    let choice = Target::Object(card);
+    assert!(matches!(
+        next(&mut state),
+        Decision::ChooseEffectTargets { player: chooser, legal_targets, .. }
+            if chooser == player && legal_targets.contains(&choice)
+    ));
+    act_and_reload(&mut state, Action::ChooseEffectTarget(choice));
+    settled(&mut state);
+    assert_eq!(state.players[player.index()].graveyard.len(), 1, "{name}");
+    assert_face_down_creature(&state, card);
+    (state, card)
+}
+
+/// `card` is on the battlefield as a face-down 2/2 creature that is no Aura.
+#[track_caller]
+fn assert_face_down_creature(state: &GameState, card: ObjectId) {
+    assert_eq!(zone(state, card), Zone::Battlefield);
+    let live = state.objects.get(card);
+    assert!(live.v4.face_down_v1.is_some());
+    assert!(live.v4.attached_to.is_none());
+    assert!(engine::object_has_type(state, card, CardType::Creature));
+    assert!(!engine::effective_subtype_ids(state, card).contains(&Subtype::Aura.stable_id()));
+    assert_eq!(power_toughness(state, card), (2, 2));
+}
+
+/// A manifested card has no subtypes (701.40a), so an Aura card is no Aura
+/// while it is face down. It isn't an Aura attached to nothing, which goes to
+/// the graveyard (704.5m), but a 2/2 creature that attacks and dies like any
+/// other.
+#[test]
+fn issue1716_a_manifested_aura_card_stays_and_attacks_as_a_face_down_creature() {
+    for name in ["Swift Reconfiguration", "Animate Dead"] {
+        for player in [P0, P1] {
+            let (mut state, card) = manifest_an_aura_card(player, name);
+            pass_until(&mut state, |state| state.active_player == player);
+            assert_face_down_creature(&state, card);
+            state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let life = state.players[player.opponent().index()].life;
+            attack_with(&mut state, vec![card]);
+            assert_eq!(state.players[player.opponent().index()].life, life - 2);
+            assert_face_down_creature(&state, card);
+
+            let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::R], 0);
+            cast(&mut state, bolt, &[Target::Object(card)]);
+            settled(&mut state);
+            assert_eq!(zone(&state, card), Zone::Graveyard, "{name}");
+            assert!(state.objects.get(card).v4.face_down_v1.is_none());
+        }
+    }
+}
+
+/// The legend rule's choice (704.5j) lists the permanents that leave together
+/// with the legends. A face-down Aura card isn't one of them, and a game saved
+/// at the choice goes on. An older version listed it. A save with that list
+/// stops before the choice is answered, and nothing has moved.
+#[test]
+fn issue1716_a_legend_choice_leaves_a_face_down_aura_card_alone() {
+    let name = "Thalia, Guardian of Thraben";
+    for player in [P0, P1] {
+        let (mut state, card) = manifest_an_aura_card(player, "Swift Reconfiguration");
+        pass_until(&mut state, |state| {
+            state.active_player == player && state.step == Step::Main1
+        });
+        let kept = put(&mut state, player, name, Zone::Battlefield);
+        let other = put(&mut state, player, name, Zone::Hand);
+        pool(&mut state, player, &[ManaColor::W], 1);
+        cast(&mut state, other, &[]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseLegendPermanent { player: chooser, candidates })
+                if chooser == player
+                    && candidates.len() == 2
+                    && candidates.contains(&kept)
+                    && candidates.contains(&other)
+        ));
+
+        let mut saved = serde_json::to_value(&state).unwrap();
+        let listed = &mut saved["pending_legend_rule_v1"]["pass"]["graveyard"];
+        assert_eq!(*listed, serde_json::json!([]));
+        *listed = serde_json::to_value([mtg_kernel::state::ObjectLinkV4 {
+            object: card,
+            zone_change_count: state.objects.get(card).zone_change_count,
+        }])
+        .unwrap();
+        let older: GameState = serde_json::from_value(saved).unwrap();
+        let answer = Action::ChooseLegendPermanent(kept);
+        for asked_first in [false, true] {
+            let mut older = older.clone();
+            if asked_first {
+                assert!(matches!(
+                    engine::advance_until_decision(&mut older),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ..
+                    }
+                ));
+            }
+            assert!(engine::step(&mut older, answer.clone()).is_err());
+            for permanent in [kept, other] {
+                assert_eq!(zone(&older, permanent), Zone::Battlefield);
+            }
+            assert_face_down_creature(&older, card);
+        }
+
+        act_and_reload(&mut state, answer);
+        settled(&mut state);
+        assert_eq!(zone(&state, kept), Zone::Battlefield);
+        assert_eq!(zone(&state, other), Zone::Graveyard);
+        assert_face_down_creature(&state, card);
+    }
+}
+
 #[test]
 fn abhorrent_oculus_escape_requires_nine_distinct_graveyard_cards() {
     for (order, first_count) in [(0, 6usize), (1, 3usize)] {

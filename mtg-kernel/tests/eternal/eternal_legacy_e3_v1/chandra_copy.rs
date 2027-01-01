@@ -1044,3 +1044,154 @@ fn issue1331_a_stolen_spell_without_targets_is_copied() {
         }
     }
 }
+
+/// What each player knows of each hand.
+fn hand_knowledge(state: &GameState) -> [[Vec<ObjectId>; 2]; 2] {
+    [P0, P1].map(|observer| {
+        [P0, P1].map(|owner| {
+            state
+                .known_hand_cards(observer, owner)
+                .iter()
+                .map(|entry| entry.object)
+                .collect()
+        })
+    })
+}
+
+/// Chandra's trigger resolves above `original`, whose payment the copy keeps.
+fn resolve_copy_trigger(state: &mut GameState, original: ObjectId, reload: bool) {
+    let [row, trigger] = state.stack.as_slice() else {
+        panic!("expected the original and Chandra's trigger");
+    };
+    assert_eq!(row.source, original);
+    assert_eq!(snapshot(trigger), row);
+    let row = row.clone();
+    assert_eq!(row.v4.paid_cost_refs.len(), 1);
+    checkpoint(state, reload);
+    if row.targets.is_empty() {
+        pass_until(state, |s| s.stack.last().is_some_and(|item| item.is_copy));
+    } else {
+        assert!(matches!(
+            settle(state),
+            Some(Decision::ChooseEffectTargets {
+                can_finish: true,
+                ..
+            })
+        ));
+        checkpoint(state, reload);
+        act(state, Action::FinishEffectSelection);
+        priority(state);
+    }
+    let [parent, copy] = state.stack.as_slice() else {
+        panic!("expected the original and its copy");
+    };
+    assert_eq!(parent, &row);
+    assert!(copy.is_copy);
+    assert_eq!(copy.targets, row.targets);
+    assert_eq!(copy.v4.paid_cost_refs, row.v4.paid_cost_refs);
+    assert_eq!(copy.discarded, row.discarded);
+    checkpoint(state, reload);
+}
+
+#[test]
+fn issue1699_a_copy_of_monstrous_emergence_uses_the_creature_of_the_original() {
+    for caster in [P0, P1] {
+        for zone in [Zone::Battlefield, Zone::Hand] {
+            let other = caster.opponent();
+            let (mut game, _) = with_chandra(caster);
+            let [enforcer, cat] =
+                ["Myr Enforcer", "Sacred Cat"].map(|name| put(&mut game, caster, name, zone));
+            let victim = put(&mut game, other, "Tinder Wall", Zone::Battlefield);
+            game.objects.get_mut(victim).counters.plus1_plus1 = 20;
+            let emergence = put(&mut game, caster, "Monstrous Emergence", Zone::Hand);
+            pool(&mut game, caster, &[ManaColor::G], 1);
+            cast(&mut game, emergence, &[Target::Object(victim)]);
+            let prompt = next(&mut game);
+            assert!(
+                matches!(
+                    &prompt,
+                    Decision::ChooseCostTargets {
+                        player,
+                        source,
+                        cost_kind: engine::CostKind::ChooseCreatureOrRevealCreature,
+                        candidates,
+                        ..
+                    } if (*player, *source) == (caster, emergence)
+                        && candidates.as_slice() == [enforcer, cat]
+                ),
+                "expected the choice of a creature, got {prompt:?}"
+            );
+            act(&mut game, Action::ChooseCostTarget(enforcer));
+            priority(&mut game);
+            assert_eq!(
+                game.stack[0].v4.paid_cost_refs[0].object, enforcer,
+                "the original's chosen creature"
+            );
+            let known = hand_knowledge(&game);
+            let mut revealed = Vec::new();
+            if zone == Zone::Hand {
+                revealed.push(enforcer);
+            }
+            assert_eq!(known[other.index()][caster.index()], revealed);
+            compare_replay(game, |state, reload| {
+                resolve_copy_trigger(state, emergence, reload);
+                assert_eq!(state.objects.get(victim).damage, 0);
+                pass_until(state, |s| s.stack.len() == 1);
+                assert_eq!(state.objects.get(victim).damage, 4, "the copy");
+                assert_eq!(state.stack[0].source, emergence);
+                assert_eq!(hand_knowledge(state), known);
+                checkpoint(state, reload);
+                settled(state);
+                assert_eq!(state.objects.get(victim).damage, 8, "both spells");
+                assert_eq!(state.objects.get(emergence).zone, Zone::Graveyard);
+                assert_eq!(state.objects.get(enforcer).zone, zone);
+                assert_eq!(hand_knowledge(state), known);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1699_a_copy_of_grab_the_prize_uses_the_card_discarded_for_the_original() {
+    for caster in [P0, P1] {
+        for (name, damage) in [("Lightning Bolt", 2), ("Mountain", 0)] {
+            let other = caster.opponent();
+            let (mut game, _) = with_chandra(caster);
+            let discard = put(&mut game, caster, name, Zone::Hand);
+            let kept = put(&mut game, caster, "Island", Zone::Hand);
+            let grab = put(&mut game, caster, "Grab the Prize", Zone::Hand);
+            pool(&mut game, caster, &[ManaColor::R], 1);
+            cast(&mut game, grab, &[]);
+            let prompt = next(&mut game);
+            assert!(
+                matches!(
+                    &prompt,
+                    Decision::Discard { player, count: 1, choices }
+                        if *player == caster && choices.contains(&discard) && choices.contains(&kept)
+                ),
+                "expected the discard, got {prompt:?}"
+            );
+            act(&mut game, Action::Discard(vec![discard]));
+            priority(&mut game);
+            assert_eq!(game.stack[0].discarded, [discard]);
+            compare_replay(game, |state, reload| {
+                resolve_copy_trigger(state, grab, reload);
+                assert_eq!(state.players[caster.index()].hand, [kept]);
+                pass_until(state, |s| s.stack.len() == 1);
+                assert_eq!(state.stack[0].source, grab);
+                assert_eq!(state.players[caster.index()].hand.len(), 3, "the copy drew");
+                assert_eq!(state.players[other.index()].life, 20 - damage, "the copy");
+                checkpoint(state, reload);
+                settled(state);
+                assert_eq!(state.players[caster.index()].hand.len(), 5, "both drew");
+                assert_eq!(
+                    state.players[other.index()].life,
+                    20 - 2 * damage,
+                    "both spells"
+                );
+                assert_eq!(state.players[caster.index()].life, 20);
+                assert_eq!(state.objects.get(discard).zone, Zone::Graveyard);
+            });
+        }
+    }
+}

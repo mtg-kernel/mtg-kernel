@@ -1724,6 +1724,161 @@ fn the_wondrous_wasp_sting_persists_when_target_phases_out_and_ends_when_wasp_ph
     );
 }
 
+/// #1502: The Wondrous Wasp phases out in an end step, so nothing else happens
+/// before it phases in again as the next turn begins.
+mod wasp_phases_out_in_an_end_step {
+    use super::*;
+    use mtg_kernel::eternal_cube_c7c_v1::WaspStingV1;
+
+    /// `active`'s first main phase, where `foe` has cast The Wondrous Wasp and
+    /// taken all abilities from `owner`'s Sage of the Skies.
+    fn stung(active: PlayerId, owner: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let foe = owner.opponent();
+        let mut state = plains();
+        state.active_player = active;
+        state.priority_player = foe;
+        let sage = put(&mut state, owner, "Sage of the Skies", Zone::Battlefield);
+        let wasp = put(&mut state, foe, "The Wondrous Wasp", Zone::Hand);
+        pool(&mut state, foe, &[ManaColor::U], 1);
+        cast(&mut state, wasp, &[]);
+        settle_choosing(&mut state, sage);
+        assert_eq!(zone(&state, wasp), Zone::Battlefield);
+        assert!(!has_abilities(&state, sage));
+        assert_eq!(stings(&state).len(), 1);
+        (state, sage, wasp)
+    }
+
+    fn has_abilities(state: &GameState, sage: ObjectId) -> bool {
+        let flying = keyword(state, sage, Keywords::FLYING);
+        assert_eq!(flying, keyword(state, sage, Keywords::LIFELINK));
+        flying
+    }
+
+    fn stings(state: &GameState) -> Vec<WaspStingV1> {
+        state
+            .eternal_v1
+            .as_ref()
+            .map(|eternal| eternal.c7c.wasp_stings.clone())
+            .unwrap_or_default()
+    }
+
+    /// In this turn's end step the active player puts Talon Gates of Madara
+    /// onto the battlefield from hand, and it phases `target` out.
+    fn phases_out_in_the_end_step(state: &mut GameState, target: ObjectId) {
+        let active = state.active_player;
+        pass_until(state, |state| {
+            state.step == Step::End && state.priority_player == active && state.stack.is_empty()
+        });
+        assert_eq!(state.active_player, active);
+        let gates = put(state, active, "Talon Gates of Madara", Zone::Hand);
+        pool(state, active, &[], 4);
+        activate(state, gates, 0, &[]);
+        settle_choosing(state, target);
+        assert!(mtg_kernel::state::object_is_phased_out(state, target));
+        assert_eq!((state.active_player, state.step), (active, Step::End));
+    }
+
+    fn reload(state: &GameState) -> GameState {
+        let reloaded = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+        assert_eq!(*state, reloaded);
+        reloaded
+    }
+
+    /// Plays `stretch` in this game and in a reloaded copy, which stay the
+    /// same game.
+    fn live_and_reloaded(state: &mut GameState, stretch: impl Fn(&mut GameState)) {
+        next(state);
+        let mut reloaded = reload(state);
+        stretch(state);
+        stretch(&mut reloaded);
+        assert_eq!(next(state), next(&mut reloaded));
+        assert_eq!(*state, reloaded);
+        assert_eq!(state.state_hash(), reloaded.state_hash());
+    }
+
+    fn main_phase_of(player: PlayerId) -> impl Fn(&GameState) -> bool {
+        move |state| state.active_player == player && state.step == Step::Main1
+    }
+
+    /// The Sage's controller phases the Wasp out in their own end step. The
+    /// effect ends for good (702.26f, 611.2b), and the Wasp is back in its own
+    /// controller's untap step right after.
+    #[test]
+    fn the_creature_keeps_its_abilities_when_the_wasp_returns() {
+        for owner in [P0, P1] {
+            let foe = owner.opponent();
+            let (mut state, sage, wasp) = stung(owner, owner);
+            phases_out_in_the_end_step(&mut state, wasp);
+            assert!(has_abilities(&state, sage));
+
+            live_and_reloaded(&mut state, |game| {
+                pass_until(game, main_phase_of(foe));
+                assert!(game.players[foe.index()].battlefield.contains(&wasp));
+                // Without the fix the Sage has lost them again here.
+                assert!(has_abilities(game, sage), "{owner:?}");
+                assert!(stings(game).is_empty());
+            });
+            live_and_reloaded(&mut state, |game| {
+                pass_until(game, main_phase_of(owner));
+                assert!(has_abilities(game, sage));
+            });
+        }
+    }
+
+    /// Nothing is left of the effect as soon as the Wasp has phased out. A
+    /// game that an earlier version saved then can still have its record,
+    /// which must not start again either.
+    #[test]
+    fn the_record_ends_as_the_wasp_phases_out() {
+        for owner in [P0, P1] {
+            let foe = owner.opponent();
+            let (mut state, sage, wasp) = stung(owner, owner);
+            let recorded = stings(&state);
+            phases_out_in_the_end_step(&mut state, wasp);
+            // Without the fix the record is still there.
+            assert!(stings(&state).is_empty(), "{owner:?}");
+
+            state.eternal_v1.as_mut().unwrap().c7c.wasp_stings = recorded;
+            live_and_reloaded(&mut state, |game| {
+                assert!(has_abilities(game, sage));
+                pass_until(game, main_phase_of(foe));
+                assert!(game.players[foe.index()].battlefield.contains(&wasp));
+                assert!(has_abilities(game, sage), "{owner:?}");
+                assert!(stings(game).is_empty());
+            });
+        }
+    }
+
+    /// Only the Sage phases out, in its opponent's end step. The Wasp never
+    /// left, so the effect goes on when the Sage is back.
+    #[test]
+    fn the_effect_lasts_when_only_the_creature_phases_out() {
+        for owner in [P0, P1] {
+            let foe = owner.opponent();
+            let (mut state, sage, wasp) = stung(foe, owner);
+            let recorded = stings(&state);
+            phases_out_in_the_end_step(&mut state, sage);
+            assert_eq!(stings(&state), recorded);
+
+            live_and_reloaded(&mut state, |game| {
+                pass_until(game, main_phase_of(owner));
+                assert!(game.players[owner.index()].battlefield.contains(&sage));
+                assert!(!has_abilities(game, sage), "{owner:?}");
+                assert_eq!(stings(game), recorded);
+            });
+            // It ends as usual when the Wasp dies.
+            live_and_reloaded(&mut state, |game| {
+                let bolt = put(game, owner, "Lightning Bolt", Zone::Hand);
+                pool(game, owner, &[ManaColor::R], 0);
+                cast(game, bolt, &[Target::Object(wasp)]);
+                settled(game);
+                assert_eq!(zone(game, wasp), Zone::Graveyard);
+                assert!(has_abilities(game, sage));
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 struct C7cEvents {
     casts: [usize; C7C_CARDS.len()],

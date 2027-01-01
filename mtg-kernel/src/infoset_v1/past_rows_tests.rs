@@ -1,0 +1,848 @@
+//! Exports of games whose saved rows name a card by something that has already
+//! happened: a discard, a chosen name, a Class level, a cast. Most rows are of
+//! no use once the card is hidden again, and no export may tell the opponent
+//! which hidden card one of them means.
+use super::copied_permanent::{
+    activate, cast, cast_explosives, check_alike, deal, pass_turns, put, reply, reply_until,
+    settle, shown, BOTH,
+};
+use super::life_payment::in_hand;
+use super::*;
+
+const LOOTING: &str = "Faithless Looting";
+const BOLT: &str = "Lightning Bolt";
+const RED: [(ManaColor, u8); 1] = [(ManaColor::R, 1)];
+const ONE: [(ManaColor, u8); 1] = [(ManaColor::C, 1)];
+const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
+const RING: &str = "Sol Ring";
+const ELVES: &str = "Llanowar Elves";
+const NURSE: &str = "Night Nurse, Healer of Heroes";
+const COPTER: &str = "Smuggler's Copter";
+const SAGA: &str = "Urza's Saga";
+const EXPLOSIVES: &str = "Engineered Explosives";
+const TALENT: &str = "Stormchaser's Talent";
+/// Version 1 has no rule for a row without names. Some games have several.
+const UNNAMED: &str = "an unregistered tuple holds an object and numbers under ";
+const DISCARD_DETAIL: &str =
+    "an unregistered tuple holds an object and numbers under `resolution_effect_discards`";
+
+/// Replies until a player has priority and the stack is empty. A choice of
+/// cards or targets takes the first of `picks` that it offers.
+fn resolve(state: &mut GameState, picks: &[ObjectId]) {
+    for _ in 0..200 {
+        let decision = advance_until_decision(state);
+        let offered = |cards: &[ObjectId]| -> Vec<ObjectId> {
+            let picks = picks.iter().copied();
+            picks.filter(|pick| cards.contains(pick)).collect()
+        };
+        let action = match &decision {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+            Decision::Discard { count, choices, .. } => {
+                let mut cards = offered(choices);
+                cards.truncate(*count as usize);
+                assert_eq!(cards.len(), *count as usize, "{choices:?}");
+                Action::Discard(cards)
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                Action::ChooseCostTarget(offered(candidates)[0])
+            }
+            other => reply(other, picks),
+        };
+        act(state, action).unwrap();
+    }
+    panic!("the stack never emptied");
+}
+
+/// The cards called `name` in the hand of `player`.
+fn all_in_hand(state: &GameState, player: PlayerId, name: &str) -> Vec<ObjectId> {
+    let hand = state.players[player.index()].hand.iter().copied();
+    hand.filter(|&id| shown(state, id) == name).collect()
+}
+
+/// Every export after version 1 works for both players and plays on like the
+/// original. Version 1 refuses, and its reason begins with `detail`.
+fn check_later_versions(
+    state: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    detail: &str,
+    next: Next,
+) {
+    for viewer in BOTH {
+        match export_v1_default(&token_input(state, viewer, lists)) {
+            Err(ExportErrorV1::Refused {
+                code: RefusalCodeV1::R2,
+                detail: found,
+            }) if found.starts_with(detail) => {}
+            other => {
+                let other = other.map(|out| out.sha256);
+                panic!("{label}, v1, {viewer:?}: {other:?}");
+            }
+        }
+    }
+    check_exports(state, lists, label, next, |mode, _| mode != "v1");
+}
+
+/// The rows of discarded cards in `state`, as they are saved.
+fn discard_rows(state: &GameState) -> &[(PlayerId, usize, ObjectId)] {
+    match &state.eternal_v1 {
+        Some(saved) => &saved.s1b.resolution_effect_discards,
+        None => &[],
+    }
+}
+
+/// Each exported row still matches its zone change in the history, and it
+/// names `hidden`, a card the opponent of `me` can't follow, as a stand-in.
+fn check_discard_rows(
+    state: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    me: PlayerId,
+    hidden: &[ObjectId],
+) {
+    let rows = discard_rows(state);
+    assert!(!rows.is_empty(), "{label}");
+    for &(mode, export) in &EXPORT_MODES[1..] {
+        for viewer in BOTH {
+            let at = format!("{label}, {mode}, {viewer:?}");
+            let out = export(&token_input(state, viewer, lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let shown_rows = discard_rows(&out.state);
+            assert_eq!(shown_rows.len(), rows.len(), "{at}");
+            for (&(player, place, card), &(was_player, was_place, was)) in
+                shown_rows.iter().zip(rows)
+            {
+                assert_eq!((player, place), (was_player, was_place), "{at}");
+                let event = &out.state.engine.event_history[place];
+                assert!(
+                    matches!(event, CommittedEvent::ZoneChange { object, from: Zone::Hand, .. }
+                        if *object == card),
+                    "{at}: {event:?}"
+                );
+                if viewer != me && hidden.contains(&was) {
+                    let handle = &out.handles[card.0 as usize];
+                    assert!(matches!(handle, HandleV1::H { .. }), "{at}: {handle:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Faithless Looting, a discard spell, cycling and Force of Will each write
+/// rows that last until the next turn. Both players' exports work at once, and
+/// they play on past the end of the turn.
+#[test]
+fn issue1730_a_discard_or_a_card_exiled_as_a_cost_exports() {
+    for me in BOTH {
+        let opponent = me.opponent();
+        for play in [LOOTING, "Hymn to Tourach", "Unearth", "Force of Will"] {
+            let mine = [play, BOLT, "Sol Ring", "Swamp", "Swamp"];
+            let (mut state, lists) = match play {
+                "Force of Will" => deal(me, &["Sol Ring"], &[play, "Brainstorm", BOLT]),
+                _ => deal(me, &mine, &[BOLT, "Sol Ring"]),
+            };
+            let label = format!("{play}, {me:?}");
+            let expected = match play {
+                LOOTING => {
+                    let picks = [BOLT, "Sol Ring"].map(|name| in_hand(&state, me, name));
+                    float(&mut state, me, &RED);
+                    let spell = in_hand(&state, me, play);
+                    act(&mut state, Action::CastSpell(spell)).unwrap();
+                    resolve(&mut state, &picks);
+                    2
+                }
+                "Hymn to Tourach" => {
+                    float(&mut state, me, &[(ManaColor::B, 2)]);
+                    let spell = in_hand(&state, me, play);
+                    act(&mut state, Action::CastSpell(spell)).unwrap();
+                    advance_until_decision(&mut state);
+                    act(&mut state, Action::ChooseTarget(Target::Player(opponent))).unwrap();
+                    resolve(&mut state, &[]);
+                    2
+                }
+                "Unearth" => {
+                    let card = in_hand(&state, me, play);
+                    activate(&mut state, me, card, &TWO, &[]);
+                    1
+                }
+                _ => {
+                    let ring = in_hand(&state, me, "Sol Ring");
+                    let [force, pitched] =
+                        [play, "Brainstorm"].map(|name| in_hand(&state, opponent, name));
+                    float(&mut state, me, &ONE);
+                    act(&mut state, Action::CastSpell(ring)).unwrap();
+                    advance_until_decision(&mut state);
+                    act(&mut state, Action::Pass).unwrap();
+                    advance_until_decision(&mut state);
+                    act(&mut state, Action::CastSpell(force)).unwrap();
+                    while !matches!(
+                        advance_until_decision(&mut state),
+                        Decision::CastSpellOrPass { .. }
+                    ) {
+                        let decision = advance_until_decision(&mut state);
+                        let action = match &decision {
+                            Decision::ChooseCastMode { .. } => {
+                                Action::ChooseCastMode(engine::CastMode::Alternative)
+                            }
+                            Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(pitched),
+                            other => reply(other, &[ring]),
+                        };
+                        act(&mut state, action).unwrap();
+                    }
+                    assert_eq!(state.objects.get(pitched).zone, Zone::Exile);
+                    // The opponent keeps a response, so that no pass is forced.
+                    float(&mut state, opponent, &RED);
+                    let at = format!("{label}, waiting");
+                    check_later_versions(&state, &lists, &at, DISCARD_DETAIL, Next::Settle);
+                    float(&mut state, opponent, &[(ManaColor::R, 0)]);
+                    resolve(&mut state, &[]);
+                    assert_eq!(state.objects.get(ring).zone, Zone::Graveyard);
+                    1
+                }
+            };
+            assert_eq!(discard_rows(&state).len(), expected, "{label}");
+            check_discard_rows(&state, &lists, &label, me, &[]);
+            check_later_versions(&state, &lists, &label, DISCARD_DETAIL, Next::Priority);
+            check_later_versions(&state, &lists, &label, DISCARD_DETAIL, Next::Turns(2));
+        }
+    }
+}
+
+/// One of two equal cards is discarded and goes back to the hand in the same
+/// turn. Then one of the two is cast. The opponent can't tell which one it is,
+/// so their exports are the same, and the row names a stand-in.
+#[test]
+fn issue1730_a_discarded_card_that_is_back_in_the_hand_stays_hidden() {
+    let mine = [LOOTING, BOLT, BOLT, "Regrowth", "Sol Ring"];
+    for me in BOTH {
+        let lists = deal(me, &mine, &[]).1;
+        let [mut same, mut other] = [0, 1].map(|_| {
+            let (mut state, _) = deal(me, &mine, &[]);
+            let discarded = all_in_hand(&state, me, BOLT)[0];
+            let ring = in_hand(&state, me, "Sol Ring");
+            float(&mut state, me, &RED);
+            let looting = in_hand(&state, me, LOOTING);
+            act(&mut state, Action::CastSpell(looting)).unwrap();
+            resolve(&mut state, &[discarded, ring]);
+            let green = [(ManaColor::G, 1), (ManaColor::C, 1)];
+            let regrowth = in_hand(&state, me, "Regrowth");
+            cast(&mut state, me, regrowth, &green, &[discarded]);
+            assert_eq!(state.objects.get(discarded).zone, Zone::Hand);
+            state
+        });
+        let label = format!("{me:?}, back in the hand");
+        let bolts = all_in_hand(&same, me, BOLT);
+        assert_eq!(bolts.len(), 2);
+        let discarded = bolts
+            .iter()
+            .copied()
+            .find(|id| discard_rows(&same).iter().any(|row| row.2 == *id))
+            .unwrap();
+        let equal = bolts.into_iter().find(|&id| id != discarded).unwrap();
+        check_discard_rows(&same, &lists, &label, me, &[discarded]);
+        check_later_versions(&same, &lists, &label, DISCARD_DETAIL, Next::Turns(1));
+        for (state, bolt) in [(&mut same, discarded), (&mut other, equal)] {
+            float(state, me, &RED);
+            act(state, Action::CastSpell(bolt)).unwrap();
+            advance_until_decision(state);
+            act(state, Action::ChooseTarget(Target::Player(me.opponent()))).unwrap();
+            resolve(state, &[]);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+        }
+        let label = format!("{me:?}, one is cast");
+        check_discard_rows(&same, &lists, &label, me, &[discarded]);
+        check_discard_rows(&other, &lists, &label, me, &[discarded]);
+        same_for_the_opponent([&same, &other], &lists, me, &label);
+        for state in [&same, &other] {
+            check_later_versions(state, &lists, &label, DISCARD_DETAIL, Next::Turns(1));
+        }
+    }
+}
+
+/// The opponent of `me` can't tell the two games apart: each version gives
+/// them the same bytes, or refuses both games in the same words.
+fn same_for_the_opponent(games: [&GameState; 2], lists: &[Vec<u16>; 2], me: PlayerId, label: &str) {
+    for (mode, export) in EXPORT_MODES {
+        let [one, two] = games.map(|state| {
+            let out = export(&token_input(state, me.opponent(), lists));
+            out.map(|out| out.bytes)
+        });
+        assert!(one == two, "{label}, {mode}: the opponent can tell");
+        if mode != "v1" {
+            assert!(one.is_ok(), "{label}, {mode}: {:?}", one.err());
+        }
+    }
+}
+
+/// How many rows the saved game holds in the list at `path`.
+fn rows_at(state: &GameState, path: &str) -> usize {
+    let saved = serde_json::to_value(state).unwrap();
+    let rows = saved.pointer(path).and_then(serde_json::Value::as_array);
+    rows.map_or(0, Vec::len)
+}
+
+/// Puts the `name` in the hand of `player` onto the battlefield.
+fn enter(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let card = in_hand(state, player, name);
+    put(state, card, Zone::Battlefield);
+    settle(state, &[]);
+    card
+}
+
+/// `me` uses `card`, so that the game saves a row about it: they level up
+/// Stormchaser's Talent or crew Smuggler's Copter. Any other card is put into
+/// the graveyard, and Night Nurse returns it to the hand.
+fn use_card(state: &mut GameState, me: PlayerId, card: ObjectId) {
+    match shown(state, card) {
+        TALENT => {
+            let bolt = in_hand(state, me, BOLT);
+            put(state, bolt, Zone::Graveyard);
+            put(state, card, Zone::Battlefield);
+            settle(state, &[]);
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 3)];
+            activate(state, me, card, &mana, &[bolt]);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Hand);
+        }
+        COPTER => {
+            let elves = enter(state, me, ELVES);
+            put(state, card, Zone::Battlefield);
+            settle(state, &[]);
+            activate(state, me, card, &[], &[elves]);
+            assert!(state.objects.get(elves).tapped);
+        }
+        _ => {
+            put(state, card, Zone::Graveyard);
+            let nurse = in_hand(state, me, NURSE);
+            put(state, nurse, Zone::Battlefield);
+            settle(state, &[card]);
+            assert_eq!(state.objects.get(card).zone, Zone::Hand);
+        }
+    }
+}
+
+/// The cards that [`use_card`] needs for `name`, and the lists that get a row.
+fn hand_and_lists(name: &'static str) -> (Vec<&'static str>, &'static [&'static str]) {
+    match name {
+        TALENT => (vec![name, BOLT], &["/standard_v1/class_levels"]),
+        COPTER => (
+            vec![name, ELVES],
+            &["/standard_v1/crewed_creatures", "/standard_v1/crew_members"],
+        ),
+        _ => (vec![name, NURSE], &["/eternal_v1/c6b/graveyard_entries"]),
+    }
+}
+
+/// Stormchaser's Talent at level 2, a crewed Smuggler's Copter, and a card that
+/// Night Nurse returned each leave a row with a card and numbers. Both players'
+/// exports work with the row, also once its card is back in the hand, where the
+/// opponent can't follow it.
+#[test]
+fn issue1732_a_level_a_crew_or_a_graveyard_entry_exports() {
+    for me in BOTH {
+        for name in [TALENT, COPTER, RING] {
+            let (mine, paths) = hand_and_lists(name);
+            let (mut state, lists) = deal(me, &mine, &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let card = in_hand(&state, me, name);
+            use_card(&mut state, me, card);
+            for path in paths {
+                assert_eq!(rows_at(&state, path), 1, "{label}, {path}");
+            }
+            check_later_versions(&state, &lists, &label, UNNAMED, Next::Priority);
+            check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+            if state.objects.get(card).zone != Zone::Hand {
+                put(&mut state, card, Zone::Hand);
+                settle(&mut state, &[]);
+                assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+                let label = format!("{label}, back in the hand");
+                check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+            }
+        }
+    }
+}
+
+/// `me` holds two equal cards, and the game has a row about one of them. Then
+/// one of the two is on the battlefield. The opponent can't tell which one, so
+/// their exports are the same.
+#[test]
+fn issue1732_a_row_does_not_tell_which_of_two_equal_cards_it_means() {
+    for me in BOTH {
+        for name in [TALENT, COPTER, RING] {
+            let (mut mine, paths) = hand_and_lists(name);
+            mine.push(name);
+            let lists = deal(me, &mine, &[BOLT]).1;
+            let label = format!("{name}, {me:?}");
+            let games = [0, 1].map(|second| {
+                let (mut state, _) = deal(me, &mine, &[BOLT]);
+                let equal = all_in_hand(&state, me, name);
+                assert_eq!(equal.len(), 2, "{label}");
+                use_card(&mut state, me, equal[0]);
+                if state.objects.get(equal[0]).zone != Zone::Hand {
+                    put(&mut state, equal[0], Zone::Hand);
+                    settle(&mut state, &[]);
+                }
+                put(&mut state, equal[second], Zone::Battlefield);
+                settle(&mut state, &[]);
+                assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+                state
+            });
+            same_for_the_opponent(games.each_ref(), &lists, me, &label);
+            for state in &games {
+                check_later_versions(state, &lists, &label, UNNAMED, Next::Turns(2));
+            }
+        }
+    }
+}
+
+/// `me` casts Lotus Petal from the graveyard with the retrace that Six gives
+/// it, and discards a land for that. The game keeps a row about the cast.
+#[test]
+fn issue1732_a_card_cast_with_the_retrace_of_six_exports() {
+    let path = "/eternal_v1/c6b/six_casts";
+    let mine = ["Six", "Lotus Petal", "Mox Ruby", "Forest"];
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &mine, &[BOLT]);
+        enter(&mut state, me, "Six");
+        let petal = in_hand(&state, me, "Lotus Petal");
+        put(&mut state, petal, Zone::Graveyard);
+        let land = in_hand(&state, me, "Forest");
+        act(&mut state, Action::CastSpell(petal)).unwrap();
+        loop {
+            let decision = advance_until_decision(&mut state);
+            match &decision {
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&land), "{candidates:?}");
+                    act(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let label = format!("{me:?}, the Petal waits");
+        assert_eq!(state.objects.get(petal).zone, Zone::Stack);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert_eq!(rows_at(&state, path), 1, "{label}");
+        // The opponent keeps a response, so that no pass is forced.
+        let mut waiting = state.clone();
+        float(&mut waiting, me.opponent(), &RED);
+        check_later_versions(&waiting, &lists, &label, UNNAMED, Next::Settle);
+        resolve(&mut state, &[]);
+        assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
+        let label = format!("{me:?}, the Petal is there");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+        put(&mut state, petal, Zone::Hand);
+        settle(&mut state, &[]);
+        let mox = in_hand(&state, me, "Mox Ruby");
+        cast(&mut state, me, mox, &[], &[]);
+        assert_eq!(rows_at(&state, path), 1, "{label}");
+        let label = format!("{me:?}, the Petal is back in the hand");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+    }
+}
+
+/// Reflection of Kiki-Jiki makes a hasty copy of Llanowar Elves and has to
+/// sacrifice it at the end step. A row about the token stays for the rest of
+/// the game. In every export the token goes at the same time.
+#[test]
+fn issue1732_the_token_of_reflection_of_kiki_jiki_exports() {
+    let fable = "Fable of the Mirror-Breaker";
+    let paths = [
+        "/standard_v1/hasty_copies",
+        "/standard_v1/end_step_sacrifices",
+    ];
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[fable, ELVES], &[BOLT]);
+        let elves = enter(&mut state, me, ELVES);
+        let fable = enter(&mut state, me, fable);
+        propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        pass_turns(&mut state, 2, &[]);
+        activate(&mut state, me, fable, &ONE, &[elves]);
+        let all_elves = |state: &GameState| {
+            let cards = state.players[me.index()].battlefield.iter();
+            cards.filter(|&&id| shown(state, id) == ELVES).count()
+        };
+        assert_eq!(all_elves(&state), 2);
+        let label = format!("{me:?}, the token is there");
+        assert_eq!(paths.map(|path| rows_at(&state, path)), [1, 1], "{label}");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(1));
+        pass_turns(&mut state, 1, &[]);
+        assert_eq!(all_elves(&state), 1);
+        let label = format!("{me:?}, the token is gone");
+        assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+    }
+}
+
+/// The chapters of the grants of Urza's Saga in `state`, with their timestamps.
+fn saga_grants(state: &GameState) -> Vec<(u8, u64)> {
+    let saved = state.eternal_v1.as_ref().unwrap();
+    let grants = saved.vintage.saga_grant_timestamps.0.iter();
+    grants.map(|&(_, chapter, at)| (chapter, at)).collect()
+}
+
+/// The game keeps when each chapter of Urza's Saga gave it an ability. Both
+/// players' exports keep the chapters and their order, and they work also once
+/// the Saga is back in the hand. There the opponent can't tell which of two
+/// equal Sagas the rows mean.
+#[test]
+fn issue1732_the_chapters_of_urzas_saga_export() {
+    let detail = "timestamp field `saga_grant_timestamps` has an unexpected shape";
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[SAGA, SAGA], &[BOLT]);
+        let equal = all_in_hand(&state, me, SAGA);
+        assert_eq!(equal.len(), 2);
+        act(&mut state, Action::PlayLand(equal[0])).unwrap();
+        settle(&mut state, &[]);
+        for chapters in 1..=2 {
+            let label = format!("{me:?}, chapter {chapters}");
+            let grants = saga_grants(&state);
+            assert!(grants.iter().map(|row| row.0).eq(1..=chapters), "{label}");
+            for &(mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{label}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let kept = saga_grants(&out.state);
+                    assert!(kept.iter().map(|row| row.0).eq(1..=chapters), "{at}");
+                    assert!(kept.is_sorted_by(|a, b| a.1 < b.1), "{at}: {kept:?}");
+                    let next = out.state.engine.next_effect_timestamp;
+                    assert!(kept.iter().all(|row| row.1 < next), "{at}: {kept:?}");
+                }
+            }
+            check_later_versions(&state, &lists, &label, detail, Next::Priority);
+            check_later_versions(&state, &lists, &label, detail, Next::Turns(1));
+            if chapters == 1 {
+                pass_turns(&mut state, 2, &[]);
+            }
+        }
+        put(&mut state, equal[0], Zone::Hand);
+        settle(&mut state, &[]);
+        assert_eq!(saga_grants(&state).len(), 2);
+        let label = format!("{me:?}, back in the hand");
+        check_later_versions(&state, &lists, &label, detail, Next::Turns(2));
+        let games = [0, 1].map(|second| {
+            let mut state = state.clone();
+            act(&mut state, Action::PlayLand(equal[second])).unwrap();
+            settle(&mut state, &[]);
+            assert_eq!(saga_grants(&state).len(), 3);
+            state
+        });
+        let label = format!("{me:?}, one is played");
+        same_for_the_opponent(games.each_ref(), &lists, me, &label);
+        for state in &games {
+            check_later_versions(state, &lists, &label, detail, Next::Turns(2));
+        }
+    }
+}
+
+/// The game keeps the payment for the last spell that was cast. That spell may
+/// be back in the hand: Remand returned it, or Recurring Nightmare went there
+/// as a cost. The row is only history then. Every export works for both
+/// players.
+#[test]
+fn issue1734_the_last_spell_may_be_back_in_the_hand() {
+    for me in BOTH {
+        let opponent = me.opponent();
+        for name in [RING, "Recurring Nightmare"] {
+            let mine = [name, ELVES, "Baleful Strix"];
+            let (mut state, lists) = deal(me, &mine, &["Remand", BOLT]);
+            let card = in_hand(&state, me, name);
+            let label = format!("{name}, {me:?}");
+            if name == RING {
+                float(&mut state, me, &ONE);
+                act(&mut state, Action::CastSpell(card)).unwrap();
+                advance_until_decision(&mut state);
+                act(&mut state, Action::Pass).unwrap();
+                advance_until_decision(&mut state);
+                let remand = in_hand(&state, opponent, "Remand");
+                let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+                cast(&mut state, opponent, remand, &mana, &[card]);
+            } else {
+                let elves = enter(&mut state, me, ELVES);
+                let strix = in_hand(&state, me, "Baleful Strix");
+                put(&mut state, strix, Zone::Graveyard);
+                let mana = [(ManaColor::B, 1), (ManaColor::C, 2)];
+                cast(&mut state, me, card, &mana, &[]);
+                act(&mut state, Action::ActivateAbility(card, 0)).unwrap();
+                resolve(&mut state, &[elves, strix]);
+                assert_eq!(state.objects.get(strix).zone, Zone::Battlefield);
+            }
+            assert_eq!(state.objects.get(card).zone, Zone::Hand, "{label}");
+            let casts = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+            assert!(casts.iter().any(|row| row.spell.object == card), "{label}");
+            check_exports(&state, &lists, &label, Next::Priority, |_, _| true);
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+        }
+    }
+}
+
+/// `me` holds two equal cards. One was cast and went back to the hand, and the
+/// game still has its rows: the payment, and for Engineered Explosives also the
+/// colors. Every export works. Then one of the two is on the battlefield. The
+/// opponent can't tell which one, so each version gives them the same bytes.
+#[test]
+fn issue1734_old_rows_do_not_tell_which_of_two_equal_cards_they_mean() {
+    for me in BOTH {
+        for name in [RING, EXPLOSIVES] {
+            let mine = [name, name, "Lotus Petal"];
+            let (mut state, lists) = deal(me, &mine, &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let equal = all_in_hand(&state, me, name);
+            assert_eq!(equal.len(), 2, "{label}");
+            if name == EXPLOSIVES {
+                let colors = [ManaColor::R, ManaColor::G];
+                cast_explosives(&mut state, me, equal[0], &colors);
+            } else {
+                cast(&mut state, me, equal[0], &ONE, &[]);
+            }
+            put(&mut state, equal[0], Zone::Hand);
+            settle(&mut state, &[]);
+            assert_eq!(rows_at(&state, "/eternal_v1/vintage/cast_mana"), 1);
+            let colors = usize::from(name == EXPLOSIVES);
+            assert_eq!(rows_at(&state, "/eternal_v1/s1b/explosives"), colors);
+            check_exports(&state, &lists, &label, Next::Priority, |_, _| true);
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            let games = [0, 1].map(|second| {
+                let mut state = state.clone();
+                put(&mut state, equal[second], Zone::Battlefield);
+                settle(&mut state, &[]);
+                state
+            });
+            let label = format!("{label}, one is back");
+            check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+            for state in &games {
+                check_exports(state, &lists, &label, Next::Turns(2), |_, _| true);
+            }
+        }
+    }
+}
+
+/// Faithless Looting and Ancient Grudge have a flashback cost of their own, and
+/// Snapcaster Mage gives them a second one. The game checks the choice between
+/// the two while `me` chooses and while the spell waits. Every export after
+/// version 1 keeps the card in that row, for both players, and plays on.
+#[test]
+fn issue1734_a_spell_with_two_flashback_costs_exports() {
+    let detail = "the export's stack continuation does not authenticate: ";
+    for me in BOTH {
+        for name in [LOOTING, "Ancient Grudge"] {
+            let (mut state, lists) = deal(me, &[name, "Snapcaster Mage"], &[RING, BOLT]);
+            let ring = enter(&mut state, me.opponent(), RING);
+            let spell = in_hand(&state, me, name);
+            put(&mut state, spell, Zone::Graveyard);
+            let mage = in_hand(&state, me, "Snapcaster Mage");
+            put(&mut state, mage, Zone::Battlefield);
+            settle(&mut state, &[spell]);
+            // Enough for either cost.
+            let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
+            float(&mut state, me, &mana);
+            // The opponent keeps a response, so that no pass is forced.
+            float(&mut state, me.opponent(), &RED);
+            act(&mut state, Action::CastSpell(spell)).unwrap();
+            let menu = advance_until_decision(&mut state);
+            assert!(
+                matches!(
+                    menu,
+                    Decision::ChooseEffectOption {
+                        option_count: 2,
+                        ..
+                    }
+                ),
+                "{menu:?}"
+            );
+            for &(mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{name}, {me:?} chooses, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    import_and_resume(&import_template(), &state, &out, viewer, &at);
+                }
+            }
+            for cost in [0, 1] {
+                let mut state = state.clone();
+                act(&mut state, Action::ChooseEffectOption(cost)).unwrap();
+                loop {
+                    let decision = advance_until_decision(&mut state);
+                    if matches!(decision, Decision::CastSpellOrPass { .. }) {
+                        break;
+                    }
+                    act(&mut state, reply(&decision, &[ring])).unwrap();
+                }
+                assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+                let label = format!("{name}, {me:?}, cost {cost}");
+                check_later_versions(&state, &lists, &label, detail, Next::Priority);
+                if name != LOOTING {
+                    check_later_versions(&state, &lists, &label, detail, Next::Settle);
+                }
+            }
+        }
+    }
+}
+
+/// `me` casts Portent on `target`. They put the three cards back in some order
+/// and shuffle or not. Returns the game after that, and after they drew the
+/// card for it at the next upkeep.
+fn cast_portent(
+    mut state: GameState,
+    me: PlayerId,
+    target: PlayerId,
+    shuffle: bool,
+) -> [GameState; 2] {
+    float(&mut state, me, &[(ManaColor::U, 1)]);
+    let portent = in_hand(&state, me, "Portent");
+    act(&mut state, Action::CastSpell(portent)).unwrap();
+    loop {
+        let decision = advance_until_decision(&mut state);
+        let action = match &decision {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(target)),
+            Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
+                Action::ChooseEffectTarget(legal_targets[0])
+            }
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(u16::from(!shuffle)),
+            other => reply(other, &[]),
+        };
+        act(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(portent).zone, Zone::Graveyard);
+    let looked = state.clone();
+    let cards = state.players[me.index()].library.len();
+    reply_until(&mut state, &[], |state| !state.stack.is_empty());
+    settle(&mut state, &[]);
+    assert_eq!(state.players[me.index()].library.len(), cards - 1);
+    [looked, state]
+}
+
+/// The history names the three cards that the caster of Portent looked at. The
+/// other player's exports hold a stand-in for each, so two games with other
+/// cards on top give them the same bytes. Every export after version 1 works
+/// for both players.
+#[test]
+fn issue1737_portent_does_not_show_the_cards_that_its_caster_saw() {
+    let mine = ["Portent", BOLT, "Forest", "Forest", "Forest", RING, ELVES];
+    let theirs = [BOLT, "Island", "Island", "Island", "Island", RING, ELVES];
+    for me in BOTH {
+        for target in BOTH {
+            for shuffle in [false, true] {
+                let lists = deal(me, &mine, &theirs).1;
+                let games = [0, 3].map(|other| {
+                    let (mut state, _) = deal(me, &mine, &theirs);
+                    let library = &mut state.players[target.index()].library;
+                    library.swap(0, other);
+                    let top = shown(&state, state.players[target.index()].library[0]);
+                    assert_eq!(top == RING, other == 0);
+                    cast_portent(state, me, target, shuffle)
+                });
+                for (at, when) in ["looked", "drawn"].into_iter().enumerate() {
+                    let label = format!("{me:?} on {target:?}, shuffled: {shuffle}, {when}");
+                    let games = games.each_ref().map(|game| &game[at]);
+                    same_for_the_opponent(games, &lists, me, &label);
+                    for state in games {
+                        check_exports(state, &lists, &label, Next::Turns(1), |mode, _| {
+                            mode != "v1"
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `me` draws a Lightning Bolt that they saw with Portent, and holds an equal
+/// one that was in the hand before. Then they cast one of the two. The opponent
+/// can't tell which one, although the history names only one of them.
+#[test]
+fn issue1737_portent_does_not_tell_which_of_two_equal_cards_was_cast() {
+    let mine = [
+        "Portent", BOLT, "Forest", "Forest", "Forest", BOLT, BOLT, BOLT,
+    ];
+    for me in BOTH {
+        let (state, lists) = deal(me, &mine, &[BOLT]);
+        let old = in_hand(&state, me, BOLT);
+        let [looked, mut state] = cast_portent(state, me, me, false);
+        let hand = looked.players[me.index()].hand.clone();
+        let drawn = all_in_hand(&state, me, BOLT);
+        let drawn = drawn.into_iter().find(|id| !hand.contains(id)).unwrap();
+        pass_turns(&mut state, 1, &[]);
+        reply_until(&mut state, &[], |state| {
+            state.active_player == me && state.step == crate::state::Step::Main1
+        });
+        let games = [old, drawn].map(|bolt| {
+            let mut state = state.clone();
+            float(&mut state, me, &RED);
+            act(&mut state, Action::CastSpell(bolt)).unwrap();
+            advance_until_decision(&mut state);
+            act(
+                &mut state,
+                Action::ChooseTarget(Target::Player(me.opponent())),
+            )
+            .unwrap();
+            resolve(&mut state, &[]);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            state
+        });
+        let label = format!("{me:?}");
+        same_for_the_opponent(games.each_ref(), &lists, me, &label);
+        for state in &games {
+            check_exports(state, &lists, &label, Next::Turns(1), |mode, _| {
+                mode != "v1"
+            });
+        }
+    }
+}
+
+/// `me` holds two equal cards. One entered, `me` chose a name or a creature
+/// type for it, and it went back to the hand, where the game still has its row.
+/// Every export works. Then one of the two enters again. The opponent can't
+/// tell which one, so each version gives them the same bytes, and `me` still
+/// sees their own hand.
+#[test]
+fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
+    let [needle, chain] = ["Pithing Needle", "Chain of Vapor"];
+    for me in BOTH {
+        for (name, path) in [
+            (needle, "/eternal_v1/lurrus/needle_names"),
+            ("Phyrexian Revoker", "/eternal_v1/e7b/revoker_names"),
+            ("Cavern of Souls", "/eternal_v1/e3/cavern_types"),
+        ] {
+            let (mut state, lists) = deal(me, &[name, name, chain, ELVES], &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let equal = all_in_hand(&state, me, name);
+            assert_eq!(equal.len(), 2, "{label}");
+            let enter = |state: &mut GameState, card: ObjectId| {
+                if name == needle {
+                    cast(state, me, card, &ONE, &[]);
+                } else {
+                    put(state, card, Zone::Battlefield);
+                    settle(state, &[]);
+                }
+                assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+            };
+            enter(&mut state, equal[0]);
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            if name == needle {
+                let chain = in_hand(&state, me, chain);
+                cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                assert_eq!(state.objects.get(equal[0]).zone, Zone::Hand);
+            } else {
+                put(&mut state, equal[0], Zone::Hand);
+                settle(&mut state, &[]);
+            }
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            let at = format!("{label}, back in the hand");
+            check_exports(&state, &lists, &at, Next::Turns(2), |_, _| true);
+            let games = [0, 1].map(|second| {
+                let mut state = state.clone();
+                enter(&mut state, equal[second]);
+                assert_eq!(rows_at(&state, path), second + 1, "{label}");
+                state
+            });
+            let label = format!("{label}, one entered again");
+            check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+            for state in &games {
+                check_exports(state, &lists, &label, Next::Turns(2), |_, _| true);
+            }
+        }
+    }
+}

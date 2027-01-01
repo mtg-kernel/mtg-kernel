@@ -10,6 +10,12 @@ use crate::state::SplitMix64;
 
 #[cfg(feature = "eternal-fixtures")]
 mod chandra_copy;
+#[cfg(feature = "eternal-fixtures")]
+mod painter_color;
+#[cfg(feature = "eternal-fixtures")]
+mod phased_spirits;
+#[cfg(feature = "eternal-fixtures")]
+mod returning_aura;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
@@ -2576,7 +2582,7 @@ mod redirected_storm {
     #[test]
     fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
         use crate::eternal_cards_v1::e3::storm_cast_records_v1;
-        use crate::infoset_v1::{export::R1_SAME_NAME_HAND_REVEAL_DETAIL, HandleV1, RefusalCodeV1};
+        use crate::infoset_v1::HandleV1;
 
         let id = |name: &str| card_id_by_name(name).unwrap();
         let template = super::import_template();
@@ -2611,8 +2617,8 @@ mod redirected_storm {
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
                 assert!(storm_cast_records_v1(&state).is_empty());
-                // Vintage retains the earlier stack payment until the next
-                // cast. That independent reference still trips the hand rule.
+                // The game keeps the payment for the last spell until the next
+                // cast. That is history too, and no export needs the card.
                 let has_payment = |game: &GameState| {
                     game.eternal_v1
                         .as_ref()
@@ -2622,38 +2628,35 @@ mod redirected_storm {
                         .iter()
                         .any(|paid| paid.spell.object == freeze)
                 };
+                let check = |state: &GameState| {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                        let exported = export(&token_input(state, P1, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        for slot in &exported.state.players[0].hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[slot.0 as usize],
+                                    HandleV1::U {
+                                        owner: 0,
+                                        pinned: false,
+                                        ..
+                                    }
+                                ),
+                                "{at}"
+                            );
+                        }
+                        super::import_and_resume(&template, state, &exported, P1, &at);
+                    }
+                };
                 assert!(has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    super::assert_export_refused(
-                        export(&token_input(&state, P1, &lists)),
-                        RefusalCodeV1::R1,
-                        R1_SAME_NAME_HAND_REVEAL_DETAIL,
-                        &format!("{response}, before trigger {before_trigger}, {mode}"),
-                    );
-                }
+                check(&state);
                 issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
                 assert_eq!(state.players[0].hand, [freeze]);
                 assert!(!has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
-                    let exported = export(&token_input(&state, P1, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                    let slot = exported.state.players[0].hand[0];
-                    assert!(
-                        matches!(
-                            exported.handles[slot.0 as usize],
-                            HandleV1::U {
-                                owner: 0,
-                                pinned: false,
-                                ..
-                            }
-                        ),
-                        "{at}"
-                    );
-                    super::import_and_resume(&template, &state, &exported, P1, &at);
-                }
+                check(&state);
             }
         }
     }
@@ -3273,11 +3276,12 @@ mod phased_out_tidebinder {
         }
     }
 
-    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
-    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
-    /// after version 1 keeps it, and an exported game that lacks it is refused.
+    /// On their own turn, P1's Bloodletter would double what P0 loses, but the
+    /// Tidebinder had bound it when P0 paid 1 life. Every export after version 1
+    /// keeps the record of the Tidebinder. An exported game that lacks it plays
+    /// on as well: no payment needs the record any more (#1533).
     #[test]
-    fn an_export_keeps_the_record_that_explains_the_payment() {
+    fn an_export_keeps_the_record_of_the_tidebinder() {
         let (lists, drawn) = covenant_decks(P1);
         let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
         assert_eq!(records(&state), 1);
@@ -3292,12 +3296,9 @@ mod phased_out_tidebinder {
                 without.restored_cast_receipts_v1.0 = true;
                 let eternal = without.eternal_v1.as_mut().unwrap();
                 eternal.e5a.ended_suppressions = Default::default();
-                let (_, error) =
-                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
-                assert!(
-                    error.contains("live active Bloodletter omitted from payment"),
-                    "{at}: {error}"
-                );
+                crate::engine::validate_restored_cast_receipts_v1(&mut without)
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                plays_on(without);
                 plays_on(out.state);
             }
         }
@@ -3446,6 +3447,72 @@ mod phased_out_tidebinder {
                     assert_eq!(asked, expected, "{at}");
                 }
             }
+        }
+    }
+
+    /// `player` casts Dominate ({X}{1}{U}{U}, X = 4) on the Bloodletter, which
+    /// waits above `waiting` spells. `player` has priority afterwards.
+    fn dominates(state: &mut GameState, player: PlayerId, letter: ObjectId) {
+        let waiting = state.stack.len();
+        wait_for(state, player, waiting);
+        let card = hand_card(state, player, id("Dominate"));
+        pool(state, player, &[ManaColor::U, ManaColor::U], 5);
+        act(state, Action::CastSpell(card));
+        choose(state, Target::Object(letter));
+        wait_for(state, player, waiting + 1);
+        assert_eq!(state.stack.last().unwrap().source, card);
+    }
+
+    /// #1533, comment of December 22. `caster` stole the Bloodletter of
+    /// Aclazotz with Dominate and then paid 1 life for Fire Covenant on
+    /// `active`'s turn, so nothing doubled it. `active` takes the Bloodletter
+    /// back with their own Dominate while Fire Covenant waits. An export shows
+    /// both Dominates under other names once they have left the stack. The game
+    /// exports while the second one waits and after it has resolved, and goes on
+    /// from each export like the original.
+    #[test]
+    fn issue1533_exports_go_on_when_a_bloodletter_is_taken_back() {
+        for active in [P0, P1] {
+            let caster = active.opponent();
+            let mut lists = [vec![id("Mountain")], vec![id("Mountain")]];
+            lists[caster.index()].extend([id("Fire Covenant"), id("Dominate")]);
+            lists[active.index()].extend([
+                id("Bloodletter of Aclazotz"),
+                id("Llanowar Elves"),
+                id("Dominate"),
+            ]);
+            let drawn = lists.each_ref().map(Vec::len);
+            for list in &mut lists {
+                list.extend([id("Island"), id("Island"), id("Island"), id("Forest")]);
+            }
+            let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+            let mut state = copy_game_starting(&lists, &draws, active);
+            let elves = enters(&mut state, active, "Llanowar Elves");
+            let letter = enters(&mut state, active, "Bloodletter of Aclazotz");
+
+            dominates(&mut state, caster, letter);
+            wait_for(&mut state, active, 0);
+            assert_eq!(state.objects.get(letter).controller, caster);
+
+            wait_for(&mut state, caster, 0);
+            let covenant = hand_card(&state, caster, id("Fire Covenant"));
+            pool(&mut state, caster, &[ManaColor::B, ManaColor::R], 1);
+            act(&mut state, Action::CastSpell(covenant));
+            choose(&mut state, Target::Object(elves));
+            wait_for(&mut state, active, 1);
+            assert_eq!(state.players[caster.index()].life, 19);
+
+            dominates(&mut state, active, letter);
+            for resolved in [false, true] {
+                if resolved {
+                    wait_for(&mut state, active, 1);
+                    assert_eq!(state.objects.get(letter).controller, active);
+                }
+                assert_eq!(state.stack[0].source, covenant);
+                let at = format!("{active:?}'s turn, resolved: {resolved}");
+                check_exports(&state, &lists, &at, Next::Settle, |mode, _| mode != "v1");
+            }
+            plays_on(state);
         }
     }
 }
