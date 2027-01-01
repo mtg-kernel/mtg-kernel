@@ -573,6 +573,7 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
                 with self.subTest(key=key), patch.dict(os.environ, {key: bad}), self.assertRaises(ValueError):
                     dispatch.check_fixed_claim(request)
             for diff in (dict(state="suspended"), dict(background=True), dict(shared=True), dict(overdue=True),
+                         dict(state="running", state_at=slots.now_utc()),
                          dict(id="b" * 32), dict(creation_time=568), dict(pid=41), dict(work_id="other"),
                          dict(lane="other"), dict(cores=[0]), dict(core_pool=[0, 1, 2]), dict(core_pool_reason="other"),
                          dict(priority="normal"), dict(deadline_mono=0), dict(on_overdue="demote")):

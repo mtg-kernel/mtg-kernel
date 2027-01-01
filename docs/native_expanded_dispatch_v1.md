@@ -214,6 +214,8 @@ claim use `claim-qualify`, the usual `check-choice`, then `claim-dispatch`.
 The two claim commands run synchronously. The Windows Job contains the
 dispatcher and its native children. A lost or changed grant, an affinity
 change, a reservation conflict or a STOP prevents a completed receipt.
+The grant must have stayed running since admission. A transition timestamp
+invalidates it even if every monitor was suspended and the claim has resumed.
 Keep the controller's other resource and publication guards in force.
 
 Qualification must use the same grant, launcher, lane, cores and STOP paths.

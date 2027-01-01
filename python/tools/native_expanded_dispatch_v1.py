@@ -1593,8 +1593,12 @@ def check_fixed_claim(request):
     require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
     with slots.Mutex():
         row = slots.read_json(slots.slots_dir() / ("claim-" + grant["id"] + ".json"))
+        # A fresh foreground claim starts running without state_at. The
+        # supervisor stamps every transition, even when both this monitor
+        # and its child were suspended and missed the entire conflict.
         require(row and row["schema"] == slots.SCHEMA and all(row.get(k) == v for k, v in grant.items())
-                and row["lane"] == request["lane"] and row["state"] == "running" and not row.get("overdue")
+                and row["lane"] == request["lane"] and row["state"] == "running" and "state_at" not in row
+                and not row.get("overdue")
                 and row.get("on_overdue") == "kill" and row.get("deadline_mono", 0) > time.monotonic()
                 and not row["background"] and not row.get("shared") and row["priority"] == "below_normal"
                 and sorted(row["cores"]) == row.get("core_pool") == cores and row.get("core_pool_reason") == "timing"
