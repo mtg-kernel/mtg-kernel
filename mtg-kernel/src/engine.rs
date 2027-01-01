@@ -42096,6 +42096,25 @@ pub(crate) fn spell_retarget_candidates_v1(
     .collect()
 }
 
+/// Reads the game with the row of the resolving spell back on the stack, where
+/// it still is (CR 608.2n), so that it can be offered as a target (#1346).
+pub(crate) fn with_resolving_row_v1<T>(
+    state: &mut GameState,
+    row: &StackItem,
+    read: impl FnOnce(&GameState) -> T,
+) -> T {
+    let id = row.v4.stack_item_id;
+    let off = !state.stack.iter().any(|item| item.v4.stack_item_id == id);
+    if off {
+        state.stack.push(row.clone());
+    }
+    let result = read(state);
+    if off {
+        state.stack.pop();
+    }
+    result
+}
+
 // ---- Eternal wave E7b: control, targets and copies of spells ---------------------------
 
 /// Commandeer: "Gain control of target noncreature spell." The spell's
@@ -42179,11 +42198,13 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
 /// capturing their incarnations and logging the targeting when they
 /// changed. A target that stays because no other one is legal keeps its
 /// contract: it may have left the stack, and then nothing can be captured
-/// (#1353).
+/// (#1353). `resolving` is the row of the spell that does this, if that spell
+/// can be a new target itself.
 pub(crate) fn retarget_spell_targets_v1(
     state: &mut GameState,
     stack_item: StackItemId,
     targets: &[Target],
+    resolving: Option<&StackItem>,
 ) -> Result<(), String> {
     let item = state
         .stack
@@ -42228,6 +42249,9 @@ pub(crate) fn retarget_spell_targets_v1(
         crate::eternal_cards_v1::e3::observe_storm_original(&mut state.eternal_v1, item, false)
     {
         retire_unused_storm_cast_v1(state, cast);
+    }
+    if let Some(row) = resolving {
+        hold_resolving_row_v1(state, row);
     }
     crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before)
         .map_err(StopV1::into_native_v1)?;
@@ -42364,16 +42388,24 @@ pub(crate) fn copy_resolving_spell_for_v1(
 }
 
 /// Changes the one target of a spell on the stack to `target`, capturing
-/// its new incarnation contract and logging the new targeting.
+/// its new incarnation contract and logging the new targeting. `resolving` is
+/// the row of the spell that does this.
 pub(crate) fn retarget_spell_v1(
     state: &mut GameState,
     stack_item: StackItemId,
     target: Target,
+    resolving: Option<&StackItem>,
 ) -> Result<(), String> {
-    if !spell_retarget_candidates_v1(state, stack_item).contains(&target) {
+    let candidates = match resolving {
+        Some(row) => with_resolving_row_v1(state, row, |state| {
+            spell_retarget_candidates_v1(state, stack_item)
+        }),
+        None => spell_retarget_candidates_v1(state, stack_item),
+    };
+    if !candidates.contains(&target) {
         return Err(format!("{target:?} is not a legal new target"));
     }
-    retarget_spell_targets_v1(state, stack_item, &[target])
+    retarget_spell_targets_v1(state, stack_item, &[target], resolving)
 }
 
 /// The spell copy's current targets.
@@ -57196,6 +57228,7 @@ mod tests {
                 &mut retargeted,
                 second.producing_stack_item,
                 Target::Player(PlayerId::P1),
+                None,
             )
             .unwrap();
             validate_storm_cast_receipts_v1(&serde_round_trip(&retargeted))
