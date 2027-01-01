@@ -253,20 +253,32 @@ class CompilerMemoryTests(QueueCase):
 
     def test_independent_ram_and_commit_use_lower_free_and_round_down(self):
         with patch.object(resources, "_with_compiler", side_effect=self.probe):
-            for ram, commit, reason in ((15341, 8866, None), (15340, 20544, "RAM"), (19256, 8865, "commit")):
-                self.sample.return_value = (ram * MIB + MIB - 1, commit * MIB + MIB - 1, 1000)
-                if reason:
-                    with self.assertRaisesRegex(Busy, reason):
-                        self.check()
-                else:
-                    self.check()
+            self.sample.return_value = (15341 * MIB, 20544 * MIB, 1000)
+            self.check()
+            self.sample.return_value = (15341 * MIB - 1, 20544 * MIB, 1000)
+            with self.assertRaisesRegex(Busy, "RAM"):
+                self.check()
             self.sample.return_value = self.usage
             self.memory.side_effect = [self.free, (75283 - 3916, 82014), self.free]
             with self.assertRaisesRegex(Busy, "RAM"):
                 self.check()
-            self.memory.side_effect = [self.free, self.free, (75283, 82014 - 11679)]
+            self.memory.side_effect = [self.free, self.free, (75283, 82014 - 10391)]
             with self.assertRaisesRegex(Busy, "commit"):
                 self.check()
+
+    def test_untouched_commit_can_disappear_and_return_between_identical_samples(self):
+        # A compiler holds 8 GiB privately resident. Another 1 GiB is untapped
+        # commit during each process read, decommitted during both OS reads.
+        # Recommit without touching a page leaves the fault count unchanged.
+        gib = 1024
+        self.memory.return_value = (100 * gib, 72 * gib)
+        self.sample.return_value = (8 * gib * MIB, 9 * gib * MIB, 1000)
+        newcomer = replace(self.job, ram_mib=gib, commit_mib=gib)
+        with patch.object(resources, "_with_compiler", side_effect=self.probe):
+            with self.assertRaisesRegex(Busy, "commit"):
+                self.check(job=newcomer, active=[self.build])
+            self.memory.return_value = (100 * gib, 73 * gib)
+            self.check(job=newcomer, active=[self.build])
 
     def test_unusable_owners_and_paths_get_no_credit(self):
         for delta in (dict(background=True), dict(shared=True), dict(state="suspended"),
@@ -294,7 +306,8 @@ class CompilerMemoryTests(QueueCase):
             self.sample.side_effect = [self.usage, change, self.usage]
             self.assertEqual(self.probe(), self.free)
         self.sample.side_effect = None
-        for usage in ((24576 * MIB + 1, commit, faults), (ram, 24576 * MIB + 1, faults)):
+        for usage in ((24576 * MIB + 1, commit, faults), (ram, 24576 * MIB + 1, faults),
+                      (ram, ram - 1, faults), (0, commit, faults)):
             self.sample.return_value = usage
             self.assertEqual(self.probe(), self.free)
         self.sample.return_value = self.usage

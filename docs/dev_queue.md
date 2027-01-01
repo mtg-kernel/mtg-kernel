@@ -163,8 +163,11 @@ On a native 64-bit Windows host the operator may set
 peak declarations that include the compiler. Without it, a compiler already
 using 19 GiB of a 24 GiB RAM allowance costs another 24 GiB of free RAM.
 With it, a successful measurement reserves the remaining 5 GiB for growth.
-Commit uses its own private byte count. Free space, compiler capacity, locks
-and the new request are always charged in full.
+The commit check has its own availability, peak and reserve. Its credit
+is limited to the same resident portion of the compiler's private commit.
+Untouched commit can be released and restored between samples without a
+page fault. Free space, compiler capacity, locks and the new request are
+always charged in full.
 
 This second check runs only on a memory shortfall with one active foreground
 build. It needs one `rustc.exe` in the verified tree, a live claim, ordered
@@ -173,8 +176,8 @@ process handles across fresh system readings and requires stable private
 working set, private commit and page fault counters. It never sums workers
 or reuses a sample. Missing Windows counters, ambiguous ownership, a changing
 sample or a process exit give no credit. Each admission stage checks again,
-including immediately before launch. These are conservative observations,
-not an atomic snapshot or a substitute for an existing runtime guard.
+including immediately before launch. These observations are sequential.
+Keep all existing runtime guards in place.
 Drain the queue before changing the policy.
 
 An existing CPU claim outside the adapter blocks new work unless the operator

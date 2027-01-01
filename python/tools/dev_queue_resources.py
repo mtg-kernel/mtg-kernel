@@ -380,12 +380,18 @@ def _sample_compiler(slots, claim, owners, build, free):
         last = available_memory()
         after = _private_memory(slots, worker)
         resident, private, _ = before
-        if (before != middle or before != after or resident > build.ram_mib * MIB
+        if (before != middle or before != after or not 0 < resident <= private
+                or resident > build.ram_mib * MIB
                 or private > build.commit_mib * MIB
                 or any(slots._WaitForSingleObject(h, 0) != slots.WAIT_TIMEOUT for h in handles)):
             return free
         end = time.monotonic()
         if end >= deadline or end - start > 0.1:
             return free
-        return (min(free[0], first[0], last[0]) + resident // MIB,
-                min(free[1], first[1], last[1]) + private // MIB)
+        # Untouched commit can be released and recommitted between reads
+        # without a page fault. Only use the resident subset of private
+        # commit. Returning a removed page to the worker's working set
+        # requires a fault, which invalidates this sample above.
+        credit = resident // MIB
+        return (min(free[0], first[0], last[0]) + credit,
+                min(free[1], first[1], last[1]) + credit)
