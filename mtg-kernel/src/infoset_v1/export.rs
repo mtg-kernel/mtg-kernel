@@ -219,39 +219,38 @@ fn subtract(pool: &mut NamesV1, defs: impl IntoIterator<Item = u16>) -> Result<(
     Ok(())
 }
 
-/// Contract-pinned objects in contract order: stack position bottom to top,
-/// then the resolving item; within an item by contract kind.
+/// The incarnations named by waiting contracts, bottom to top and then
+/// the resolving item. One card may be named at more than one generation.
+pub(super) fn contract_incarnations(
+    state: &GameState,
+) -> impl Iterator<Item = (ObjectId, u32)> + '_ {
+    waiting_rows_v1(state).flat_map(|item| {
+        let v4 = &item.v4;
+        let grant = v4.cauldron_grant.0.as_ref();
+        let ability = |c: &crate::state::AbilitySourceContractV4| (c.source, c.zone_change_count);
+        [
+            v4.ability_source_contract.as_ref().map(ability),
+            v4.source_contract
+                .as_ref()
+                .map(|c| (c.source, c.zone_change_count)),
+            v4.madness_source_contract
+                .as_ref()
+                .map(|c| (c.source, c.zone_change_count)),
+            v4.granted_by.as_ref().map(ability),
+            grant.map(|g| ability(&g.host)),
+            grant.map(|g| ability(&g.donor)),
+        ]
+        .into_iter()
+        .flatten()
+    })
+}
+
+/// Distinct physical objects in order of their first contract.
 pub(crate) fn contract_pins(state: &GameState) -> Vec<ObjectId> {
     let mut out = Vec::new();
-    let items = state.stack.iter().chain(
-        state
-            .engine
-            .pending_effect
-            .as_ref()
-            .map(|pending| &pending.resolving_item),
-    );
-    for item in items {
-        let v4 = &item.v4;
-        let mut push = |id: ObjectId| {
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        };
-        if let Some(c) = &v4.ability_source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.madness_source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.granted_by {
-            push(c.source);
-        }
-        if let Some(grant) = &v4.cauldron_grant.0 {
-            push(grant.host.source);
-            push(grant.donor.source);
+    for (id, _) in contract_incarnations(state) {
+        if !out.contains(&id) {
+            out.push(id);
         }
     }
     out

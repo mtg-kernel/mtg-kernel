@@ -5,7 +5,7 @@
 //! names, and refuses them. In all versions a row goes when the viewer has lost
 //! its card.
 
-use super::export::contract_pins;
+use super::export::contract_incarnations;
 use super::projection::ProjectionV1;
 use super::rewrite::parse_tag;
 use super::{ExportErrorV1, RefusalCodeV1};
@@ -182,7 +182,7 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 /// became. So it never reads one about a card that has been hidden since. When
 /// the same card is played again, most lists replace its old row. A row that
 /// stayed would tell that it was the other one of two equal cards.
-const PAST_ROWS_V1: [&str; 25] = [
+const PAST_ROWS_V1: [&str; 26] = [
     "/standard_v1/class_levels",
     "/standard_v1/crewed_creatures",
     "/standard_v1/hasty_copies",
@@ -194,6 +194,7 @@ const PAST_ROWS_V1: [&str; 25] = [
     "/eternal_v1/c6b/graveyard_entries",
     "/eternal_v1/c6b/six_casts",
     "/eternal_v1/e3/cavern_types",
+    "/eternal_v1/e3/imprints",
     "/eternal_v1/e5a/emissary_types",
     "/eternal_v1/e5b/escaped_casts",
     "/eternal_v1/e5b/hamlet_names",
@@ -235,10 +236,11 @@ pub(super) fn drop_lost_rows(
     copied: bool,
     tagged: &mut Value,
 ) {
-    // A waiting ability may still read the row of its source.
-    let pins = contract_pins(state);
+    // A waiting ability may read its source's row. A later cast of the
+    // same physical card must not keep that earlier incarnation's choice.
+    let pins: Vec<_> = contract_incarnations(state).collect();
     let lost = |value: &Value| {
-        let Some((card, count)) = link(value).filter(|(card, _)| !pins.contains(card)) else {
+        let Some((card, count)) = link(value).filter(|entry| !pins.contains(entry)) else {
             return false;
         };
         if !projection.tracked(card) {
