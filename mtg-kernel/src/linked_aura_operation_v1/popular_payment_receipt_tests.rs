@@ -529,13 +529,14 @@ fn issue1837_cascade_payment_resumes_only_for_the_new_child_spell() {
         changed.stack.last_mut().unwrap().kicked = true;
         check_refused(&changed, "changed cascade child");
         let mut changed = game.clone();
-        changed
-            .stack
-            .iter_mut()
-            .find(|item| item.source == party && item.kind == crate::state::StackItemKind::Spell)
-            .unwrap()
-            .kicked = true;
-        check_refused(&changed, "changed parent spell");
+        let question = changed
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_mut()
+            .unwrap();
+        question.original.engine.pending_effect = None;
+        check_refused(&changed, "missing cascade parent");
         for index in [0, 1] {
             let mut live = game.clone();
             let mut loaded = reload(&game);
@@ -619,7 +620,7 @@ struct Announcement {
     left: u8,
     /// The finished row.
     row: Row,
-    /// The row in payment is the same, so the views show it.
+    /// The unpaid row already agrees with the finished row.
     shown: bool,
 }
 

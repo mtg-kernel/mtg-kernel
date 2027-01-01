@@ -611,6 +611,7 @@ fn check_piles(cube: bool) {
             let check = |mut table: Table, yes: bool| {
                 let before = serde_json::to_vec(table.state()).unwrap();
                 let actions = table.session.diagnostic_current_action_semantics().unwrap();
+                let binding = table.session.diagnostic_current_flat_action_binding_v1();
                 let decision = table.decision();
                 let mut direct = table.session.clone();
                 let index = actions
@@ -645,6 +646,10 @@ fn check_piles(cube: bool) {
                 assert_eq!(
                     table.session.diagnostic_current_action_semantics().unwrap(),
                     actions
+                );
+                assert_eq!(
+                    table.session.diagnostic_current_flat_action_binding_v1(),
+                    binding
                 );
                 table.choose(|label| label == if yes { &first } else { &second });
                 assert_eq!(
