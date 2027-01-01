@@ -1386,6 +1386,8 @@ fn a_land_dying_without_titania_makes_nothing() {
 const TITANIA: &str = "Titania, Protector of Argoth";
 const WITCH: &str = "Witch Enchanter";
 const STUPOR: &str = "Sink into Stupor";
+const SWIFT: &str = "Swift Reconfiguration";
+const WITNESS: &str = "Witness Protection";
 
 /// The same game after it was saved and loaded.
 fn issue1823_reload(state: &GameState) -> GameState {
@@ -1766,18 +1768,7 @@ fn issue1823_only_a_land_side_that_titania_sees_notes_its_face() {
                     to_graveyard(&mut state, front);
                     to_graveyard(&mut state, land);
                 }
-                let notes = state
-                    .engine
-                    .event_history
-                    .iter()
-                    .filter(|event| {
-                        matches!(
-                            event,
-                            mtg_kernel::event::CommittedEvent::LeftBattlefieldFaceV1 { .. }
-                        )
-                    })
-                    .count();
-                assert_eq!(notes, expected, "{context}");
+                assert_eq!(issue1823_notes(&state), expected, "{context}");
                 issue1823_finish(&mut state, false);
                 assert_eq!(
                     issue1823_elementals(&state),
@@ -1785,6 +1776,316 @@ fn issue1823_only_a_land_side_that_titania_sees_notes_its_face() {
                     "{context}"
                 );
             }
+        }
+    }
+}
+
+/// How often the game's history says which face of a permanent left.
+fn issue1823_notes(state: &GameState) -> usize {
+    use mtg_kernel::event::CommittedEvent::LeftBattlefieldFaceV1;
+    let history = &state.engine.event_history;
+    let faces = history
+        .iter()
+        .filter(|entry| matches!(entry, LeftBattlefieldFaceV1 { .. }));
+    faces.count()
+}
+
+/// `me`'s main phase, without Titania. Nissa, Who Shakes the World has made the
+/// land side of Witch Enchanter a creature that is still a land.
+fn issue1823_animated_land_side(me: PlayerId) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = me;
+    state.priority_player = me;
+    let nissa = put(&mut state, me, "Nissa, Who Shakes the World", Zone::Hand);
+    pool(&mut state, me, &[ManaColor::G, ManaColor::G], 3);
+    cast(&mut state, nissa, &[]);
+    settled(&mut state);
+    let land = issue1823_land_side(&mut state, me, WITCH);
+    activate(&mut state, nissa, 0, &[Target::Object(land)]);
+    settled(&mut state);
+    for card_type in [CardType::Creature, CardType::Land] {
+        assert!(engine::object_has_type(&state, land, card_type));
+    }
+    (state, land)
+}
+
+/// As `issue1823_animated_land_side`, with Titania. `me` has cast `aura` on the
+/// land, which takes its land type. Returns the game, the land and the Aura.
+fn issue1823_land_side_under(me: PlayerId, aura: &str) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, land) = issue1823_animated_land_side(me);
+    put(&mut state, me, TITANIA, Zone::Battlefield);
+    let aura = put(&mut state, me, aura, Zone::Hand);
+    pool(&mut state, me, &[ManaColor::W, ManaColor::U], 0);
+    cast(&mut state, aura, &[Target::Object(land)]);
+    settled(&mut state);
+    assert_eq!(zone(&state, aura), Zone::Battlefield);
+    assert!(!engine::object_has_type(&state, land, CardType::Land));
+    (state, land, aura)
+}
+
+/// How an Aura and the land side under it leave together.
+#[derive(Clone, Copy, Debug)]
+enum Together {
+    /// The opponent's Force of Vigor destroys both, one by one.
+    ForceOfVigor,
+    /// Bolas's Citadel sacrifices ten permanents, one by one.
+    Citadel,
+    /// One batch.
+    Batch,
+}
+
+/// Makes `leaving` leave in that order. `me` controls both.
+fn issue1823_leave(state: &mut GameState, me: PlayerId, leaving: [ObjectId; 2], how: Together) {
+    match how {
+        Together::ForceOfVigor => {
+            let opponent = me.opponent();
+            pass_until(state, |state| state.priority_player == opponent);
+            let force = put(state, opponent, "Force of Vigor", Zone::Hand);
+            pool(state, opponent, &[ManaColor::G, ManaColor::G], 2);
+            cast(state, force, &leaving.map(Target::Object));
+        }
+        Together::Citadel => {
+            let citadel = put(state, me, "Bolas's Citadel", Zone::Battlefield);
+            let mut chosen = leaving.to_vec();
+            for _ in 0..8 {
+                chosen.push(put(state, me, "Myr Enforcer", Zone::Battlefield));
+            }
+            activate(state, citadel, 0, &[]);
+            for card in chosen {
+                match next(state) {
+                    Decision::ChooseCostTargets { candidates, .. } => {
+                        assert!(candidates.contains(&card), "{card:?}");
+                        act(state, Action::ChooseCostTarget(card));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        Together::Batch => {
+            let moves = leaving.map(|card| ProposedEvent::zone_change(card, Zone::Graveyard));
+            event::propose_and_commit_batch(state, moves.to_vec());
+        }
+    }
+}
+
+/// The land side was no land as it left, because an Aura had taken that type. So
+/// Titania makes nothing, whichever of the two moves first, and the history
+/// doesn't say that a land side left.
+#[test]
+fn issue1823_titania_ignores_a_land_side_that_leaves_with_the_aura_on_it() {
+    for me in [P0, P1] {
+        for (name, how) in [
+            (SWIFT, Together::ForceOfVigor),
+            (SWIFT, Together::Citadel),
+            (SWIFT, Together::Batch),
+            (WITNESS, Together::Citadel),
+            (WITNESS, Together::Batch),
+        ] {
+            for aura_first in [true, false] {
+                for saved in [false, true] {
+                    let context = format!("{me:?}, {name}, {how:?}, {aura_first}, saved {saved}");
+                    let (mut state, land, aura) = issue1823_land_side_under(me, name);
+                    let mut leaving = [aura, land];
+                    if !aura_first {
+                        leaving.reverse();
+                    }
+                    issue1823_leave(&mut state, me, leaving, how);
+                    issue1823_finish(&mut state, saved);
+                    for card in leaving {
+                        assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
+                    }
+                    assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+                    assert_eq!(issue1823_notes(&state), 0, "{context}");
+                }
+            }
+        }
+    }
+}
+
+/// Once Swift Reconfiguration has gone, the land side is a land again. If it then
+/// dies, Titania makes one Elemental.
+#[test]
+fn issue1823_titania_counts_a_land_side_that_became_a_land_again() {
+    for me in [P0, P1] {
+        for saved in [false, true] {
+            let context = format!("{me:?}, saved {saved}");
+            let (mut state, land, aura) = issue1823_land_side_under(me, SWIFT);
+            to_graveyard(&mut state, aura);
+            issue1823_finish(&mut state, saved);
+            assert!(engine::object_has_type(&state, land, CardType::Land));
+            assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+            to_graveyard(&mut state, land);
+            issue1823_finish(&mut state, saved);
+            assert_eq!(
+                issue1823_elementals(&state),
+                issue1823_only(me, 1),
+                "{context}"
+            );
+            assert_eq!(issue1823_notes(&state), 1, "{context}");
+        }
+    }
+}
+
+/// A copy of a land side is its own card in the graveyard, and the history says
+/// nothing about its face. Thespian's Stage is a land there, so Titania counts it.
+/// Phantasmal Image and Phyrexian Metamorph aren't. All of that was so before.
+///
+/// Metamorph shows the front of the card here, whichever side it copies. The build
+/// with the December cards refuses both of these copies.
+#[test]
+fn issue1823_a_copy_of_a_land_side_leaves_no_note() {
+    for me in [P0, P1] {
+        for (name, elementals) in [
+            ("Thespian's Stage", 1),
+            ("Phantasmal Image", 0),
+            ("Phyrexian Metamorph", 0),
+        ] {
+            if cfg!(feature = "popular-202612-fixtures") && elementals == 0 {
+                continue;
+            }
+            for batch in [false, true] {
+                let context = format!("{me:?}, {name}, batch {batch}");
+                let (mut state, land) = issue1823_animated_land_side(me);
+                let copy = if name == "Thespian's Stage" {
+                    let stage = put(&mut state, me, name, Zone::Battlefield);
+                    pool(&mut state, me, &[], 2);
+                    activate(&mut state, stage, 0, &[Target::Object(land)]);
+                    settled(&mut state);
+                    stage
+                } else {
+                    // The animated land is the only creature or artifact there.
+                    let creature = put(&mut state, me, name, Zone::Hand);
+                    pool(&mut state, me, &[ManaColor::U], 3);
+                    cast(&mut state, creature, &[]);
+                    settle_with(&mut state, |_, decision| match decision {
+                        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                        Decision::ChooseEffectTargets { legal_targets, .. } => {
+                            assert!(legal_targets.contains(&Target::Object(land)));
+                            Action::ChooseEffectTarget(Target::Object(land))
+                        }
+                        other => first_answer(other),
+                    });
+                    creature
+                };
+                let live = state.objects.get(copy);
+                assert_eq!(
+                    (live.zone, live.card_def),
+                    (Zone::Battlefield, id(WITCH)),
+                    "{context}"
+                );
+                if name != "Phyrexian Metamorph" {
+                    assert_eq!(live.v4.face_index, 1, "{context}");
+                    assert!(engine::object_has_type(&state, copy, CardType::Land));
+                }
+                put(&mut state, me, TITANIA, Zone::Battlefield);
+                if batch {
+                    let moves = vec![ProposedEvent::zone_change(copy, Zone::Graveyard)];
+                    event::propose_and_commit_batch(&mut state, moves);
+                } else {
+                    to_graveyard(&mut state, copy);
+                }
+                assert_eq!(issue1823_notes(&state), 0, "{context}");
+                assert_eq!(state.objects.get(copy).card_def, id(name), "{context}");
+                issue1823_finish(&mut state, false);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, elementals),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// What holds for a Titania that leaves just before the land side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Departed {
+    /// Nothing special: her ability triggers.
+    Able,
+    /// Dress Down has taken her abilities.
+    NoAbilities,
+    /// Abhorrent Oculus manifested her.
+    FaceDown,
+    /// The opponent owns her. Her ability doesn't trigger here, as before.
+    Owned,
+}
+
+/// Puts such a Titania onto the battlefield under `me`'s control.
+fn issue1823_titania(state: &mut GameState, me: PlayerId, departed: Departed) -> ObjectId {
+    let opponent = me.opponent();
+    match departed {
+        Departed::Able => put(state, me, TITANIA, Zone::Battlefield),
+        Departed::NoAbilities => {
+            let titania = put(state, me, TITANIA, Zone::Battlefield);
+            let dress = put(state, me, "Dress Down", Zone::Hand);
+            pool(state, me, &[ManaColor::U], 1);
+            cast(state, dress, &[]);
+            settled(state);
+            titania
+        }
+        Departed::FaceDown => {
+            put(state, me, "Abhorrent Oculus", Zone::Battlefield);
+            for _ in 0..2 {
+                put(state, me, TITANIA, Zone::Library);
+            }
+            pass_until(state, |state| {
+                state.active_player == opponent
+                    && state.step == Step::Main1
+                    && state.priority_player == me
+            });
+            let battlefield = state.players[me.index()].battlefield.iter().copied();
+            let hidden: Vec<ObjectId> = battlefield
+                .filter(|&card| state.objects.get(card).v4.face_down_v1.is_some())
+                .collect();
+            assert_eq!(hidden.len(), 1);
+            assert_eq!(state.objects.get(hidden[0]).card_def, id(TITANIA));
+            hidden[0]
+        }
+        Departed::Owned => {
+            let titania = put(state, opponent, TITANIA, Zone::Exile);
+            event::propose_and_commit(
+                state,
+                ProposedEvent::zone_change_to_battlefield_under_controller(titania, me),
+            );
+            settle_first(state);
+            titania
+        }
+    }
+}
+
+/// Titania goes first and the land side after her, before the game looks for
+/// triggers. The history says which face left only if her ability triggers.
+#[test]
+fn issue1823_a_titania_that_does_not_trigger_leaves_no_note() {
+    for me in [P0, P1] {
+        for (departed, expected) in [
+            (Departed::Able, 1),
+            (Departed::NoAbilities, 0),
+            (Departed::FaceDown, 0),
+            (Departed::Owned, 0),
+        ] {
+            let context = format!("{me:?}, {departed:?}");
+            let mut state = plains();
+            state.active_player = me;
+            state.priority_player = me;
+            let titania = issue1823_titania(&mut state, me, departed);
+            let land = issue1823_land_side(&mut state, me, WITCH);
+            issue1823_finish(&mut state, false);
+            let live = state.objects.get(titania);
+            assert_eq!(
+                (live.zone, live.controller),
+                (Zone::Battlefield, me),
+                "{context}"
+            );
+            to_graveyard(&mut state, titania);
+            to_graveyard(&mut state, land);
+            assert_eq!(issue1823_notes(&state), expected, "{context}");
+            issue1823_finish(&mut state, false);
+            assert_eq!(
+                issue1823_elementals(&state),
+                issue1823_only(me, expected),
+                "{context}"
+            );
         }
     }
 }

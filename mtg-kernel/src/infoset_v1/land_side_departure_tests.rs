@@ -53,6 +53,21 @@ fn game(me: PlayerId, watcher: PlayerId) -> (GameState, [Vec<u16>; 2], ObjectId)
     (state, lists, witch)
 }
 
+/// The permanents whose face the game's history names as they left.
+fn noted(state: &GameState) -> Vec<(ObjectId, u32)> {
+    let history = state.engine.event_history.iter();
+    history
+        .filter_map(|event| match *event {
+            CommittedEvent::LeftBattlefieldFaceV1 {
+                object,
+                zone_change_count,
+                ..
+            } => Some((object, zone_change_count)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Passes until the stack is empty.
 fn settle(state: &mut GameState) {
     for _ in 0..16 {
@@ -75,7 +90,9 @@ fn settle(state: &mut GameState) {
 fn issue1823_an_export_with_titanias_trigger_makes_the_elemental() {
     let template = import_template();
     for me in SEATS {
-        let (state, lists, _) = game(me, me);
+        let (state, lists, witch) = game(me, me);
+        assert_eq!(noted(&state).len(), 1, "{me:?}");
+        assert_eq!(noted(&state)[0].0, witch, "{me:?}");
         for viewer in SEATS {
             let mut exported = 0;
             for (mode, export) in EXPORT_MODES {
@@ -86,6 +103,7 @@ fn issue1823_an_export_with_titanias_trigger_makes_the_elemental() {
                     Err(error) => panic!("{at}: {error:?}"),
                 };
                 exported += 1;
+                assert_eq!(noted(&out.state).len(), 1, "{at}: the note is exported");
                 let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
                 let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
                 let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
@@ -100,7 +118,8 @@ fn issue1823_an_export_with_titanias_trigger_makes_the_elemental() {
 
 /// The note names a card that can go back to a hidden zone. Each version then
 /// exports or refuses the game as it does if only the opponent has a Titania,
-/// which leaves no note.
+/// which leaves no note. Once the card is shuffled into the library, the exported
+/// note names a placeholder and not the card in the library.
 #[test]
 fn issue1823_the_note_of_a_land_side_refuses_no_export() {
     for me in SEATS {
@@ -112,16 +131,29 @@ fn issue1823_the_note_of_a_land_side_refuses_no_export() {
                     propose_and_commit(&mut state, ProposedEvent::zone_change(witch, to));
                     settle(&mut state);
                 }
-                let notes = state
-                    .engine
-                    .event_history
-                    .iter()
-                    .filter(|event| matches!(event, CommittedEvent::LeftBattlefieldFaceV1 { .. }))
-                    .count();
-                assert_eq!(notes, usize::from(watcher == me), "{me:?}, {to:?}");
+                if to == Zone::Library {
+                    state.shuffle_library(me).unwrap();
+                }
+                let expected = usize::from(watcher == me);
+                assert_eq!(noted(&state).len(), expected, "{me:?}, {to:?}");
                 SEATS.map(|viewer| {
-                    EXPORT_MODES
-                        .map(|(_, export)| export(&token_input(&state, viewer, &lists)).is_ok())
+                    EXPORT_MODES.map(|(mode, export)| {
+                        let at = format!("{me:?}, {to:?}, {mode}, {viewer:?}");
+                        let Ok(out) = export(&token_input(&state, viewer, &lists)) else {
+                            return false;
+                        };
+                        let notes = noted(&out.state);
+                        assert_eq!(notes.len(), expected, "{at}");
+                        for (object, zone_change_count) in notes {
+                            let zone = out.state.objects.get(object).zone;
+                            if to == Zone::Library {
+                                assert_eq!((zone, zone_change_count), (Zone::Command, 0), "{at}");
+                            } else if to == Zone::Graveyard {
+                                assert_eq!(zone, Zone::Graveyard, "{at}");
+                            }
+                        }
+                        true
+                    })
                 })
             });
             assert_eq!(noted, plain, "{me:?}, {to:?}");
