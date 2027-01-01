@@ -15,7 +15,7 @@ use crate::card_def::{
 };
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, EffectTargetCandidate,
-    EffectTargetSelectionPurpose, ExecCtx, PendingEffectChoice, PlayerRef,
+    EffectTargetSelectionPurpose, ExecCtx, ObjectSelectionActionV1, PendingEffectChoice, PlayerRef,
 };
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
@@ -878,6 +878,79 @@ pub(crate) fn validate_selection(
         if !binding_live(state, *binding) {
             return Err("eternal choice candidate left its zone".to_string());
         }
+    }
+    // An older save may offer a spell without a land to sacrifice for it, or
+    // leave out a spell that has one now. Both stop before an answer counts.
+    let lacks_land = choice.candidates.iter().any(|&candidate| {
+        dungeons::resolution_cast_card(choice, &[candidate]).is_some_and(|card| {
+            crate::engine::lacks_lands_to_cast_v1(state, choice.player, card.object)
+        })
+    });
+    if lacks_land {
+        return Err("eternal choice offers a spell without a land to sacrifice".to_string());
+    }
+    if crate::eternal_cube_c9a_v1::leaves_out_a_land_spell(state, choice) {
+        return Err("eternal choice leaves out a spell that can be cast".to_string());
+    }
+    Ok(())
+}
+
+/// Checks that a cast which the last answer chose still has its land to
+/// sacrifice. The interpreter uses the answer up before it starts the cast, so
+/// an older save without the land has to stop here.
+pub(crate) fn validate_answered_cast(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Result<(), String> {
+    if pending.choice.is_some() {
+        return Ok(());
+    }
+    let card = match pending.frames.last() {
+        Some(EffectFrame::Program { op, .. }) => return validate_offered_cast(state, pending, op),
+        Some(EffectFrame::EternalSelectionV1 { choice, selected }) => {
+            dungeons::resolution_cast_card(choice, selected)
+        }
+        Some(EffectFrame::ExilePlay { choice, play: true }) => choice.card,
+        Some(EffectFrame::ExileBatchSelect { selected, .. }) => selected.first().copied(),
+        Some(EffectFrame::ApplySelectedObjectsV1 { rule, selected, .. })
+            if rule.action == ObjectSelectionActionV1::CastFromGraveyardV1 =>
+        {
+            selected.first().copied()
+        }
+        _ => None,
+    };
+    let player = pending.ctx.controller;
+    let lacks_land = |card: EffectObjectBinding| {
+        crate::engine::lacks_lands_to_cast_v1(state, player, card.object)
+    };
+    if card.is_some_and(lacks_land) {
+        return Err("the chosen spell has no land to sacrifice".to_string());
+    }
+    Ok(())
+}
+
+/// Checks that a cast `op` offers with a yes or no still has its land to
+/// sacrifice. An older save may offer one without, and Amped Raptor takes the
+/// energy first.
+pub(crate) fn validate_offered_cast(
+    state: &GameState,
+    pending: &EffectContinuation,
+    op: &EffectOp,
+) -> Result<(), String> {
+    use crate::eternal_e9b_v1::E9bOpV1;
+    use crate::eternal_legacy_e5b_v1::E5bOpV1;
+    use crate::eternal_legacy_e7a_v1::E7aOpV1;
+    let EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op)) = op else {
+        return Ok(());
+    };
+    let card = match op {
+        EternalOpV1::E5bV1(E5bOpV1::RaptorCastV1 { card })
+        | EternalOpV1::E9bV1(E9bOpV1::CascadeCastV1 { card }) => card.object,
+        EternalOpV1::E7aV1(E7aOpV1::SuspendCastV1 { card }) => card.object,
+        _ => return Ok(()),
+    };
+    if crate::engine::lacks_lands_to_cast_v1(state, pending.ctx.controller, card) {
+        return Err("the offered spell has no land to sacrifice".to_string());
     }
     Ok(())
 }

@@ -35,6 +35,13 @@ fn observe(state: &GameState, player: PlayerId) -> Result<(), String> {
         .map_err(|error| format!("{error:?}"))
 }
 
+/// What the Cube policy sees beside the game itself.
+fn observe_cube(state: &GameState, player: PlayerId) -> Result<(), String> {
+    crate::rl::policy_observation_extensions_cube_v1(state, player)
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
 /// Advances to a player's priority, where that player can read the game and a
 /// save of it, and the save plays on. Returns the player.
 fn priority(state: &mut GameState) -> PlayerId {
@@ -1086,6 +1093,56 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
     }
 }
 
+/// Commandeer takes a Counterspell whose only target was Recall, which has left
+/// the stack. No other spell can be its target, so it stays and nobody is asked
+/// (#1353). A prompt that offered Recall alone could not be shown to a player.
+#[test]
+fn issue1353_commandeer_takes_a_counterspell_whose_target_left_the_stack() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut state, recall) = prepared_recall_on_the_stack(caster);
+        let cards = ["Counterspell", "Counterspell"];
+        let [lower, upper] = give(&mut state, other, cards, &[ManaColor::U; 4], 0);
+        cast_at(&mut state, other, lower, recall);
+        cast_at(&mut state, other, upper, recall);
+        resolve_top(&mut state);
+        let [row] = state.stack.as_slice() else {
+            panic!("only one Counterspell is left: {:?}", state.stack);
+        };
+        assert_eq!(row.source, lower);
+        let id = row.v4.stack_item_id;
+        let contracts = row.v4.target_contracts.clone();
+
+        let blue = [ManaColor::U; 2];
+        let [commandeer] = give(&mut state, caster, ["Commandeer"], &blue, 5);
+        cast_at(&mut state, caster, commandeer, lower);
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if !matches!(decision, Decision::CastSpellOrPass { .. }) {
+                for player in [P0, P1] {
+                    let shown = [observe(&state, player), observe_cube(&state, player)];
+                    assert_eq!(shown, [Ok(()), Ok(())], "{player:?} at {decision:?}");
+                }
+                panic!("nobody can change the target: {decision:?}");
+            }
+            if state.objects.get(commandeer).zone == Zone::Graveyard {
+                break;
+            }
+            pass(&mut state);
+        }
+        assert_eq!(priority(&mut state), caster);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the Counterspell is left: {:?}", state.stack);
+        };
+        assert_eq!((row.v4.stack_item_id, row.controller), (id, caster));
+        assert_eq!(row.v4.target_contracts, contracts);
+        assert_eq!(named(&state, id, recall).len(), 1);
+        resolve_top(&mut state);
+        assert!(state.stack.is_empty());
+        assert!(state.players[other.index()].graveyard.contains(&lower));
+    }
+}
+
 /// New targets for a spell with several can name a ceased Prepare copy again.
 /// P1 casts Mystic Confluence at Recall and at P0's Myr Enforcer, then counters
 /// Recall. P0 takes the Confluence with Commandeer and moves only its second
@@ -1137,22 +1194,19 @@ fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
                     ..
                 } => {
                     assert_eq!(chooser, player);
-                    // No other spell can be countered, so Recall stays.
-                    let choice = if answered == 0 {
-                        assert_eq!(legal_targets, [Target::Object(recall)]);
-                        recall
-                    } else {
-                        target
-                    };
+                    // No other spell can be countered, so Recall stays and
+                    // only the creature is chosen.
+                    assert!(!legal_targets.contains(&Target::Object(recall)));
+                    assert_eq!(observe(&state, player), Ok(()));
                     assert_restores(&state);
-                    let action = Action::ChooseEffectTarget(Target::Object(choice));
+                    let action = Action::ChooseEffectTarget(Target::Object(target));
                     issue_and_step_for_test(&mut state, action).unwrap();
                     answered += 1;
                 }
                 other => panic!("expected Commandeer's target choices: {other:?}"),
             }
         }
-        assert_eq!(answered, 2);
+        assert_eq!(answered, 1);
         assert_eq!(state.objects.get(commandeer).zone, Zone::Graveyard);
         let [row] = state.stack.as_slice() else {
             panic!("only the Confluence is left: {:?}", state.stack);
@@ -1235,16 +1289,17 @@ fn a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again() 
     let cards = ["Commandeer"];
     let [commandeer] = give(&mut state, P0, cards, &[blue; 2], 5);
     cast_at(&mut state, P0, commandeer, revelation);
-    for choice in [spell, Target::Player(P1)] {
-        let decision = pass_until_stack_resolves(&mut state);
-        let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
-            panic!("expected Commandeer's target choices: {decision:?}");
-        };
-        assert!(legal_targets.contains(&choice));
-        assert_restores(&state);
-        let action = Action::ChooseEffectTarget(choice);
-        issue_and_step_for_test(&mut state, action).unwrap();
-    }
+    // Recall can only stay, so only the player is chosen.
+    let decision = pass_until_stack_resolves(&mut state);
+    let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
+        panic!("expected Commandeer's target choice: {decision:?}");
+    };
+    assert!(!legal_targets.contains(&spell));
+    assert!(legal_targets.contains(&Target::Player(P1)));
+    assert_eq!(observe(&state, P0), Ok(()));
+    assert_restores(&state);
+    let action = Action::ChooseEffectTarget(Target::Player(P1));
+    issue_and_step_for_test(&mut state, action).unwrap();
     assert_eq!(priority(&mut state), P0);
     let [row] = state.stack.as_slice() else {
         panic!("only the Revelation is left: {:?}", state.stack);
@@ -1514,4 +1569,73 @@ fn an_aang_trigger_at_a_ceased_prepared_recall_exiles_nothing() {
     assert!(state.stack.is_empty());
     assert_eq!(state.objects.get(aang).zone, Zone::Battlefield);
     assert!(!state.exile.contains(&recall));
+}
+
+/// The row of a resolving Counterspell is kept for another one that targets it
+/// (#1346). It is no part of the game: a save, a hash and a comparison don't
+/// know it, and it is gone when the resolution ends.
+#[test]
+fn issue1346_the_held_row_of_a_resolving_spell_is_no_part_of_the_game() {
+    let held = |state: &GameState| state.engine.event_history.held_row_v1().is_some();
+    let (mut state, recall) = prepared_recall_on_the_stack(P0);
+    let [lower] = give(&mut state, P1, ["Counterspell"], &[ManaColor::U; 2], 0);
+    cast_at(&mut state, P1, lower, recall);
+    let [upper] = give(&mut state, P0, ["Counterspell"], &[ManaColor::U; 2], 0);
+    cast_at(&mut state, P0, upper, lower);
+    misdirect(&mut state, lower, Target::Object(upper));
+    assert_eq!(priority(&mut state), P0);
+    assert!(!held(&state));
+
+    // As it resolves, the upper one is off the stack.
+    let mut running = state.clone();
+    let row = running.stack.pop().unwrap();
+    assert_eq!(row.source, upper);
+    let aimed_at_it = running.stack.last().unwrap().clone();
+    assert_eq!(aimed_at_it.source, lower);
+    assert_eq!(check(&aimed_at_it, &running), refused(MISSING));
+    let without = running.clone();
+    hold_resolving_row_v1(&mut running, &row);
+    assert!(held(&running));
+    assert_eq!(check(&aimed_at_it, &running), Ok(()));
+    assert_eq!(running, without);
+    assert_eq!(running.state_hash(), without.state_hash());
+    let saves = [&running, &without].map(|state| serde_json::to_vec(state).unwrap());
+    assert_eq!(saves[0], saves[1]);
+    let loaded = serde_round_trip(&running);
+    assert!(!held(&loaded));
+    assert_eq!(check(&aimed_at_it, &loaded), refused(MISSING));
+
+    // Back on the stack for a prompt it counts once. Another row for the same
+    // spell is still one too many.
+    let mut back = running.clone();
+    back.stack.push(row.clone());
+    assert_eq!(check(&aimed_at_it, &back), Ok(()));
+    let mut other = row.clone();
+    other.controller = P1;
+    let mut twice = running.clone();
+    twice.stack.push(other);
+    assert!(check(&aimed_at_it, &twice).is_err());
+
+    // Nothing is kept for a spell that nothing on the stack targets.
+    let mut alone = without.clone();
+    alone.stack.pop();
+    hold_resolving_row_v1(&mut alone, &row);
+    assert!(!held(&alone));
+
+    let mut ended = without;
+    dropping_held_row_v1(&mut ended, |state| {
+        hold_resolving_row_v1(state, &row);
+        assert!(state.engine.event_history.held_row_v1().is_some());
+    });
+    assert!(!held(&ended));
+
+    resolve_top(&mut state);
+    assert!(!held(&state));
+    let [left] = state.stack.as_slice() else {
+        panic!("only Recall is left: {:?}", state.stack);
+    };
+    assert_eq!(left.source, recall);
+    for spell in [lower, upper] {
+        assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+    }
 }

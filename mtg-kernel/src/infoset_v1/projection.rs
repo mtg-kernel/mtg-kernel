@@ -514,6 +514,12 @@ pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     !listed
 }
 
+/// Whether `row` is a waiting ward. Its source is the permanent it belongs to.
+pub(crate) fn waiting_ward_v1(row: &crate::state::StackItem) -> bool {
+    let effect = row.inline_effect.as_ref();
+    effect.is_some_and(crate::rl::is_ward_payment_v1)
+}
+
 fn project_versioned(
     state: &GameState,
     journal: &[ObservationNoteV1],

@@ -7521,7 +7521,7 @@ pub(crate) fn validate_ward_targeter_provenance(
         controller: target_controller,
         zone: Zone::Battlefield,
         zone_change_count,
-        spell_copy_origin: None,
+        ..
     } = ward_target
     else {
         return Err("Ward lost its battlefield-permanent target contract".to_string());
@@ -7551,6 +7551,9 @@ pub(crate) fn validate_ward_targeter_provenance(
         || (same_incarnation && !on_battlefield)
     {
         return Err("Ward source incarnation metadata is inconsistent".to_string());
+    }
+    if !crate::engine::ward_copy_record_holds(state, ward_target, targeting_stack_item) {
+        return Err("Ward source is not the copied spell that its record names".to_string());
     }
 
     let matches = state
@@ -11759,6 +11762,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     alesha_optional_v1::validate_continuation(state, pending)?;
     crate::frenzied_goblin_v1::validate_continuation(state, pending)?;
     validate_answered_choice_guard(state, pending)?;
+    crate::eternal_cards_v1::e3::validate_answered_cast(state, pending)?;
     nonland_copy_v1::validate_boundary(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     if let Some((
@@ -13625,6 +13629,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             EffectOptionChoicePurpose::Generic => {
                 for option in options {
                     validate_resumable_program(option)?;
+                    crate::eternal_cards_v1::e3::validate_offered_cast(state, pending, option)?;
                 }
             }
             EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from } => {
@@ -18788,25 +18793,33 @@ fn drive_resumable_in_departure_scope_v1(
                             && live.zone_change_count == contract.zone_change_count
                     }
                 };
-                let player = continuation.ctx.controller;
-                let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
-                    continue;
+                // The exploring permanent's controller reveals and chooses
+                // (701.44a), even if another player controls the ability.
+                let player = if explorer_on_battlefield {
+                    state.objects.get(target).controller
+                } else {
+                    continuation.ctx.controller
                 };
-                // spellbench-public-reveal: public reveal to both players.
-                state.reveal_library_top(PlayerId::P0, player, 1);
-                state.reveal_library_top(PlayerId::P1, player, 1);
-                let top_def =
-                    &crate::card_def::CARD_DEFS[state.objects.get(top.object).card_def as usize];
-                if top_def.has_type(CardType::Land) {
-                    event::propose_and_commit(
-                        state,
-                        event::ProposedEvent::zone_change_preserving_known_identity(
-                            top.object,
-                            Zone::Hand,
-                        ),
-                    );
-                    continue;
+                let top = bind_library_top(state, player, 1).into_iter().next();
+                if let Some(top) = top {
+                    // spellbench-public-reveal: public reveal to both players.
+                    state.reveal_library_top(PlayerId::P0, player, 1);
+                    state.reveal_library_top(PlayerId::P1, player, 1);
+                    let top_def = &crate::card_def::CARD_DEFS
+                        [state.objects.get(top.object).card_def as usize];
+                    if top_def.has_type(CardType::Land) {
+                        event::propose_and_commit(
+                            state,
+                            event::ProposedEvent::zone_change_preserving_known_identity(
+                                top.object,
+                                Zone::Hand,
+                            ),
+                        );
+                        continue;
+                    }
                 }
+                // No land was revealed. That includes an empty library
+                // (609.3, 701.44a).
                 if explorer_on_battlefield {
                     if crate::doubling_season_v48::requires_successor(state) {
                         event::add_plus_one_counters(state, target, player, 1)?;
@@ -18815,6 +18828,10 @@ fn drive_resumable_in_departure_scope_v1(
                         *counters = counters.checked_add(1).ok_or("Explore +1/+1 counter overflow")?;
                     }
                 }
+                let Some(top) = top else {
+                    // Without a card there is nothing to choose.
+                    continue;
+                };
                 let canonical_path = path.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseOption {
                     player,
@@ -18863,7 +18880,7 @@ fn drive_resumable_in_departure_scope_v1(
                 }
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
                     // Empty library ends the look silently, same shortcut
-                    // Scry and Explore use.
+                    // Scry uses.
                     continue;
                 };
                 // Surveil is a private look: unlike Explore, nothing here is
