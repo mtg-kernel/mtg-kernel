@@ -564,10 +564,16 @@ pub(crate) fn stage(
     }
     // Capture the parent's preceding events before a child cast can change
     // their trigger conditions. Placement still waits for the whole parent.
+    // The capture also forgets who cast a spell that Commandeer took, as the
+    // resolving spell is off the stack. That spell goes back there (#1655).
+    let caster = crate::eternal_vintage_e7b_v1::spell_caster(state, &continuation.resolving_item);
     let captures = trigger::capture_triggers_without_sba(state);
     crate::step_bound_v1::crossed_native_v1(state)?;
     if state.engine.halted.is_some() {
         return Err("resolution play could not capture preceding triggers".into());
+    }
+    if let Some(caster) = caster {
+        crate::eternal_vintage_e7b_v1::note_spell_caster(state, parent, caster);
     }
     let kicked_source = state.engine.pending_kicked_source.take();
     state
