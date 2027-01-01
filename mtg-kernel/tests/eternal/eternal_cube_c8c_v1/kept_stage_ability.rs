@@ -374,3 +374,78 @@ fn issue1557_load_refuses_a_mark_that_does_not_fit() {
         assert!(loads(&stale));
     }
 }
+
+/// While Absorbing Man is tapped, the kept Stage ability stays on his copy but
+/// is not offered in the menu until he untaps. The same holds after he pays to
+/// copy another land and untaps on his next turn.
+#[test]
+fn issue1557_tapped_absorbing_man_keeps_the_ability_until_untap() {
+    for actor in [P0, P1] {
+        let (mut state, [man, stage, sea]) = man_copies_the_land(actor, true);
+        act(&mut state, Action::ActivateManaAbilityChoice(man, ManaColor::U));
+        for state in [reload(&state), state.clone()] {
+            assert!(state.objects.get(man).tapped);
+            let mut save = serde_json::to_value(&state).unwrap();
+            assert_eq!(saved_copy(&mut save)[MARK], Value::Bool(true));
+            assert!(!offers_kept(&state, man, VOLCANIC));
+        }
+
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let key = put(&mut state, actor, "Voltaic Key", Zone::Battlefield);
+        activate(&mut state, coating, 0, &[Target::Object(man)]);
+        settled(&mut state);
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, key, 0, &[Target::Object(man)]);
+        settled(&mut state);
+        for state in [reload(&state), state.clone()] {
+            assert!(!state.objects.get(man).tapped);
+            assert!(offers_kept(&state, man, VOLCANIC));
+        }
+
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, man, kept(VOLCANIC), &[Target::Object(sea)]);
+        settled(&mut state);
+        for state in [reload(&state), state.clone()] {
+            assert!(state.objects.get(man).tapped);
+            is_a(&state, man, SEA);
+            assert!(!offers_kept(&state, man, SEA));
+        }
+        live_and_reloaded(state, actor, |state| {
+            let sources = precombat_main_choices(state, actor, stage);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            assert!(!state.objects.get(man).tapped);
+            is_a(state, man, SEA);
+            assert!(offers_kept(state, man, SEA));
+        });
+    }
+}
+
+/// If Absorbing Man leaves the battlefield and returns as a new incarnation,
+/// he has no kept Stage ability on his own and gets none from copying a plain
+/// land.
+#[test]
+fn issue1557_new_incarnation_of_absorbing_man_does_not_keep_the_ability() {
+    for actor in [P0, P1] {
+        let (mut state, [man, _, sea]) = man_copies_the_land(actor, true);
+        assert!(offers_kept(&state, man, VOLCANIC));
+        let old_stay = state.objects.get(man).zone_change_count;
+        die(&mut state, man);
+        let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(man)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, man), Zone::Battlefield);
+        assert_eq!(state.objects.get(man).zone_change_count, old_stay + 2);
+        for state in [reload(&state), state.clone()] {
+            is_a(&state, man, MAN);
+            assert!(!offers_kept(&state, man, MAN));
+        }
+        live_and_reloaded(state, actor, |state| {
+            assert_eq!(precombat_main_choices(state, actor, sea), [man]);
+            assert_eq!(state.objects.get(man).card_def, id(SEA));
+            assert!(!offers_kept(state, man, SEA));
+            let mut save = serde_json::to_value(state).unwrap();
+            assert!(!saved_copy(&mut save).contains_key(MARK));
+        });
+    }
+}
