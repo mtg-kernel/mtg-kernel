@@ -416,12 +416,12 @@ class AdmissionTests(QueueCase):
             self.assertEqual(slots.EXIT_HELD, queue.main(self.cli()[4:]))
         self.assertEqual([], self.rows())
 
-    def test_interrupted_owner_leaves_hold_and_broken_progress_pipe_is_nonfatal(self):
+    def test_interrupted_owner_leaves_hold(self):
         def interrupt(*a, claim_id, on_claim, **kw):
             self.cpu(claim_id)
             on_claim({"id": claim_id, "cores": self.cpus[:1]})
             raise KeyboardInterrupt
-        with patch.object(slots, "run", side_effect=interrupt), patch("builtins.print", side_effect=BrokenPipeError), \
+        with patch.object(slots, "run", side_effect=interrupt), \
                 patch.object(resources, "available_memory", return_value=(2048, 2048)), \
                 self.assertRaises(KeyboardInterrupt):
             queue.main(self.cli()[4:])
@@ -441,6 +441,20 @@ class AdmissionTests(QueueCase):
 
 class ProcessTests(QueueCase):
     """Use the same adapter from unrelated working directories in a private registry."""
+
+    def test_broken_progress_pipe_cannot_change_process_exit(self):
+        for options in ((), ("--wait-timeout", "10")):
+            with self.subTest(options=options):
+                read, write = os.pipe()
+                os.close(read)
+                try:
+                    result = subprocess.run(self.cli(*options, script="raise SystemExit(19)"),
+                                            cwd=self.root, stderr=write, timeout=30)
+                finally:
+                    os.close(write)
+                self.assertFalse(self.rows())
+                self.assertFalse(list(self.folder.glob("claim-*.json")))
+                self.assertEqual(result.returncode, 19)
 
     @unittest.skipUnless(sys.platform == "linux", "POSIX parent traversal through a symlink")
     def test_stop_beyond_symlink_parent_blocks_both_paths(self):

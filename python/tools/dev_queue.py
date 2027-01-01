@@ -25,9 +25,12 @@ from dev_queue_resources import Busy, Demand, ID, Policy, decode, present
 
 
 def report(**fields):
+    # A failed buffered stderr flush can be retried during Python shutdown,
+    # replacing the child's actual exit code with 120. Keep events unbuffered.
     try:
-        print(json.dumps(fields), file=sys.stderr, flush=True)
-    except OSError:
+        if sys.stderr is not None:
+            os.write(sys.stderr.fileno(), (json.dumps(fields) + "\n").encode("ascii"))
+    except (OSError, ValueError):
         pass  # A closed progress pipe cannot change admission or the command's result.
 
 

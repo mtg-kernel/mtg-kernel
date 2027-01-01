@@ -34,11 +34,13 @@ for every volume that can grow, including scratch, logs and build output.
 Include turnover. A zero declares no growth. Pass `--build-jobs N` for every
 compiler invocation, including wrappers. The default is zero. The adapter
 sets `CARGO_BUILD_JOBS` for builds. Other programs and wrappers must honor
-their declared budgets. Admission checks cannot enforce OS memory or write quotas. Supply each applicable `--stop-file`. A STOP blocks admission and
+their declared budgets. Admission checks cannot enforce OS memory or write
+quotas. Supply each applicable `--stop-file`. A STOP blocks admission and
 launch. Keep the job's own runtime STOP handling and all existing limits.
 
-The child inherits standard input and output. Queue events are JSON lines
-on standard error alongside child diagnostics. Match `admitted` to `released`
+The child inherits standard input and output. Queue events are unbuffered
+JSON lines on standard error alongside child diagnostics. Closing the event
+pipe cannot replace the command's status. Match `admitted` to `released`
 by ID. The latter reports the actual exit status, `run_seconds` through
 return and `total_seconds` including the queue. Initial `queued_seconds`
 ends at the resource grant. Measure time to a verified result across **all**
