@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import sys
+import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -176,13 +179,17 @@ class Policy:
     cargo_cache: Path | None
     legacy_dir: Path | None
     receipts_dir: Path | None
+    windows_rustc_memory: bool = False
 
     @classmethod
     def load(cls, data: dict) -> Policy:
         required = {"version", "ram_reserve_mib", "commit_reserve_mib", "build_jobs", "volumes"}
-        optional = {"compiler_locks", "legacy", "legacy_dir", "receipts_dir", "cargo_cache"}
+        optional = {"compiler_locks", "legacy", "legacy_dir", "receipts_dir", "cargo_cache",
+                    "windows_rustc_memory"}
         if not required <= data.keys() or data.keys() - required - optional:
             raise ValueError("missing or unexpected dev queue policy fields")
+        if type(data.get("windows_rustc_memory", False)) is not bool:
+            raise ValueError("windows_rustc_memory must be a boolean")
         count(data["version"], "policy version", 1, 1)
         if not isinstance(data["volumes"], dict) or not data["volumes"]:
             raise ValueError("configure at least one volume")
@@ -218,7 +225,8 @@ class Policy:
                    count(data["commit_reserve_mib"], "commit reserve"),
                    count(data["build_jobs"], "host build jobs", 0, 4),
                    volumes, tuple(map(path_value, locks)), allowances,
-                   folders.get("cargo_cache"), folders.get("legacy_dir"), folders.get("receipts_dir"))
+                   folders.get("cargo_cache"), folders.get("legacy_dir"), folders.get("receipts_dir"),
+                   data.get("windows_rustc_memory", False))
 
     def declaration(self, key: str) -> Legacy | None:
         """Look up one exact live ID, never a lane default or a waiting job."""
@@ -231,12 +239,11 @@ class Policy:
                 return Legacy.load(decode(path.read_bytes()), self.volumes)
         return fixed
 
-    def check(self, job: Demand, active: list[Demand]) -> None:
+    def check(self, job: Demand, active: list[Demand], *, build_claim=None, owners=()) -> None:
         """Charge each admitted job once, even while suspended or draining.
 
-        No process measurement attributes writes to a particular job. Reserve the
-        full declared remaining growth until return, conservatively, even if some
-        already appears in the OS reading. Queued jobs consume nothing.
+        Always reserve full writes. Only a verified running compiler can
+        reduce prospective memory growth. Queued jobs consume nothing.
         """
         job.validate(self.volumes)
         if job.build_jobs > self.build_jobs:
@@ -254,9 +261,16 @@ class Policy:
                 raise Busy("compiler capacity")
         ram, commit = available_memory()
         demand = [job, *active]
-        if sum(d.ram_mib for d in demand) + self.ram_reserve_mib > ram:
+        need_ram = sum(d.ram_mib for d in demand) + self.ram_reserve_mib
+        need_commit = sum(d.commit_mib for d in demand) + self.commit_reserve_mib
+        if (self.windows_rustc_memory and build_claim is not None
+                and (need_ram > ram or need_commit > commit)):
+            builds = [d for d in active if d.build_jobs]
+            if len(builds) == 1:
+                ram, commit = _with_compiler(build_claim, owners, builds[0], (ram, commit))
+        if need_ram > ram:
             raise Busy("RAM")
-        if sum(d.commit_mib for d in demand) + self.commit_reserve_mib > commit:
+        if need_commit > commit:
             raise Busy("commit")
         for label, (path, reserve) in self.volumes.items():
             if not job.writes_mib.get(label):
@@ -266,3 +280,112 @@ class Policy:
                 raise Busy(f"disk {label}")
         if job.build_jobs and any(compiler_busy(path) for path in self.compiler_locks):
             raise Busy("external compiler lock")
+
+
+def _rustc_path(table, root, owners):
+    """Return just one unambiguous path, supervisor first. PIDs alone are not proof."""
+    if root not in table or root not in owners or len(set(owners)) != len(owners):
+        return ()
+    result = ()
+    for pid, (_, name) in table.items():
+        if name != "rustc.exe":
+            continue
+        path = []
+        while pid and pid in table and pid not in path:
+            path.append(pid)
+            pid = table[pid][0]
+        if root not in path:
+            continue
+        if result or pid in path or set(path).intersection(owners) != {root}:
+            return ()
+        result = tuple(reversed(path[:path.index(root) + 1]))
+    return result if len(result) > 1 else ()
+
+
+class _Counters(ctypes.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX2. Neither peak nor shared pages are private usage.
+    _fields_ = [("cb", ctypes.c_uint32), ("faults", ctypes.c_uint32),
+                ("peak", ctypes.c_size_t), ("working", ctypes.c_size_t),
+                ("quotas", ctypes.c_size_t * 4), ("charge", ctypes.c_size_t),
+                ("peak_charge", ctypes.c_size_t), ("private", ctypes.c_size_t),
+                ("resident", ctypes.c_size_t), ("shared", ctypes.c_uint64)]
+
+
+def _private_memory(slots, handle):
+    query = slots._fn(slots._k32, "K32GetProcessMemoryInfo", ctypes.c_int, slots.HANDLE,
+                      ctypes.POINTER(_Counters), ctypes.c_uint32)
+    info = _Counters()
+    info.cb = ctypes.sizeof(info)
+    if (not query(handle, ctypes.byref(info), info.cb) or info.cb != ctypes.sizeof(info)
+            or not 0 < info.resident <= info.working or not info.private):
+        raise OSError("private compiler memory unavailable")
+    return info.resident, info.private, info.faults
+
+
+def _with_compiler(claim, owners, build, free):
+    """Only try the shortfall path on an opted-in native Windows installation."""
+    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        return free
+    import host_slots_v1 as slots
+    try:
+        return _sample_compiler(slots, claim, owners, build, free)
+    except (OSError, AttributeError, OverflowError):
+        # Access denied, unsupported counters, disappearing process, etc.
+        return free
+
+
+def _sample_compiler(slots, claim, owners, build, free):
+    deadline = claim.get("deadline_mono")
+    if (claim.get("state") != "running" or claim.get("background") is not False
+            or claim.get("shared", False) is not False or claim.get("draining", False) is not False
+            or type(deadline) not in (float, int) or not math.isfinite(deadline)
+            or deadline <= time.monotonic() or max(claim["cores"]) >= 64):
+        return free
+    root = claim["pid"]
+    path = _rustc_path(slots.process_table(), root, owners)
+    if not path:
+        return free
+    mask = sum(1 << cpu for cpu in claim["cores"])
+    with ExitStack() as stack:
+        handles = []
+        previous = 0
+        for pid in path:
+            h = slots._OpenProcess(slots.PROCESS_QUERY_LIMITED_INFORMATION | slots.SYNCHRONIZE, False, pid)
+            if not h:
+                return free
+            stack.callback(slots._CloseHandle, h)
+            birth = slots._creation_of(h)
+            if not birth or birth <= previous or (pid == root and birth != claim["creation_time"]):
+                return free
+            previous = birth
+            handles.append(h)
+        # The first snapshot may describe a recycled PID. Check every edge
+        # again while holding all the corresponding live process handles.
+        if path != _rustc_path(slots.process_table(), root, owners):
+            return free
+        for h in handles:
+            actual, system = ctypes.c_size_t(), ctypes.c_size_t()
+            if (not slots._GetProcessAffinityMask(h, ctypes.byref(actual), ctypes.byref(system))
+                    or actual.value != mask):
+                return free
+
+        # Never add across workers or take a measurement from an earlier
+        # decision. Require stable private counters on both sides of two
+        # fresh OS reads. A stale, shrinking or over-budget sample gives no relief.
+        start = time.monotonic()
+        worker = handles[-1]
+        before = _private_memory(slots, worker)
+        first = available_memory()
+        middle = _private_memory(slots, worker)
+        last = available_memory()
+        after = _private_memory(slots, worker)
+        resident, private, _ = before
+        if (before != middle or before != after or resident > build.ram_mib * MIB
+                or private > build.commit_mib * MIB
+                or any(slots._WaitForSingleObject(h, 0) != slots.WAIT_TIMEOUT for h in handles)):
+            return free
+        end = time.monotonic()
+        if end >= deadline or end - start > 0.1:
+            return free
+        return (min(free[0], first[0], last[0]) + resident // MIB,
+                min(free[1], first[1], last[1]) + private // MIB)

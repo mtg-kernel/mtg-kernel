@@ -180,6 +180,10 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
     if now != digest:
         raise slots.Refused("dev queue policy changed")
     active = []
+    # Keep *all* CPU owners, including this request and non-build peers, to
+    # reject ambiguous process ancestry after matching the ledger below.
+    owners = tuple(c["pid"] for c in claims.values())
+    build_claim = None
     job = own = None
     rows = read_ledger() if db is None else db.execute("SELECT * FROM requests").fetchall()
     for row in rows:
@@ -207,6 +211,8 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
             if slots.process_state(row["pid"], row["born"]) != "alive":
                 raise slots.Refused(f"inspect interrupted reservation {row['id']}")
             active.append(demand)
+            if demand.build_jobs:
+                build_claim = peer
     if job is None:
         raise slots.Refused("missing resource request")
     for other, peer in claims.items():
@@ -214,7 +220,9 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
         if allowance is None or not allowance.matches(peer):
             raise Busy(f"no resource declaration for CPU claim {other}")
         active.append(allowance.demand)
-    limits.check(job, active)
+        if allowance.demand.build_jobs:
+            build_claim = peer
+    limits.check(job, active, build_claim=build_claim, owners=owners)
     if claimed:
         # Whole-host locks can be published without the CPU admission mutex.
         # Recheck after the potentially slower memory and volume probes.

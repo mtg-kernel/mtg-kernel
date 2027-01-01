@@ -150,13 +150,32 @@ that CPU queue. Timed work, including a partial reservation, blocks new
 grants through this adapter.
 
 An active reservation counts once per ID even if its lane or job name
-matches another. Suspended and draining work stays charged. Checks subtract
-the full active demand from current available RAM, commit and free space on
+matches another. Suspended and draining work stays charged. By default the
+checks subtract full active demand from available RAM, commit and free space on
 the requested write volumes, then protect the configured reserves. This
 conservative estimate can count memory or space already in use twice.
 Windows uses `GlobalMemoryStatusEx`. Linux uses `MemAvailable` and
 `CommitLimit - Committed_AS`. Only use a host where those readings cover
 the participating processes and no tighter container limit applies.
+
+On a native 64-bit Windows host the operator may set
+`"windows_rustc_memory": true` in the policy. Use this only for whole-tree
+peak declarations that include the compiler. Without it, a compiler already
+using 19 GiB of a 24 GiB RAM allowance costs another 24 GiB of free RAM.
+With it, a successful measurement reserves the remaining 5 GiB for growth.
+Commit uses its own private byte count. Free space, compiler capacity, locks
+and the new request are always charged in full.
+
+This second check runs only on a memory shortfall with one active foreground
+build. It needs one `rustc.exe` in the verified tree, a live claim, ordered
+process births, unchanged ancestry and matching affinity. It holds the
+process handles across fresh system readings and requires stable private
+working set, private commit and page fault counters. It never sums workers
+or reuses a sample. Missing Windows counters, ambiguous ownership, a changing
+sample or a process exit give no credit. Each admission stage checks again,
+including immediately before launch. These are conservative observations,
+not an atomic snapshot or a substitute for an existing runtime guard.
+Drain the queue before changing the policy.
 
 An existing CPU claim outside the adapter blocks new work unless the operator
 declares it by its exact 32-character claim ID. For fixed incumbents use
