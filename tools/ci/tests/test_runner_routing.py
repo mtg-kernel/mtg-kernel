@@ -1404,7 +1404,8 @@ class MatrixTests(unittest.TestCase):
             where = {group: {(system, machine) for system, machine in machines if truthy(evaluate(condition, **{
                 "true": True, "matrix.group": group, "runner.os": system, "runner.environment": machine,
                 "matrix.os": {"Linux": "ubuntu-24.04", "Windows": "windows-2025"}[system],
-                "steps.memory_guard.outcome": "success"}))} for group in every}
+                "steps.memory_guard.outcome": "success", "steps.limited_setup.outcome": "success",
+                "steps.limited_list.outcome": "success"}))} for group in every}
             runs[name] = {group for group in every if where[group]}
             right = {both for both in machines if set(special.get(name, "").split()) <= set(both)}
             for group in runs[name]:
@@ -1438,6 +1439,64 @@ class MatrixTests(unittest.TestCase):
                for group in ("limited-model", *(f"limited-model-{part}" for part in range(1, 10)))}}
         self.assertEqual({group: [name for name, groups in runs.items() if group in groups and groups != every]
                           for group in every}, own)
+
+    def test_limited_jobs_keep_testing_after_a_test_failure_but_not_a_setup_failure(self):
+        limited = job_block("rust-limited-groups", "rust-tests")
+        steps = []
+        for step in limited.split("\n      - name: ")[1:]:
+            name = step.splitlines()[0]
+            fields = dict(re.findall(r"^        (id|if|continue-on-error): (.+)$", step, re.MULTILINE))
+            steps.append((name, fields))
+
+        def remaining(group, failure, machine="github-hosted", cancel=False, system="Linux"):
+            # A step without a status function has an implicit success() check.
+            context = {"matrix.group": group, "runner.os": system, "runner.environment": machine,
+                       "matrix.os": "ubuntu-24.04" if system == "Linux" else "windows-2025",
+                       "not_cancelled": True, "true": True}
+            failed = False
+            later = []
+            for name, fields in steps:
+                condition = fields.get("if", "true").removeprefix("${{ ").removesuffix(" }}")
+                explicit = "!cancelled()" in condition or "always()" in condition
+                expr = condition.replace("!cancelled()", "not_cancelled").replace("always()", "true")
+                runs = (not failed or explicit) and truthy(evaluate(expr, **context))
+                if failed and runs:
+                    later.append(name)
+                if name == failure:
+                    self.assertTrue(runs, (group, name))
+                    self.assertNotIn("continue-on-error", fields, name)
+                    failed = True
+                    context["not_cancelled"] = not cancel
+                if "id" in fields:
+                    outcome = "failure" if name == failure else "success" if runs else "skipped"
+                    context[f"steps.{fields['id']}.outcome"] = outcome
+            self.assertTrue(failed, failure)
+            return later
+
+        memory = "Report the hosted Linux runner's memory use"
+        for group in matrix_groups(limited):
+            for system in ("Linux", "Windows"):
+                reports = [memory]
+                if group == "limited" and system == "Linux":
+                    reports = ["Report generated Limited catalog", "Retain generated Limited catalog source", memory]
+                if group == "limited-only":
+                    reports = ["Retain actual Drakuseth event sample", memory]
+                for setup in ("Download the shared Limited build", "Unpack the shared Limited build as current output"):
+                    self.assertEqual(remaining(group, setup, system=system), reports, (system, group, setup))
+                if group.startswith("limited-only") or group == "limited-shared":
+                    for machine in ("github-hosted", "self-hosted"):
+                        self.assertEqual(remaining(group, "Download the default-feature library case list",
+                                                   machine, system=system), [memory], (system, machine, group))
+        self.assertEqual(remaining("limited-only", "Validate Drakuseth attack and retain its actual event sample"),
+                         ["Retain actual Drakuseth event sample", "Download the default-feature library case list",
+                          "Validate every other Limited-only library case", memory])
+        first = "Validate Limited common server and Python client"
+        for machine in ("github-hosted", "self-hosted"):
+            later = remaining("limited-protocols", first, machine)
+            self.assertEqual(len(later), 7)  # V2, V3, V4, V6, V7, V8 and the memory report.
+            self.assertIn("Validate successor Limited V8 process plumbing", later)
+            self.assertEqual(remaining("limited-protocols", first, machine, cancel=True), [memory])
+        self.assertEqual(remaining("limited-v5", "Prepare the self-hosted runner", "self-hosted"), [memory])
 
     def test_only_limited_groups_that_start_servers_download_them(self):
         # The servers are 6 GB unpacked, the library's test program is 0.5 GB.
