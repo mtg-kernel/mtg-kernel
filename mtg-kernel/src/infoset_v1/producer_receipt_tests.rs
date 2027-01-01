@@ -314,7 +314,18 @@ fn issue1728_pending_choices_and_returned_cards_keep_hidden_hands_private() {
 #[test]
 fn issue1728_show_and_tell_resolves_in_every_export() {
     for me in BOTH {
-        let (mut state, lists) = deal(me, &[SHOW, ENFORCER], &["Lightning Bolt", ELVES]);
+        // The first five names in sorted order are all spells that
+        // cannot enter. A projected hand still needs a legal choice.
+        let theirs = [
+            "Lightning Bolt",
+            ELVES,
+            "Brainstorm",
+            "Counterspell",
+            "Dark Ritual",
+            "Duress",
+            "Fireblast",
+        ];
+        let (mut state, lists) = deal(me, &[SHOW, ENFORCER], &theirs);
         let spell = in_hand(&state, me, SHOW);
         let picks = [
             in_hand(&state, me, ENFORCER),
