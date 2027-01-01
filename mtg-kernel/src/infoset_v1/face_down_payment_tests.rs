@@ -822,6 +822,36 @@ mod eternal {
         }
     }
 
+    /// The card in the graveyard is green and has no artifact type. Both
+    /// viewers must still be able to replay the search for mana value two.
+    #[test]
+    fn issue1622_oswald_keeps_the_coated_artifact_search_in_both_exports() {
+        for me in SEATS {
+            let hand = [
+                "Liquimetal Coating",
+                "Llanowar Elves",
+                "Oswald Fiddlebender",
+            ];
+            let deck = [&hand[..], &["Sol Ring", "Ichor Wellspring", "Trinisphere"]].concat();
+            let (mut state, lists) = game(me, &deck);
+            let [coating, elves, oswald] = hand.map(|name| hand_card(&state, me, def(name)));
+            for card in [coating, elves, oswald] {
+                copied_permanent::put(&mut state, card, Zone::Battlefield);
+            }
+            state.objects.get_mut(oswald).summoning_sick = false;
+            copied_permanent::activate(&mut state, me, coating, &[], &[elves]);
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            drive(&mut state, |_, _| None);
+            act(&mut state, Action::ActivateAbility(oswald, 0)).unwrap();
+            pay_for_ability(&mut state, elves, me);
+            let (found, exports) = offers(&state, &lists, "Coating");
+            assert_eq!(exports, 2 * EXPORT_MODES.len());
+            for (at, names) in found {
+                assert_eq!(names, ["Ichor Wellspring"], "{at}");
+            }
+        }
+    }
+
     /// For a copy, Oswald must never offer a card that the rules don't allow.
     /// Hollow One has mana value 5, so only Wurmcoil Engine is right. The
     /// payment names Phantasmal Image, and 1 more than its own mana value would
