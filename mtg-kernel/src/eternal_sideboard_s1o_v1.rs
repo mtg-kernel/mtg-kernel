@@ -315,8 +315,17 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .iter()
         .copied()
         .filter(|entry| {
-            link_live_in(state, entry.hearse, Zone::Battlefield)
-                && link_live_in(state, entry.card, Zone::Exile)
+            let hearse = entry.hearse;
+            // Phasing preserves the same ability (702.26d). A link to a
+            // permanent alone can't identify successive copies of it.
+            link_live_in(state, entry.card, Zone::Exile)
+                && (link_live_in(state, hearse, Zone::Battlefield)
+                    || (crate::state::battlefield_incarnation_holds(state, hearse)
+                        && named(state, hearse.object, UNLICENSED_HEARSE)
+                        && !crate::standard_cards_v1::copies_leave_its_card_open(
+                            state,
+                            hearse.object,
+                        )))
         })
         .collect::<Vec<_>>();
     if kept.len() != s1o.hearse_exiles.len() {

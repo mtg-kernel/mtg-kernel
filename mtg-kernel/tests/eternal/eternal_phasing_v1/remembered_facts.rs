@@ -1,10 +1,10 @@
 //! #1591. A permanent that phased out is still the same permanent (702.26d), so
 //! what an effect made of it lasts: a creature that Ghost Vacuum returned is
 //! still a 1/1 flying Spirit. A copy "for as long as" Assimilation Aegis remains
-//! attached is different: it ends when the Aegis phases out (702.26f). The cards
-//! that Ghost Vacuum and Unlicensed Hearse exiled, what an Invasion Submersible
-//! became and used, Eumidian Hatchery's counters and the ability Thief of
-//! Existence gained are still forgotten.
+//! attached is different: it ends when the Aegis phases out (702.26f). Ordinary
+//! Vehicles keep their exile count, animation and exhaust use. Ghost Vacuum's
+//! exiles, Eumidian Hatchery's counters and the ability Thief of Existence
+//! gained are still forgotten.
 use super::*;
 use mtg_kernel::card_def::{CardType, Keywords, Subtype};
 
