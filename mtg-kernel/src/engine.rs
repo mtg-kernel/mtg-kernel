@@ -15785,16 +15785,18 @@ fn validate_optional_additional_paid_refs(
             // been an artifact then: Liquimetal Coating makes one an artifact
             // (wave S1b) and Mycosynth Lattice every one (wave S1f), also a
             // face-down one that hides any card. The game keeps no record of
-            // that. Elsewhere only a creature can have become an artifact, and
-            // only an Enduring card's trigger makes a card an enchantment
-            // (#1664). A token copy shows the card it copied (#1646).
+            // that. Elsewhere only a copy and an animated land can have been
+            // what their card isn't, and only an Enduring card's trigger makes
+            // a card an enchantment (#1664). A card that came back by another
+            // effect left as the creature it is. A token copy shows the card it
+            // copied (#1646).
             let eligible = def.is_token
                 || either_face_has_type(def, CardType::Artifact)
                 || either_face_has_type(def, CardType::Enchantment)
                 || cfg!(feature = "eternal-fixtures")
-                || left_as_creature(state, paid)
+                || left_as_artifact_or_enchantment(state, paid)
                 || paid_with_token(state, paid)
-                || returned_as_enchantment(state, payer, paid);
+                || (!left_as_creature(state, paid) && returned_as_enchantment(state, payer, paid));
             if !sacrificed_for_payment(state, payer, paid) || !eligible {
                 return Err("Bargain paid provenance is not one eligible sacrifice".to_string());
             }
@@ -15952,17 +15954,126 @@ fn move_of_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -
 /// Whether the permanent sacrificed for `paid` left the battlefield as a
 /// creature, whatever its card prints: an animated land, a crewed Vehicle or a
 /// face-down card (#1621). Its last stats are recorded only if it did. An
-/// exported game can't link that record to the card any more. It names a
-/// placeholder instead, which never moved, and any of those will do.
+/// exported game keeps that record's link to the card if the card itself
+/// doesn't explain the payment ([`only_stats_explain_payment_v1`]).
 fn left_as_creature(state: &GameState, paid: &PaidCostRefV4) -> bool {
     state.creature_stats_lki_v1.iter().flatten().any(|stats| {
         let left = stats.source;
-        (left.object == paid.object
-            && left.zone_change_count.checked_add(1) == Some(paid.zone_change_count))
-            || state.objects.try_get(left.object).is_some_and(|live| {
-                live.zone == Zone::Command && live.zone_change_count == left.zone_change_count
-            })
+        left.object == paid.object
+            && left.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
     })
+}
+
+/// Whether only its last stats can show that the sacrificed `object` was a
+/// creature, because no face of its card is one.
+pub(crate) fn only_stats_explain_payment_v1(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .and_then(|live| card_def::CARD_DEFS.get(usize::from(live.card_def)))
+        .is_some_and(|def| !either_face_has_type(def, CardType::Creature))
+}
+
+/// The card that the permanent sacrificed for `paid` was a copy of as it left,
+/// and the position of that record in the history.
+fn left_as_copy_of(state: &GameState, paid: &PaidCostRefV4) -> Option<(usize, u16)> {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::LeftBattlefieldCopyV1])
+        .find_map(|(at, event)| match event {
+            CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == paid.object
+                    && source.zone_change_count.checked_add(1) == Some(paid.zone_change_count) =>
+            {
+                Some((at, source.card_def))
+            }
+            _ => None,
+        })
+}
+
+/// Whether the permanent sacrificed for `paid` left the battlefield as an
+/// artifact or enchantment that its card isn't: as a copy of one (#1621), or as
+/// a land that its own ability had made an artifact creature (Mishra's Foundry).
+fn left_as_artifact_or_enchantment(state: &GameState, paid: &PaidCostRefV4) -> bool {
+    let copied = left_as_copy_of(state, paid).map(|(_, card)| card);
+    card_def::CARD_DEFS
+        .get(usize::from(copied.unwrap_or(paid.card_def)))
+        .is_some_and(|shown| {
+            (copied.is_some()
+                && (either_face_has_type(shown, CardType::Artifact)
+                    || either_face_has_type(shown, CardType::Enchantment)))
+                || (shown.animation.is_some_and(|animation| animation.artifact)
+                    && left_as_creature(state, paid))
+        })
+}
+
+/// An event of the history that proves a waiting payment for bargain. It names
+/// an earlier stay of the paid card, from generation `from` on.
+pub(crate) struct PaymentProofV1 {
+    pub(crate) at: usize,
+    pub(crate) object: ObjectId,
+    pub(crate) from: u32,
+    pub(crate) paid: u32,
+}
+
+/// The events an exported game has to keep for the bargain payments that wait
+/// on the stack or in a resolving ability: what a copy showed as it left, and
+/// the way of a card that came back as an enchantment. The eternal catalog asks
+/// for no proof.
+pub(crate) fn payment_proofs_v1(state: &GameState) -> Vec<PaymentProofV1> {
+    let mut proofs = Vec::new();
+    if cfg!(feature = "eternal-fixtures") {
+        return proofs;
+    }
+    let resolving = state.engine.pending_effect.as_ref();
+    let items = state
+        .stack
+        .iter()
+        .chain(resolving.map(|pending| &pending.resolving_item))
+        .filter(|item| {
+            item.v4.optional_additional_cost_paid == Some(OptionalAdditionalCostDef::Bargain)
+        });
+    for paid in items.flat_map(|item| &item.v4.paid_cost_refs) {
+        let object = paid.object;
+        let mut keep = |at: usize, from: u32| {
+            proofs.push(PaymentProofV1 {
+                at,
+                object,
+                from,
+                paid: paid.zone_change_count,
+            });
+        };
+        if let Some((at, _)) = left_as_copy_of(state, paid) {
+            keep(at, paid.zone_change_count - 1);
+        }
+        let payer = [PlayerId::P0, PlayerId::P1]
+            .into_iter()
+            .find(|&payer| returned_as_enchantment(state, payer, paid));
+        let Some(moved_at) = payer.and_then(|payer| move_of_sacrifice(state, payer, paid)) else {
+            continue;
+        };
+        // It was the copy three moves before the payment.
+        let copy_stay = paid.zone_change_count - 3;
+        let before = state.engine.event_history.range_v2(..moved_at);
+        let on_the_way = before.iter().enumerate().skip_while(|(_, event)| {
+            !matches!(event, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == object && source.zone_change_count == copy_stay)
+        });
+        for (at, event) in on_the_way {
+            let names_it = match event {
+                CommittedEvent::LeftBattlefieldCopyV1 { source, .. } => source.source == object,
+                CommittedEvent::WasCreatureBeforeLeavingBattlefield { object: named, .. }
+                | CommittedEvent::ZoneChange { object: named, .. }
+                | CommittedEvent::Sacrificed { object: named, .. } => *named == object,
+                _ => false,
+            };
+            if names_it {
+                keep(at, copy_stay);
+            }
+        }
+    }
+    proofs
 }
 
 /// Whether the card sacrificed for `paid` had come back as an enchantment
@@ -15973,7 +16084,8 @@ fn left_as_creature(state: &GameState, paid: &PaidCostRefV4) -> bool {
 /// back from the graveyard, and `payer` then sacrificed it.
 ///
 /// The way back alone could also be another effect's. A creature card that came
-/// back like that is a creature again, and `left_as_creature` answers for it.
+/// back like that is a creature again, so its last stats are recorded when it is
+/// sacrificed, and then it is no such enchantment.
 #[cfg(feature = "standard-magezero-fixtures")]
 fn returned_as_enchantment(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
     use crate::standard_keywords_v1::{is_enduring, was_creature_before_leaving};

@@ -426,6 +426,21 @@ fn copy_record_v1(tagged: &Value) -> usize {
     record_count_v1(tagged) + 1
 }
 
+/// The number of the creatures' last stats among the history-like records, in
+/// the order in which `rewrite_state` counts them.
+fn stats_record_v1(tagged: &Value) -> Option<usize> {
+    let log = tagged["engine"]["event_log"].as_array().map_or(0, Vec::len);
+    let mut record = 0;
+    for key in tagged.as_object()?.keys().map(String::as_str) {
+        match key {
+            "creature_stats_lki_v1" => return Some(record),
+            "engine" => record += log,
+            _ => record += usize::from(HISTORY_RECORDS_V1.contains(&key)),
+        }
+    }
+    None
+}
+
 /// An unknown hidden slot (step 3).
 #[derive(Clone, Copy, Debug)]
 struct SlotV1 {
@@ -2413,6 +2428,33 @@ fn export_versioned(
         BTreeSet::new()
     };
     let mut continuation = continuation_links(state, &projection);
+    // What proves a payment for bargain, if V saw the whole way to it (#1664).
+    continuation.extend(
+        crate::engine::payment_proofs_v1(state)
+            .into_iter()
+            .filter(|proof| projection.followed_in_public(proof.object, proof.from, proof.paid))
+            .map(|proof| (proof.at, proof.object)),
+    );
+    // A card that isn't a creature can have been one as it paid for casualty or
+    // bargain. Then only its last stats show that, so they keep their link to the
+    // payment (#1621). Everyone saw that permanent and its sacrifice.
+    let stats_record = stats_record_v1(&tagged).map(ClassV1::Record);
+    let paid_stats = |r: &RefV1| -> bool {
+        let [left] = r.generations[..] else {
+            return false;
+        };
+        Some(r.class) == stats_record
+            && crate::engine::only_stats_explain_payment_v1(state, r.object)
+            && projection.followed_in_public(r.object, left, left + 1)
+            && refs.iter().any(|(paid, region)| {
+                *region == "live"
+                    && paid.paid_cost
+                    && paid.object == r.object
+                    && paid.generations == [left + 1]
+                    && detached_paid(paid).is_none()
+                    && !paid_tomb(paid)
+            })
+    };
     // The rows of a delayed trigger keep a spell only if V followed it from the
     // stack through public zones. The import would stop at any other row. A
     // spell that the reveal rule refused has no span to follow: its rows stay
@@ -2497,7 +2539,7 @@ fn export_versioned(
         let raw_l4 =
             is(MutantV1::L4) && r.class != ClassV1::Live && !pinned_untracked.contains(&r.object);
         let counts = (*region == "live" && !paid_tomb(r))
-            || (new_id.contains_key(&r.object) && (linkable(r) || raw_l4));
+            || (new_id.contains_key(&r.object) && (linkable(r) || raw_l4 || paid_stats(r)));
         if counts {
             for &g in &r.generations {
                 let e = p0.entry(r.object).or_insert(g);
@@ -2656,6 +2698,7 @@ fn export_versioned(
                     || linkable(&r)
                     || live_cast_origin(&r)
                     || live_copy(&r)
+                    || paid_stats(&r)
                     || matches!(r.class, ClassV1::Event(e) if waiting_markers.contains(&(e, o)))
                     || matches!(r.class, ClassV1::Event(e) if life_payments.contains(&(e, o)))
                     || (raw_history && !pin)

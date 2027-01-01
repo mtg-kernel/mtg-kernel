@@ -2405,14 +2405,14 @@ fn issue1621_an_animated_land_pays_for_bargain() {
 }
 
 /// A copy pays with the types it copied, and its card shows none of them
-/// once it has left.
+/// once it has left. The history still says what it was a copy of.
 #[test]
 fn issue1621_a_copy_of_an_artifact_creature_pays_for_bargain() {
     let mut state = ready();
     let swiftspear = swiftspear_as_an_artifact(&mut state);
     let furnace = bargain_for_an_ouphe(&mut state, swiftspear);
     assert_eq!(state.objects.get(swiftspear).name, "Monastery Swiftspear");
-    check_changed_payments(&state, 0, !cfg!(feature = "eternal-fixtures"));
+    check_changed_payments(&state, 0, false);
     ouphe_exiles(state, furnace);
 }
 
@@ -2496,7 +2496,8 @@ fn issue1664_a_card_that_came_back_as_an_enchantment_pays_for_bargain() {
 /// The same card comes back by another effect, as a plain creature. Bargain
 /// doesn't offer it. The history has the same moves as above: once while the
 /// copied trigger waits, which then does nothing, and once after the
-/// enchantment has died and Dread Return has brought the card back.
+/// enchantment has died and Dread Return has brought the card back. A library
+/// test checks that a save can't name it as the payment either.
 #[test]
 fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
     use mtg_kernel::card_def::CardType;
