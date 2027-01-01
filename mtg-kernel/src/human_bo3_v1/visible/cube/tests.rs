@@ -687,6 +687,70 @@ fn cube_thoughtseize_shows_the_revealed_land_without_offering_it() {
 }
 
 #[test]
+fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
+    use crate::policy_observation_v6::tests::ready_state_for;
+    use crate::state::Target;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut game = ready_state_for(actor);
+        let tinker = put(&mut game, actor, "Tinker", Zone::Hand);
+        let ring = put(&mut game, actor, "Sol Ring", Zone::Battlefield);
+        let land = put(&mut game, actor, "Forest", Zone::Hand);
+        let mox = put(&mut game, actor, "Mox Diamond", Zone::Library);
+        let pool = &mut game.players[actor.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        issue_and_step_for_test(&mut game, Action::CastSpell(tinker)).unwrap();
+        for _ in 0..16 {
+            let action = match advance_until_decision(&mut game) {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(ring),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(mox)) =>
+                {
+                    Action::ChooseEffectTarget(Target::Object(mox))
+                }
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                Decision::ChooseEffectOption {
+                    source,
+                    option_count: 2,
+                    ..
+                } if source == mox => break,
+                other => panic!("unexpected Tinker choice: {other:?}"),
+            };
+            step(&mut game, action).unwrap();
+        }
+        assert_eq!(game.objects.get(mox).zone, Zone::Library);
+        let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        for state in [game, loaded] {
+            let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+            let menu = prompt(&session);
+            assert_eq!(menu.actions.len(), 2);
+            for row in &menu.actions {
+                let paid = row.label.contains("Discard Forest [");
+                assert!(paid || row.label.ends_with("Put Mox Diamond into the graveyard"));
+                let chosen = choose(&session, &row.label);
+                let result = chosen.game_state();
+                assert_eq!(
+                    result.objects.get(mox).zone,
+                    if paid {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    }
+                );
+                assert_eq!(
+                    result.objects.get(land).zone,
+                    if paid { Zone::Graveyard } else { Zone::Hand }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cube_payments_follow_the_actual_card_after_hand_reordering() {
     for (name, cards, verb, kind) in [
         (

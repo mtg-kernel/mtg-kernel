@@ -15,6 +15,8 @@ use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step
 mod entering_priest;
 #[path = "eternal_sideboard_s1b_v1/mox_copy.rs"]
 mod mox_copy;
+#[path = "eternal_sideboard_s1b_v1/mox_without_discard.rs"]
+mod mox_without_discard;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
