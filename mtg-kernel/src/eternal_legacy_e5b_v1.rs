@@ -1011,6 +1011,10 @@ fn was_cat_creature(state: &GameState, object: ObjectId) -> bool {
 /// game records each permanent that leaves as a creature, but it can miss one
 /// that was crewed under Swift Reconfiguration (#1848). So a permanent that was
 /// crewed this turn is still judged by its card.
+///
+/// A game without that record is one that no creature has left yet, not an older
+/// one: the record is older than Ajani. So its absence says that this was no
+/// creature either.
 fn left_as_noncreature(
     state: &GameState,
     events: &[CommittedEvent],
