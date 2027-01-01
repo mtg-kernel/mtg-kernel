@@ -7396,6 +7396,15 @@ fn materialize_event_v1(
                     crate::eternal_cube_c4b_v1::note_departure(state, z.object);
                 }
             }
+            // Without Eternal the only copy modification to clear here
+            // is haste on a copy of Reflection's token.
+            #[cfg(all(
+                feature = "standard-magezero-fixtures",
+                not(feature = "eternal-fixtures")
+            ))]
+            if from == Zone::Battlefield {
+                crate::eternal_cube_c8b_v1::end_permanent_copy_before_departure(state, z.object);
+            }
             materialize_zone_change_v1(
                 state,
                 z.object,
@@ -7677,9 +7686,9 @@ fn materialize_event_v1(
             // What a copied permanent's own copy effect added is there before
             // any rule reads how the token enters. A token that can itself enter
             // as a copy gets it only afterwards, because that copy replaces it.
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             let enters_as_a_copy = crate::eternal_cube_c8b_v1::enters_as_a_copy(t.token_def);
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             if !enters_as_a_copy {
                 crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
             }
@@ -7765,7 +7774,7 @@ fn materialize_event_v1(
                     state.engine.combat.attackers.push(object);
                 }
             }
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             if enters_as_a_copy {
                 crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
             }
