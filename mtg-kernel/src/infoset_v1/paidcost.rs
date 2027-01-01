@@ -903,33 +903,14 @@ fn different_hand_keys_still_export() {
 /// historical reference export in both orders (current zone membership is
 /// no reference across the hand), and a reference made fresh at the
 /// discarded copy's graveyard epoch exports.
+/// Eternal builds also keep the payment for the last spell, one of the two
+/// Lembas. It has been in the hand since, so the export drops that row (#1734).
 #[cfg(any(
     not(feature = "limited-fdn-fixtures"),
     feature = "standard-magezero-fixtures"
 ))]
 #[test]
 fn same_name_hand_controls_export() {
-    if cfg!(feature = "eternal-fixtures") {
-        // Eternal builds keep one more reference: the mana record of the last
-        // Lembas cast. Its name was revealed, so each control refuses by the
-        // reveal rule, the same way whichever copy was discarded.
-        let refused = |discard_a, reference| {
-            hand_world_with(HandSecondV1::FromGraveyard, discard_a, reference)
-                .expect_err("the mana record refuses")
-        };
-        let (a, b) = (
-            refused(true, HandRefV1::None),
-            refused(false, HandRefV1::None),
-        );
-        assert_eq!(a, b, "the refusal agrees whichever copy left");
-        for e in [a, refused(true, HandRefV1::Fresh)] {
-            assert!(
-                e.contains(super::export::R1_SAME_NAME_HAND_REVEAL_DETAIL),
-                "{e}"
-            );
-        }
-        return;
-    }
     for discard_a in [true, false] {
         let p = hand_world_with(HandSecondV1::FromGraveyard, discard_a, HandRefV1::None);
         assert!(
