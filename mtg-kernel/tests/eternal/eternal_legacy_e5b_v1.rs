@@ -4430,8 +4430,11 @@ fn issue1823_ajani_does_not_ask_when_a_planeswalker_that_was_a_cat_dies() {
     }
 }
 
-/// Both leave in one batch, in either order. Only the Cat counts, and Ajani asks
-/// once.
+/// Both leave in one batch, in either order, and Ajani asks once.
+///
+/// This is a guard: it also passed before #1823. The Cat alone makes Ajani ask, and
+/// he asks once for a batch, so it can't tell whether the planeswalker counted.
+/// `issue1823_ajani_does_not_ask_when_a_planeswalker_that_was_a_cat_dies` tells that.
 #[test]
 fn issue1823_ajani_asks_once_when_the_planeswalker_and_a_cat_die_together() {
     for player in [P0, P1] {
@@ -4503,6 +4506,9 @@ fn issue1823_ajani_does_not_ask_when_an_attached_lion_sash_dies() {
                     !attached,
                     "{context}"
                 );
+                // No creature has left yet, so the game has no record of any. That
+                // must not make the attached Sash count.
+                assert!(state.creature_stats_lki_v1.is_none(), "{context}");
                 event::propose_and_commit(
                     &mut state,
                     ProposedEvent::zone_change(sash, Zone::Graveyard),
@@ -4635,9 +4641,27 @@ fn issue1823_ajani_does_not_ask_when_lion_sash_dies_with_its_host() {
     }
 }
 
-/// Swift Reconfiguration on another creature says nothing about Lion Sash or
-/// Ajani, Nacatl Avenger. They don't count, whether the Aura or its host leaves at
-/// the same moment.
+/// `crew` crews `vehicle`: crew 5, the ability that Swift Reconfiguration grants.
+fn issue1823_crew(state: &mut GameState, vehicle: ObjectId, crew: ObjectId) {
+    assert!(!engine::object_has_type(state, vehicle, CardType::Creature));
+    activate(state, vehicle, 253, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseEffectTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(crew)) =>
+        {
+            Action::ChooseEffectTarget(Target::Object(crew))
+        }
+        Decision::ChooseEffectTargets {
+            can_finish: true, ..
+        } => Action::FinishEffectSelection,
+        other => panic!("unexpected {other:?}"),
+    });
+    assert!(engine::object_has_type(state, vehicle, CardType::Creature));
+}
+
+/// Swift Reconfiguration on another creature, which is crewed, says nothing about
+/// Lion Sash or Ajani, Nacatl Avenger. They don't count, whether the Aura or its
+/// host leaves at the same moment.
 #[test]
 fn issue1823_ajani_ignores_swift_reconfiguration_on_another_permanent() {
     for player in [P0, P1] {
@@ -4655,6 +4679,8 @@ fn issue1823_ajani_ignores_swift_reconfiguration_on_another_permanent() {
                     pool(&mut state, player, &[ManaColor::W], 0);
                     cast(&mut state, swift, &[Target::Object(angler)]);
                     settled(&mut state);
+                    let crew = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+                    issue1823_crew(&mut state, angler, crew);
                     let mut leaving = if aura_leaves {
                         [sash, swift]
                     } else {
@@ -4703,20 +4729,7 @@ fn issue1823_ajani_still_asks_for_a_crewed_cat_under_swift_reconfiguration() {
             cast(&mut state, swift, &[Target::Object(pride)]);
             settled(&mut state);
             assert!(!engine::object_has_type(&state, pride, CardType::Creature));
-            // Crew 5, the ability Swift Reconfiguration grants.
-            activate(&mut state, pride, 253, &[]);
-            settle_with(&mut state, |_, decision| match decision {
-                Decision::ChooseEffectTargets { legal_targets, .. }
-                    if legal_targets.contains(&Target::Object(angler)) =>
-                {
-                    Action::ChooseEffectTarget(Target::Object(angler))
-                }
-                Decision::ChooseEffectTargets {
-                    can_finish: true, ..
-                } => Action::FinishEffectSelection,
-                other => panic!("unexpected {other:?}"),
-            });
-            assert!(engine::object_has_type(&state, pride, CardType::Creature));
+            issue1823_crew(&mut state, pride, angler);
             event::propose_and_commit(
                 &mut state,
                 ProposedEvent::zone_change(pride, Zone::Graveyard),

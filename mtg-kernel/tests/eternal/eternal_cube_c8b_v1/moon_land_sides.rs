@@ -160,6 +160,26 @@ fn issue1752_a_land_side_enters_untapped_under_a_moon() {
     }
 }
 
+/// The question keeps its land in the `e3` record. Without a question, a game that
+/// has no such record doesn't get one.
+#[test]
+fn issue1752_a_land_side_under_a_moon_leaves_no_e3_record() {
+    for actor in [P0, P1] {
+        for (moon, own, card) in PLAYS {
+            let mut state = under_a_moon(actor, moon, own, land_side(card));
+            let record = |state: &GameState| {
+                let eternal = state.eternal_v1.as_ref()?;
+                eternal.e3.clone()
+            };
+            assert!(record(&state).is_none(), "{moon}, {card}");
+            let land = put(&mut state, actor, card, Zone::Hand);
+            act(&mut state, Action::PlayLand(land));
+            check_untapped(&mut state, actor, land, card, 20);
+            assert!(record(&state).is_none(), "{moon}, {card}");
+        }
+    }
+}
+
 /// Root Maze: "Artifacts and lands enter the battlefield tapped." That still taps
 /// a land side under Blood Moon, without the question about life. In an older save
 /// that is at the question, no answer untaps the land or costs life.
@@ -208,7 +228,7 @@ fn issue1752_root_maze_still_taps_a_land_side_under_a_moon() {
 #[test]
 fn issue1752_a_land_side_still_asks_for_life_if_no_moon_affects_it() {
     for actor in [P0, P1] {
-        for card in [SMASHING, ERUPTION, STUPOR, ENCHANTER] {
+        for card in [SMASHING, ERUPTION, STUPOR, ENCHANTER, TRAWLER, BRIDGEWORKS] {
             for alpine in [None, Some((false, "Volcanic Island")), Some((true, card))] {
                 for (before, pay) in [(20, true), (20, false), (3, true), (3, false), (2, false)] {
                     let mut state = match alpine {
@@ -539,12 +559,13 @@ fn issue1752_no_mode_loses_a_plot_that_either_old_answer_left() {
 
 // ---- Older saves --------------------------------------------------------------
 
-/// A game saved before #1752 can be at the question under a Moon. The test writes
-/// that question into the game as the land enters, and saves once it is asked. It
-/// can be answered right after loading or after it is asked again. The land stays
-/// untapped either way, and nobody pays. Then the game is the same as one that
-/// never asked: the land has triggered Tireless Tracker once. A player with 2 life
-/// still can't choose to pay.
+/// A game saved before #1752 can be at the question under a Moon. The test doesn't
+/// load a file from an older program: it writes that question into the game as the
+/// land enters, and saves once it is asked. It can be answered right after loading
+/// or after it is asked again. The land stays untapped either way, and nobody pays.
+/// Then the game is the same as one that never asked: the land has triggered
+/// Tireless Tracker once. A player with 2 life is offered only the first answer, as
+/// before.
 #[test]
 fn issue1752_an_older_save_at_the_question_plays_on() {
     for actor in [P0, P1] {

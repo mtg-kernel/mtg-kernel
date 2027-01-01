@@ -1790,22 +1790,28 @@ fn issue1823_notes(state: &GameState) -> usize {
     faces.count()
 }
 
-/// `me`'s main phase, without Titania. Nissa, Who Shakes the World has made the
-/// land side of Witch Enchanter a creature that is still a land.
+/// In `me`'s main phase, Nissa, Who Shakes the World makes a new land side of Witch
+/// Enchanter a 3/3 creature that is still a land.
+fn issue1823_animate_land_side(state: &mut GameState, me: PlayerId) -> ObjectId {
+    let nissa = put(state, me, "Nissa, Who Shakes the World", Zone::Hand);
+    pool(state, me, &[ManaColor::G, ManaColor::G], 3);
+    cast(state, nissa, &[]);
+    settled(state);
+    let land = issue1823_land_side(state, me, WITCH);
+    activate(state, nissa, 0, &[Target::Object(land)]);
+    settled(state);
+    for card_type in [CardType::Creature, CardType::Land] {
+        assert!(engine::object_has_type(state, land, card_type));
+    }
+    land
+}
+
+/// `me`'s main phase, without Titania, and with such a land.
 fn issue1823_animated_land_side(me: PlayerId) -> (GameState, ObjectId) {
     let mut state = plains();
     state.active_player = me;
     state.priority_player = me;
-    let nissa = put(&mut state, me, "Nissa, Who Shakes the World", Zone::Hand);
-    pool(&mut state, me, &[ManaColor::G, ManaColor::G], 3);
-    cast(&mut state, nissa, &[]);
-    settled(&mut state);
-    let land = issue1823_land_side(&mut state, me, WITCH);
-    activate(&mut state, nissa, 0, &[Target::Object(land)]);
-    settled(&mut state);
-    for card_type in [CardType::Creature, CardType::Land] {
-        assert!(engine::object_has_type(&state, land, card_type));
-    }
+    let land = issue1823_animate_land_side(&mut state, me);
     (state, land)
 }
 
@@ -1926,57 +1932,76 @@ fn issue1823_titania_counts_a_land_side_that_became_a_land_again() {
     }
 }
 
-/// A copy of a land side is its own card in the graveyard, and the history says
-/// nothing about its face. Thespian's Stage is a land there, so Titania counts it.
-/// Phantasmal Image and Phyrexian Metamorph aren't. All of that was so before.
+/// A card that is a copy of a land side is its own card again in the graveyard, and
+/// the history says nothing about its face. Each row is another kind of copy:
+/// Thespian's Stage, Phantasmal Image, and a Phyrexian Metamorph that copied
+/// Thousand Moons Smithy and turned over to Barracks of the Thousand. (Metamorph
+/// shows the front of a card that it copies, so it can't copy a land side itself.)
 ///
-/// Metamorph shows the front of the card here, whichever side it copies. The build
-/// with the December cards refuses both of these copies.
+/// The 0 for Image and Metamorph is a LIMIT, not the rule. They left as lands, so
+/// Titania should make an Elemental (603.10a, 707.2). She doesn't here, as before.
+/// Stage counts because its own card is a land.
 #[test]
 fn issue1823_a_copy_of_a_land_side_leaves_no_note() {
+    const SMITHY: &str = "Thousand Moons Smithy";
     for me in [P0, P1] {
         for (name, elementals) in [
             ("Thespian's Stage", 1),
             ("Phantasmal Image", 0),
             ("Phyrexian Metamorph", 0),
         ] {
-            if cfg!(feature = "popular-202612-fixtures") && elementals == 0 {
+            // The build with the December cards refuses this copy.
+            if cfg!(feature = "popular-202612-fixtures") && name == "Phantasmal Image" {
                 continue;
             }
             for batch in [false, true] {
                 let context = format!("{me:?}, {name}, batch {batch}");
-                let (mut state, land) = issue1823_animated_land_side(me);
+                let (mut state, model, shown) = if name == "Phyrexian Metamorph" {
+                    let mut state = plains();
+                    state.active_player = me;
+                    state.priority_player = me;
+                    // Smithy is legendary, so the opponent has it.
+                    let smithy = put(&mut state, me.opponent(), SMITHY, Zone::Battlefield);
+                    (state, smithy, SMITHY)
+                } else {
+                    let (state, land) = issue1823_animated_land_side(me);
+                    (state, land, WITCH)
+                };
                 let copy = if name == "Thespian's Stage" {
                     let stage = put(&mut state, me, name, Zone::Battlefield);
                     pool(&mut state, me, &[], 2);
-                    activate(&mut state, stage, 0, &[Target::Object(land)]);
+                    activate(&mut state, stage, 0, &[Target::Object(model)]);
                     settled(&mut state);
                     stage
                 } else {
-                    // The animated land is the only creature or artifact there.
+                    // `model` is the only creature or artifact there.
                     let creature = put(&mut state, me, name, Zone::Hand);
                     pool(&mut state, me, &[ManaColor::U], 3);
                     cast(&mut state, creature, &[]);
                     settle_with(&mut state, |_, decision| match decision {
                         Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
                         Decision::ChooseEffectTargets { legal_targets, .. } => {
-                            assert!(legal_targets.contains(&Target::Object(land)));
-                            Action::ChooseEffectTarget(Target::Object(land))
+                            assert!(legal_targets.contains(&Target::Object(model)));
+                            Action::ChooseEffectTarget(Target::Object(model))
                         }
                         other => first_answer(other),
                     });
                     creature
                 };
+                if shown == SMITHY {
+                    event::propose_and_commit(
+                        &mut state,
+                        ProposedEvent::transform_in_place(copy, 1),
+                    );
+                    settled(&mut state);
+                }
                 let live = state.objects.get(copy);
                 assert_eq!(
-                    (live.zone, live.card_def),
-                    (Zone::Battlefield, id(WITCH)),
+                    (live.zone, live.card_def, live.v4.face_index),
+                    (Zone::Battlefield, id(shown), 1),
                     "{context}"
                 );
-                if name != "Phyrexian Metamorph" {
-                    assert_eq!(live.v4.face_index, 1, "{context}");
-                    assert!(engine::object_has_type(&state, copy, CardType::Land));
-                }
+                assert!(engine::object_has_type(&state, copy, CardType::Land));
                 put(&mut state, me, TITANIA, Zone::Battlefield);
                 if batch {
                     let moves = vec![ProposedEvent::zone_change(copy, Zone::Graveyard)];
@@ -1997,16 +2022,18 @@ fn issue1823_a_copy_of_a_land_side_leaves_no_note() {
     }
 }
 
-/// What holds for a Titania that leaves just before the land side.
+/// What holds for a Titania that dies together with the land side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Departed {
-    /// Nothing special: her ability triggers.
+    /// Nothing special. She sees the land die with her (603.10a).
     Able,
-    /// Dress Down has taken her abilities.
+    /// Dress Down has taken her abilities, so there is nothing to trigger.
     NoAbilities,
-    /// Abhorrent Oculus manifested her.
+    /// Abhorrent Oculus manifested her. Face down she has no abilities (708.2a).
     FaceDown,
-    /// The opponent owns her. Her ability doesn't trigger here, as before.
+    /// The opponent owns her. A LIMIT, not the rule: `me` controlled her, so her
+    /// ability should trigger for `me` (603.3a, 603.10a). In this engine it
+    /// doesn't once she is in the other player's graveyard, as before.
     Owned,
 }
 
@@ -2028,15 +2055,21 @@ fn issue1823_titania(state: &mut GameState, me: PlayerId, departed: Departed) ->
             for _ in 0..2 {
                 put(state, me, TITANIA, Zone::Library);
             }
+            let hidden = |state: &GameState| -> Vec<ObjectId> {
+                let battlefield = state.players[me.index()].battlefield.iter().copied();
+                battlefield
+                    .filter(|&card| state.objects.get(card).v4.face_down_v1.is_some())
+                    .collect()
+            };
+            // The Oculus manifests in the opponent's upkeep. Then it is the next
+            // main phase of `me`.
             pass_until(state, |state| {
-                state.active_player == opponent
+                state.active_player == me
                     && state.step == Step::Main1
                     && state.priority_player == me
+                    && !hidden(state).is_empty()
             });
-            let battlefield = state.players[me.index()].battlefield.iter().copied();
-            let hidden: Vec<ObjectId> = battlefield
-                .filter(|&card| state.objects.get(card).v4.face_down_v1.is_some())
-                .collect();
+            let hidden = hidden(state);
             assert_eq!(hidden.len(), 1);
             assert_eq!(state.objects.get(hidden[0]).card_def, id(TITANIA));
             hidden[0]
@@ -2053,8 +2086,11 @@ fn issue1823_titania(state: &mut GameState, me: PlayerId, departed: Departed) ->
     }
 }
 
-/// Titania goes first and the land side after her, before the game looks for
-/// triggers. The history says which face left only if her ability triggers.
+/// Titania and the animated land side have three damage each, so they die at once.
+/// The engine moves them one by one, Titania first. The history says which face
+/// left only if her ability triggers.
+///
+/// The row `Owned` pins a limit of the engine. The other rows are the rules.
 #[test]
 fn issue1823_a_titania_that_does_not_trigger_leaves_no_note() {
     for me in [P0, P1] {
@@ -2064,28 +2100,116 @@ fn issue1823_a_titania_that_does_not_trigger_leaves_no_note() {
             (Departed::FaceDown, 0),
             (Departed::Owned, 0),
         ] {
-            let context = format!("{me:?}, {departed:?}");
-            let mut state = plains();
-            state.active_player = me;
-            state.priority_player = me;
-            let titania = issue1823_titania(&mut state, me, departed);
-            let land = issue1823_land_side(&mut state, me, WITCH);
-            issue1823_finish(&mut state, false);
-            let live = state.objects.get(titania);
-            assert_eq!(
-                (live.zone, live.controller),
-                (Zone::Battlefield, me),
-                "{context}"
-            );
-            to_graveyard(&mut state, titania);
-            to_graveyard(&mut state, land);
-            assert_eq!(issue1823_notes(&state), expected, "{context}");
-            issue1823_finish(&mut state, false);
-            assert_eq!(
-                issue1823_elementals(&state),
-                issue1823_only(me, expected),
-                "{context}"
-            );
+            for saved in [false, true] {
+                let context = format!("{me:?}, {departed:?}, saved {saved}");
+                let mut state = plains();
+                state.active_player = me;
+                state.priority_player = me;
+                let titania = issue1823_titania(&mut state, me, departed);
+                let land = issue1823_animate_land_side(&mut state, me);
+                assert!(titania < land, "{context}: the order of the moves");
+                let live = state.objects.get(titania);
+                assert_eq!(
+                    (live.zone, live.controller),
+                    (Zone::Battlefield, me),
+                    "{context}"
+                );
+                for card in [titania, land] {
+                    state.objects.get_mut(card).damage = 3;
+                }
+                issue1823_finish(&mut state, saved);
+                for card in [titania, land] {
+                    assert_eq!(zone(&state, card), Zone::Graveyard, "{context}");
+                }
+                assert_eq!(issue1823_notes(&state), expected, "{context}");
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, expected),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Reflection of Kiki-Jiki makes a token that is a copy of a land side, and the
+/// token dies. It was a land with that side up (707.2, 603.10a), so Titania makes
+/// one Elemental, and the history says which face left.
+#[test]
+fn issue1823_titania_counts_a_token_copy_of_a_land_side() {
+    for me in [P0, P1] {
+        for batch in [false, true] {
+            for saved in [false, true] {
+                let context = format!("{me:?}, batch {batch}, saved {saved}");
+                let (mut state, land) = issue1823_animated_land_side(me);
+                let fable = put(
+                    &mut state,
+                    me,
+                    "Fable of the Mirror-Breaker",
+                    Zone::Battlefield,
+                );
+                event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+                pool(&mut state, me, &[], 1);
+                activate(&mut state, fable, 0, &[Target::Object(land)]);
+                settled(&mut state);
+                let battlefield = &state.players[me.index()].battlefield;
+                let copies: Vec<ObjectId> = battlefield
+                    .iter()
+                    .copied()
+                    .filter(|&card| state.objects.get(card).v4.is_token)
+                    .collect();
+                assert_eq!(copies.len(), 1, "{context}");
+                let token = copies[0];
+                let live = state.objects.get(token);
+                assert_eq!((live.card_def, live.v4.face_index), (id(WITCH), 1));
+                assert!(engine::object_has_type(&state, token, CardType::Land));
+                put(&mut state, me, TITANIA, Zone::Battlefield);
+                if batch {
+                    let moves = vec![ProposedEvent::zone_change(token, Zone::Graveyard)];
+                    event::propose_and_commit_batch(&mut state, moves);
+                } else {
+                    to_graveyard(&mut state, token);
+                }
+                issue1823_finish(&mut state, saved);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, 1),
+                    "{context}"
+                );
+                assert_eq!(issue1823_notes(&state), 1, "{context}");
+            }
+        }
+    }
+}
+
+/// An ordinary land needs no note. Titania makes exactly one Elemental for it, as
+/// before.
+#[test]
+fn issue1823_titania_counts_an_ordinary_land_once() {
+    for me in [P0, P1] {
+        for name in ["Forest", "Wasteland"] {
+            for batch in [false, true] {
+                for saved in [false, true] {
+                    let context = format!("{me:?}, {name}, batch {batch}, saved {saved}");
+                    let mut state = issue1823_game(me);
+                    let land = put(&mut state, me, name, Zone::Battlefield);
+                    issue1823_finish(&mut state, false);
+                    if batch {
+                        let moves = vec![ProposedEvent::zone_change(land, Zone::Graveyard)];
+                        event::propose_and_commit_batch(&mut state, moves);
+                    } else {
+                        to_graveyard(&mut state, land);
+                    }
+                    issue1823_finish(&mut state, saved);
+                    assert_eq!(zone(&state, land), Zone::Graveyard, "{context}");
+                    assert_eq!(
+                        issue1823_elementals(&state),
+                        issue1823_only(me, 1),
+                        "{context}"
+                    );
+                    assert_eq!(issue1823_notes(&state), 0, "{context}");
+                }
+            }
         }
     }
 }
