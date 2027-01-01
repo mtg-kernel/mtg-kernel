@@ -204,7 +204,8 @@ fn issue1796_deaths_one_after_the_other_follow_the_tidebinder() {
     }
 }
 
-/// The same when one spell destroys both: Wrath of God.
+/// Control: one spell destroys both, Wrath of God. This passes without the
+/// repair too, by design: an effect's batch already looked back.
 #[test]
 fn issue1796_a_wrath_that_destroys_both_looks_back_too() {
     for owner in SEATS {
