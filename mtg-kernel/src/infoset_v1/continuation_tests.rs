@@ -5346,6 +5346,10 @@ mod copied_permanent {
             Decision::OrderTriggers { pending, .. } => {
                 Action::OrderTriggers((0..pending.len()).collect())
             }
+            // Minsc can create a second Boo at upkeep.
+            Decision::ChooseLegendPermanent { candidates, .. } => {
+                Action::ChooseLegendPermanent(candidates[0])
+            }
             // The first creature that Phantasmal Image or Superior Spider-Man
             // can copy.
             Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
