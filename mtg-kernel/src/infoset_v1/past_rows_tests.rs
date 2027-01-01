@@ -250,7 +250,7 @@ fn issue1730_a_discarded_card_that_is_back_in_the_hand_stays_hidden() {
             assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
         }
         let label = format!("{me:?}, one is cast");
-        check_recast([&same, &other], &lists, me, &label);
+        check_recast([&same, &other], &lists, me, &label, None);
         for state in [&mut same, &mut other] {
             cast_free(state, me, "Lotus Petal");
         }
@@ -266,11 +266,46 @@ fn issue1730_a_discarded_card_that_is_back_in_the_hand_stays_hidden() {
 /// The payment of the last spell still names the stack incarnation of a
 /// revealed card. Before another spell replaces that payment, the opponent
 /// must get identical bytes or the same refusal whichever copy was cast.
-fn check_recast(games: [&GameState; 2], lists: &[Vec<u16>; 2], me: PlayerId, label: &str) {
+fn check_recast(
+    games: [&GameState; 2],
+    lists: &[Vec<u16>; 2],
+    me: PlayerId,
+    label: &str,
+    between: Option<&GameState>,
+) {
     for (mode, export) in EXPORT_MODES {
         let [one, two] =
             games.map(|game| export(&token_input(game, me.opponent(), lists)).map(|out| out.bytes));
-        assert!(one == two, "{label}, {mode}: the opponent can tell");
+        assert!(
+            one == two,
+            "{label}, {mode}: the opponent can tell, {:?} vs {:?}",
+            one.as_ref().err(),
+            two.as_ref().err()
+        );
+        if let Some(at) = between.filter(|_| mode == "reveal_v4") {
+            let batch = crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL;
+            assert!(
+                matches!(&one, Err(ExportErrorV1::Refused { code: RefusalCodeV1::R1, detail }) if detail == batch),
+                "{label}, {mode}: expected a batch refusal, got {:?}",
+                one.err()
+            );
+            let marks = [(
+                at.engine.event_history.len(),
+                at.observation_journal.notes().len(),
+            )];
+            let [a, b] = games.map(|game| {
+                let mut input = token_input(game, me.opponent(), lists);
+                input.marks = Some(&marks);
+                export(&input)
+                    .unwrap_or_else(|error| panic!("{label}, {mode}: {error:?}"))
+                    .bytes
+            });
+            assert!(
+                a == b,
+                "{label}, {mode}: unequal exports with a decision between casts"
+            );
+            continue;
+        }
         if let Err(error) = one {
             let reveal = crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL;
             assert!(
@@ -855,9 +890,9 @@ fn issue1737_portent_does_not_tell_which_of_two_equal_cards_was_cast() {
 
 /// `me` holds two equal cards. One entered, `me` chose a name or a creature
 /// type for it, and it went back to the hand, where the game still has its row.
-/// Every export works. Then one of the two enters again. The opponent can't
-/// tell which one, so each version gives them the same bytes, and `me` still
-/// sees their own hand.
+/// Every export works. When one of the two enters again the opponent gets
+/// the same bytes or the same refusal for both cards. Once the next spell
+/// takes the payment slot, every export works again.
 #[test]
 fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
     let [needle, chain] = ["Pithing Needle", "Chain of Vapor"];
@@ -902,7 +937,7 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
             });
             let label = format!("{label}, one entered again");
             if name == needle {
-                check_recast(games.each_ref(), &lists, me, &label);
+                check_recast(games.each_ref(), &lists, me, &label, Some(&state));
                 for state in &mut games {
                     cast_free(state, me, "Lotus Petal");
                 }

@@ -1674,6 +1674,7 @@ struct RecordExportV1<'a> {
     state: &'a GameState,
     projection: &'a ProjectionV1,
     bounds: &'a [usize],
+    decklists: [&'a [u16]; 2],
     /// The cards that have a handle.
     known: &'a HashMap<ObjectId, u32>,
 }
@@ -1684,8 +1685,15 @@ impl RecordExportV1<'_> {
     /// link may follow either of them.
     fn left_with_a_twin(&self, object: ObjectId, g: u32) -> bool {
         let end = self.projection.span_of(object, g).and_then(|span| span.end);
-        batch_twin_v1(self.state, self.projection, self.bounds, object, &[g])
-            .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item))
+        batch_twin_v1(
+            self.state,
+            self.projection,
+            self.bounds,
+            self.decklists,
+            object,
+            &[g],
+        )
+        .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item))
     }
 }
 
@@ -2360,6 +2368,7 @@ fn unread_departures_v1(
     state: &GameState,
     projection: &ProjectionV1,
     bounds: &[usize],
+    decklists: [&[u16]; 2],
     refs: &[(RefV1, &'static str)],
     places: &[Option<usize>],
 ) -> UnreadDeparturesV1 {
@@ -2408,8 +2417,8 @@ fn unread_departures_v1(
                 before.push(r);
             }
         }
-        let twin =
-            !before.is_empty() && batch_twin_v1(state, projection, bounds, *object, &[g]).is_some();
+        let twin = !before.is_empty()
+            && batch_twin_v1(state, projection, bounds, decklists, *object, &[g]).is_some();
         let epochs = |r: &&RefV1| !r.generations.is_empty();
         let row = |r: &RefV1| match r.class {
             ClassV1::Event(row) => Some(row),
@@ -3001,7 +3010,15 @@ fn export_versioned(
     let bounds = projection.batch_bounds(input.marks);
     for (r, _) in &checked_refs {
         if !hand.reveal_refuses(r)
-            && batch_twin_v1(state, &projection, &bounds, r.object, &r.generations).is_some()
+            && batch_twin_v1(
+                state,
+                &projection,
+                &bounds,
+                input.decklists,
+                r.object,
+                &r.generations,
+            )
+            .is_some()
         {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
@@ -3493,6 +3510,7 @@ fn export_versioned(
             state,
             projection: &projection,
             bounds: &bounds,
+            decklists: input.decklists,
             known: &new_id,
         };
         records
@@ -3515,7 +3533,7 @@ fn export_versioned(
         continuation.append(&mut records.followed);
     }
     let departures = unread.as_ref().map_or_else(Default::default, |places| {
-        unread_departures_v1(state, &projection, &bounds, &refs, places)
+        unread_departures_v1(state, &projection, &bounds, input.decklists, &refs, places)
     });
     continuation.extend(&departures.links);
     let copy_record = copy_record_v1(&tagged);
@@ -4341,6 +4359,7 @@ pub(crate) fn batch_twin_v1(
     state: &GameState,
     projection: &ProjectionV1,
     bounds: &[usize],
+    decklists: [&[u16]; 2],
     object: ObjectId,
     generations: &[u32],
 ) -> Option<(u32, usize, Zone, ObjectId)> {
@@ -4362,6 +4381,28 @@ pub(crate) fn batch_twin_v1(
             }
             lapsed = !end.split;
             let batch = projection.batch_of(bounds, end.item);
+            // A card can leave the same zone twice with a hidden move in
+            // between. If its owner has two copies, the viewer cannot tell
+            // that the earlier departure was this card's. Treat it just like
+            // the departure of the other copy. A public split alone doesn't
+            // break tracking, and a decision separates the batches.
+            if track.spans.iter().any(|earlier| {
+                earlier.end.is_some_and(|e| {
+                    e.item < span.start_item
+                        && e.from == end.from
+                        && projection.batch_of(bounds, e.item) == batch
+                        && projection
+                            .lapse_after(object, earlier)
+                            .is_some_and(|lost| lost.item < span.start_item)
+                })
+            }) && decklists[o.owner.index()]
+                .iter()
+                .filter(|&&d| card_name(d) == name)
+                .nth(1)
+                .is_some()
+            {
+                return Some((g, end.item, end.from, object));
+            }
             let twin = projection.objects.iter().enumerate().find(|(i, other)| {
                 let id = ObjectId(*i as u32);
                 let other_obj = state.objects.get(id);
@@ -4499,9 +4540,14 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
         if *region != "live" {
             continue;
         }
-        let Some((g, item, from, twin)) =
-            batch_twin_v1(state, &projection, &bounds, r.object, &r.generations)
-        else {
+        let Some((g, item, from, twin)) = batch_twin_v1(
+            state,
+            &projection,
+            &bounds,
+            input.decklists,
+            r.object,
+            &r.generations,
+        ) else {
             continue;
         };
         let o = state.objects.get(r.object);
