@@ -115,6 +115,7 @@ Roots and host move only through HOST_SLOTS_ROOT / HOST_SLOTS_HOST.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -156,6 +157,7 @@ FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file 
 MUTEX_STALE_SECONDS = 30.0
 # An owner record for nobody. No system has this process id, so every user, and every older copy, sees it as absent.
 NO_PROCESS = {"pid": 0xFFFFFFFC, "creation_time": 1}
+NO_HARD_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
 BACKFILL_MAX_SECONDS = 30 * 86400.0
@@ -720,8 +722,11 @@ def create_json(path: Path, value: dict) -> None:
                 else:                      # a rename would replace the file there
                     os.link(tmp, path)
                 return
-            except PermissionError:
-                pause = next(pauses, None)
+            except OSError as error:
+                if os.name != "nt" and error.errno in NO_HARD_LINKS:
+                    raise Refused(f"this system refuses the hard link that {path} needs "
+                                  f"({error.strerror}); host slots cannot work without it") from error
+                pause = next(pauses, None) if isinstance(error, PermissionError) else None
                 if pause is None:
                     raise
                 time.sleep(pause)
@@ -897,13 +902,14 @@ class Mutex:
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
+        too_late = TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
         pid, creation = self_identity()
         while True:
             try:
                 self._make()
             except FileExistsError:
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
+                    raise too_late
                 if self._stale():
                     if not self._break():
                         time.sleep(0.05)
@@ -923,6 +929,8 @@ class Mutex:
                 create_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
             except FileExistsError:        # it stood still, and somebody else is the holder now: wait for it
                 self.signals.deliver()
+                if time.monotonic() > deadline:
+                    raise too_late
                 continue
             except FileNotFoundError:      # it stood still for so long that a waiter removed its mutex: what is there
                 self.signals.deliver()     # now belongs to somebody else

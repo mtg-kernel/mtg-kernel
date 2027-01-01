@@ -776,6 +776,35 @@ class StalledPublicationTests(StalledMutexCase):
                     slots.Mutex().__enter__()
                 self.assert_b_alone_until_it_releases()
 
+    def test_a_late_launcher_does_not_go_on_after_its_time_limit(self):
+        def meanwhile():
+            self.replace()
+            self.clock.advance(slots.MUTEX_TIMEOUT_SECONDS + 1)
+
+        create = self.write
+
+        def refused(path, value):
+            try:
+                create(path, value)
+            except FileExistsError:                   # B leaves right after A has found its record
+                self.elsewhere(self.holder.__exit__)
+                raise
+
+        self.write = refused
+        with self.stall(meanwhile), self.assertRaises(TimeoutError):
+            slots.Mutex().__enter__()
+        self.assertFalse(self.path.exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows creates the record with a rename")
+    def test_a_system_that_refuses_hard_links_is_named_and_nothing_is_left(self):
+        for code in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            with self.subTest(errno=errno.errorcode[code]), \
+                    patch.object(slots.os, "link", side_effect=OSError(code, os.strerror(code))), \
+                    self.assertRaisesRegex(slots.Refused, "hard link"):
+                slots.Mutex().__enter__()
+            self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
 
 class StalledMutexRecoveryTests(StalledMutexCase):
     """Recovery worked before the correction of #1908, and it must go on working."""
