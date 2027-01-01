@@ -18,7 +18,7 @@ import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
@@ -122,7 +122,7 @@ class ResourceTests(QueueCase):
 
     def test_malformed_missing_or_aliased_volumes_and_unknown_legacy(self):
         for data in ({"version": 2}, {"build_jobs": True}, {"ram_reserve_mib": -1}, {"legacy": {"tools": {}}},
-                     {"extra": 1}, {"commit_reserve_mib": 1.1},
+                     {"extra": 1}, {"commit_reserve_mib": 1.1}, {"windows_rustc_memory": 1},
                      {"volumes": dict.fromkeys(("a", "b"), self.settings["volumes"]["work"])}):
             with self.subTest(data=data), self.assertRaises(ValueError):
                 Policy.load({**self.settings, **data})
@@ -156,6 +156,175 @@ class ResourceTests(QueueCase):
         ram, commit = resources.available_memory()
         self.assertGreater(ram, 0)
         self.assertGreaterEqual(commit, 0)
+
+    @unittest.skipUnless(os.name == "nt" and sys.maxsize > 2**32, "native Windows counters")
+    def test_windows_private_bytes_from_live_worker(self):
+        # Exercise real process handles, ancestry and private counters without
+        # compiling anything. Only the idle helper's image name is simulated.
+        command = [DIRECT_PYTHON, "-I", "-B", "-c",
+                   "import sys; buf=bytearray(8*1024*1024); print('ready', flush=True); sys.stdin.read(1)"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), b"ready")
+                pid, birth = slots.self_identity()
+                claim = dict(pid=pid, creation_time=birth, state="running", cores=self.cpus,
+                             background=False, deadline_mono=time.monotonic() + 10)
+                original = slots.process_table
+
+                def table():
+                    procs = original()
+                    self.assertEqual(procs[child.pid][0], pid)
+                    procs[child.pid] = (pid, "rustc.exe")
+                    return procs
+
+                with patch.object(slots, "process_table", side_effect=table):
+                    result = resources._with_compiler(claim, (pid,), replace(self.job, build_jobs=1), (0, 0))
+                if result == (0, 0):
+                    # Older systems do not implement PROCESS_MEMORY_COUNTERS_EX2.
+                    try:
+                        resources._private_memory(slots, slots._GetCurrentProcess())
+                    except OSError:
+                        self.skipTest("no private working set counter")
+                self.assertGreaterEqual(min(result), 4)
+                evidence(f"Windows private worker RAM and commit MiB {result}")
+            finally:
+                child.stdin.close()
+                child.wait(timeout=10)
+
+
+class CompilerMemoryTests(QueueCase):
+    def setUp(self):
+        super().setUp()
+        self.build = Demand(24576, 24576, {"work": 64}, 1)
+        self.peer = Demand(8192, 8192, {"work": 8}, 0)
+        self.job = Demand(512, 768, {"work": 16}, 0)
+        self.free = (75283, 82014)
+        settings = dict(self.settings, ram_reserve_mib=57344, commit_reserve_mib=57344,
+                        windows_rustc_memory=True)
+        self.policy = Policy.load(settings)
+        self.claim = dict(pid=10, creation_time=100, cores=[3], state="running",
+                          background=False, deadline_mono=time.monotonic() + 60)
+        self.owners = (10, 40)
+        self.table = {10: (0, "python.exe"), 20: (10, "cargo.exe"), 30: (20, "rustc.exe")}
+        self.usage = (19256 * MIB + 7, 20544 * MIB + 8, 1000)
+
+        def affinity(handle, actual, system):
+            actual._obj.value = 8
+            return True
+
+        self.native = SimpleNamespace(
+            PROCESS_QUERY_LIMITED_INFORMATION=1, SYNCHRONIZE=2, WAIT_TIMEOUT=258,
+            process_table=Mock(return_value=self.table), _OpenProcess=lambda mode, inherit, pid: pid,
+            _CloseHandle=Mock(), _creation_of=lambda h: h * 10, _GetProcessAffinityMask=affinity,
+            _WaitForSingleObject=lambda h, timeout: 258)
+        self.memory = self.enterContext(patch.object(resources, "available_memory", return_value=self.free))
+        self.sample = self.enterContext(patch.object(resources, "_private_memory", return_value=self.usage))
+
+    def probe(self, claim=None, owners=None, build=None, free=None):
+        return resources._sample_compiler(self.native, claim or self.claim, owners or self.owners,
+                                          build or self.build, free or self.free)
+
+    def check(self, **overrides):
+        params = dict(job=self.job, active=[self.peer, self.build], build_claim=self.claim, owners=self.owners)
+        self.policy.check(**{**params, **overrides})
+
+    def test_opt_in_only_on_shortfall_with_one_active_build(self):
+        with patch.object(resources, "_with_compiler", side_effect=self.probe) as adjust:
+            self.memory.return_value = (100000, 100000)
+            self.check()
+            self.memory.return_value = self.free
+            with self.assertRaisesRegex(Busy, "RAM"):
+                replace(self.policy, windows_rustc_memory=False).check(
+                    self.job, [self.peer, self.build], build_claim=self.claim, owners=self.owners)
+            with self.assertRaisesRegex(Busy, "RAM"):
+                self.check(build_claim=None)
+            with self.assertRaisesRegex(Busy, "RAM"):
+                self.check(active=[self.build, self.build])
+            adjust.assert_not_called()
+            self.check()
+            adjust.assert_called_once_with(self.claim, self.owners, self.build, self.free)
+            self.assertEqual(self.native._CloseHandle.call_count, 3)
+            with patch.object(resources.shutil, "disk_usage", return_value=SimpleNamespace(free=87 * MIB)), \
+                    self.assertRaisesRegex(Busy, "disk"):
+                self.check()
+            self.lock.mkdir()
+            with self.assertRaisesRegex(Busy, "external compiler lock"):
+                self.check(job=replace(self.job, build_jobs=1))
+
+    def test_independent_ram_and_commit_use_lower_free_and_round_down(self):
+        with patch.object(resources, "_with_compiler", side_effect=self.probe):
+            self.sample.return_value = (15341 * MIB, 20544 * MIB, 1000)
+            self.check()
+            self.sample.return_value = (15341 * MIB - 1, 20544 * MIB, 1000)
+            with self.assertRaisesRegex(Busy, "RAM"):
+                self.check()
+            self.sample.return_value = self.usage
+            self.memory.side_effect = [self.free, (75283 - 3916, 82014), self.free]
+            with self.assertRaisesRegex(Busy, "RAM"):
+                self.check()
+            self.memory.side_effect = [self.free, self.free, (75283, 82014 - 10391)]
+            with self.assertRaisesRegex(Busy, "commit"):
+                self.check()
+
+    def test_untouched_commit_can_disappear_and_return_between_identical_samples(self):
+        # A compiler holds 8 GiB privately resident. Another 1 GiB is untapped
+        # commit during each process read, decommitted during both OS reads.
+        # Recommit without touching a page leaves the fault count unchanged.
+        gib = 1024
+        self.memory.return_value = (100 * gib, 72 * gib)
+        self.sample.return_value = (8 * gib * MIB, 9 * gib * MIB, 1000)
+        newcomer = replace(self.job, ram_mib=gib, commit_mib=gib)
+        with patch.object(resources, "_with_compiler", side_effect=self.probe):
+            with self.assertRaisesRegex(Busy, "commit"):
+                self.check(job=newcomer, active=[self.build])
+            self.memory.return_value = (100 * gib, 73 * gib)
+            self.check(job=newcomer, active=[self.build])
+
+    def test_unusable_owners_and_paths_get_no_credit(self):
+        for delta in (dict(background=True), dict(shared=True), dict(state="suspended"),
+                      dict(draining=True), dict(deadline_mono=0), dict(deadline_mono=float("nan")),
+                      dict(creation_time=101), dict(cores=[4])):
+            with self.subTest(delta=delta):
+                self.assertEqual(self.probe(claim=dict(self.claim, **delta)), self.free)
+        for roots in ((10, 10), (10, 20), (10, 30), (40,)):
+            self.assertEqual(self.probe(owners=roots), self.free)
+        for table in ({}, {**self.table, 31: (20, "rustc.exe")}, {**self.table, 10: (20, "python.exe")},
+                      {**self.table, 20: (40, "cargo.exe")}, {**self.table, 30: (20, "other.exe")}):
+            with patch.object(self.native, "process_table", return_value=table):
+                self.assertEqual(self.probe(), self.free)
+        with patch.object(self.native, "process_table", side_effect=[self.table, {**self.table, 30: (10, "rustc.exe")}]):
+            self.assertEqual(self.probe(), self.free)
+        with patch.object(self.native, "_creation_of", side_effect=[100, 400, 300]):
+            self.assertEqual(self.probe(), self.free)
+        with patch.object(self.native, "_OpenProcess", side_effect=[10, None]):
+            self.assertEqual(self.probe(), self.free)
+        self.sample.assert_not_called()
+
+    def test_exit_staleness_shrink_regrowth_and_overrun(self):
+        ram, commit, faults = self.usage
+        sibling = {**self.table, 31: (20, "rustc.exe")}
+        with patch.object(self.native, "process_table", side_effect=[self.table, self.table, sibling]):
+            self.assertEqual(self.probe(), self.free)
+        self.assertEqual(self.sample.call_count, 3)
+        for change in ((ram - 1, commit, faults), (ram, commit - 1, faults), (ram, commit, faults + 1)):
+            self.sample.side_effect = [self.usage, change, self.usage]
+            self.assertEqual(self.probe(), self.free)
+        self.sample.side_effect = None
+        for usage in ((24576 * MIB + 1, commit, faults), (ram, 24576 * MIB + 1, faults),
+                      (ram, ram - 1, faults), (0, commit, faults)):
+            self.sample.return_value = usage
+            self.assertEqual(self.probe(), self.free)
+        self.sample.return_value = self.usage
+        with patch.object(self.native, "_WaitForSingleObject", side_effect=[258, 0]):
+            self.assertEqual(self.probe(), self.free)
+        with patch.object(resources.time, "monotonic", side_effect=[1, 2, 3]):
+            self.assertEqual(self.probe(), self.free)
+        with patch.object(resources.time, "monotonic", side_effect=[1, 2, 2.01]):
+            self.assertEqual(self.probe(claim=dict(self.claim, deadline_mono=2.005)), self.free)
+
+    def test_unsupported_or_denied_probe_falls_back(self):
+        with patch.object(resources, "_sample_compiler", side_effect=OSError("denied")):
+            self.assertEqual(resources._with_compiler(self.claim, self.owners, self.build, self.free), self.free)
 
 
 class AdmissionTests(QueueCase):
@@ -384,6 +553,44 @@ class AdmissionTests(QueueCase):
             db.execute("DELETE FROM requests WHERE id=?", (status,))
             with self.assertRaisesRegex(Busy, "no resource"):
                 queue.check(db, key, queue.policy()[1], queue.cpu_claims())
+
+    def test_only_enrolled_active_build_can_reduce_its_own_charge(self):
+        job, peer = uuid.uuid4().hex, uuid.uuid4().hex
+        build = replace(self.job, build_jobs=1)
+        self.settings["windows_rustc_memory"] = True
+        self.save_policy()
+        self.cpu(peer, background=False, state="running")
+        claim = queue.cpu_claims()[peer]
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(255, 255)), \
+                patch.object(resources, "_with_compiler", return_value=(256, 256)) as adjust:
+            self.add(db, job, self.job)
+            self.add(db, peer, build, active=True)
+            digest = queue.policy()[1]
+            queue.check(db, job, digest, queue.cpu_claims())
+            adjust.assert_called_once_with(claim, (claim["pid"],), build, (255, 255))
+            adjust.reset_mock()
+            with self.assertRaisesRegex(Busy, "RAM"):  # CPU returned, reservation still draining.
+                queue.check(db, job, digest, {})
+            db.execute("UPDATE requests SET active=0 WHERE id=?", (peer,))
+            queue.check(db, job, digest, {})  # A waiter needs no credit or reservation.
+            adjust.assert_not_called()
+            db.execute("DELETE FROM requests WHERE id=?", (peer,))
+            with self.assertRaisesRegex(Busy, "no resource"):
+                queue.check(db, job, digest, queue.cpu_claims())
+            self.settings["legacy"] = {peer: dict(pid=claim["pid"], creation_time=claim["creation_time"],
+                                                   lane="tools", work_id="work",
+                                                   demand=dict(ram_mib=128, commit_mib=128,
+                                                               writes_mib={"work": 16}, build_jobs=1))}
+            self.save_policy()
+            digest = queue.policy()[1]
+            db.execute("UPDATE requests SET policy=?", (digest,))
+            # The same known build on a pinned launcher keeps its full
+            # reservation even when the operator enabled measurement.
+            with self.assertRaisesRegex(Busy, "RAM"):
+                queue.check(db, job, digest, queue.cpu_claims())
+            adjust.assert_not_called()
+            with patch.object(resources, "available_memory", return_value=(256, 256)):
+                queue.check(db, job, digest, queue.cpu_claims())
 
     def test_legacy_is_charged_by_exact_claim_only(self):
         legacy, key = uuid.uuid4().hex, uuid.uuid4().hex
