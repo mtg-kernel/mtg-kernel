@@ -4785,6 +4785,18 @@ fn preflight_historical_damage_v1(state: &mut GameState, event: &ProposedEvent) 
 /// resulting `CommittedEvent` to the event log for this resolution.
 #[cfg_attr(test, track_caller)]
 pub fn commit(state: &mut GameState, event: ProposedEvent) {
+    commit_with_frozen_ability_loss(state, event, None);
+}
+
+/// [`commit`] for a member of a simultaneous group. `abilities_removed_before`
+/// says whether the permanent had lost its printed abilities before the first
+/// member moved (603.10a). `None` asks the state at this member's own turn.
+#[cfg_attr(test, track_caller)]
+fn commit_with_frozen_ability_loss(
+    state: &mut GameState,
+    event: ProposedEvent,
+    abilities_removed_before: Option<bool>,
+) {
     if crossed_v1(state).is_err() {
         return;
     }
@@ -4813,7 +4825,8 @@ pub fn commit(state: &mut GameState, event: ProposedEvent) {
     {
         return;
     }
-    commit_without_linked_aura_v1(state, event);
+    // Checked above, and nothing since then changed the state.
+    commit_with_ability_lki(state, event, abilities_removed_before, None);
 }
 
 pub(crate) fn commit_without_linked_aura_v1(state: &mut GameState, event: ProposedEvent) {
@@ -9437,6 +9450,13 @@ pub(crate) fn commit_sba_death_batch_v1(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
+    // The deaths are one event, and a leave trigger looks back to just before
+    // it (603.10a): what took a creature's abilities may die here too, before
+    // or after that creature.
+    let ability_removals = dying
+        .iter()
+        .map(|id| leaves_without_printed_abilities(state, *id))
+        .collect::<Vec<_>>();
     if crate::gorehorn_damage_v1::before_batch_departures(state, &planned_events).is_err()
         || crate::drakuseth_damage_source_v76::before_batch_departures(state, &planned_events)
             .is_err()
@@ -9468,7 +9488,7 @@ pub(crate) fn commit_sba_death_batch_v1(
     #[cfg(feature = "popular-202612-fixtures")]
     let ketramose = crate::popular_w03_v1::ExileBatch::capture(state, &planned_events);
     if !crate::creature_death_capture_v1::enabled() {
-        for id in dying {
+        for (id, abilities_removed) in dying.into_iter().zip(ability_removals) {
             if crate::step_bound_v1::work_exceeded_v1(state) {
                 return;
             }
@@ -9483,11 +9503,14 @@ pub(crate) fn commit_sba_death_batch_v1(
             };
             if frozen_color.is_some() || zone_plan.is_some() || progenitus_removed.contains_key(&id)
             {
-                let progenitus_ability_removed = progenitus_removed.get(&id).copied();
+                let removed_before = progenitus_removed
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(abilities_removed);
                 commit_with_entry_batch_and_source_color(
                     state,
                     event,
-                    progenitus_ability_removed,
+                    Some(removed_before),
                     None,
                     None,
                     (None, None, None),
@@ -9496,7 +9519,7 @@ pub(crate) fn commit_sba_death_batch_v1(
                     Some(&mut blightsteel_shuffles),
                 );
             } else {
-                commit(state, event);
+                commit_with_frozen_ability_loss(state, event, Some(abilities_removed));
             }
         }
         if crate::step_bound_v1::work_exceeded_v1(state) {
@@ -9555,19 +9578,22 @@ pub(crate) fn commit_sba_death_batch_v1(
             return;
         }
     };
-    for (event, captures) in events.into_iter().zip(captures) {
+    for ((event, captures), abilities_removed) in
+        events.into_iter().zip(captures).zip(ability_removals)
+    {
         if crate::step_bound_v1::work_exceeded_v1(state) {
             return;
         }
         let frozen_color = source_colors.as_mut().and_then(Iterator::next).flatten();
-        let progenitus_ability_removed = match &event {
+        let removed_before = match &event {
             ProposedEvent::ZoneChange(z) => progenitus_removed.get(&z.object).copied(),
             _ => None,
-        };
+        }
+        .unwrap_or(abilities_removed);
         commit_with_entry_batch_and_source_color(
             state,
             event,
-            progenitus_ability_removed,
+            Some(removed_before),
             Some(captures),
             None,
             (None, None, None),
