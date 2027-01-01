@@ -709,23 +709,33 @@ fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() 
                 Decision::ChooseEffectTargets { legal_targets, .. }
                     if legal_targets.contains(&Target::Object(mox)) =>
                 {
-                    Action::ChooseEffectTarget(Target::Object(mox))
+                    step(&mut game, Action::ChooseEffectTarget(Target::Object(mox))).unwrap();
+                    break;
                 }
-                Decision::ChooseEffectTargets {
-                    can_finish: true, ..
-                } => Action::FinishEffectSelection,
-                Decision::ChooseEffectOption {
-                    source,
-                    option_count: 2,
-                    ..
-                } if source == mox => break,
                 other => panic!("unexpected Tinker choice: {other:?}"),
             };
             step(&mut game, action).unwrap();
         }
+        // The pick has finished, but the search has not moved the card yet.
+        let pending = game.engine.pending_effect.as_ref().unwrap();
+        assert!(pending.choice.is_none());
+        assert!(matches!(
+            pending.frames.last(),
+            Some(crate::effect::EffectFrame::SearchLibraryCardsToDestination { selected, .. })
+                if selected.len() == 1 && selected[0].object == mox
+        ));
+        let mut resumed = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        let question = advance_until_decision(&mut game);
+        assert_eq!(advance_until_decision(&mut resumed), question);
+        assert_eq!(resumed.state_hash(), game.state_hash());
+        assert!(matches!(
+            question,
+            Decision::ChooseEffectOption { player, source, option_count: 2 }
+                if player == actor && source == mox
+        ));
         assert_eq!(game.objects.get(mox).zone, Zone::Library);
         let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
-        for state in [game, loaded] {
+        for state in [game, resumed, loaded] {
             let chooser = crate::rl::policy_observation_extensions_cube_v1(&state, actor)
                 .unwrap()
                 .decision_local_library

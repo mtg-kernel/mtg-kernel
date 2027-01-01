@@ -367,8 +367,11 @@ fn issue1764_phelia_gets_a_counter_only_when_the_mox_returns_under_her_control()
         });
         assert_eq!(zone(&state, mox), Zone::Exile);
         let generation = state.objects.get(mox).zone_change_count;
-        pass_until(&mut state, |s| s.step == Step::End);
-        assert_eq!(asked(&mut state), (owner, mox));
+        both(&mut state, |game| {
+            pass_until(game, |s| s.step == Step::End);
+            assert_eq!(asked(game), (owner, mox));
+            assert_eq!(zone(game, mox), Zone::Exile);
+        });
         for discard in [false, true] {
             let mut branch = state.clone();
             both(&mut branch, |game| {
