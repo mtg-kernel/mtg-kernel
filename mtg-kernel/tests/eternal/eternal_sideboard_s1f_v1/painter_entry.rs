@@ -3,6 +3,7 @@
 use super::painter_order::{disenchant, main_phase, painter, replay};
 use super::*;
 use mtg_kernel::card_def::mana_colors_mask;
+use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use ManaColor::{B, R, U, W};
 
 const PAINTER: &str = "Painter's Servant";
@@ -145,26 +146,42 @@ fn reanimate_and_choose(
 }
 
 /// `player`'s Abhorrent Oculus manifests the card `name` from their library in
-/// the opponent's upkeep. Stops in the first main phase of `player` after it.
-fn manifests(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+/// the opponent's upkeep. Stops in the opponent's first main phase.
+fn manifests_for_the_opponent(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
     entered(state, player, "Abhorrent Oculus");
     let hidden = put(state, player, name, Zone::Library);
-    for active in [player.opponent(), player] {
-        run_until(
-            state,
-            |s| s.active_player == active && s.step == Step::Main1,
-            |_, decision| match decision {
-                Decision::ChooseEffectTargets { legal_targets, .. }
-                    if legal_targets.contains(&Target::Object(hidden)) =>
-                {
-                    Some(Action::ChooseEffectTarget(Target::Object(hidden)))
-                }
-                _ => None,
-            },
-        );
-    }
+    run_until(
+        state,
+        |s| s.active_player == player.opponent() && s.step == Step::Main1,
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(hidden)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(hidden)))
+            }
+            _ => None,
+        },
+    );
     assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
     hidden
+}
+
+/// As above. Stops in the first main phase of `player` after it.
+fn manifests(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let hidden = manifests_for_the_opponent(state, player, name);
+    pass_until(state, |s| {
+        s.active_player == player && s.step == Step::Main1
+    });
+    assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+    hidden
+}
+
+/// What `viewer` sees of the game, and the question that is open.
+fn seen_by(state: &GameState, viewer: PlayerId) -> (serde_json::Value, Decision) {
+    let surface = PolicySurfaceV5::new();
+    let view = mtg_kernel::rl::observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+    let question = next(&mut state.clone());
+    (serde_json::to_value(&view).unwrap(), question)
 }
 
 /// A manifested Painter that is turned face up doesn't enter, so it chooses no
@@ -533,6 +550,57 @@ fn issue1449_a_dress_down_that_left_before_takes_no_choice() {
             cast(&mut state, source, &[]);
             assert_eq!(choices(&mut state, true, None, &[RED]), [(source, 5)]);
             check_red(&state, player, blast, true, "after Dress Down");
+        }
+    }
+}
+
+/// The opponent of `player` has a face-down `hidden` card in play, and casts a Dress
+/// Down while the Painter of `player` is on the stack. Gives what `player` sees with
+/// the Painter in play, and after that Dress Down was sacrificed in the end step.
+fn painter_beside_a_face_down_card(
+    player: PlayerId,
+    reload: bool,
+    hidden: &str,
+) -> [(serde_json::Value, Decision); 2] {
+    let other = player.opponent();
+    let mut state = main_phase(other);
+    let face_down = manifests_for_the_opponent(&mut state, other, hidden);
+    let source = put(&mut state, player, PAINTER, Zone::Hand);
+    let dress = put(&mut state, other, DRESS, Zone::Hand);
+    pool(&mut state, player, &[], 2);
+    cast(&mut state, source, &[]);
+    act(&mut state, Action::Pass);
+    pool(&mut state, other, &[U], 1);
+    cast(&mut state, dress, &[]);
+    settled(&mut state);
+    for object in [face_down, source, dress] {
+        assert_eq!(zone(&state, object), Zone::Battlefield, "{hidden}");
+    }
+    if reload {
+        state = restored(&state);
+    }
+    let under = seen_by(&state, player);
+    never_chooses(&mut state, source, hidden);
+    pass_until(&mut state, |s| zone(s, dress) == Zone::Graveyard);
+    let after = seen_by(&state, player);
+    never_chooses(&mut state, source, hidden);
+    assert_eq!(zone(&state, face_down), Zone::Battlefield, "{hidden}");
+    assert!(state.objects.get(face_down).v4.face_down_v1.is_some());
+    [under, after]
+}
+
+/// A Painter that was cast under a Dress Down isn't asked for a color, whatever
+/// face-down cards are in play. A question only for a face-down Dress Down would name
+/// that card. The Painter's controller sees the same for each hidden card.
+#[test]
+fn issue1449_a_face_down_dress_down_does_not_show_itself() {
+    for player in [P0, P1] {
+        for reload in [false, true] {
+            let [dress, others @ ..] = [DRESS, "Seal of Cleansing", "Mother of Runes"]
+                .map(|hidden| painter_beside_a_face_down_card(player, reload, hidden));
+            for other in others {
+                assert_eq!(other, dress, "{player:?}, reload: {reload}");
+            }
         }
     }
 }

@@ -145,9 +145,12 @@ fn was_turned_face_up(state: &GameState, object: ObjectId) -> bool {
 /// whatever comes after it in the history. Any other can have entered together with
 /// `painter`, which owes a color then. It also doesn't count if the history can't
 /// tell that it worked at that time: it has lost its own ability, was in play without
-/// it as it left, or is phased out or face down now. `painter` is asked late in all
-/// those cases, as it was before #1449. So is one that returned as an enchantment
-/// that is no creature.
+/// it as it left, or is phased out now. `painter` is asked late in all those cases, as
+/// it was before #1449. So is one that returned as an enchantment that is no creature.
+///
+/// A face-down Dress Down says nothing here, also while it is phased out: a question
+/// because of it would show the hidden card. It entered face down, because nothing
+/// turns a permanent in play face down, so it isn't one of those that were cast.
 ///
 /// The Dress Downs are counted by their card. An exported game has another object in
 /// the row of an entry than in the row of the departure.
@@ -209,6 +212,7 @@ fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
     entered_under
         && !state.objects.iter().any(|(object, live)| {
             live.card_def == dress_down
+                && live.v4.face_down_v1.is_none()
                 && (crate::state::object_is_phased_out(state, object)
                     || (live.zone == Zone::Battlefield
                         && !crate::continuous_characteristics_v1::printed_abilities_active(
