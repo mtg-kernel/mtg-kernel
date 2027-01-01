@@ -973,8 +973,8 @@ class StalledMutexRecoveryTests(StalledMutexCase):
 
 
 class StalledMutexLimitTests(StalledMutexCase):
-    """A directory without a record that cannot be closed is not removed. Without the correction it was, open to a late
-    record."""
+    """Cases in which a waiter must wait and leave the directory: it cannot close one without a record, or it cannot tell
+    whether the owner is gone."""
 
     def test_a_full_disk_leaves_the_directory_as_it_is_until_there_is_space(self):
         self.path.mkdir()
