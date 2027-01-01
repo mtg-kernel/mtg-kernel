@@ -1383,6 +1383,42 @@ class MatrixTests(unittest.TestCase):
         # The shared Limited build's own download pattern does not pick up the list.
         self.assertIn("pattern: limited-build-${{ matrix.os }}-", limited)
 
+    @staticmethod
+    def limited_steps(block):
+        steps = []
+        for step in block.split("\n      - name: ")[1:]:
+            name = step.splitlines()[0]
+            fields = dict(re.findall(r"^        (id|if|continue-on-error): (.+)$", step, re.MULTILINE))
+            steps.append((name, fields))
+        return steps
+
+    def limited_run(self, steps, group, system, machine, failure=None, cancel=False):
+        # Even a healthy job skips some prerequisites. Record the actual outcomes in step order.
+        context = {"matrix.group": group, "runner.os": system, "runner.environment": machine,
+                   "matrix.os": "ubuntu-24.04" if system == "Linux" else "windows-2025",
+                   "not_cancelled": True, "true": True}
+        failed = False
+        ran = []
+        for name, fields in steps:
+            condition = fields.get("if", "true").removeprefix("${{ ").removesuffix(" }}")
+            # A step without a status function has an implicit success() check.
+            explicit = "!cancelled()" in condition or "always()" in condition
+            expr = condition.replace("!cancelled()", "not_cancelled").replace("always()", "true")
+            outcome = "skipped"
+            if (not failed or explicit) and truthy(evaluate(expr, **context)):
+                ran.append(name)
+                outcome = "success"
+                if name == failure:
+                    self.assertNotIn("continue-on-error", fields, name)
+                    failed = True
+                    outcome = "failure"
+                    context["not_cancelled"] = not cancel
+            if "id" in fields:
+                context[f"steps.{fields['id']}.outcome"] = outcome
+        if failure is not None:
+            self.assertTrue(failed, (group, system, machine, failure))
+        return ran
+
     def test_every_step_of_the_limited_jobs_runs_in_its_groups(self):
         # A wrong condition skips its step in some or all jobs, and every job stays green.
         limited = job_block("rust-limited-groups", "rust-tests")
@@ -1396,16 +1432,13 @@ class MatrixTests(unittest.TestCase):
                    "Unpack the shared Limited build as current output": "github-hosted",
                    "Report generated Limited catalog": "Linux", "Retain generated Limited catalog source": "Linux",
                    "Check staged trigger order Rust to Python parity": "Linux"}
+        steps = self.limited_steps(limited)
+        executed = {(group, system, machine): self.limited_run(steps, group, system, machine)
+                    for group in every for system, machine in machines}
         runs = {}
-        for step in limited.split("\n      - name: ")[1:]:
-            name = step.split("\n", 1)[0]
-            written = re.search(r"^        if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
-            condition = re.sub(r"(?:!cancelled|always)\(\) && ", "", written[1]) if written else "true"
-            where = {group: {(system, machine) for system, machine in machines if truthy(evaluate(condition, **{
-                "true": True, "matrix.group": group, "runner.os": system, "runner.environment": machine,
-                "matrix.os": {"Linux": "ubuntu-24.04", "Windows": "windows-2025"}[system],
-                "steps.memory_guard.outcome": "success", "steps.limited_setup.outcome": "success",
-                "steps.limited_list.outcome": "success"}))} for group in every}
+        for name, _ in steps:
+            where = {group: {(system, machine) for system, machine in machines
+                             if name in executed[group, system, machine]} for group in every}
             runs[name] = {group for group in every if where[group]}
             right = {both for both in machines if set(special.get(name, "").split()) <= set(both)}
             for group in runs[name]:
@@ -1442,36 +1475,11 @@ class MatrixTests(unittest.TestCase):
 
     def test_limited_jobs_keep_testing_after_a_test_failure_but_not_a_setup_failure(self):
         limited = job_block("rust-limited-groups", "rust-tests")
-        steps = []
-        for step in limited.split("\n      - name: ")[1:]:
-            name = step.splitlines()[0]
-            fields = dict(re.findall(r"^        (id|if|continue-on-error): (.+)$", step, re.MULTILINE))
-            steps.append((name, fields))
+        steps = self.limited_steps(limited)
 
         def remaining(group, failure, machine="github-hosted", cancel=False, system="Linux"):
-            # A step without a status function has an implicit success() check.
-            context = {"matrix.group": group, "runner.os": system, "runner.environment": machine,
-                       "matrix.os": "ubuntu-24.04" if system == "Linux" else "windows-2025",
-                       "not_cancelled": True, "true": True}
-            failed = False
-            later = []
-            for name, fields in steps:
-                condition = fields.get("if", "true").removeprefix("${{ ").removesuffix(" }}")
-                explicit = "!cancelled()" in condition or "always()" in condition
-                expr = condition.replace("!cancelled()", "not_cancelled").replace("always()", "true")
-                runs = (not failed or explicit) and truthy(evaluate(expr, **context))
-                if failed and runs:
-                    later.append(name)
-                if name == failure:
-                    self.assertTrue(runs, (group, name))
-                    self.assertNotIn("continue-on-error", fields, name)
-                    failed = True
-                    context["not_cancelled"] = not cancel
-                if "id" in fields:
-                    outcome = "failure" if name == failure else "success" if runs else "skipped"
-                    context[f"steps.{fields['id']}.outcome"] = outcome
-            self.assertTrue(failed, failure)
-            return later
+            ran = self.limited_run(steps, group, system, machine, failure, cancel)
+            return ran[ran.index(failure) + 1:]
 
         memory = "Report the hosted Linux runner's memory use"
         for group in matrix_groups(limited):
