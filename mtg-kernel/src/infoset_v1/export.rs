@@ -2676,6 +2676,43 @@ fn export_versioned(
     export_canonical(input, options, visibility_v2, recovery_v3, reveal_source)
 }
 
+/// The choice itself proves an eligible card exists. If sorting the
+/// unknown pool put every such card in the library, exchange just two
+/// ordinary refill slots. Never move a known name, a pin or a tracked card.
+fn ensure_show_menu(out: &mut InfosetV1, player: PlayerId) -> Result<(), String> {
+    use crate::eternal_cards_v1::e3::{show_and_tell_cards, show_and_tell_eligible};
+    let state = &mut out.state;
+    if !show_and_tell_cards(state, player).is_empty() {
+        return Ok(());
+    }
+    let free = |id: ObjectId| {
+        matches!(
+            out.handles[id.0 as usize],
+            HandleV1::U {
+                pinned: false,
+                known_name: false,
+                ..
+            }
+        )
+    };
+    let zones = &state.players[player.index()];
+    let hand = zones.hand.iter().copied().find(|&id| free(id));
+    let library = zones.library.iter().copied().find(|&id| {
+        free(id)
+            && show_and_tell_eligible(
+                &crate::card_def::CARD_DEFS[state.objects.get(id).card_def as usize],
+            )
+    });
+    let (Some(hand), Some(library)) = (hand, library) else {
+        return Err("no free slots for the projected Show and Tell choice".into());
+    };
+    let old = state.objects.get(hand).card_def;
+    let new = state.objects.get(library).card_def;
+    *state.objects.get_mut(hand) = template_object_v1(player, new, Zone::Hand, 1);
+    *state.objects.get_mut(library) = template_object_v1(player, old, Zone::Library, 1);
+    Ok(())
+}
+
 /// Let the engine issue its own checkpoint in the projected game. The
 /// active player chooses first if eligible. Reapply only the viewer's own
 /// answer, otherwise decline. An empty projected menu is skipped as usual.
@@ -2689,6 +2726,9 @@ fn replay_show_choice(
     use crate::linked_aura_operation_v1::{
         self as linked, GeneralAnswerV36, GeneralChoiceV36, OperationV1,
     };
+    if chooser != viewer {
+        ensure_show_menu(out, chooser)?;
+    }
     let state = &mut out.state;
     match &pending.operation {
         OperationV1::Advance => {}
@@ -3405,12 +3445,16 @@ fn export_canonical(
         }
         // Each proven pin has already been subtracted from the refill pool.
         for &id in known_pins.keys() {
-            if let Some(i) = bound_names
+            let Some(i) = bound_names
                 .iter()
                 .position(|&def| def == own_card_v1(state, id))
-            {
-                bound_names.swap_remove(i);
-            }
+            else {
+                return Err(refuse(
+                    RefusalCodeV1::R7,
+                    "more public returns than known hand slots",
+                ));
+            };
+            bound_names.swap_remove(i);
         }
     }
     for f in projection
