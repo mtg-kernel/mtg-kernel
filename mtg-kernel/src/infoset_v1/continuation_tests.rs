@@ -3801,11 +3801,14 @@ mod row_hashes {
             });
             assert_eq!(state.stack.len(), 1);
             for (mode, export) in EXPORT_MODES {
-                let (code, detail) = match mode {
-                    "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
-                    _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
-                };
                 for viewer in [PlayerId::P0, PlayerId::P1] {
+                    // The opponent cast Bolt. Only its owner can follow the
+                    // returned card without the hand visibility check.
+                    let (code, detail) = match mode {
+                        "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
+                        _ if viewer == me => after_a_return(mode),
+                        _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
+                    };
                     assert_export_refused(
                         export(&token_input(&state, viewer, &lists)),
                         code,
