@@ -649,11 +649,20 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
                 original = dispatch.read(dispatch.checked(report["request"]))
                 report.update(request=self.save(original | self.grant()), fixed_claim=request["fixed_claim"],
                               launcher_sha256=dispatch.pin(dispatch.__file__)["sha256"])
-                choice["qualifications"][i] = self.save(report)
+                choice["qualifications"][i] = self.save(report, Path(original["root"]) / "report.json")
             family = dispatch.workload(self.config, "training")
             choice["selected"][family] = choice["qualifications"][1]
             selected = verify(choice)
             self.assertEqual(selected["projected_seconds"], 384)
+            # Correct bytes under a temporary or unrelated path do not
+            # establish that the final claim validation allowed publication.
+            first, second = choice["qualifications"]
+            published = Path(first["path"])
+            for other in (published.with_name("report.pending"), self.root / "other" / "report.json"):
+                with self.subTest(other=other), self.assertRaisesRegex(ValueError, "published report"):
+                    copy_ref = self.save(dispatch.read(published), other)
+                    self.assertEqual(copy_ref["sha256"], first["sha256"])
+                    verify(choice | {"qualifications": [copy_ref, second]})
             ref = self.save(choice)
             verification = {"schema": dispatch.CHOICE, "choice": ref, "selected": selected, "outputs_verified": True}
             with self.assertRaisesRegex(ValueError, "verification launcher"):

@@ -219,6 +219,9 @@ invalidates it even if every monitor was suspended and the claim has resumed.
 Keep the controller's other resource and publication guards in force.
 
 Qualification must use the same grant, launcher, lane, cores and STOP paths.
+Use the published `report.json` in each original qualification directory.
+An interrupted final check may leave `report.pending`. It is never evidence
+of completed qualification.
 All ordinary parity, timing, storage and fastest-eligible checks apply.
 Reservation receipts and fixed-claim receipts cannot price each other.
 Shared, background, packed, remote and Linux work keep their existing paths.

@@ -1292,6 +1292,12 @@ def require_choice(path, request, verify_outputs=False, validated=None):
             continue
         original, original_config, actual_config, actual = qualification_evidence(
             report, request, config, runtime, family, resolve, verify_outputs)
+        if "fixed_claim" in request:
+            # A rejected final checkpoint may leave an otherwise valid
+            # report.pending. Only the published receipt can price a run.
+            published = Path(original["root"]) / "report.json"
+            require(Path(ref["path"]) == published and published.resolve() == published,
+                    "fixed qualification requires the published report.json")
         require("start_barrier" not in original, "a packed trial cannot price a solo allocation")
         placement = report["placement"]
         require(placement == original["placement"] and placement["host"] in eligible,
