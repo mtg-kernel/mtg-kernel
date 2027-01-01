@@ -2938,6 +2938,32 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 cores, terms = slots._backfill_cores(config, FREE, [holder], head, kill, now=1000.0)
                 self.assertEqual((cores, terms["delays_head"]), ([0], "head"))
 
+    def test_interrupted_background_kill_can_start_the_only_exclusive_drain(self):
+        head = ticket("head", 3, 3600.0, core_pool=[0, 1, 2, 3])
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        kill = bounded("t", 1, on_overdue="kill", core_pool=[0])
+        owner = {"id": "owner", "cores": [1], "background": True, "state": "running",
+                 "draining": False, "on_overdue": "kill"}
+        holder = {"id": "holder", "cores": [2, 3]}
+        for reserve in (0, 1):
+            config = {**CONFIG4, "cores": list(range(4 + reserve)), "keep_free": reserve}
+            with self.subTest(reserve=reserve):
+                # Before cleanup, either placement needs the same handoff on 1.
+                self.assertEqual(slots._head_start(config, FREE, [owner], head), ({0, 1, 2}, {1}))
+                self.assertEqual(slots._head_start(config, FREE, [owner, {"cores": [0]}], head), ({1, 2, 3}, {1}))
+                # Interrupted cleanup can publish a drain while the leader is still alive.
+                survivor = dict(owner, draining=True, overdue_action="kill", kill_failed=True)
+                self.assertEqual(slots._head_start(config, FREE, [survivor], head), ({0, 2, 3}, set()))
+                self.assertIsNone(slots._head_start(config, FREE, [survivor, {"cores": [0]}], head))
+                self.assertIsNone(admits(config, FREE, [owner, holder], [head, flag], "t"))
+                cores, terms = slots._backfill_cores(config, FREE, [owner, holder], head, kill, now=1000.0)
+                self.assertEqual((cores, terms["delays_head"], terms["deadline_mono"]), ([0], "head", 1060.0))
+                yielded = dict(owner, on_overdue="demote", overdue_action="demote")
+                self.assertEqual(admits(config, FREE, [yielded, holder], [head, flag], "t"), [0])
+                with patch.object(slots, "BACKFILL_MAX_RUNNING", 2):
+                    self.assertIsNone(admits(config, FREE, [owner, holder], [head, kill], "t"))
+                    self.assertEqual(admits(config, FREE, [yielded, holder], [head, flag], "t"), [0])
+
     def test_background_can_start_draining_before_another_drain_demotes(self):
         config = {**CONFIG4, "cores": [0, 1, 2, 3, 4, 5]}
         head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3, 4])
@@ -4804,7 +4830,7 @@ class DrainingDeadlineTests(unittest.TestCase):
     write = SharedStepTests.write
 
     def drain(self, action, *, shared, system, finish=2.5, kill_ok=True, late_exit=False, narrow_at=0.0, observe=None,
-              background=False):
+              background=False, events=None):
         folder = slots.slots_dir()
         cid = "a" * 32
         claim = folder / f"claim-{cid}.json"
@@ -4815,7 +4841,9 @@ class DrainingDeadlineTests(unittest.TestCase):
         tree.applied = tree.cores
         tree.end_idle_helpers.return_value = []
         child = tree.start.return_value
-        samples, events = {}, []
+        samples = {}
+        if events is None:
+            events = []
 
         def wait(timeout):
             if late_exit and child.wait.call_count == 1:
@@ -5235,6 +5263,60 @@ class DrainingDeadlineTests(unittest.TestCase):
         self.assertTrue(samples[1.5]["background"])
         tree.set_cores.assert_called_once_with([7])
 
+    def check_interrupted_shared_give_back(self, system, *, mismatched=False):
+        events, states, interrupted = [], [], []
+        config = {**CONFIG4, "cores": [7, 5, 9, 13]}
+        claim = slots.slots_dir() / f"claim-{'a' * 32}.json"
+
+        def observe(now, record, tree):
+            if now < 1.5:
+                return
+            self.assertTrue(record["shared"] and record["draining"] and record["kill_failed"])
+            self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+            tree.kill_members.assert_called_once_with()
+            tree.kill.assert_not_called()
+            if not interrupted:
+                self.assertEqual(record["cores"], [5, 7])
+                if mismatched:
+                    slots.write_json(claim, {**record, "guaranteed": [5]})
+                if system == "posix":
+                    tree.child = slots._PosixCommand(tree.start.return_value)
+                    tree.child.process.returncode = None
+                    tree.child.process.wait.side_effect = None
+                    tree.child.process.wait.return_value = 23
+                interrupted.append(tree)
+                raise SystemExit(143)  # still waiting for the refused kill's survivor
+            self.assertEqual(slots.held(record), tree.cores)
+            if mismatched and now <= 2.0:
+                self.assertEqual(record["state"], "suspended")
+                self.assertTrue(tree.suspended)
+                if now == 2.0:
+                    slots.write_json(claim, {**record, "guaranteed": [7]})
+            room = slots.available(config, FREE, [record, {"cores": [9]}], background=False, core_pool=[5])
+            states.append((now, record["cores"], slots._marker_path(record["id"]).exists(), room))
+
+        with self.assertRaises(SystemExit) as error:
+            self.drain("kill", shared=True, system=system, kill_ok=False, narrow_at=2.0, finish=3.0,
+                       observe=observe, events=events)
+        self.assertEqual(error.exception.code, 143)
+        at_recovery = (2.0, [5, 7], True, []) if mismatched else (2.0, [7], False, [5])
+        self.assertEqual(states, [(1.5, [5, 7], True, []), at_recovery, (2.5, [7], False, [5])])
+        self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+        tree, = interrupted
+        tree.kill_members.assert_called_once_with()
+        tree.kill.assert_not_called()
+        self.assertEqual(tree.applied, [7])
+        self.assertFalse(claim.exists())
+
+    def test_interrupted_linux_survivor_retries_shared_give_back_before_exit(self):
+        self.check_interrupted_shared_give_back("posix")
+
+    def test_interrupted_windows_survivor_retries_shared_give_back_before_exit(self):
+        self.check_interrupted_shared_give_back("nt")
+
+    def test_interrupted_survivor_waits_for_the_published_guarantee_to_match(self):
+        self.check_interrupted_shared_give_back("posix", mismatched=True)
+
     def test_failed_narrowing_retains_the_full_drain_until_demotion_can_release_the_lent_core(self):
         markers = {}
 
@@ -5476,6 +5558,92 @@ class DrainingDeadlineTests(unittest.TestCase):
                     finally:
                         lender_path.unlink(missing_ok=True)
                         timed.unlink(missing_ok=True)
+
+    def test_interrupted_background_survivor_can_drain_with_a_live_leader(self):
+        path = slots.slots_dir() / "claim-live.json"
+        tree = MagicMock(cores=[1])
+        tree.child.poll.return_value = None
+        for action in ("kill", "demote"):
+            self.write(path.stem, {"id": "live", "background": True, "state": "running", "cores": [1],
+                                   "draining": False, "overdue_action": action, "kill_failed": action == "kill"})
+            with self.subTest(action=action), slots.Mutex():
+                self.assertFalse(slots._interrupted_conflict(tree, path, "live", [1]))
+                self.assertEqual(slots.read_json(path)["draining"], action == "kill")
+
+    def test_suspended_election_waits_for_an_unambiguous_claim_list(self):
+        self.write("claim-mine", {"id": "mine", "cores": [1], "background": True, "state": "suspended"})
+        for peer in ({"id": "bad", "cores": [True]}, {"id": "", "cores": [1]},
+                     {"id": "mine", "cores": [1], "background": True},
+                     {"id": "peer", "cores": [1], "background": True, "shared": True, "state": "suspended"},
+                     {"id": "peer", "cores": [1], "background": "false", "state": "suspended"}):
+            with self.subTest(peer=peer), slots.Mutex():
+                self.write("claim-peer", peer)
+                self.assertTrue(slots.claim_conflicts([1], True, "mine"))
+
+    def test_a_blocked_demoted_owner_cannot_deadlock_a_shared_drain_and_its_borrower(self):
+        for order in (("b", "s", "d"), ("d", "s", "b")):
+            original = {"id": "b", "cores": [0, 2], "state": "suspended", "background": True,
+                        "overdue_action": "demote"}
+            shared = {"id": "s", "cores": [0, 1], "state": "suspended", "shared": True,
+                      "guaranteed": [0], "draining": True}
+            borrower = dict(original, id="d", cores=[1, 2])
+            owners = {"b": original, "s": shared, "d": borrower}
+            claims = [owners[key] for key in order]
+
+            def blocked(owner):
+                if owner is shared:
+                    return slots._drain_conflict(MagicMock(cores=[0, 1]), Path("unused"), "s", [0],
+                                                 False, True, True)
+                return slots.claim_conflicts(owner["cores"], True, owner["id"])
+
+            with self.subTest(order=order), patch.object(slots, "_claims_or_none", return_value=claims), \
+                    patch.object(slots, "read_json", return_value=shared), \
+                    patch.object(slots, "_update_claim_locked", return_value=True), \
+                    patch.object(slots, "conflicts", return_value=False), \
+                    patch.object(slots, "load_config", return_value=CONFIG4):
+                # The timed hold on 0 and the temporary borrower on 2 are gone.
+                # S still needs 1, B needs S's guarantee, and only D can proceed.
+                resumed = []
+                for owner in claims:
+                    if not blocked(owner):
+                        owner["state"] = "running"
+                        resumed.append(owner["id"])
+                self.assertEqual(resumed, ["d"])
+                self.assertTrue(blocked(shared))
+                self.assertTrue(blocked(original))
+                claims.remove(borrower)
+                self.assertFalse(blocked(shared))
+                self.assertTrue(blocked(original))
+                claims.remove(shared)
+                self.assertFalse(blocked(original))
+
+    def test_only_eligible_suspended_peers_take_precedence(self):
+        first = {"id": "a", "cores": [0, 2], "state": "suspended", "background": True,
+                 "overdue_action": "demote"}
+        second = dict(first, id="b", cores=[1, 2])
+        active = {"id": "active", "cores": [0], "background": True, "state": "running"}
+        shared = {"id": "s", "cores": [0, 1], "shared": True, "draining": True, "state": "suspended"}
+        for claims, timed, blocked in (
+                ([first, second], set(), True),
+                ([first, second], {0}, False),
+                ([first, second], {1}, True),
+                ([first, second, active], set(), False),
+                ([first, second, dict(active, cores=[2])], set(), True),
+                ([first, second, dict(shared, guaranteed=[0])], set(), False),
+                ([first, second, shared], set(), True),
+                ([first, second, dict(shared, guaranteed=[9])], set(), True),
+                ([first, second, dict(shared, guaranteed=[0], state="resuming")], set(), True),
+                (None, set(), True)):
+            with self.subTest(claims=claims, timed=timed), \
+                    patch.object(slots, "_claims_or_none", return_value=claims), \
+                    patch.object(slots, "conflicts", side_effect=lambda cores: not timed.isdisjoint(cores)):
+                self.assertEqual(slots.claim_conflicts([1, 2], True, "b"), blocked)
+                # A running or partially resumed peer always excludes a rival,
+                # even when another claim requires that peer to yield.
+                for state in ("running", "resuming", None):
+                    first["state"] = state
+                    self.assertTrue(slots.claim_conflicts([1, 2], True, "b"))
+                first["state"] = "suspended"
 
     def test_repeated_demotions_break_a_suspended_tie_independently_of_poll_order(self):
         first = {"id": "a", "cores": [7], "background": True, "state": "suspended", "overdue_action": "demote"}

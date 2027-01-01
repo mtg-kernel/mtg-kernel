@@ -1115,22 +1115,50 @@ def conflicts(cores) -> bool:
     return timed["held"] and (timed["cores"] is None or bool(set(timed["cores"]) & set(cores)))
 
 
+def _foreground_overlap(cores: set[int], claims: list[dict], *, draining: bool = False) -> bool:
+    """A suspended shared drainer still owns its guarantee. A draining
+    borrower can also resume on a suspended lender's extra cores."""
+    for claim in claims:
+        if claim.get("background"):
+            continue
+        occupied = claim["cores"]
+        if claim.get("state") == "suspended" and (draining or claim.get("draining") is True):
+            occupied = _guaranteed_cores(claim)
+        if not cores.isdisjoint(occupied):
+            return True
+    return False
+
+
 def _background_overlap(cores, claims: list[dict], claim_id: str) -> bool:
     """A borrower can demote while the original background owner is suspended.
-    Keep the active owner. If both yielded, prefer the demoted borrower, then use claim ID
-    to break ties between successive borrowers, independent of polling and directory order."""
+    Keep the active owner. Among suspended owners that can resume, prefer a
+    demoted borrower, then use claim ID independently of polling order."""
     def order(claim):
         return claim.get("overdue_action") != "demote", claim["id"]
 
     cores = set(cores)
-    mine = next((c for c in claims if c["id"] == claim_id), None)
+    owners = [c for c in claims if c["id"] == claim_id]
+    # An ambiguous owner or allocation class cannot authorize a handoff.
+    if len(owners) != 1 or any(not isinstance(c.get("background", False), bool)
+                               or (c.get("background") and c.get("shared")) for c in claims):
+        return True
+    mine = owners[0]
     for other in claims:
         if other["id"] == claim_id or not other.get("background") or cores.isdisjoint(other["cores"]):
             continue
-        if other.get("state") != "suspended" or mine is None:
+        if other.get("state") != "suspended":
             return True
         if mine.get("state") == "suspended" and order(other) < order(mine):
-            return True
+            # A preferred peer can itself be waiting on a lender's guarantee
+            # while that lender waits for us to finish on a different core.
+            peer = set(other["cores"])
+            if _foreground_overlap(peer, claims, draining=other.get("draining") is True):
+                continue
+            if any(c.get("background") and c.get("state") != "suspended"
+                   and not peer.isdisjoint(c["cores"]) for c in claims):
+                continue
+            if not conflicts(peer):
+                return True
     return False
 
 
@@ -1143,11 +1171,7 @@ def claim_conflicts(cores, background: bool, claim_id: str | None = None) -> boo
     claims = _claims_or_none()
     if claims is None or (claim_id is not None and _background_overlap(cores, claims, claim_id)):
         return True
-    return any(
-        not claim.get("background", False) and set(cores).intersection(
-            _guaranteed_cores(claim) if claim.get("draining") and claim.get("state") == "suspended"
-            else claim["cores"])
-        for claim in claims)
+    return _foreground_overlap(set(cores), claims)
 
 
 def background_busy(cores, claim_id: str) -> bool:
@@ -1324,11 +1348,8 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     outcomes, pending = [], []
     demotion_handoffs = set()
     own_handoffs = set(cores) if check_demotion else set()
-    # A shared or background owner can enter a drain and demote before
-    # the next poll. Other owners may have entered exclusive drains by then.
-    drain_release = any(c.get("draining") or (
-        (c.get("shared") or c.get("background")) and c.get("on_overdue") == "demote"
-        and c.get("overdue_action") != "demote") for c in claims)
+    drain_release = any(c.get("draining") or (c.get("background") and c.get("overdue_action") != "demote")
+                        or (c.get("shared") and c.get("on_overdue") == "demote") for c in claims)
     for i, claim in enumerate(claims):
         same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
         choices = [claim, None]
@@ -1338,9 +1359,9 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
             keep = _guaranteed_cores(claim)
             if len(keep) < len(claim["cores"]):
                 choices.append({**claim, "cores": keep})
-        elif drain_release and claim.get("background") and claim.get("overdue_action") != "demote":
-            # Even a suspended owner can lose its leader before the head polls.
-            # Once demoted, it must keep yielding through helper exit instead.
+        elif claim.get("background") and claim.get("overdue_action") != "demote":
+            # An interrupted kill can start the first exclusive drain even if
+            # the leader survives. A demoted owner must keep yielding instead.
             choices.append({**claim, "draining": True})
         if (drain_release and not pool and not same_window and claim.get("on_overdue") == "demote"
                 and claim.get("overdue_action") != "demote"):
@@ -2439,17 +2460,14 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
         return False
     lent_cores = cores - set(guard) if shared else set()
     claims = _claims_or_none()
-    if claims is None or (background and _background_overlap(cores, claims, claim_id)):
+    if claims is None:
+        return True
+    if background and (_background_overlap(cores, claims, claim_id)
+                       or _foreground_overlap(cores, claims, draining=True)):
         return True
     for other in claims:
         if other["id"] == claim_id:
             continue
-        if background and not other.get("background"):
-            # A suspended shared lender still owns its guarantee. On its lent CPUs it yields
-            # to its borrower, even when both are draining.
-            occupied = _guaranteed_cores(other) if other.get("state") == "suspended" else other["cores"]
-            if cores.intersection(occupied):
-                return True
         if lent_cores.intersection(held(other)):
             return True
     if lent_cores and len(claims) > 1:
@@ -2465,13 +2483,25 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     return False
 
 
-def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int]) -> bool:
+def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
+                          share: dict | None = None) -> bool:
     # A demotion write can fail, or succeed and lose its read-back. On shutdown
     # only the published class tells us which handoffs the survivor must honor.
     record = read_json(claim)
     if record is None or record.get("id") != claim_id or _core_list(record.get("cores")) is None:
         return True
-    background, shared = bool(record.get("background")), bool(record.get("shared"))
+    background, shared = record.get("background", False), record.get("shared", False)
+    if not isinstance(background, bool) or not isinstance(shared, bool):
+        return True
+    if share is not None and not shared and not (background and record.get("overdue_action") == "demote"):
+        return True
+    if shared:
+        # Only the published shared owner may retry a failed give-back. On
+        # failure the drain still protects the union of published and applied cores.
+        if (share is None or background or _core_list(record.get("guaranteed")) != guard
+                or not set(guard).issubset(record["cores"]) or not set(guard).issubset(tree.cores)):
+            return True
+        _share_step(tree, claim, claim_id, share, grow=False, draining=True)
     if shared or (background and record.get("overdue_action") != "demote"):
         return _drain_conflict(tree, claim, claim_id, guard, background, shared, True)
     return claim_conflicts(guard, background, claim_id)
@@ -2732,7 +2762,7 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                         break
                     if members is not None:
                         with Mutex():
-                            if _interrupted_conflict(tree, claim, claim_id, guard):
+                            if _interrupted_conflict(tree, claim, claim_id, guard, share):
                                 _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
                             else:
                                 _resume_tree_locked(tree, claim)
