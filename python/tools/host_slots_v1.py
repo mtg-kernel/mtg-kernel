@@ -725,19 +725,41 @@ def read_json(path: Path) -> dict | None:
                 return None
             time.sleep(pause)
             continue
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return value if isinstance(value, dict) else None
 
 
-def load_config() -> dict:
+def _read_record(path: Path) -> dict | None:
+    """Return None only for a confirmed absence, including a file removed since the listing."""
+    record = read_json(path)
+    if record is not None:
+        return record
+    try:
+        os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    raise ValueError(f"cannot read a JSON object from {path.name}")
+
+
+def load_config(*, shared: bool = False) -> dict:
     """The host's slot config with defaults: cores (preference order), keep_free, priority, and ci_floor (only
     when above 0, so a host without one keeps the config digest older launchers compute)."""
-    raw = read_json(slots_dir() / "config.json") or {}
+    raw = _read_record(slots_dir() / "config.json") or {}
+    # Check the lending gate on the same read, but keep it out of the config digest.
+    if shared and raw.get("lending") is not True:
+        raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json only "
+                         "after every host_slots copy that can queue here is c543e1b4 or later")
     total = cpu_total()
-    cores = parse_cores(str(raw["cores"])) if raw.get("cores") is not None else list(range(total - 1, -1, -1))
+    cores = parse_cores(str(raw["cores"])) if "cores" in raw else list(range(total - 1, -1, -1))
     if any(core >= total for core in cores):
         raise ValueError(f"config cores {format_cores(cores)} exceed this host's {total} logical CPUs")
+    for field in ("keep_free", "ci_floor"):
+        value = raw.get(field, 0)
+        if type(value) not in (int, str) and not (isinstance(value, float) and value.is_integer()):
+            raise ValueError(f"bad slot config {field}")
     keep_free = int(raw.get("keep_free", 0))
     ci_floor = int(raw.get("ci_floor", 0))
     priority = raw.get("priority", "below_normal")
@@ -747,13 +769,6 @@ def load_config() -> dict:
     if ci_floor:
         config["ci_floor"] = ci_floor
     return config
-
-
-def lending_enabled() -> bool:
-    """Whether shared claims may lend on this host: config "lending": true. It is kept out of load_config (and so
-    out of the config digest) and is set by the deploy only after an inventory shows that every host_slots copy
-    that can queue on this host honors the lending marker (c543e1b4 or later)."""
-    return (read_json(slots_dir() / "config.json") or {}).get("lending") is True
 
 
 def legacy_backfill_engine(tickets: list[dict], claims: list[dict]) -> bool:
@@ -924,20 +939,10 @@ class Mutex:
             self.signals.deliver()
 
 
-def _lock_cores(record: dict) -> list[int] | None:
-    """Cores the reservation recorded when it was acquired (acquire --cores), or None."""
-    cores = record.get("cores")
-    if (isinstance(cores, list) and cores and len(set(cores)) == len(cores)
-            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in cores)):
-        return sorted(cores)
-    return None
-
-
 def timed_state() -> dict:
     """The v1 reservation as slots see it. held=False: free. cores=None: the whole host.
-    A live declaration by `timed` names the cores; without one, cores recorded in the lock at
-    acquire do. An unreadable lock, or no live declaration and no recorded cores, means the
-    whole host."""
+    A live declaration by `timed` names the cores. Fall back to the cores recorded at
+    acquire only when the declaration or its owner is known to be absent."""
     try:
         body = read_shared(lock_path())
     except FileNotFoundError:
@@ -953,42 +958,42 @@ def timed_state() -> dict:
     digest = token_hash(record["token"])
     out = {"held": True, "cores": None, "token_sha256": digest,
            "lane": record.get("lane"), "work_id": record.get("work_id"), "acquired_at": record.get("acquired_at")}
-    share = read_json(slots_dir() / f"share-{digest[:16]}.json")
-    live = (share is not None and share.get("token_sha256") == digest
-            and process_state(share.get("pid"), share.get("creation_time")) == "alive")
-    if live:
-        return {**out, "cores": sorted(share["cores"]), "why": "timed work declared its cores"}
-    recorded = _lock_cores(record)
+    try:
+        share = _read_record(slots_dir() / f"share-{digest[:16]}.json")
+    except ValueError:
+        return {**out, "why": "core declaration unreadable: the whole host is reserved"}
+    if share is not None:
+        owner = process_state(share.get("pid"), share.get("creation_time"))
+        declared = _core_list(share.get("cores"))
+        if owner == "alive" and share.get("token_sha256") == digest and declared is not None:
+            return {**out, "cores": sorted(declared), "why": "timed work declared its cores"}
+        if owner != "absent":
+            return {**out, "why": "core declaration uncertain: the whole host is reserved"}
+    recorded = _core_list(record.get("cores"))
     if recorded is not None:
-        return {**out, "cores": recorded, "why": "the reservation recorded its cores when it was acquired"}
+        return {**out, "cores": sorted(recorded), "why": "the reservation recorded its cores when it was acquired"}
     if share is None:
         return {**out, "why": "no core declaration: the whole host is reserved"}
     return {**out, "why": "core declaration is not live: the whole host is reserved"}
 
 
-def _live(pattern: str) -> list[dict]:
-    """Records matching pattern whose process is not absent; absent ones are removed (call under the mutex)."""
-    rows = []
-    for path in sorted(slots_dir().glob(pattern)):
-        record = read_json(path)
-        if record is None:
-            continue
-        if process_state(record.get("pid"), record.get("creation_time")) == "absent":
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            continue
-        rows.append({**record, "path": str(path)})
-    return rows
+def _claims_or_none() -> list[dict] | None:
+    """Under the mutex, return a complete claim list or None when a transition must wait."""
+    snap = _snapshot(("claim-",))
+    return None if snap is None or snap["unreadable"] else snap["claims"]
 
 
 def live_claims() -> list[dict]:
-    return _live("claim-*.json")
+    """Under the mutex, return every live claim or refuse an incomplete reading."""
+    claims = _claims_or_none()
+    if claims is None:
+        raise Refused("cannot read all slot claims")
+    return claims
 
 
 def live_tickets() -> list[dict]:
-    return _live("queue-*.json")
+    snap = _snapshot(("queue-",))
+    return [] if snap is None else snap["tickets"]
 
 
 def _check_drain_rollout(claims: list[dict]) -> None:
@@ -1001,8 +1006,9 @@ def _check_drain_rollout(claims: list[dict]) -> None:
 
 def _core_list(value) -> list[int] | None:
     """A non-empty list of distinct non-negative ints, or None."""
-    if (isinstance(value, list) and value and len(set(value)) == len(value)
-            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in value)):
+    if (isinstance(value, list) and value
+            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in value)
+            and len(set(value)) == len(value)):
         return value
     return None
 
@@ -1110,19 +1116,23 @@ def conflicts(cores) -> bool:
 
 def claim_conflicts(cores, background: bool) -> bool:
     """Called under the admission mutex. Background work also yields to ordinary claims."""
-    return conflicts(cores) or (background and any(
+    if conflicts(cores):
+        return True
+    claims = _claims_or_none() if background else []
+    return claims is None or any(
         not claim.get("background", False) and set(cores).intersection(
             _guaranteed_cores(claim) if claim.get("draining") and claim.get("state") == "suspended"
             else claim["cores"])
-        for claim in live_claims()))
+        for claim in claims)
 
 
 def background_busy(cores, claim_id: str) -> bool:
     """True while a lender still runs on these cores: a background claim that has not suspended, or a shared claim
     whose published current cores (its job affinity, narrowed before it republishes) still include them."""
-    return any(claim["id"] != claim_id and (claim.get("background", False) or claim.get("shared") is True)
-               and set(claim["cores"]) & set(cores) and claim.get("state") != "suspended"
-               for claim in live_claims())
+    claims = _claims_or_none()
+    return claims is None or any(
+        claim["id"] != claim_id and (claim.get("background", False) or claim.get("shared") is True)
+        and set(claim["cores"]) & set(cores) and claim.get("state") != "suspended" for claim in claims)
 
 
 def occupied(config: dict, claims: list[dict]) -> set[int]:
@@ -1366,17 +1376,16 @@ def _delay_window_path(head_id: str) -> Path:
     return slots_dir() / f"delay-{head_id}.json"
 
 
-def _snapshot() -> dict | None:
-    """One read of every queue, claim and delay file, for a whole admission decision (called under the admission
+def _snapshot(prefixes: tuple[str, ...] = ("queue-", "claim-", "delay-")) -> dict | None:
+    """One read of each requested queue, claim and delay file for a decision (called under the admission
     mutex), or None when the folder cannot be listed (`os.scandir` raises where `Path.glob` would return
-    nothing). Each file is read once: live tickets and claims come from those reads exactly as `_live` builds
-    them (an exited launcher's record is removed), and `unreadable` names every file that exists but could
+    nothing). An exited launcher's record is removed, and `unreadable` names every file that exists but could
     not be read, so a failed read is never mistaken for an absent record."""
     folder = slots_dir()
     try:
         with os.scandir(folder) as entries:
             names = sorted(entry.name for entry in entries
-                           if entry.name.endswith(".json") and entry.name.startswith(("queue-", "claim-", "delay-")))
+                           if entry.name.endswith(".json") and entry.name.startswith(prefixes))
     except OSError:
         return None
     records, unreadable, tickets, claims = {}, set(), [], []
@@ -1386,15 +1395,12 @@ def _snapshot() -> dict | None:
         if f"claim-{name.removeprefix(LENDING_MARKER)}" not in names:
             (folder / name).unlink(missing_ok=True)
     for name in names:
-        record = read_json(folder / name)
-        if record is None:
-            try:
-                os.stat(folder / name)
-            except FileNotFoundError:
-                continue           # removed since the listing
-            except OSError:
-                pass
+        try:
+            record = _read_record(folder / name)
+        except ValueError:
             unreadable.add(name)
+            continue
+        if record is None:
             continue
         if name.startswith("delay-"):
             records[name] = record
@@ -1404,6 +1410,10 @@ def _snapshot() -> dict | None:
                 (folder / name).unlink()
             except OSError:
                 pass
+            continue
+        if name.startswith("claim-") and (not isinstance(record.get("id"), str) or not record["id"]
+                                          or _core_list(record.get("cores")) is None):
+            unreadable.add(name)
             continue
         records[name] = record
         (tickets if name.startswith("queue-") else claims).append({**record, "path": str(folder / name)})
@@ -1841,13 +1851,10 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     if shared and not 1 <= min_cores <= cores_wanted:
         raise ValueError("--min-cores must be from 1 to --cores")
     wanted = min_cores if shared else cores_wanted
-    config = load_config()
+    config = load_config(shared=shared)
     if core_pool is not None:
         if not core_pool or not set(core_pool) <= set(config["cores"]) or len(set(core_pool)) < wanted:
             raise ValueError("core pool must contain enough configured usable CPUs")
-    if shared and not lending_enabled():
-        raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json only "
-                         "after every host_slots copy that can queue here is c543e1b4 or later")
     priority = priority or config["priority"]
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {PRIORITIES}")
@@ -1914,6 +1921,9 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                     room = available(config, timed, snap["claims"], background=background,
                                      core_pool=core_pool)
                     if len(room) >= wanted:
+                        # Placement uses the queued config. Check that the host config is
+                        # still readable and any lending permission still holds before publishing.
+                        load_config(shared=shared)
                         cores = sorted((background_order(config, room) if background else room)[:wanted])
                         alone = not any(n.startswith("queue-") and n != ticket.name for n in snap["names"])
                         record = _claim_record(base, cores, priority, now_utc(), enqueued_at,
@@ -1927,7 +1937,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                                               timespec="milliseconds"))
                 elif max_seconds is not None and len(tickets) > 1 and not snap["unreadable"]:
                     try:
-                        current = load_config()
+                        current = load_config(shared=shared)
                     except ValueError:  # an unreadable edit: no backfill until it is fixed
                         current = None
                     _prune_delay_windows(snap)
@@ -2083,7 +2093,9 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     if not vacated:
         return False
     lent_cores = cores - set(guard) if shared else set()
-    claims = live_claims()
+    claims = _claims_or_none()
+    if claims is None:
+        return True
     for other in claims:
         if other["id"] == claim_id:
             continue
@@ -2104,7 +2116,7 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
         try:
             return over_budget(load_config(), owners) > 0
         except ValueError:
-            pass
+            return True
     return False
 
 
@@ -2117,24 +2129,23 @@ def _share_step(tree: "Tree", claim: Path, claim_id: str, share: dict, *, grow: 
     later step succeeds. A draining shared tree tries to give back every lent core."""
     snap = _snapshot()
     try:
-        config = load_config()
+        config = load_config(shared=True)
     except ValueError:
         config = None
     timed = timed_state()
-    claims = live_claims() if snap is None else snap["claims"]
+    claims = [] if snap is None else snap["claims"]
     queued = snap is None or any(name.startswith("queue-") for name in snap["names"])
     # Lend nothing while lending is off here, or while an engine older than c543e1b4 shows itself (partial: it
     # cannot see an older copy that has not queued yet; the config gate is what keeps those away).
-    closed = (config is None or not lending_enabled()
-              or (snap is not None and legacy_backfill_engine(snap["tickets"], claims)))
-    # After a failed change the OS may still hold another mask: re-apply the intended cores before anything else,
-    # and report failure (the caller keeps the tree suspended) until that succeeds.
-    if getattr(tree, "applied", tree.cores) != tree.cores and not tree.set_cores(tree.cores):
-        return False
+    closed = (config is None or snap is None or any(n.startswith("claim-") for n in snap["unreadable"])
+              or legacy_backfill_engine(snap["tickets"], claims))
     me = {"id": claim_id, "shared": True, "guaranteed": share["guaranteed"], "cores": tree.cores}
     back = give_back(me, timed, claims, config, queued=queued or closed or draining)
-    if back and not tree.set_cores(sorted(set(tree.cores) - set(back))):
-        return False
+    # Retry a partial affinity change directly on the safe mask. Restoring the old mask
+    # first could briefly reclaim a core that must go back.
+    if back or getattr(tree, "applied", tree.cores) != tree.cores:
+        if not tree.set_cores(sorted(set(tree.cores) - set(back))):
+            return False
     # The record must show exactly the job's cores (this also repairs an earlier failed publish); until it does,
     # it may still lend cores already given back: suspend and keep the marker.
     if not _update_claim_locked(claim, cores=tree.cores):
@@ -2161,8 +2172,9 @@ def _budget_wait(claim_id: str) -> bool:
     try:
         config = load_config()
     except ValueError:
-        return False
-    return budget_pending(config, live_claims(), claim_id)
+        return True
+    claims = _claims_or_none()
+    return claims is None or budget_pending(config, claims, claim_id)
 
 
 def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share: dict | None) -> str | None:
@@ -2223,10 +2235,11 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 # No child exists yet, so these cores are already vacated.
                 _set_state_locked(claim, "suspended")
                 # A lender may have started draining after this claim had already left the queue.
-                draining = not conflict and any(
+                claims = [] if conflict else _claims_or_none()
+                draining = claims is None or any(
                     c.get("draining") and c["id"] != claim_id and c.get("state") != "suspended"
                     and (set(c["cores"]).intersection(tree.cores) or (budget_wait and lending(c)))
-                    for c in live_claims())
+                    for c in claims)
             if conflict or draining:
                 deadline = time.monotonic() + TIMED_VACATE_SECONDS
             elif time.monotonic() > deadline:
@@ -2365,7 +2378,10 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
     share = slots_dir() / f"share-{digest[:16]}.json"
     with Mutex():
         _check_drain_rollout(live_claims())
-        existing = read_json(share)
+        try:
+            existing = _read_record(share)
+        except ValueError as exc:
+            raise Refused("cannot read the existing core declaration") from exc
         if existing is not None and process_state(existing.get("pid"), existing.get("creation_time")) != "absent":
             raise Refused("this reservation already declared its cores")
         write_json(share, {"schema": SCHEMA, "token_sha256": digest, "cores": sorted(cores), "pid": pid,
@@ -2376,7 +2392,8 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
         deadline = time.monotonic() + vacate_seconds
         while True:  # claims on these cores suspend themselves; wait until each one has
             with Mutex():
-                busy = [c["id"] for c in live_claims() if set(c["cores"]) & set(cores) and c.get("state") != "suspended"]
+                busy = [c["id"] for c in live_claims()
+                        if set(c["cores"]) & set(cores) and c.get("state") != "suspended"]
             if not busy:
                 break
             if time.monotonic() > deadline:
@@ -2397,6 +2414,7 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
 
 def submit(options: list[str], command: list[str], log: str) -> dict:
     """Start a detached `run --wait` and return its claim id at once."""
+    load_config(shared="--shared" in options)
     with Mutex():
         _check_drain_rollout(live_claims())
     claim_id = uuid.uuid4().hex
@@ -3088,9 +3106,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.op == "watch-report":
             print(json.dumps(watch_report(args.since, args.until), indent=1))
             return EXIT_OK
-        if args.op in ("run", "submit") and args.shared and not lending_enabled():
-            raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json "
-                             "only after every host_slots copy that can queue here is c543e1b4 or later")
         if args.op in ("run", "submit", "adopt"):
             _check_placement(args.core_pool, args.pool_reason, getattr(args, "shared", False),
                              getattr(args, "min_cores", None), args.background, args.op == "adopt",
