@@ -2812,6 +2812,7 @@ fn cube_copies_face_down_permanent_shows_no_ward_from_a_copy() {
             let live = state.objects.get(hidden);
             assert!(live.v4.face_down_v1.is_some());
             assert_eq!(live.v4.ward_generic, 0, "{actor:?}");
+            assert_eq!(shown_ward(state, hidden), 0, "{actor:?}");
         };
         no_ward(&state);
         assert_eq!(state.objects.get(model).v4.ward_generic, 4);
@@ -6095,12 +6096,14 @@ fn turn_up(state: &mut GameState, actor: PlayerId, object: ObjectId) {
     assert!(state.objects.get(object).v4.face_down_v1.is_none());
 }
 
-/// Face down, `object` keeps the ward number 0. Face up, both players see the
-/// ward of the card it shows: 4 for Kappa Cannoneer, 0 for the others here.
+/// Face down, the manifested `object` keeps the ward number 0, and both players
+/// see no ward. Face up, they see the ward of the card it shows: 4 for Kappa
+/// Cannoneer, 0 for the others here.
 fn ward_fits(state: &GameState, object: ObjectId) {
     let live = state.objects.get(object);
     if live.v4.face_down_v1.is_some() {
         assert_eq!(live.v4.ward_generic, 0);
+        assert_eq!(shown_ward(state, object), 0);
     } else {
         let kappa = live.card_def == id("Kappa Cannoneer");
         assert_eq!(shown_ward(state, object), if kappa { 4 } else { 0 });
@@ -6280,6 +6283,7 @@ fn cube_copies_face_down_ward_follows_the_card_beneath_the_aegis() {
     let aegis = aegis_exiling(&mut state, P0, exiled);
     equip_aegis(&mut state, P0, aegis, angel, exiled);
     live_and_reloaded(state, |state| {
+        assert_eq!(shown_ward(state, angel), 0);
         let bolt = opponent_bolts(state, Target::Object(angel));
         settle_first(state);
         assert_eq!(zone(state, bolt), Zone::Graveyard);

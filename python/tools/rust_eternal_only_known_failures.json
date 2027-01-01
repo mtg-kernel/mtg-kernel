@@ -1,3 +1,1 @@
-{
-  "standard_creatures_v1::fellowship_talent_tests::paid_talent_level_two_gives_fellowship_only_permanent_real_ward_one_both_seats": "Engine gap in trigger.rs. The pending fix for issue #1506 makes this test pass (Coverage lead, 2026-12-22)."
-}
+{}

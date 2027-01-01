@@ -593,32 +593,21 @@ impl MetamorphCopyV1 {
         (has_sacrifice && only_batch_events).then_some(departed_at)
     }
 
+    /// Whether the copied card was on the battlefield as the Metamorph entered,
+    /// with the change count that the record names. What it did since then
+    /// never changes the copy (CR 707.2), so every later move only has to add
+    /// up. A draw and a cast are logged without a `ZoneChange`, and phasing is
+    /// no move at all.
     fn copied_incarnation_at_entry(&self, state: &GameState, entry: usize) -> bool {
         let Some(live) = state.objects.try_get(self.copied.source) else {
             return false;
         };
-        if live.owner != self.copied.owner || live.zone_change_count < self.copied.zone_change_count
-        {
-            return false;
-        }
         let scan_from = self
             .same_batch_sacrificed_departure(state, entry)
             .unwrap_or(entry + 1);
-        let later =
-            state.engine.event_history[scan_from..]
-                .iter()
-                .filter_map(|event| match event {
-                    CommittedEvent::ZoneChange { object, from, .. }
-                        if *object == self.copied.source =>
-                    {
-                        Some(*from)
-                    }
-                    _ => None,
-                });
-        let expected_changes = live.zone_change_count - self.copied.zone_change_count;
-        let mut changes = later.peekable();
-        changes.peek().copied().unwrap_or(live.zone) == Zone::Battlefield
-            && changes.count() == expected_changes as usize
+        live.owner == self.copied.owner
+            && crate::copy_entry_v1::zone_and_zcc_from(state, self.copied.source, scan_from)
+                == Some((Zone::Battlefield, self.copied.zone_change_count))
             && (live.card_def == self.copied.card_def
                 || crate::standard_cards_v1::had_card_def(
                     state,
