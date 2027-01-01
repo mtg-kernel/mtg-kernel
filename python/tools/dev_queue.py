@@ -459,7 +459,7 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                                      (*request, int(returned)))
                 if returned and deleted.rowcount != 1:
                     raise ValueError("missing or changed active resource request")
-        except (sqlite3.Error, OSError, ValueError) as exc:
+        except (slots.Refused, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
             if result is None:
                 # A prelaunch retry requires positive proof of cleanup.
                 raise

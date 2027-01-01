@@ -822,6 +822,15 @@ class AdmissionTests(QueueCase):
         old.rename(path)
         self.assertEqual([(r["id"], r["active"]) for r in self.rows()], [(key, 1)])
 
+    def test_final_cpu_registry_refusal_keeps_command_result_and_hold(self):
+        refused = slots.Refused("cannot verify the host slots root")
+        with patch.object(slots, "slots_dir", wraps=slots.slots_dir) as directory:
+            def lose_registry():
+                directory.side_effect = refused
+
+            key = self.assert_cleanup_failure(lose_registry, 19)
+        self.assertEqual([(r["id"], r["active"]) for r in self.rows()], [(key, 1)])
+
     def test_replaced_ledger_with_identical_rows_cannot_attest_release(self):
         path = self.folder / "dev-queue.sqlite3"
         old = self.folder / "old"
