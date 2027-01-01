@@ -836,6 +836,9 @@ pub(crate) fn batch_candidates(
     pending: &EffectContinuation,
     choice: &ExileBatchChoice,
 ) -> Vec<EffectObjectBinding> {
+    // The offer and the check of the open choice must see the same stack.
+    let scene = crate::engine::with_resolving_parent(state, &pending.resolving_item);
+    let state: &GameState = &scene;
     choice
         .scans
         .iter()
