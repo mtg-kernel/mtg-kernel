@@ -1061,7 +1061,8 @@ pub enum CommittedEvent {
     /// Precedes a transforming permanent's departure from the battlefield
     /// while it showed a face other than its front, so leave triggers see
     /// the face that left. Only the Standard catalog's transforming cards
-    /// record it.
+    /// record it, and the land sides that Titania sees going to a graveyard
+    /// (`eternal_cube_c5b_v1::note_land_side`).
     LeftBattlefieldFaceV1 {
         object: ObjectId,
         zone_change_count: u32,
