@@ -401,13 +401,61 @@ fn no_choice(decision: &Decision) -> Action {
     panic!("unexpected decision: {decision:?}")
 }
 
+#[cfg(feature = "standard-magezero-fixtures")]
+impl Table {
+    fn answer_boolean(&mut self, yes: bool, accept: &str, decline: &str) {
+        let original = self.decision();
+        let actions = self.session.diagnostic_current_action_semantics().unwrap();
+        let index = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    crate::rl::ActionSemanticV1::ChooseEffectBoolean { value, .. } if *value == yes
+                )
+            })
+            .unwrap();
+        let mut direct = self.session.clone();
+        direct
+            .step(original.episode_id, original.step, index as u32)
+            .unwrap();
+        self.choose(|label| label == if yes { accept } else { decline });
+        assert_eq!(
+            self.session.privileged_core_environment_hash(),
+            direct.privileged_core_environment_hash()
+        );
+    }
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+fn named_views(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
+    everywhere(state, me, &check);
+    #[cfg(feature = "eternal-fixtures")]
+    cube_views(state, me, check);
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn cube_views(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
+    let loaded = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for game in [state, &loaded] {
+        for yes in [false, true] {
+            let table = Table {
+                session: FastActorSessionV1::from_cube_v1_fixture_state(game.clone()),
+                me,
+                mine: HumanDecisionProjectorV1::new_v4(me.into()),
+                theirs: HumanDecisionProjectorV1::new_v4(me.opponent().into()),
+            };
+            check(table, yes);
+        }
+    }
+}
+
 /// Zoetic Glyph: "When this Aura is put into a graveyard from the
 /// battlefield, discover 3." The player may cast the card, and otherwise puts
 /// it into their hand (701.57a). Everyone sees it, because it is exiled face
 /// up.
 #[cfg(feature = "standard-magezero-fixtures")]
 #[test]
-#[ignore = "proposed wording for #1790 awaits agreement"]
 fn issue1790_discover_asks_whether_to_cast_the_card() {
     const CAST: &str = "Cast Novice Inspector without paying its mana cost";
     const TAKE: &str = "Put Novice Inspector into your hand";
@@ -425,11 +473,15 @@ fn issue1790_discover_asks_whether_to_cast_the_card() {
         let leaves = ProposedEvent::zone_change(glyph, Zone::Graveyard);
         event::propose_and_commit(&mut state, leaves);
         settle(&mut state, no_choice);
-        everywhere(&state, me, |mut table, yes| {
+        named_views(&state, me, |mut table, yes| {
             assert_eq!(table.zone(inspector), Zone::Exile);
-            table.asks([CAST, TAKE]);
+            if table.session.is_cube_v1() {
+                table.asks([TAKE, CAST]);
+            } else {
+                table.asks([CAST, TAKE]);
+            }
             assert!(table.opponent_sees("Novice Inspector"));
-            table.choose(|label| label == if yes { CAST } else { TAKE });
+            table.answer_boolean(yes, CAST, TAKE);
             let zone = if yes { Zone::Stack } else { Zone::Hand };
             assert_eq!(table.zone(inspector), zone);
             table.goes_on();
@@ -468,18 +520,22 @@ fn asks_about_the_hidden_card(state: &GameState, me: PlayerId, card: ObjectId, n
     } else {
         Zone::Stack
     };
-    everywhere(state, me, |mut table, yes| {
+    named_views(state, me, |mut table, yes| {
         let face_down = BTreeSet::from(["Face-down card"]);
         table.asks([&leave, &play]);
         assert!(!table.opponent_sees(name));
         assert_eq!(table.opponent_calls(card), face_down);
-        table.choose(|label| label == if yes { &play } else { &leave });
+        table.answer_boolean(yes, &play, &leave);
         assert_eq!(table.zone(card), if yes { played } else { Zone::Exile });
         if yes {
             assert!(table.opponent_calls(card).contains(name));
         } else {
             assert!(!table.opponent_sees(name));
             assert_eq!(table.opponent_calls(card), face_down);
+            let saved = serde_json::to_vec(table.state()).unwrap();
+            let loaded = Table::new(serde_json::from_slice(&saved).unwrap(), me, VIEWERS[0]);
+            assert!(!loaded.opponent_sees(name));
+            assert_eq!(loaded.opponent_calls(card), face_down);
         }
         table.goes_on();
         if !yes {
@@ -499,7 +555,6 @@ fn asks_about_the_hidden_card(state: &GameState, me: PlayerId, card: ObjectId, n
 /// cost."
 #[cfg(feature = "standard-magezero-fixtures")]
 #[test]
-#[ignore = "proposed wording for #1790 awaits agreement"]
 fn issue1790_collectors_cage_names_the_hidden_card_only_to_its_controller() {
     for me in SEATS {
         for name in ["Llanowar Elves", "Forest"] {
@@ -521,7 +576,6 @@ fn issue1790_collectors_cage_names_the_hidden_card_only_to_its_controller() {
 /// if a library has twenty or fewer cards in it."
 #[cfg(feature = "eternal-fixtures")]
 #[test]
-#[ignore = "proposed wording for #1790 awaits agreement"]
 fn issue1790_shelldock_isle_names_the_hidden_card_only_to_its_controller() {
     for me in SEATS {
         for name in ["Llanowar Elves", "Forest"] {
@@ -612,15 +666,6 @@ fn check_piles(cube: bool) {
                 let before = serde_json::to_vec(table.state()).unwrap();
                 let actions = table.session.diagnostic_current_action_semantics().unwrap();
                 let binding = table.session.diagnostic_current_flat_action_binding_v1();
-                let decision = table.decision();
-                let mut direct = table.session.clone();
-                let index = actions
-                    .iter()
-                    .position(|a| matches!(a, crate::rl::ActionSemanticV1::ChooseEffectBoolean { value, .. } if *value == yes))
-                    .unwrap();
-                direct
-                    .step(decision.episode_id, decision.step, index as u32)
-                    .unwrap();
                 if cube {
                     // The old Cube order was No, Yes.
                     table.asks([&second, &first]);
@@ -651,11 +696,7 @@ fn check_piles(cube: bool) {
                     table.session.diagnostic_current_flat_action_binding_v1(),
                     binding
                 );
-                table.choose(|label| label == if yes { &first } else { &second });
-                assert_eq!(
-                    table.session.privileged_core_environment_hash(),
-                    direct.privileged_core_environment_hash()
-                );
+                table.answer_boolean(yes, &first, &second);
                 for (index, &card) in cards.iter().enumerate() {
                     let sacrificed = (index < count) == yes;
                     let zone = if sacrificed {
@@ -673,20 +714,7 @@ fn check_piles(cube: bool) {
                 continue;
             }
             #[cfg(feature = "eternal-fixtures")]
-            for game in [
-                state.clone(),
-                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap(),
-            ] {
-                for yes in [false, true] {
-                    let table = Table {
-                        session: FastActorSessionV1::from_cube_v1_fixture_state(game.clone()),
-                        me,
-                        mine: HumanDecisionProjectorV1::new_v4(me.into()),
-                        theirs: HumanDecisionProjectorV1::new_v4(me.opponent().into()),
-                    };
-                    check(table, yes);
-                }
-            }
+            cube_views(&state, me, check);
         }
     }
 }
@@ -696,7 +724,6 @@ fn check_piles(cube: bool) {
 /// Heroes' Legacy."
 #[cfg(feature = "standard-magezero-fixtures")]
 #[test]
-#[ignore = "proposed wording for #1790 awaits agreement"]
 fn issue1790_the_irencrag_asks_whether_to_become_everflame() {
     const KEEP: &str = "Leave The Irencrag as it is";
     const CHANGE: &str = "Turn The Irencrag into Everflame, Heroes' Legacy";
@@ -705,9 +732,9 @@ fn issue1790_the_irencrag_asks_whether_to_become_everflame() {
         let irencrag = enter(&mut state, me, "The Irencrag");
         enter(&mut state, me, "Cecil, Dark Knight");
         settle(&mut state, no_choice);
-        everywhere(&state, me, |mut table, yes| {
+        named_views(&state, me, |mut table, yes| {
             table.asks([KEEP, CHANGE]);
-            table.choose(|label| label == if yes { CHANGE } else { KEEP });
+            table.answer_boolean(yes, CHANGE, KEEP);
             let everflame = standard_cards_v1::is_everflame(table.state(), irencrag);
             assert_eq!(everflame, yes);
             table.goes_on();
