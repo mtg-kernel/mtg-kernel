@@ -204,38 +204,55 @@ fn issue1677_metamorph_from_show_and_tell_copies_a_face_down_creature() {
     copies_without_a_trace(ShowAndTell);
 }
 
-/// `assert_same_views` compares the exports of two games. Here both succeed, for both players, so
-/// it never compares two refusals.
+const MAGE_ENTRY: &str = "Meddling Mage named entry is unavailable in this infoset export";
+const FACE_DOWN: &str = "active face-down object is not representable in infoset v2";
+const HIDDEN: &str = "a CopyEntryProvenanceV1 event names a hidden object";
+
+/// Who gets an export, and why not otherwise. So `assert_same_views` doesn't compare two refusals
+/// that nobody expected. No export covers a Metamorph that wasn't cast, whatever it copies. While
+/// the original is face down, only its controller gets one. A manifested card was never shown
+/// before it was copied, so after that the other player gets none.
 #[test]
 fn issue1676_exports_work_before_and_after_the_copy() {
-    let mut refusals = Vec::new();
-    for (build, cards) in BUILDS {
+    let mut wrong = Vec::new();
+    for (manifests, (build, cards)) in [true, false].into_iter().zip(BUILDS) {
         for copier in COPIERS {
             for (actor, holder) in SEATS {
                 let mut game = offered_by(build, copier, actor, holder, cards);
-                let mut check = |game: &AtChoice, when: &str| {
+                let mut check = |game: &AtChoice, gone: bool| {
                     for viewer in [P0, P1] {
-                        for (version, export) in [2, 3].into_iter().zip(game.exports(viewer)) {
-                            if let Err(refusal) = export {
-                                refusals.push(format!(
-                                    "v{version} {} {copier:?} {when}, actor {actor:?}, holder \
-                                     {holder:?}, viewer {viewer:?}: {refusal}",
+                        let expected = match (copier, viewer == holder, gone) {
+                            (Reanimate | ShowAndTell, ..) => Some(MAGE_ENTRY),
+                            (Image, true, _) => None,
+                            (Image, false, false) => Some(FACE_DOWN),
+                            (Image, false, true) => manifests.then_some(HIDDEN),
+                        };
+                        for export in game.exports(viewer) {
+                            let refusal = export.err();
+                            let as_expected = match (&refusal, expected) {
+                                (Some(refusal), Some(reason)) => refusal.contains(reason),
+                                (refusal, reason) => refusal.is_none() && reason.is_none(),
+                            };
+                            if !as_expected {
+                                wrong.push(format!(
+                                    "{} {copier:?}, gone {gone}, actor {actor:?}, holder \
+                                     {holder:?}, viewer {viewer:?}: {refusal:?}",
                                     cards[0]
                                 ));
                             }
                         }
                     }
                 };
-                check(&game, "at the choice");
+                check(&game, false);
                 copier.copy(&mut game.state, game.metamorph, game.original);
-                check(&game, "after the copy");
+                check(&game, false);
                 assert_eq!(exile(&mut game.state, game.original), actor);
                 game.decks[actor.index()].push(id("Swords to Plowshares"));
-                check(&game, "without the original");
+                check(&game, true);
             }
         }
     }
-    assert!(refusals.is_empty(), "{refusals:#?}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The player with priority exiles `object` with Swords to Plowshares.
@@ -466,6 +483,8 @@ fn issue1676_copies_are_cards_when_bargain_looks_for_tokens() {
             let metamorph = second.begin(&mut state, actor, original);
             second.copy(&mut state, metamorph, original);
 
+            // With a second candidate Bargain asks.
+            let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
             let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
             pool(&mut state, actor, &[ManaColor::B; 3], 1);
             cast(&mut state, beseech, &[]);
@@ -478,8 +497,7 @@ fn issue1676_copies_are_cards_when_bargain_looks_for_tokens() {
             let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
                 panic!("Bargain asks what to sacrifice");
             };
-            assert!(candidates.contains(&metamorph));
-            assert!(!candidates.contains(&image));
+            assert_eq!(candidates, [metamorph, stone]);
         }
     }
 }
