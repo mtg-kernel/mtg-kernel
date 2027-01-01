@@ -253,6 +253,19 @@ fn choose_target(state: &mut GameState, target: Target) {
             );
             act(state, Action::ChooseTarget(target));
         }
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(
+                legal_targets.contains(&target),
+                "{target:?} not in {legal_targets:?}"
+            );
+            act(state, Action::ChooseEffectTarget(target));
+            if let Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } = next(state)
+            {
+                act(state, Action::FinishEffectSelection);
+            }
+        }
         other => panic!("expected targets, got {other:?}"),
     }
 }
