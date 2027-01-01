@@ -2469,6 +2469,44 @@ fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
 /// activated ability and Mother of Runes has one.
 const CAULDRON_CARDS_V1: [&str; 2] = ["Lightning Bolt", "Mother of Runes"];
 
+/// The same Ballista ping has resolved and spent the manifest's only
+/// counter. The controller's saved slot follows the printed abilities,
+/// but the other player's view must not disclose how many there were.
+#[test]
+fn issue1506_a_cauldron_ping_does_not_reveal_a_manifests_printed_abilities() {
+    use crate::policy_surface_v5::PolicySurfaceV5;
+    use crate::rl::observe_policy_v5;
+
+    for viewer in SEATS {
+        let [bolt, mother] = CAULDRON_CARDS_V1.map(|card| {
+            let run = cauldron_manifest_v1(viewer, card);
+            let state = run.state();
+            let host = state.players[viewer.opponent().index()]
+                .battlefield
+                .iter()
+                .copied()
+                .find(|&id| state.objects.get(id).v4.face_down_v1.is_some())
+                .unwrap();
+            let loaded: GameState =
+                serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+            let views = [state, &loaded].map(|game| {
+                let surface = PolicySurfaceV5::new();
+                let view = observe_policy_v5(game, &surface, viewer, 0, 0, 0, 1).unwrap();
+                let card = view.projection.surface.battlefield[viewer.opponent().index()]
+                    .iter()
+                    .find(|card| card.stable.arena_id == host.0)
+                    .unwrap();
+                assert_eq!(card.ability_uses_this_turn.len(), 1);
+                (card.ability_uses_this_turn[0].ability_index, view)
+            });
+            assert_eq!(views[0], views[1], "{viewer:?} after reload");
+            views
+        });
+        assert_eq!(bolt[0].0, mother[0].0, "{viewer:?} sees the same grant");
+        assert_eq!(bolt, mother, "{viewer:?} sees the same game");
+    }
+}
+
 /// The non-looker's decisions of `run` from step `from` on keep base
 /// FlatV9's bytes: each is a base FlatV9 success in the B3 base matrix and
 /// its live tensors have the base's digest (final review, finding 5). (While
