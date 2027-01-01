@@ -312,7 +312,7 @@ fn issue1733_the_sacrificed_standstill_shows_no_hidden_card() {
 
 /// Both players pass until the opponent of the caster is asked whether to
 /// dredge `loam` instead of drawing.
-fn until_the_dredge_question(state: &mut GameState, loam: ObjectId) {
+pub(super) fn until_the_dredge_question(state: &mut GameState, loam: ObjectId) {
     loop {
         let decision = advance_until_decision(state);
         if let Decision::ChooseEffectTargets { legal_targets, .. } = &decision {
