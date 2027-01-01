@@ -3,8 +3,8 @@
 //! no use once the card is hidden again, and no export may tell the opponent
 //! which hidden card one of them means.
 use super::copied_permanent::{
-    activate, cast, cast_explosives, check_alike, deal, pass_turns, put, reply, reply_until,
-    settle, shown, BOTH,
+    activate, cast, cast_explosives, cast_free, check_alike, deal, pass_turns, put, reply,
+    reply_until, settle, shown, BOTH,
 };
 use super::life_payment::in_hand;
 use super::*;
@@ -213,7 +213,7 @@ fn issue1730_a_discard_or_a_card_exiled_as_a_cost_exports() {
 /// so their exports are the same, and the row names a stand-in.
 #[test]
 fn issue1730_a_discarded_card_that_is_back_in_the_hand_stays_hidden() {
-    let mine = [LOOTING, BOLT, BOLT, "Regrowth", "Sol Ring"];
+    let mine = [LOOTING, BOLT, BOLT, "Regrowth", "Sol Ring", "Lotus Petal"];
     for me in BOTH {
         let lists = deal(me, &mine, &[]).1;
         let [mut same, mut other] = [0, 1].map(|_| {
@@ -250,11 +250,35 @@ fn issue1730_a_discarded_card_that_is_back_in_the_hand_stays_hidden() {
             assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
         }
         let label = format!("{me:?}, one is cast");
+        check_recast([&same, &other], &lists, me, &label);
+        for state in [&mut same, &mut other] {
+            cast_free(state, me, "Lotus Petal");
+        }
         check_discard_rows(&same, &lists, &label, me, &[discarded]);
         check_discard_rows(&other, &lists, &label, me, &[discarded]);
         same_for_the_opponent([&same, &other], &lists, me, &label);
         for state in [&same, &other] {
             check_later_versions(state, &lists, &label, DISCARD_DETAIL, Next::Turns(1));
+        }
+    }
+}
+
+/// The payment of the last spell still names the stack incarnation of a
+/// revealed card. Before another spell replaces that payment, the opponent
+/// must get identical bytes or the same refusal whichever copy was cast.
+fn check_recast(games: [&GameState; 2], lists: &[Vec<u16>; 2], me: PlayerId, label: &str) {
+    for (mode, export) in EXPORT_MODES {
+        let [one, two] =
+            games.map(|game| export(&token_input(game, me.opponent(), lists)).map(|out| out.bytes));
+        assert!(one == two, "{label}, {mode}: the opponent can tell");
+        if let Err(error) = one {
+            let reveal = crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL;
+            assert!(
+                matches!(&error, ExportErrorV1::Refused { code: RefusalCodeV1::R1, detail } if detail == reveal)
+                    || matches!(&error, ExportErrorV1::Refused { code: RefusalCodeV1::R2, detail }
+                        if mode == "v1" && detail == DISCARD_DETAIL && !discard_rows(games[0]).is_empty()),
+                "{label}, {mode}: {error:?}"
+            );
         }
     }
 }
@@ -843,7 +867,7 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
             ("Phyrexian Revoker", "/eternal_v1/e7b/revoker_names"),
             ("Cavern of Souls", "/eternal_v1/e3/cavern_types"),
         ] {
-            let (mut state, lists) = deal(me, &[name, name, chain, ELVES], &[BOLT]);
+            let (mut state, lists) = deal(me, &[name, name, chain, ELVES, "Lotus Petal"], &[BOLT]);
             let label = format!("{name}, {me:?}");
             let equal = all_in_hand(&state, me, name);
             assert_eq!(equal.len(), 2, "{label}");
@@ -870,13 +894,19 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
             assert_eq!(rows_at(&state, path), 1, "{label}");
             let at = format!("{label}, back in the hand");
             check_exports(&state, &lists, &at, Next::Turns(2), |_, _| true);
-            let games = [0, 1].map(|second| {
+            let mut games = [0, 1].map(|second| {
                 let mut state = state.clone();
                 enter(&mut state, equal[second]);
                 assert_eq!(rows_at(&state, path), second + 1, "{label}");
                 state
             });
             let label = format!("{label}, one entered again");
+            if name == needle {
+                check_recast(games.each_ref(), &lists, me, &label);
+                for state in &mut games {
+                    cast_free(state, me, "Lotus Petal");
+                }
+            }
             check_alike(&games.each_ref(), &lists, me.opponent(), &label);
             for state in &games {
                 check_exports(state, &lists, &label, Next::Turns(2), |_, _| true);

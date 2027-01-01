@@ -478,6 +478,34 @@ fn issue1729_the_metamorph_shows_neither_player_a_hidden_card() {
                 let label = format!("{when}, owner {me:?}");
                 if equal && *when != "entered" {
                     check_lost(&games, lists, viewer, &label);
+                } else if *when == "entered again" {
+                    // The second Show and Tell's payment names its spell on
+                    // the stack. Without a decision between the two casts
+                    // their departures are in one batch. Split them at the
+                    // intervening priority before comparing the exports.
+                    for (mode, export) in &EXPORT_MODES[1..] {
+                        let at = format!("{label}, {mode}, {viewer:?}");
+                        let mut bytes = worlds.iter().map(|world| {
+                            let mut input = token_input(&world[position].1, viewer, lists);
+                            assert_export_refused(
+                                export(&input),
+                                RefusalCodeV1::R1,
+                                crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL,
+                                &at,
+                            );
+                            let between = &world[1].1;
+                            let marks = [(
+                                between.engine.event_history.len(),
+                                between.observation_journal.notes().len(),
+                            )];
+                            input.marks = Some(&marks);
+                            export(&input)
+                                .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                                .bytes
+                        });
+                        let first = bytes.next().unwrap();
+                        assert!(bytes.all(|other| other == first), "{at}: unequal exports");
+                    }
                 } else {
                     check_alike(&games, lists, viewer, &label);
                 }
