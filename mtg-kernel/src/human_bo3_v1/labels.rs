@@ -1122,15 +1122,15 @@ pub(super) fn cube_fetchland(
     Some(format!("search for a {first} or {second}"))
 }
 
-/// Only the pending effect identifies the piles. Resolve each binding against
-/// the viewer's battlefield so a hidden face never supplies its printed name.
-pub(super) fn sacrifice_pile(
+/// These questions share the generic OptionalEffect action. The pending
+/// effect identifies the objects. Only the chooser's view supplies names.
+pub(super) fn named_boolean(
     state: &crate::state::GameState,
     action: &A,
     observation: &ObservationV6,
     handles: &Handles,
 ) -> Result<Option<String>, Error> {
-    use crate::effect::{EffectBooleanChoicePurpose, PendingEffectChoice};
+    use crate::effect::{EffectBooleanChoicePurpose as Purpose, PendingEffectChoice};
     let A::ChooseEffectBoolean {
         actor,
         source,
@@ -1144,26 +1144,87 @@ pub(super) fn sacrifice_pile(
         return Ok(None);
     };
     let Some(PendingEffectChoice::ChooseBoolean {
-        player,
-        purpose:
-            EffectBooleanChoicePurpose::StandardSacrificePileV1 {
-                player: chooser,
-                pile_a,
-                pile_b,
-                ..
-            },
-        ..
+        player, purpose, ..
     }) = &pending.choice
     else {
         return Ok(None);
     };
-    if player != chooser
-        || PlayerSeatV1::from(*player) != *actor
+    if !matches!(
+        purpose,
+        Purpose::StandardSacrificePileV1 { .. }
+            | Purpose::ExilePlay { .. }
+            | Purpose::StandardMayBecomeEverflameV1 { .. }
+    ) {
+        return Ok(None);
+    }
+    if PlayerSeatV1::from(*player) != *actor
         || *actor != observation.acting_player
         || pending.resolving_item.source.0 != source.arena_id
     {
         return Err(Error::UnsupportedPrompt);
     }
+    let bound = |card: &CardStableRefV1, binding: &crate::effect::EffectObjectBinding| {
+        card.arena_id == binding.object.0
+            && card.zone == binding.expected_zone
+            && card.zone_change_count == binding.expected_zone_change_count
+    };
+    let (pile_a, pile_b) = match purpose {
+        Purpose::ExilePlay { choice } => {
+            let binding = choice.card.ok_or(Error::InvalidVisibleReference)?;
+            let card = observation
+                .projection
+                .surface
+                .exile
+                .iter()
+                .map(|card| &card.stable)
+                .find(|card| bound(card, &binding))
+                .ok_or(Error::InvalidVisibleReference)?;
+            return Ok(Some(if choice.limit.is_some() {
+                let name = handles.name(card)?;
+                if *value {
+                    format!("Cast {name} without paying its mana cost")
+                } else {
+                    format!("Put {name} into your hand")
+                }
+            } else {
+                // The public reference names only a face-down card. Never
+                // look up its printed face in the game or its saved history.
+                let known = observation
+                    .known_face_down_cards
+                    .iter()
+                    .find(|known| &known.object == card)
+                    .ok_or(Error::InvalidVisibleReference)?;
+                let face = card_def::CARD_DEFS
+                    .get(usize::from(known.card_db_id))
+                    .ok_or(Error::InvalidVisibleReference)?;
+                let name = format!("{} [{}]", face.object_name, handles.get(card)?.handle);
+                if *value {
+                    format!("Play {name} without paying its mana cost")
+                } else {
+                    format!("Leave {name} in exile")
+                }
+            }));
+        }
+        Purpose::StandardMayBecomeEverflameV1 {
+            player: chooser,
+            source: binding,
+            ..
+        } if player == chooser && bound(source, binding) => {
+            let name = handles.name(source)?;
+            return Ok(Some(if *value {
+                format!("Turn {name} into Everflame, Heroes' Legacy")
+            } else {
+                format!("Leave {name} as it is")
+            }));
+        }
+        Purpose::StandardSacrificePileV1 {
+            player: chooser,
+            pile_a,
+            pile_b,
+            ..
+        } if player == chooser => (pile_a, pile_b),
+        _ => return Err(Error::UnsupportedPrompt),
+    };
     let (which, pile) = if *value {
         ("first", pile_a)
     } else {
@@ -1178,12 +1239,7 @@ pub(super) fn sacrifice_pile(
             .iter()
             .flatten()
             .map(|card| &card.stable)
-            .find(|card| {
-                card.arena_id == binding.object.0
-                    && card.zone == binding.expected_zone
-                    && card.zone_change_count == binding.expected_zone_change_count
-                    && card.controller == *actor
-            })
+            .find(|card| bound(card, binding) && card.controller == *actor)
             .ok_or(Error::InvalidVisibleReference)?;
         names.push(handles.name(card)?);
     }
