@@ -76,8 +76,8 @@ fn stripped_innocence(
 
 #[test]
 fn issue1796_a_stripped_creature_has_no_death_trigger_beside_the_tidebinder() {
-    // Play the report's own pair here once a build has both cards.
-    assert!(card_id_by_name("Solemn Simulacrum").is_none());
+    // No build has both cards of the report: `mtg-kernel/build.rs` adds either the
+    // Standard or the Limited card list (`extension_path`).
     for owner in [PlayerId::P0, PlayerId::P1] {
         for (tidebinder_first, strips) in
             [(true, true), (false, true), (true, false), (false, false)]
