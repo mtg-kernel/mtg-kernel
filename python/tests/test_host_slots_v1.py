@@ -2982,6 +2982,80 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 cores, terms = slots._backfill_cores(config, FREE, [holder], head, kill, now=1000.0)
                 self.assertEqual((cores, terms["delays_head"]), ([0], "head"))
 
+    def test_a_new_background_drain_can_delay_the_head_even_when_backfill_is_outside_its_pool(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 6, 5]}
+        head = ticket("head", 4, 3600.0, core_pool=[1, 2, 3, 5, 6])
+        owner = {"cores": [1], "background": True, "draining": False}
+        holder = {"cores": [2, 3, 6]}
+        flag = ticket("t", 1, core_pool=[0], on_overdue="flag", backfill_policy=0)
+        kill = bounded("t", 1, core_pool=[0], on_overdue="kill")
+        # After the holder exits, the head can reclaim 1 unless the owner has
+        # started draining. Then keeping one core free makes 0 matter too.
+        drain = dict(owner, draining=True)
+        backfill = {"cores": [0], "backfill": True}
+        self.assertEqual(slots._head_start(config, FREE, [owner, backfill], head), ({1, 2, 3, 6}, {1}))
+        self.assertEqual(slots._head_start(config, FREE, [drain], head), ({2, 3, 5, 6}, set()))
+        self.assertIsNone(slots._head_start(config, FREE, [drain, backfill], head))
+        terms = {"delays_head": "head", "delay_bound_seconds": 60.0, "delay_limit_seconds": 360.0,
+                 "deadline_mono": 1060.0,
+                 "delay_window": {"head_id": "head", "start_mono": 1000.0, "end_mono": 1060.0}}
+        for peer in (owner, drain):
+            claims = [peer, holder]
+            with self.subTest(draining=peer["draining"], action="flag"):
+                self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, flag, now=1000.0))
+            with self.subTest(draining=peer["draining"], action="kill"):
+                self.assertEqual(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0), ([0], terms))
+                window = {"head_id": "head", "start_mono": 699.0, "end_mono": 759.0}
+                self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, kill, 1000.0, window))
+
+    def test_backfill_needs_no_delay_after_normal_exit_or_with_an_irrelevant_background_core(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 6, 5]}
+        head = ticket("head", 4, None, core_pool=[1, 2, 3, 5, 6])
+        flag = ticket("t", 1, core_pool=[0], on_overdue="flag", backfill_policy=0)
+        holder = {"cores": [2, 3, 6]}
+        # The background command on 1 finished without leaving helpers.
+        self.assertEqual(slots._backfill_cores(config, FREE, [holder], head, flag), ([0], None))
+        # A job on an extra core outside the pool cannot cost the head room
+        # here, whether that core is ordinary or reserved for CI.
+        for floor in (0, 1):
+            larger = dict(config, cores=[*config["cores"], 4], ci_floor=floor)
+            for draining in (False, True):
+                with self.subTest(floor=floor, draining=draining):
+                    owner = {"cores": [4], "background": True, "draining": draining}
+                    self.assertEqual(slots._backfill_cores(larger, FREE, [holder, owner], head, flag), ([0], None))
+
+    def test_two_background_jobs_can_block_the_head_only_when_both_drain(self):
+        config = {**CONFIG4, "cores": [0, 1, 4, 2, 3, 6, 5]}
+        head = ticket("head", 4, 3600.0, core_pool=[1, 2, 3, 4, 5, 6])
+        flag = ticket("t", 1, core_pool=[0], on_overdue="flag", backfill_policy=0)
+        holder = {"cores": [2, 3, 6]}
+        owners = [{"cores": [core], "background": True, "draining": False} for core in (1, 4)]
+        for owner in owners:
+            self.assertEqual(slots._backfill_cores(config, FREE, [holder, owner], head, flag), ([0], None))
+        # Either owner can yield the fourth core. Both must drain to block the head.
+        drains = [dict(owner, draining=True) for owner in owners]
+        self.assertEqual(slots._head_start(config, FREE, drains, head), ({2, 3, 5, 6}, set()))
+        self.assertIsNone(slots._head_start(config, FREE, [*drains, {"cores": [0]}], head))
+        claims = [holder, *owners]
+        self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, flag))
+        kill = bounded("t", 1, on_overdue="kill", core_pool=[0])
+        self.assertIsNotNone(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0))
+        # Two choices for the holder and three per background owner exceed 16 outcomes.
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 4):
+            self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0))
+
+    def test_a_kill_deadline_cannot_justify_an_extra_handoff_after_two_ordinary_demotions(self):
+        head = ticket("head", 2, 3600.0)
+        kill = bounded("t", 1, on_overdue="kill")
+        claims = [{"cores": cores, "on_overdue": "demote"} for cores in ([1], [2, 3])]
+        later = [dict(owner, background=True, draining=False, overdue_action="demote") for owner in claims]
+        for reserve in (0, 1):
+            config = {**CONFIG4, "cores": list(range(4 + reserve)), "keep_free": reserve}
+            with self.subTest(reserve=reserve):
+                self.assertEqual(slots._head_start(config, FREE, later, head), ({0, 1}, {1}))
+                self.assertEqual(slots._head_start(config, FREE, [*later, {"cores": [0]}], head), ({1, 2}, {1, 2}))
+                self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0))
+
     def test_interrupted_background_kill_can_start_the_only_exclusive_drain(self):
         head = ticket("head", 3, 3600.0, core_pool=[0, 1, 2, 3])
         flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])

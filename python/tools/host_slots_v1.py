@@ -1329,10 +1329,11 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     """Cores ticket may take ahead of head, with the bounded-delay terms when it could delay the head
     (None when it cannot), or None when it may not start.
 
-    A head that can start now is never jumped. Otherwise try every combination of releases, including
-    a background owner starting to drain while another drain narrows or demotes. If the head could start
-    without backfills, it must still start with this and earlier backfills running, without waiting on more
-    background cores. If some combination would leave the head waiting on backfills, the request may start only
+    A head that can start now is never jumped. Otherwise check combinations of claims staying or
+    exiting, background jobs starting to drain, shared drains narrowing and jobs demoting. Even
+    without a reserve, an ordinary job that demotes can add a handoff on a newly chosen core. With
+    a reserve, a backfill outside the head's pool can leave too little room once a drain starts.
+    If the head could start without backfills but would need one to exit or yield, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
     launcher refuses such a start, so judging its ticket by it would strand the requests behind it). It never
     starts if it would leave the head waiting on more background cores, apart from the delaying
