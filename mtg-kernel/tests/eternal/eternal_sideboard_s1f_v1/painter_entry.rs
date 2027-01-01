@@ -11,6 +11,79 @@ const DRESS: &str = "Dress Down";
 /// Red's place in WUBRG order.
 const RED: u16 = 3;
 
+#[test]
+fn issue1449_lair_under_a_moon_never_chooses_after_removal() {
+    for player in [P0, P1] {
+        for (setter, mana) in [
+            ("Blood Moon", &[R][..]),
+            ("Magus of the Moon", &[R][..]),
+            ("Harbinger of the Seas", &[U, U][..]),
+        ] {
+            let mut state = main_phase(player);
+            let moon = put(&mut state, player, setter, Zone::Hand);
+            pool(&mut state, player, mana, 3 - mana.len() as u8);
+            cast(&mut state, moon, &[]);
+            settled(&mut state);
+            let lair = put(&mut state, player, "Valgavoth's Lair", Zone::Hand);
+            act(&mut state, Action::PlayLand(lair));
+            never_chooses(&mut state, lair, setter);
+            assert!(!state.objects.get(lair).tapped);
+            replay(&mut state, |game| {
+                if setter == "Blood Moon" {
+                    disenchant(game, moon);
+                } else {
+                    let bolt = put(game, player, "Lightning Bolt", Zone::Hand);
+                    pool(game, player, &[R], 0);
+                    cast(game, bolt, &[Target::Object(moon)]);
+                    settled(game);
+                }
+                assert_eq!(zone(game, moon), Zone::Graveyard);
+                never_chooses(game, lair, setter);
+                let mut loaded = restored(game);
+                let before = loaded.state_hash();
+                assert!(engine::step(&mut loaded, Action::ChooseEffectOption(2)).is_err());
+                assert_eq!(loaded.state_hash(), before);
+                assert!(matches!(
+                    next(game),
+                    Decision::CastSpellOrPass { mana_abilities, .. }
+                        if !mana_abilities.contains(&lair)
+                ));
+                // A genuine return of the very same card still asks once.
+                for zone in [Zone::Exile, Zone::Battlefield] {
+                    event::propose_and_commit(game, ProposedEvent::zone_change(lair, zone));
+                }
+                assert_eq!(choices(game, true, None, &[2]), [(lair, 5)]);
+                assert_eq!(chosen(game, lair), Some(B));
+                game.objects.get_mut(lair).tapped = false;
+                act(game, Action::ActivateManaAbility(lair));
+                assert_eq!(game.players[player.index()].mana_pool[B.pool_index()], 1);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1449_lair_keeps_the_color_chosen_before_blood_moon() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let lair = put(&mut state, player, "Valgavoth's Lair", Zone::Hand);
+        act(&mut state, Action::PlayLand(lair));
+        assert_eq!(choices(&mut state, true, None, &[2]), [(lair, 5)]);
+        let moon = put(&mut state, player, "Blood Moon", Zone::Hand);
+        pool(&mut state, player, &[R], 2);
+        cast(&mut state, moon, &[]);
+        settled(&mut state);
+        replay(&mut state, |game| {
+            assert_eq!(chosen(game, lair), Some(B));
+            disenchant(game, moon);
+            assert_eq!(chosen(game, lair), Some(B));
+            game.objects.get_mut(lair).tapped = false;
+            act(game, Action::ActivateManaAbility(lair));
+            assert_eq!(game.players[player.index()].mana_pool[B.pool_index()], 1);
+        });
+    }
+}
+
 /// Settles, putting `pick` in when offered and answering each option choice with
 /// the next of `answers`. Returns who asked and how many options they had. With
 /// `reload` each choice is answered by a reloaded game.
