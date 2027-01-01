@@ -328,11 +328,14 @@ pub struct ObjectStateV4 {
     /// enchantment" (not a creature). Every zone change clears it.
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub enduring_enchantment_v1: bool,
-    /// Timestamp of the ability that made this incarnation its
-    /// `CardDef::animation` creature (Mishra's Foundry). Cleared at cleanup
-    /// (every animation lasts until end of turn) and by every zone change.
+    /// Timestamp of the animation from this incarnation's own ability.
+    /// Cleared when that effect expires or the permanent changes zones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_timestamp: Option<u64>,
+    /// The animation's printing when Saheeli can change the card it shows.
+    /// Older saves without it keep using the displayed card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_source_v1: Option<u16>,
     /// Latest layer-7b base setting until cleanup, kept on this incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_base_pt_v1: Option<(i16, i16, u64)>,
@@ -433,6 +436,10 @@ impl Hash for ObjectStateV4 {
             "animation_timestamp/v1".hash(state);
             timestamp.hash(state);
         }
+        if let Some(source) = self.animation_source_v1 {
+            "animation_source/v1".hash(state);
+            source.hash(state);
+        }
         if let Some(upgrade) = &self.creature_upgrade {
             "creature_upgrade/v1".hash(state);
             upgrade.hash(state);
@@ -519,6 +526,7 @@ impl ObjectStateV4 {
             time_counters_v1: 0,
             enduring_enchantment_v1: false,
             animation_timestamp: None,
+            animation_source_v1: None,
             temporary_base_pt_v1: None,
             creature_upgrade: None,
             skrelv_grants_v1: None,

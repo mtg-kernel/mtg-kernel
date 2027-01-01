@@ -34484,10 +34484,8 @@ fn run_step_entry_action_after(
 }
 
 fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
-    object.v4.animation_timestamp.is_some()
-        && card_def::CARD_DEFS[object.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
+    crate::continuous_characteristics_v1::own_animation(object)
+        .is_some_and(|(_, animation, _)| animation.until_end_of_turn)
 }
 
 // Also used on a private copy for historical Pauper scorer inputs. Keep
@@ -34506,6 +34504,7 @@ fn clear_cleanup_characteristics_v1(state: &mut GameState) {
         obj.v4.melira_protection_v1 = None;
         if animation_expires_at_cleanup(obj) {
             obj.v4.animation_timestamp = None;
+            obj.v4.animation_source_v1 = None;
         }
     }
 }
@@ -37308,7 +37307,22 @@ fn effective_subtype_ids_inner(
                         .map(|subtype| subtype.stable_id())
                         .collect()
                 } else {
-                    object.v4.effective_subtype_ids.clone()
+                    let mut types = object.v4.effective_subtype_ids.clone();
+                    // Becoming a Construct Hero artifact creature replaces
+                    // the copied creature types, but keeps other types (205.1b).
+                    if object.v4.animation_source_v1.is_some()
+                        && crate::continuous_characteristics_v1::own_animation(object).is_some_and(
+                            |(source, _, _)| {
+                                source.name == crate::eternal_cube_c4c_v1::IRON_MAN_ARMOR
+                            },
+                        )
+                    {
+                        types.retain(|&ty| {
+                            !card_def::Subtype::from_stable_id(ty)
+                                .is_some_and(card_def::Subtype::is_native_creature_type)
+                        });
+                    }
+                    types
                 }
             },
             |(characteristics, _)| vec![characteristics.subtype.stable_id()],
@@ -37351,6 +37365,14 @@ fn effective_subtype_ids_inner(
         if (!cfg!(feature = "eternal-fixtures") && override_effect.is_none())
             || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
+            // Zoetic Glyph adds Golem. A resolved animation's earlier
+            // creature types survive unless a type replacement intervened.
+            if let Some((_, own, at)) = crate::continuous_characteristics_v1::own_animation(object)
+            {
+                if at < timestamp && replacement_timestamp.is_none_or(|replaced| at > replaced) {
+                    subtype_ids.extend(own.subtypes.iter().map(|subtype| subtype.stable_id()));
+                }
+            }
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
         }
     }

@@ -1746,6 +1746,13 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     let host_link = live_link(state, target_artifact);
     let model_link = live_link(state, copied_perm);
     let own_def = state.objects.get(target_artifact).card_def;
+    // Layer 1 changes the card, not an animation that already resolved.
+    // A second copy must not replace the first animation's source.
+    let host = state.objects.get_mut(target_artifact);
+    if host.v4.animation_timestamp.is_some() && CARD_DEFS[usize::from(own_def)].animation.is_some()
+    {
+        host.v4.animation_source_v1.get_or_insert(own_def);
+    }
     if !crate::copy_order_v1::start(state, host_link, CopyKindV1::Saheeli) {
         crate::eternal_pauper_pf2c_v1::save_saheeli_prototype(state, target_artifact);
         let prev_mods = current_copy_mods(state, host_link);

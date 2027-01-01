@@ -685,31 +685,46 @@ pub(crate) fn kept_keywords(
     }
 }
 
-/// The keywords the active animation gives `id`. Each is a layer-6 grant
-/// (613.1f) at the timestamp of the ability that applied the animation, so a
-/// later ability removal such as Tishana's Tidebinder's takes it away (613.7).
-/// "Can't be blocked this turn" (Creeping Tar Pit) stays ([`kept_keywords`]),
-/// also under an Aura creature override that replaces the animation.
+/// The source of a resolved animation, independent of the current copy
+/// and of later Aura settings. This lookup cannot query abilities or types:
+/// Dress Down needs the layer 4 result to decide which abilities it removes.
+pub(crate) fn own_animation(
+    object: &crate::state::GameObject,
+) -> Option<(
+    &'static crate::card_def::CardDef,
+    crate::card_def::AnimationDef,
+    u64,
+)> {
+    let timestamp = object.v4.animation_timestamp?;
+    let source = object.v4.animation_source_v1.unwrap_or(object.card_def);
+    let definition = CARD_DEFS.get(usize::from(source))?;
+    Some((definition, definition.animation?, timestamp))
+}
+
+/// A later base power and toughness setting from Zoetic Glyph leaves the
+/// earlier animation's layer 6 grants in place. Compare each grant to ability
+/// loss at its own timestamp. A prohibition on blocking isn't an ability.
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
-    let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {
-        let survive = granted_ability_survives(state, id, timestamp);
-        kept_keywords(animation.keywords, survive)
+    let mut result = active.map_or(Keywords::NONE, |(animation, timestamp)| {
+        kept_keywords(
+            animation.keywords,
+            granted_ability_survives(state, id, timestamp),
+        )
     });
-    let own = state
+    if let Some((_, animation, timestamp)) = state
         .objects
         .try_get(id)
-        .filter(|object| {
-            object.zone == Zone::Battlefield && object.v4.animation_timestamp.is_some()
-        })
-        .and_then(|object| CARD_DEFS.get(object.card_def as usize))
-        .filter(|definition| definition.is_executable())
-        .and_then(|definition| definition.animation)
-        .map_or(Keywords::NONE, |animation| {
-            kept_keywords(animation.keywords, false)
-        });
-    granted | own
+        .filter(|object| object.zone == Zone::Battlefield)
+        .and_then(own_animation)
+    {
+        if active.is_none_or(|(_, current)| current != timestamp) {
+            let survives = active.is_some() && granted_ability_survives(state, id, timestamp);
+            result = result | kept_keywords(animation.keywords, survives);
+        }
+    }
+    result
 }
 
 /// The active `CardDef::animation` of a battlefield incarnation and the
@@ -776,10 +791,7 @@ fn animation_candidates(
     if !definition.is_executable() {
         return None;
     }
-    let own = object
-        .v4
-        .animation_timestamp
-        .and_then(|timestamp| definition.animation.map(|animation| (animation, timestamp)));
+    let own = own_animation(object).map(|(_, effect, timestamp)| (effect, timestamp));
     let host = Some(ObjectLinkV4 {
         object: id,
         zone_change_count: object.zone_change_count,
@@ -842,10 +854,8 @@ pub(crate) fn base_power_toughness(state: &GameState, id: ObjectId) -> Option<(i
         settings.push((override_.power, override_.toughness, timestamp));
     }
     if object.zone == Zone::Battlefield {
-        if let Some(timestamp) = object.v4.animation_timestamp {
-            if let Some(animation) = CARD_DEFS[object.card_def as usize].animation {
-                settings.push((animation.power, animation.toughness, timestamp));
-            }
+        if let Some((_, animation, timestamp)) = own_animation(object) {
+            settings.push((animation.power, animation.toughness, timestamp));
         }
     }
     // Aura animation applies its base stats in layer 7b as well as making

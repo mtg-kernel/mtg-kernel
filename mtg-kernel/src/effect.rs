@@ -25523,8 +25523,14 @@ fn execute_in_departure_scope_v1(
             }
             #[cfg(feature = "eternal-fixtures")]
             let source_card_def = source.card_def;
+            // When a temporary copy animates itself, cleanup restores its
+            // previous card before checking the animation's duration.
+            let origin = crate::eternal_cube_c8b_v1::has_saheeli_copy(state, ctx.source)
+                .then_some(source.card_def);
             let timestamp = crate::engine::next_timestamp(state);
-            state.objects.get_mut(ctx.source).v4.animation_timestamp = Some(timestamp);
+            let live = state.objects.get_mut(ctx.source);
+            live.v4.animation_timestamp = Some(timestamp);
+            live.v4.animation_source_v1 = origin;
             #[cfg(feature = "eternal-fixtures")]
             if let Some(stack_item) = ctx.stack_item_id {
                 if crate::copy_entry_v1::record_land_animated(
