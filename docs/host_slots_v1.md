@@ -79,9 +79,13 @@ Timed work is never a claim, so none of this touches it. A human-facing claim (t
 
 Deploying: ticket names are chosen under the admission mutex, but older versions choose them before taking it. Replace every deployed copy while no `host_slots_v1.py` process of any version is running, so no older launcher can publish an earlier-named ticket after a backfill is proved.
 
-**The admission mutex.** A launcher makes the directory `.mutex` and then creates `owner.json` in it. Creating never replaces a file, so the launcher that records itself first is the only holder. One that stands still between the two steps for more than 30 s can lose the directory to a waiter; when it goes on, it finds the other record and waits again, or stops with an error, and leaves that record alone. A waiter that removes a directory without a record first puts one in it that names no process, so the late launcher cannot record itself there.
+**The admission mutex.** A launcher makes the directory `.mutex` and then creates `owner.json` in it. Creating never replaces a file, so the launcher that records itself first is the only holder. One that stands still between the two steps for more than 30 s can lose the directory to a waiter; when it goes on, it finds the other record and waits again within its original 45 s, or stops with an error, and leaves that record alone. A waiter that removes a directory without a record first puts one in it that names no process, so the late launcher cannot record itself there.
 
-The record's format is unchanged, and older copies can read it. The protection is complete only when every copy on the host has it: an older launcher that stands still can still replace a new holder's record, and a copy from before the `.mutex.breaking` lock can still remove a new holder's mutex.
+- A record that exists but cannot be read is not a missing one: the mutex stays, and a waiter gives up after its 45 s. A damaged record counts as left behind after 30 s.
+- A holder that stands still after it recorded itself keeps the mutex for as long as its process lives. Nobody else can tell it from a slow one, so every waiter gives up after 45 s until it goes on or its process ends. The next waiter then removes the mutex at once.
+- On Linux the record is created with a hard link. Where the system refuses that, for example in a sandbox, the launcher stops and names the cause (exit 6).
+
+The record's format is unchanged, and older copies can read it, but the protection is complete only when every copy that uses this folder has it. An older copy that stands still can replace a new holder's record. It can also remove a new holder's mutex: when it cannot read the record of one older than 30 s, when that holder records itself during the removal, or while it releases the mutex itself. No order of replacing copies one by one avoids this. As above, replace them all, including copies in other repositories, while no launcher of any version is running.
 
 ## Interaction with timed work
 
