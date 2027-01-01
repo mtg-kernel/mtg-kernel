@@ -152,7 +152,7 @@ class SlotMutexDeletionTests(unittest.TestCase):
                 patch.object(slots, "self_identity", return_value=(123, "creation")), \
                 patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.01), \
                 patch.object(slots.time, "monotonic", side_effect=[0, 0.02]), \
-                patch.object(slots, "write_json") as write:
+                patch.object(slots, "create_json") as write:
             platform.name = "nt"
             with self.assertRaises(PermissionError) as failure:
                 mutex.__enter__()
@@ -171,7 +171,7 @@ class SlotMutexDeletionTests(unittest.TestCase):
                 patch.object(mutex, "_stale", return_value=True), \
                 patch.object(slots.time, "monotonic", side_effect=[0, 0, 0.02]), \
                 patch.object(slots.time, "sleep"), \
-                patch.object(slots, "write_json") as write:
+                patch.object(slots, "create_json") as write:
             with self.assertRaises(TimeoutError):
                 mutex.__enter__()
             rename.assert_called_once()
@@ -187,7 +187,7 @@ class SlotMutexDeletionTests(unittest.TestCase):
                 mutex.path.mkdir.side_effect = denied
                 with patch.object(slots, "os") as platform, \
                         patch.object(slots, "self_identity", return_value=(123, "creation")), \
-                        patch.object(slots, "write_json") as write, \
+                        patch.object(slots, "create_json") as write, \
                         patch.object(slots.time, "sleep") as sleep:
                     platform.name = platform_name
                     with self.assertRaises(PermissionError):
@@ -211,14 +211,14 @@ class MutexSignalTests(unittest.TestCase):
 
     def interrupt_at(self, moment):
         """Patches under which one Ctrl+C arrives at this moment of taking or releasing the mutex."""
-        write, unlink, sent = slots.write_json, Path.unlink, []
+        write, unlink, sent = slots.create_json, Path.unlink, []
 
         def arrive(now):
             if now == moment and not sent:
                 sent.append(now)
                 signal.raise_signal(signal.SIGINT)
 
-        def write_json(path, value):
+        def create_json(path, value):
             arrive("made")
             write(path, value)
             arrive("owned")
@@ -229,7 +229,7 @@ class MutexSignalTests(unittest.TestCase):
                 arrive("leaving")
 
         stack = ExitStack()
-        stack.enter_context(patch.object(slots, "write_json", write_json))
+        stack.enter_context(patch.object(slots, "create_json", create_json))
         stack.enter_context(patch.object(Path, "unlink", remove))
         return stack, arrive
 
@@ -365,7 +365,7 @@ class MutexSignalTests(unittest.TestCase):
         self.assertEqual(list(registry.iterdir()), [])
 
     def test_a_failed_owner_record_leaves_no_mutex(self):
-        with patch.object(slots, "write_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
+        with patch.object(slots, "create_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
             slots.Mutex().__enter__()
         self.assertFalse(self.path.exists())
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
@@ -476,9 +476,9 @@ class StaleMutexTests(unittest.TestCase):
 
     def test_a_holder_that_stood_still_leaves_the_mutex_of_the_next_one_alone(self):
         """It has made the mutex and stands still before it records itself. A waiter removes the mutex in the meantime."""
-        write, following = slots.write_json, {"pid": 1, "creation_time": 1}
+        write, following = slots.create_json, {"pid": 1, "creation_time": 1}
 
-        def write_json(path, value):
+        def create_json(path, value):
             shutil.rmtree(self.path)
             try:
                 write(path, value)
@@ -486,7 +486,7 @@ class StaleMutexTests(unittest.TestCase):
                 self.path.mkdir()
                 write(path, following)
 
-        with patch.object(slots, "write_json", write_json), self.assertRaises(FileNotFoundError):
+        with patch.object(slots, "create_json", create_json), self.assertRaises(FileNotFoundError):
             slots.Mutex().__enter__()
         self.assertEqual(slots.read_json(self.path / "owner.json"), following)
 
@@ -515,6 +515,204 @@ class StaleMutexTests(unittest.TestCase):
             proc.stdout.close()
 
 
+class StalledPublicationTests(unittest.TestCase):
+    """#1908: A makes the mutex directory and stands still before it records itself as the owner. Each test resumes it at
+    a fixed moment. A is this thread, B runs in another one, and both identities are made up."""
+
+    A, B = (2 ** 22 + 11, 101), (2 ** 22 + 12, 102)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder, self.main, self.alive = Path(self.temp.name), threading.get_ident(), {self.A, self.B}
+        for name, value in (
+                ("slots_dir", lambda: self.folder),
+                ("self_identity", lambda: self.A if threading.get_ident() == self.main else self.B),
+                ("process_state", lambda pid, creation: "alive" if (pid, creation) in self.alive else "absent"),
+                ("MUTEX_TIMEOUT_SECONDS", 0.5)):
+            patcher = patch.object(slots, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.path, self.write = slots.Mutex().path, slots.create_json
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
+    def owner(self):
+        record = slots.read_json(self.path / "owner.json")
+        return record and (record["pid"], record["creation_time"])
+
+    def expire(self):
+        """The directory looks older than the stale limit."""
+        old = time.time() - slots.MUTEX_STALE_SECONDS - 60
+        os.utime(self.path, (old, old))
+
+    def start(self, action):
+        """Run it in B's thread. Returns the thread and the list that gets its result or its exception."""
+        out = []
+
+        def run():
+            try:
+                out.append(action())
+            except BaseException as error:
+                out.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, out
+
+    def finish(self, thread, out):
+        thread.join(20)
+        self.assertFalse(thread.is_alive())
+        return out[0]
+
+    def elsewhere(self, action):
+        return self.finish(*self.start(action))
+
+    def stall(self, meanwhile):
+        """A patch under which `meanwhile` happens while A stands still, right before its first owner record."""
+        pending = [meanwhile]
+
+        def create_json(path, value):
+            if threading.get_ident() == self.main and pending:
+                pending.pop()()
+            self.write(path, value)
+
+        return patch.object(slots, "create_json", create_json)
+
+    def replace(self):
+        """B finds the directory abandoned and takes the mutex."""
+        self.expire()
+        self.holder = self.elsewhere(slots.Mutex().__enter__)
+        self.assertIsInstance(self.holder, slots.Mutex)
+        self.assertEqual(self.owner(), self.B)
+
+    def assert_b_alone_until_it_releases(self):
+        self.assertEqual(self.owner(), self.B)
+        self.assertEqual([p.name for p in self.path.iterdir()], ["owner.json"])
+        self.assertIsNone(self.elsewhere(self.holder.__exit__))
+        self.assertFalse(self.path.exists())
+        with slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_late_record_does_not_replace_the_next_holder(self):
+        started = time.monotonic()
+        with self.stall(self.replace), self.assertRaises(TimeoutError):       # A waits for B like anybody else
+            slots.Mutex().__enter__()
+        self.assertLess(time.monotonic() - started, 15)
+        self.assert_b_alone_until_it_releases()
+
+    def test_a_late_record_that_fails_does_not_remove_the_next_holder(self):
+        def meanwhile():
+            self.replace()
+            raise PermissionError("simulated")
+
+        with self.stall(meanwhile), self.assertRaisesRegex(PermissionError, "simulated"):
+            slots.Mutex().__enter__()
+        self.assert_b_alone_until_it_releases()
+
+    def test_a_signal_during_the_stall_arrives_and_leaves_the_next_holder_alone(self):
+        def meanwhile():
+            self.replace()
+            signal.raise_signal(signal.SIGINT)
+
+        with self.stall(meanwhile), self.assertRaises(KeyboardInterrupt):
+            slots.Mutex().__enter__()
+        self.assert_b_alone_until_it_releases()
+
+    def test_a_late_holder_takes_over_from_a_replacement_that_is_gone(self):
+        def meanwhile():
+            self.replace()
+            self.alive.remove(self.B)
+
+        with self.stall(meanwhile), slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+
+    def test_a_late_record_in_a_directory_without_an_owner_wins_it(self):
+        """B has made its own directory but not recorded itself when A resumes. A is the owner, and B has to wait."""
+        made, resume = threading.Event(), threading.Event()
+        write = self.write
+
+        def paused(path, value):
+            if threading.get_ident() != self.main:
+                made.set()
+                self.assertTrue(resume.wait(20))
+            write(path, value)
+
+        def meanwhile():
+            self.expire()
+            self.contender = self.start(slots.Mutex().__enter__)
+            self.assertTrue(made.wait(20))
+
+        self.write = paused
+        self.addCleanup(resume.set)
+        with self.stall(meanwhile), slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+            resume.set()
+            self.assertIsInstance(self.finish(*self.contender), TimeoutError)
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+
+    def test_a_late_record_cannot_slip_in_while_the_directory_is_removed(self):
+        """B has judged the directory abandoned and is about to rename it when A resumes."""
+        rename, about_to, go_on = os.rename, threading.Event(), threading.Event()
+
+        def paused(source, target):
+            if Path(source) == self.path:
+                about_to.set()
+                self.assertTrue(go_on.wait(20))
+            rename(source, target)
+
+        def meanwhile():
+            self.expire()
+            self.remover = self.start(slots.Mutex()._break)
+            self.assertTrue(about_to.wait(20))
+
+        with patch.object(slots.os, "rename", paused), self.stall(meanwhile):
+            try:
+                with self.assertRaises(TimeoutError, msg="A took a mutex that is being removed"):
+                    slots.Mutex().__enter__()
+            finally:
+                go_on.set()
+                self.assertIs(self.finish(*self.remover), True)
+        self.assertFalse(self.path.exists())
+
+    def test_a_release_leaves_an_owner_that_recorded_itself_in_between(self):
+        """B has removed its record but not yet the directory when A resumes and records itself there."""
+        unlink, late = Path.unlink, [{"pid": self.A[0], "creation_time": self.A[1]}]
+
+        def remove(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path == self.path / "owner.json" and late:
+                self.write(path, late.pop())
+
+        holder = self.elsewhere(slots.Mutex().__enter__)
+        with patch.object(Path, "unlink", remove):
+            self.assertIsNone(self.elsewhere(holder.__exit__))
+        self.assertEqual(self.owner(), self.A)
+
+    def test_an_abandoned_directory_that_cannot_be_renamed_yet_is_removed_at_the_next_try(self):
+        """Otherwise every refused rename would start the stale limit again, and waiters would give up."""
+        self.path.mkdir()
+        self.expire()
+        with patch.object(slots.os, "rename", side_effect=PermissionError("open elsewhere")):
+            self.assertFalse(slots.Mutex()._break())
+        self.assertTrue(self.path.exists())
+        with slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+
+    def test_an_unreadable_owner_record_is_still_removed_after_the_stale_limit(self):
+        self.path.mkdir()
+        (self.path / "owner.json").write_bytes(b"")
+        self.assertFalse(slots.Mutex()._stale())
+        self.expire()
+        with slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
+        self.assertFalse(self.path.exists())
+
+
 @unittest.skipUnless(sys.platform == "linux", "a real SIGTERM reaches a handler only there")
 class MutexSignalProcessTests(unittest.TestCase):
     def test_a_runner_stopped_while_it_takes_the_mutex_ends_at_once_and_releases_its_claim(self):
@@ -527,13 +725,13 @@ class MutexSignalProcessTests(unittest.TestCase):
             runner = script(root, "runner.py", (
                 "import signal\n"
                 "from pathlib import Path\n"
-                "write, hit = h.write_json, Path(sys.argv[1])\n"
-                "def write_json(path, value):\n"
+                "write, hit = h.create_json, Path(sys.argv[1])\n"
+                "def create_json(path, value):\n"
                 "    write(path, value)\n"
                 "    if path.name == 'owner.json' and hit.exists():\n"
                 "        hit.unlink()\n"
                 "        os.kill(os.getpid(), signal.SIGTERM)\n"
-                "h.write_json = write_json\n"
+                "h.create_json = create_json\n"
                 "sys.exit(h.run('build', 'job', 1, ['/bin/sleep', '600']))\n"))
             proc = subprocess.Popen([sys.executable, runner, str(hit)], env=env)
             try:

@@ -79,6 +79,10 @@ Timed work is never a claim, so none of this touches it. A human-facing claim (t
 
 Deploying: ticket names are chosen under the admission mutex, but older versions choose them before taking it. Replace every deployed copy while no `host_slots_v1.py` process of any version is running, so no older launcher can publish an earlier-named ticket after a backfill is proved.
 
+**The admission mutex.** A launcher makes the directory `.mutex` and then creates `owner.json` in it. Creating never replaces a file, so the launcher that records itself first is the only holder. One that stands still between the two steps for more than 30 s can lose the directory to a waiter; when it goes on, it finds the other record and waits again, or stops with an error, and leaves that record alone. A waiter that removes a directory without a record first puts one in it that names no process, so the late launcher cannot record itself there.
+
+The record's format is unchanged, and older copies can read it. The protection is complete only when every copy on the host has it: an older launcher that stands still can still replace a new holder's record, and a copy from before the `.mutex.breaking` lock can still remove a new holder's mutex.
+
 ## Interaction with timed work
 
 Whenever the v1 lock is held and leaves a claim no room, every process in the claim is suspended. It resumes when the room comes back. A lock leaves no room when it has no core declaration, or when its declaration overlaps the claim's cores. A claim that would start under such a lock waits before starting.
