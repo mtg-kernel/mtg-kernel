@@ -301,7 +301,9 @@ pub(super) fn guide_echo_menu(
     let (pending, path, options) = pending_generic_options(state, viewer)?;
     let item = &pending.resolving_item;
     let captured = item.v4.ability_source_contract?;
-    // A damaging tap of the mana question leads back to the first question.
+    // The mana question stands where the first option, "pay", leads: on the
+    // way through that answer and if it is asked at once. After a tap the
+    // echo question is reached again.
     let rounds = path.chunks_exact(3);
     let asks_for_mana = match rounds.remainder() {
         [] => false,

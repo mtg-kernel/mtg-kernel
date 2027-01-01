@@ -3,8 +3,10 @@
 //! such tap (CR 608.2g, 605.3a). The engine never makes one by itself.
 
 use super::*;
+use mtg_kernel::engine::UnsupportedMechanic;
 use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
+use mtg_kernel::policy_surface_v5::PolicyDecisionV5;
 use mtg_kernel::rl::{
     enable_public_shroud_v1, policy_legal_action_candidates_v5, ObservationV5,
     PendingEffectChoiceSemanticV4,
@@ -75,8 +77,9 @@ const PAYABLE: [Row; 7] = [
     ),
 ];
 
-/// These ask "pay or sacrifice" first, even if nothing can pay. The others
-/// are asked only if the cost is payable.
+/// These ask "pay or sacrifice" even if nothing can pay. The others are asked
+/// only if the cost is payable. If damaging mana is what pays, all of them ask
+/// which tap to make, and not "pay or sacrifice" before it.
 fn always_asks(creature: &str) -> bool {
     ["Avalanche Riders", "Ghitu Slinger", "Karmic Guide"].contains(&creature)
 }
@@ -216,8 +219,8 @@ impl Echo {
         act(&mut self.state, Action::ChooseEffectOption(option));
     }
 
-    /// Answers the first question of a creature that always asks with "pay".
-    fn say_pay_if_asked_first(&mut self) {
+    /// Nothing can pay: a creature that always asks is told "pay" all the same.
+    fn say_pay_if_asked_in_vain(&mut self) {
         if always_asks(self.name) {
             assert_eq!(self.question(), Some(vec![]), "pay or sacrifice");
             self.answer(0);
@@ -285,7 +288,6 @@ fn for_each_payable(check: impl Fn(Echo, (ObjectId, ManaColor))) {
 #[test]
 fn echo_is_paid_with_a_damaging_tap_the_player_chose() {
     for_each_payable(|mut game, tap| {
-        game.say_pay_if_asked_first();
         assert_eq!(game.question(), Some(vec![tap]), "{}", game.name);
         game.assert_untouched();
         game.answer(0);
@@ -306,7 +308,6 @@ fn echo_is_paid_with_a_damaging_tap_the_player_chose() {
 #[test]
 fn echo_declined_before_a_damaging_tap_costs_no_life() {
     for_each_payable(|mut game, tap| {
-        game.say_pay_if_asked_first();
         assert_eq!(game.question(), Some(vec![tap]));
         game.answer(1);
         game.assert_resolved(Zone::Graveyard);
@@ -317,7 +318,6 @@ fn echo_declined_before_a_damaging_tap_costs_no_life() {
 #[test]
 fn echo_declined_after_a_damaging_tap_leaves_the_mana_until_the_step_ends() {
     for_each_payable(|mut game, tap| {
-        game.say_pay_if_asked_first();
         assert_eq!(game.question(), Some(vec![tap]));
         game.answer(0);
         assert_eq!(game.question(), Some(vec![]));
@@ -624,7 +624,7 @@ fn echo_that_no_damaging_tap_can_complete_is_not_paid_and_deals_no_damage() {
             for reload in RELOADS {
                 let mut game =
                     Echo::new(start(seat), seat, creature, lands, |_, _| {}).with_reload(reload);
-                game.say_pay_if_asked_first();
+                game.say_pay_if_asked_in_vain();
                 game.assert_resolved(Zone::Graveyard);
                 game.assert_untouched();
             }
@@ -801,7 +801,7 @@ fn the_echo_questions_do_not_depend_on_a_spirit_guide_in_hand() {
     for (creature, lands, guide) in GUIDE_BOARDS {
         for seat in SEATS {
             let mut games = with_and_without_guide(seat, creature, lands, guide);
-            // Say yes to every question: pay, each tap, pay.
+            // Say yes to every question: the tap, then pay.
             let mut asked = 0;
             while assert_same_question(&mut games).is_some() {
                 asked += 1;
@@ -810,8 +810,8 @@ fn the_echo_questions_do_not_depend_on_a_spirit_guide_in_hand() {
                 }
             }
             let painland = has_painland(lands);
-            let first = usize::from(always_asks(creature));
-            assert_eq!(asked, first + if painland { 2 } else { 0 });
+            let in_vain = usize::from(always_asks(creature));
+            assert_eq!(asked, if painland { 2 } else { in_vain });
             for game in &games {
                 let stays = zone(&game.state, game.creature) == Zone::Battlefield;
                 assert_eq!(stays, painland);
@@ -886,7 +886,9 @@ fn a_spirit_guide_exiled_before_the_question_is_where_the_games_part() {
                 }
 
                 // Without it, the other game goes on as before.
-                kept.say_pay_if_asked_first();
+                if !has_painland(lands) {
+                    kept.say_pay_if_asked_in_vain();
+                }
                 let taps = kept.question().map(|taps| taps.len());
                 assert_eq!(taps, has_painland(lands).then_some(1));
             }
@@ -985,87 +987,125 @@ impl Echo {
     }
 }
 
-/// A board and the taps its first question about damaging mana offers.
+/// A tap by the position of its permanent on the board.
+type Tap = (usize, ManaColor);
+
+/// A board, the taps its first question offers, in the order of the answers,
+/// and after each of them the taps the next question offers. An empty list
+/// means that "pay or sacrifice" comes next. Written down from the printed
+/// cards: the lands in battlefield order, and a land's colors as printed.
 type Menu = (
     &'static str,
     &'static [&'static str],
-    &'static [(usize, ManaColor)],
+    &'static [(Tap, &'static [Tap])],
 );
 
-const MENUS: [Menu; 5] = [
+const MENUS: [Menu; 7] = [
     (
         "Multani's Acolyte",
         &["Forest", "Yavimaya Coast"],
-        &[(1, ManaColor::G)],
+        &[((1, ManaColor::G), &[])],
     ),
     (
         "Ghitu Slinger",
         &["Plains", "Plains", "Battlefield Forge"],
-        &[(2, ManaColor::R)],
+        &[((2, ManaColor::R), &[])],
     ),
     // Both lands have to add {G}, in either order.
     (
         "Multani's Acolyte",
         &["Yavimaya Coast", "Karplusan Forest"],
-        &[(0, ManaColor::G), (1, ManaColor::G)],
+        &[
+            ((0, ManaColor::G), &[(1, ManaColor::G)]),
+            ((1, ManaColor::G), &[(0, ManaColor::G)]),
+        ],
     ),
     (
         "Multani's Acolyte",
         &["Karplusan Forest", "Yavimaya Coast"],
-        &[(0, ManaColor::G), (1, ManaColor::G)],
+        &[
+            ((0, ManaColor::G), &[(1, ManaColor::G)]),
+            ((1, ManaColor::G), &[(0, ManaColor::G)]),
+        ],
     ),
-    // One land adds {R}. The other one's color can pay generic mana.
+    // One land adds {R}. The other one's color can pay generic mana, and then
+    // the first one still has to be tapped.
     (
         "Ghitu Slinger",
         &["Plains", "Plains", "Battlefield Forge", "Karplusan Forest"],
         &[
-            (2, ManaColor::R),
-            (2, ManaColor::W),
-            (3, ManaColor::R),
-            (3, ManaColor::G),
+            ((2, ManaColor::R), &[]),
+            ((2, ManaColor::W), &[(3, ManaColor::R)]),
+            ((3, ManaColor::R), &[]),
+            ((3, ManaColor::G), &[(2, ManaColor::R)]),
+        ],
+    ),
+    (
+        "Avalanche Riders",
+        &["Forest", "Forest", "Battlefield Forge", "Karplusan Forest"],
+        &[
+            ((2, ManaColor::R), &[]),
+            ((2, ManaColor::W), &[(3, ManaColor::R)]),
+            ((3, ManaColor::R), &[]),
+            ((3, ManaColor::G), &[(2, ManaColor::R)]),
+        ],
+    ),
+    // Two {W}: Brushland's {G} and the Forge's {R} would leave one missing.
+    (
+        "Karmic Guide",
+        &[
+            "Forest",
+            "Forest",
+            "Forest",
+            "Brushland",
+            "Battlefield Forge",
+        ],
+        &[
+            ((3, ManaColor::W), &[(4, ManaColor::W)]),
+            ((4, ManaColor::W), &[(3, ManaColor::W)]),
         ],
     ),
 ];
 
-/// Each answer taps exactly the land it stands for, or sacrifices. If the
-/// player sees the same and has the same answers twice, each answer does the
-/// same both times.
+/// Each answer makes exactly the tap its place in the menu stands for, or
+/// sacrifices, also in the second question of a game that needs two taps. The
+/// same question in a loaded game looks the same. If the player sees the same
+/// and has the same answers twice, each answer does the same both times.
 #[test]
-fn each_echo_answer_taps_its_own_land_and_equal_questions_mean_the_same() {
+fn each_echo_answer_makes_its_own_tap_and_equal_questions_mean_the_same() {
     let mut questions: Vec<(Input, Vec<Outcome>)> = Vec::new();
     for (creature, lands, menu) in MENUS {
         for seat in SEATS {
             for reload in RELOADS {
                 let mut game =
                     Echo::new(start(seat), seat, creature, lands, |_, _| {}).with_reload(reload);
-                if always_asks(creature) {
-                    assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
-                    questions.push(game.every_answer());
-                    game.answer(0);
-                }
-
-                let taps = game.question().expect("a question about damaging mana");
-                let expected = menu
-                    .iter()
-                    .map(|&(land, color)| (game.permanents[land], color))
-                    .collect::<Vec<_>>();
-                assert_eq!(taps.len(), expected.len());
-                assert!(expected.iter().all(|tap| taps.contains(tap)), "{taps:?}");
-                let lands_of = |taps: &[(ObjectId, ManaColor)]| {
-                    taps.iter().map(|&(land, _)| land).collect::<Vec<_>>()
+                let permanents = game.permanents.clone();
+                let objects = |taps: &[Tap]| {
+                    taps.iter()
+                        .map(|&(land, color)| (permanents[land], color))
+                        .collect::<Vec<_>>()
                 };
-                assert_eq!(lands_of(&taps), lands_of(&expected), "battlefield order");
+                let offered = menu.iter().map(|&(tap, _)| tap).collect::<Vec<_>>();
+                assert_eq!(game.question(), Some(objects(&offered)), "{creature}");
+                game.assert_untouched();
+                let mut loaded = game.clone();
+                loaded.state = reloaded(&game.state);
+                assert_eq!(loaded.input(), game.input());
 
                 let (input, outcomes) = game.every_answer();
                 let (last, tapping) = outcomes.split_last().unwrap();
-                assert_eq!(tapping.len(), taps.len());
-                for (&(land, color), outcome) in taps.iter().zip(tapping) {
+                assert_eq!(tapping.len(), menu.len());
+                for (&((land, color), next), outcome) in menu.iter().zip(tapping) {
                     let mut pool = [0; 6];
                     pool[color.pool_index()] = 1;
-                    assert_eq!(outcome.tapped, [land]);
-                    assert_eq!((outcome.life, outcome.pool), (19, pool));
-                    assert_eq!(outcome.creature, Zone::Battlefield);
-                    assert!(outcome.next.is_some(), "the player can still decline");
+                    let expected = Outcome {
+                        tapped: vec![permanents[land]],
+                        life: 19,
+                        pool,
+                        creature: Zone::Battlefield,
+                        next: Some(objects(next)),
+                    };
+                    assert_eq!(*outcome, expected, "{creature}: {land} for {color:?}");
                 }
                 let sacrificed = Outcome {
                     tapped: vec![],
@@ -1077,12 +1117,39 @@ fn each_echo_answer_taps_its_own_land_and_equal_questions_mean_the_same() {
                 assert_eq!(*last, sacrificed);
                 questions.push((input, outcomes));
 
-                game.answer(0);
-                while game.question().is_some() {
-                    questions.push(game.every_answer());
-                    game.answer(0);
+                // Every first tap, then the second one it needs, or declining.
+                for (row, &((land, _), next)) in menu.iter().enumerate() {
+                    let mut branch = game.clone();
+                    branch.answer(u16::try_from(row).unwrap());
+                    assert_eq!(branch.question(), Some(objects(next)));
+                    let mut life = 19;
+                    let mut declined = branch.clone();
+                    declined.answer(1);
+                    declined.assert_resolved(Zone::Graveyard);
+                    assert_eq!(declined.life(), life);
+                    assert_eq!(declined.tapped(), [permanents[land]]);
+                    assert_eq!(declined.pool().iter().sum::<u8>(), 1);
+                    if let [(second, color)] = *next {
+                        questions.push(branch.every_answer());
+                        branch.answer(0);
+                        life = 18;
+                        assert_eq!(branch.question(), Some(vec![]));
+                        assert_eq!(branch.life(), life);
+                        let tapped = branch.tapped();
+                        assert_eq!(tapped.len(), 2);
+                        assert!(tapped.contains(&permanents[second]));
+                        assert!(mana(&branch.state, seat, color) > 0);
+                        let mut declined = branch.clone();
+                        declined.answer(1);
+                        declined.assert_resolved(Zone::Graveyard);
+                        assert_eq!(declined.life(), life);
+                        assert_eq!(declined.pool().iter().sum::<u8>(), 2);
+                    }
+                    questions.push(branch.every_answer());
+                    branch.answer(0);
+                    branch.assert_resolved(Zone::Battlefield);
+                    assert_eq!((branch.life(), branch.pool()), (life, [0; 6]));
                 }
-                game.assert_resolved(Zone::Battlefield);
             }
         }
     }
@@ -1099,49 +1166,65 @@ fn each_echo_answer_taps_its_own_land_and_equal_questions_mean_the_same() {
     assert!(repeated > 0, "a loaded game asks the same again");
 }
 
-/// Ghitu Slinger's first two questions have the same answer rows, and nothing
-/// on the table has changed between them. What the player sees differs in one
-/// place only, the path of the question inside the effect. A reader that
-/// leaves the path out can't tell "pay" from "tap the Forge".
-#[test]
-fn only_the_path_tells_slingers_first_two_echo_questions_apart() {
-    fn path(seen: &mut ObservationV5) -> &mut Vec<u16> {
-        let context = &mut seen.projection.surface.engine_context;
-        let pending = context.pending_effect.as_mut().unwrap();
-        match pending.choice.as_mut() {
-            Some(PendingEffectChoiceSemanticV4::Options {
-                structural_path, ..
-            }) => structural_path,
-            other => panic!("unexpected choice: {other:?}"),
-        }
+/// A question's place inside the effect, as the player's input gives it.
+fn path(seen: &ObservationV5) -> Vec<u16> {
+    let context = &seen.projection.surface.engine_context;
+    let pending = context.pending_effect.as_ref().unwrap();
+    match pending.choice.as_ref() {
+        Some(PendingEffectChoiceSemanticV4::Options {
+            structural_path, ..
+        }) => structural_path.clone(),
+        other => panic!("unexpected choice: {other:?}"),
     }
+}
 
+/// On one board "pay or sacrifice" and "tap the Forge" had the same answer
+/// rows and the same table, so a reader without the path could not tell them
+/// apart. Now the board decides which of them is asked. Slinger's controller
+/// is asked for the tap at once if only the Forge's {R} can pay, and "pay or
+/// sacrifice" if the cost is payable or if nothing can pay it.
+#[test]
+fn slinger_asks_for_the_tap_at_once_and_to_pay_only_where_no_tap_helps() {
+    const TAP: &[&str] = &["Plains", "Plains", "Battlefield Forge"];
+    const PAYABLE_BOARD: &[&str] = &["Plains", "Mountain", "Battlefield Forge"];
+    const IN_VAIN: &[&str] = &["Plains", "Plains", "Yavimaya Coast"];
     for seat in SEATS {
         for reload in RELOADS {
-            let lands = ["Plains", "Plains", "Battlefield Forge"];
-            let mut game = Echo::new(start(seat), seat, "Ghitu Slinger", &lands, |_, _| {})
-                .with_reload(reload);
-            let forge = game.permanents[2];
-            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
-            let (mut pay, pay_rows) = game.input();
-            game.answer(0);
-            assert_eq!(game.question(), Some(vec![(forge, ManaColor::R)]));
-            game.assert_untouched();
-            let (mut tap, tap_rows) = game.input();
-            game.answer(0);
-            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
-            let (pay_again, again_rows) = game.input();
+            let game = |lands| {
+                Echo::new(start(seat), seat, "Ghitu Slinger", lands, |_, _| {}).with_reload(reload)
+            };
+            let mut tap = game(TAP);
+            let forge = tap.permanents[2];
+            assert_eq!(tap.question(), Some(vec![(forge, ManaColor::R)]));
+            tap.assert_untouched();
+            let (asked, rows) = tap.input();
+            // The path of the answer "pay", for a reader that has the path.
+            assert_eq!((path(&asked), rows.len()), (vec![0], 2));
+            tap.answer(0);
+            assert_eq!(tap.question(), Some(vec![]), "pay or sacrifice");
+            assert_eq!((tap.life(), tap.tapped()), (19, vec![forge]));
+            let (asked_again, _) = tap.input();
+            assert_eq!(path(&asked_again), [0, 0, 1]);
+            tap.answer(0);
+            tap.assert_resolved(Zone::Battlefield);
+            assert_eq!((tap.life(), tap.pool()), (19, [0; 6]));
 
-            assert_eq!(pay_rows.len(), 2);
-            assert_eq!(pay_rows, tap_rows);
-            assert_eq!(pay_rows, again_rows);
-            assert_ne!(pay, tap);
-            assert_ne!(tap, pay_again);
-            assert_ne!(pay, pay_again);
-
-            path(&mut pay).clone_from(path(&mut tap));
-            pay.visible_projection_hash = tap.visible_projection_hash;
-            assert_eq!(pay, tap, "only the path differs");
+            for (lands, paid) in [(PAYABLE_BOARD, true), (IN_VAIN, false)] {
+                for pay in [true, false] {
+                    let mut control = game(lands);
+                    assert_eq!(control.question(), Some(vec![]), "pay or sacrifice");
+                    assert_eq!(path(&control.input().0), Vec::<u16>::new());
+                    control.answer(u16::from(!pay));
+                    let stays = pay && paid;
+                    control.assert_resolved(if stays {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    });
+                    assert_eq!((control.life(), control.pool()), (20, [0; 6]));
+                    assert_eq!(control.tapped().len(), if stays { 3 } else { 0 });
+                }
+            }
         }
     }
 }
@@ -1169,5 +1252,244 @@ fn only_the_new_question_saves_the_new_option() {
         game.answer(0);
         game.assert_resolved(Zone::Battlefield);
         assert!(!save(&game).contains("EchoTap"), "after the payment");
+    }
+}
+
+/// What a waiting question from an older program is refused with.
+const NEEDS_TAP: &str = "EchoQuestionNeedsDamagingTapV1: ";
+
+/// Boards whose echo is payable with the last land, and only with damage once
+/// that land is tapped. With the last column tapped too, nothing can pay.
+type OldBoard = (&'static str, &'static [&'static str], usize);
+
+const OLD_BOARDS: [OldBoard; 3] = [
+    (
+        "Ghitu Slinger",
+        &["Plains", "Plains", "Battlefield Forge", "Mountain"],
+        2,
+    ),
+    (
+        "Avalanche Riders",
+        &["Forest", "Forest", "Forest", "Karplusan Forest", "Mountain"],
+        3,
+    ),
+    (
+        "Karmic Guide",
+        &[
+            "Forest",
+            "Forest",
+            "Forest",
+            "Plains",
+            "Brushland",
+            "Plains",
+        ],
+        4,
+    ),
+];
+
+/// `game` as an older program left it: it asked "pay or sacrifice" although
+/// only `painland` can still pay. Made by hand, by tapping the last land
+/// behind the waiting question. A save that an older program really wrote is
+/// not part of these tests.
+fn waiting_at_the_old_question(seat: PlayerId, (creature, lands, _): OldBoard) -> Echo {
+    let mut game = Echo::new(start(seat), seat, creature, lands, |_, _| {});
+    assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+    let last = *game.permanents.last().unwrap();
+    game.state.objects.get_mut(last).tapped = true;
+    game
+}
+
+/// The same waiting question of a donated echo trigger, which carries the
+/// cost in its payment. Also made by hand; `feb_tests` has a real one.
+fn as_donated(game: &Echo) -> Echo {
+    let payment = if game.name == "Karmic Guide" {
+        "\"DonatedGuideEchoPayV1\"".to_owned()
+    } else {
+        let donor = id(game.name);
+        format!("{{\"DonatedEchoPayV1\":{{\"donor_card_def\":{donor}}}}}")
+    };
+    let printed = serde_json::to_string(&game.state).unwrap();
+    assert!(printed.contains("\"EchoPayV1\""));
+    let mut donated = game.clone();
+    donated.state = serde_json::from_str(&printed.replace("\"EchoPayV1\"", &payment)).unwrap();
+    donated
+}
+
+/// Every way to see or answer the question names the reason, and the saved
+/// bytes stay as they were.
+fn assert_refused_unchanged(game: &Echo) {
+    let bytes = serde_json::to_vec(&game.state).unwrap();
+    let halted = |decision: &Decision| {
+        matches!(decision, Decision::Halted {
+            mechanic: UnsupportedMechanic::EchoQuestionNeedsDamagingTapV1,
+            source,
+        } if *source == game.creature)
+    };
+    let mut state = game.state.clone();
+    for _ in 0..2 {
+        let shown = engine::advance_until_decision(&mut state);
+        assert!(halted(&shown), "{shown:?}");
+        let shown = PolicySurfaceV5::new().next_decision(&mut state).unwrap();
+        assert!(
+            matches!(&shown, PolicyDecisionV5::Surface(SurfaceDecision::Decision(decision))
+                if halted(decision)),
+            "{shown:?}"
+        );
+        for answer in [0, 1] {
+            let refusal = engine::step(&mut state, Action::ChooseEffectOption(answer));
+            let refusal = refusal.unwrap_err();
+            assert!(refusal.starts_with(NEEDS_TAP), "{refusal}");
+        }
+    }
+    for viewer in SEATS {
+        let seen = observe_policy_v5(&state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1);
+        let refusal = seen.unwrap_err().to_string();
+        assert!(refusal.contains(NEEDS_TAP), "{refusal}");
+        for export in exports(&state, viewer) {
+            match export {
+                Err(ExportErrorV1::Refused { code, detail }) => {
+                    assert_eq!(code, RefusalCodeV1::R3);
+                    assert!(detail.starts_with(NEEDS_TAP), "{detail}");
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
+}
+
+/// An old waiting "pay or sacrifice" is refused by name where this program
+/// asks for the damaging tap, printed and donated, kept in memory and loaded.
+/// The same waiting question goes on as before if the cost is payable, or if
+/// nothing can pay it.
+#[test]
+fn an_old_echo_question_is_refused_by_name_only_where_a_damaging_tap_is_needed() {
+    for board in OLD_BOARDS {
+        for seat in SEATS {
+            let old = waiting_at_the_old_question(seat, board);
+            for game in [old.clone(), as_donated(&old)] {
+                assert_refused_unchanged(&game);
+                let mut loaded = game.clone();
+                loaded.state = reloaded(&game.state);
+                assert_refused_unchanged(&loaded);
+            }
+
+            let last = *old.permanents.last().unwrap();
+            for payable in [true, false] {
+                for pay in [true, false] {
+                    let mut control = old.clone();
+                    let (object, tapped) = if payable {
+                        (last, false)
+                    } else {
+                        (old.permanents[board.2], true)
+                    };
+                    control.state.objects.get_mut(object).tapped = tapped;
+                    control.state = reloaded(&control.state);
+                    assert_eq!(control.question(), Some(vec![]), "pay or sacrifice");
+                    control.answer(u16::from(!pay));
+                    control.assert_resolved(if pay && payable {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    });
+                    assert_eq!(control.life(), 20);
+                }
+            }
+        }
+    }
+}
+
+/// Another question that waits while the echo trigger is still on the stack is
+/// none of this check's business, whatever can pay the echo.
+#[test]
+fn another_question_waiting_above_the_echo_trigger_is_not_refused() {
+    for seat in SEATS {
+        let lands = ["Plains", "Plains", "Battlefield Forge"];
+        let mut game = Echo::new(start(seat), seat, "Ghitu Slinger", &lands, |state, _| {
+            put(state, seat, "Mother of Runes", Zone::Battlefield);
+        });
+        let mother = controls(&game.state, seat, "Mother of Runes")[0];
+        let target = Target::Object(game.creature);
+        activate(&mut game.state, mother, 0, &[target]);
+        for reload in [false, true] {
+            if reload {
+                game.state = reloaded(&game.state);
+            }
+            let asked = settle(&mut game.state);
+            assert!(
+                matches!(
+                    asked,
+                    Some(Decision::ChooseEffectOption {
+                        option_count: 5,
+                        ..
+                    })
+                ),
+                "{asked:?}"
+            );
+        }
+        act(&mut game.state, Action::ChooseEffectOption(0));
+        let forge = game.permanents[2];
+        assert_eq!(game.question(), Some(vec![(forge, ManaColor::R)]));
+        game.assert_untouched();
+    }
+}
+
+/// The four moments a game can be saved at. Before the trigger resolves, the
+/// save holds the same program as an older one, and the tap is asked at once.
+/// While the old question waits, it is refused (the test above). Right after
+/// its answer "pay", before the game goes on, the save loads, and the damage
+/// still needs an answer of its own. A save at the tap question goes on.
+#[test]
+fn a_save_before_or_after_the_old_answer_still_asks_for_the_tap() {
+    for board in OLD_BOARDS {
+        for seat in SEATS {
+            let (creature, lands, painland) = board;
+            let mut before = Echo::new(start(seat), seat, creature, lands, |_, _| {});
+            let last = *before.permanents.last().unwrap();
+            before.state.objects.get_mut(last).tapped = true;
+            let saved = serde_json::to_string(&before.state).unwrap();
+            assert!(saved.contains("EchoPayV1") && saved.contains("EchoSacrificeV1"));
+            assert!(!saved.contains("EchoTapV1"));
+            before.state = reloaded(&before.state);
+
+            // The old program took the answer at a board that could not pay.
+            let mut answered = Echo::new(start(seat), seat, creature, lands, |_, _| {});
+            assert_eq!(answered.question(), Some(vec![]), "pay or sacrifice");
+            answered.answer(0);
+            let last = *answered.permanents.last().unwrap();
+            assert!(!answered.state.objects.get(last).tapped, "not paid yet");
+            answered.state.objects.get_mut(last).tapped = true;
+            let pending = answered.state.engine.pending_effect.as_ref().unwrap();
+            assert!(pending.choice.is_none(), "answered, and not gone on");
+            answered.state = reloaded(&answered.state);
+
+            for game in [before, answered] {
+                for tap in [true, false] {
+                    let mut game = game.clone();
+                    let land = game.permanents[painland];
+                    let last = *game.permanents.last().unwrap();
+                    let taps = game.question().expect("a question about damaging mana");
+                    let [(source, _)] = taps[..] else {
+                        panic!("one tap: {taps:?}");
+                    };
+                    assert_eq!(source, land);
+                    assert_eq!((game.life(), game.pool()), (20, [0; 6]));
+                    assert_eq!(game.tapped(), [last]);
+                    game.state = reloaded(&game.state);
+                    game.answer(u16::from(!tap));
+                    if tap {
+                        assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                        assert_eq!(game.life(), 19);
+                        game.answer(0);
+                    }
+                    game.assert_resolved(if tap {
+                        Zone::Battlefield
+                    } else {
+                        Zone::Graveyard
+                    });
+                    assert_eq!(game.life(), if tap { 19 } else { 20 });
+                }
+            }
+        }
     }
 }

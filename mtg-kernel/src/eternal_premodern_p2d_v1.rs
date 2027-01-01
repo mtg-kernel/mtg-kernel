@@ -19,7 +19,8 @@
 //! - echo (702.30): the upkeep trigger exists only for a creature that came
 //!   under its controller's control since their last upkeep, and pays the
 //!   echo cost on resolution or sacrifices the creature. If only mana that
-//!   deals damage to its controller can pay, they choose each such tap;
+//!   deals damage to its controller can pay, they choose each such tap, and
+//!   are not asked "pay or sacrifice" first;
 //! - Veteran Brawlers' attack and block restrictions on untapped lands;
 //! - "destroy all enchantments", "X damage to each creature without flying
 //!   and each player", "destroy target artifact or land, it can't be
@@ -30,7 +31,10 @@ pub mod statics;
 pub(crate) mod targets;
 
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
-use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, PlayerRef};
+use crate::effect::{
+    EffectContinuation, EffectFrame, EffectOp, EffectOptionChoicePurpose, ExecCtx,
+    PendingEffectChoice, PlayerRef,
+};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_legacy_e9a_v1::{battlefield, definition_name, live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{
@@ -249,7 +253,7 @@ pub(crate) fn echo_mana_menu(
     })
 }
 
-/// `echo_mana_menu` after the answer `payment` to this module's echo choice.
+/// `echo_mana_menu` for the payment `payment` of this module's echo choice.
 /// After a tap the same choice comes again, so the player can still decline.
 pub(crate) fn payment_mana_menu(
     payment: &EffectOp,
@@ -266,6 +270,70 @@ pub(crate) fn payment_mana_menu(
         p2d(P2dOpV1::EchoSacrificeV1),
         state,
     )
+}
+
+/// What a waiting "pay or sacrifice" question is refused with if this program
+/// asks for a damaging tap in its place. Only a game saved by an older program
+/// can wait there. Its "pay" meant no damage, so it must not be answered as a
+/// tap; an older program still loads the same save.
+pub(crate) const ECHO_QUESTION_NEEDS_TAP_V1: &str = "EchoQuestionNeedsDamagingTapV1: this saved \
+game waits at an echo question from before damaging mana was asked for; continue it with the \
+version that saved it";
+
+/// The options that take the place of this module's "pay or sacrifice"
+/// question `options`: `None` unless ordinary payment can't pay the cost and
+/// at least one damaging tap helps. The one rule for a question that is
+/// reached (`reach_question`) and one that waits (`waiting_question_source`).
+fn tap_options(options: &[EffectOp], ctx: &ExecCtx, state: &GameState) -> Option<Vec<EffectOp>> {
+    let [payment, sacrifice] = options else {
+        return None;
+    };
+    if *sacrifice != p2d(P2dOpV1::EchoSacrificeV1) {
+        return None;
+    }
+    match payment_mana_menu(payment, ctx, state)? {
+        EffectOp::Choice { options, .. } => Some(options),
+        _ => None,
+    }
+}
+
+/// The question to ask when the resolution reaches `options` at `path`. The
+/// taps stand where the answer "pay" leads, so the path says which of the two
+/// questions it is. Decided here, not when echo triggers, so a trigger from
+/// an older save is asked the same way.
+pub(crate) fn reach_question(
+    mut path: Vec<u16>,
+    options: Vec<EffectOp>,
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> (Vec<u16>, Vec<EffectOp>) {
+    match tap_options(&options, ctx, state) {
+        Some(taps) => {
+            path.push(0);
+            (path, taps)
+        }
+        None => (path, options),
+    }
+}
+
+/// The source of the waiting question that `ECHO_QUESTION_NEEDS_TAP_V1`
+/// refuses. Reads only. An answer already given is no longer a question: it
+/// goes on to `drive`, which asks for each damaging tap.
+pub(crate) fn waiting_question_source(state: &GameState) -> Option<ObjectId> {
+    let pending = state.engine.pending_effect.as_ref()?;
+    let Some(PendingEffectChoice::ChooseOption {
+        player,
+        options,
+        purpose: EffectOptionChoicePurpose::Generic,
+        ..
+    }) = &pending.choice
+    else {
+        return None;
+    };
+    if *player != pending.ctx.controller {
+        return None;
+    }
+    tap_options(options, &pending.ctx, state).map(|_| pending.resolving_item.source)
 }
 
 /// The permanent and color an option of `echo_mana_menu` taps.
@@ -413,6 +481,8 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
 
 /// Runs a leaf inside the resumable interpreter. An echo payment that needs
 /// damaging mana pushes the question which to use; the rest stages nothing.
+/// `reach_question` asks that first, so here it is left for a game saved by
+/// an older program right after the answer "pay".
 pub(crate) fn drive(
     state: &mut GameState,
     continuation: &mut EffectContinuation,

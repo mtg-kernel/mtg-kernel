@@ -1008,6 +1008,13 @@ pub enum UnsupportedMechanic {
     /// chose a face-down permanent in a catalog without the face-up, nameless
     /// copy definition. The source is the Metamorph.
     AnonymousMetamorphOutsideCatalogV1,
+    /// A game saved by an older program waits at "pay echo or sacrifice" where
+    /// this one asks which damaging mana to use
+    /// (`eternal_premodern_p2d_v1::waiting_question_source`). Only reported:
+    /// the game is read and not changed, so an older program can go on with
+    /// it. The source is the creature with echo. Appended to preserve prior
+    /// unsupported-state discriminants.
+    EchoQuestionNeedsDamagingTapV1,
 }
 
 /// Applies a session's optional `max_stack_objects` cap to a decision leaving
@@ -9033,11 +9040,36 @@ pub(crate) fn guarded_restore_check_v1<T>(
 /// printings or object references fall outside their tables before any other
 /// check reads them. A native game, or one whose restore checks already
 /// passed, skips it.
+///
+/// It then refuses a game that waits at an echo question this program no
+/// longer asks, by name (`ECHO_QUESTION_NEEDS_TAP_V1`), before the question is
+/// shown or answered. A native game never waits at one.
 pub(crate) fn restore_preflight_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    restore_ranges_v1(state)?;
+    match waiting_echo_question_v1(state)? {
+        Some(source) => Err((
+            source,
+            crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1.into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The range half of [`restore_preflight_v1`], also for a world nested in a
+/// saved checkpoint, whose old question is never asked again.
+fn restore_ranges_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
     guarded_restore_check_v1(|| restore_value_ranges::validate(state))
+}
+
+fn waiting_echo_question_v1(state: &GameState) -> Result<Option<ObjectId>, (ObjectId, String)> {
+    guarded_restore_check_v1(|| {
+        Ok(crate::eternal_premodern_p2d_v1::waiting_question_source(
+            state,
+        ))
+    })
 }
 
 /// Time Stop's journal check replays the saved worlds its records decode
@@ -9049,12 +9081,13 @@ fn guarded_time_stop_validate_v1(state: &GameState) -> Result<(), String> {
 
 /// [`restore_preflight_v1`] for the decision entries: the refusal is a halt.
 pub(crate) fn restore_preflight_halt_v1(state: &GameState) -> Option<Decision> {
-    restore_preflight_v1(state)
-        .err()
-        .map(|(source, _)| Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        })
+    let (mechanic, source) =
+        match restore_ranges_v1(state).and_then(|()| waiting_echo_question_v1(state)) {
+            Ok(None) => return None,
+            Ok(Some(source)) => (UnsupportedMechanic::EchoQuestionNeedsDamagingTapV1, source),
+            Err((source, _)) => (UnsupportedMechanic::InvalidEffectContinuation, source),
+        };
+    Some(Decision::Halted { mechanic, source })
 }
 
 /// Check deserialized spells before the first decision or state mutation.
@@ -9074,7 +9107,7 @@ pub(crate) fn check_restored_world_v1(state: &GameState) -> Result<(), (ObjectId
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
-    restore_preflight_v1(state)?;
+    restore_ranges_v1(state)?;
     guarded_restore_check_v1(|| check_restored_cast_receipts_v1(state))
 }
 

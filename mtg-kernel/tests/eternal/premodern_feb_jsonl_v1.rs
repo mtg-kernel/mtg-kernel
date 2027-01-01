@@ -1,7 +1,7 @@
 use mtg_kernel::{
     card_def::KERNEL_CARDDB_HASH,
     premodern_ordered_public_v1::{
-        feb::PROFILE_V1,
+        feb::{PROFILE_V1, PROFILE_V2},
         feb_jsonl::{PROTOCOL, SCHEMA_VERSION},
     },
     rl::PlayerSeatV1,
@@ -55,7 +55,7 @@ impl Process {
         assert!(line.len() <= mtg_kernel::limited_session_v1::MAX_LIMITED_LINE_BYTES_V1);
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["protocol"], PROTOCOL);
-        assert_eq!(reply["profile"], PROFILE_V1);
+        assert_eq!(reply["profile"], PROFILE_V2);
         assert_eq!(reply["card_db_hash"], KERNEL_CARDDB_HASH);
         assert_eq!(reply["request_id"], id);
         reply
@@ -112,6 +112,10 @@ type TraceRow = ([u8; 32], usize);
 /// prompt by prompt, with the chosen ordinal. The catalog hash is folded out,
 /// so a registry wave that changes no FEB card (and adds no executable nonland
 /// name to Cabal Therapy's chosen `'A'` bucket) leaves the pin alone.
+///
+/// Measured before #1793, when the views named the profile `PROFILE_V1`. They
+/// stay as they were measured: `ViewPin::with_v1_name` compares with them. The
+/// views as they are sent now, with `PROFILE_V2`, have no pin yet.
 const MIRROR_VIEW_PINS: [(PlayerSeatV1, &str); 2] = [
     (
         PlayerSeatV1::P0,
@@ -146,21 +150,36 @@ fn without_catalog_hash(value: &Value) -> Value {
 /// Hashes each view as it arrives, so a game's views are never in memory
 /// together.
 #[derive(Default)]
-struct ViewPin(Sha256);
+struct ViewPin {
+    as_sent: Sha256,
+    /// The same views with the profile name that `MIRROR_VIEW_PINS` was
+    /// measured with, and nothing else changed.
+    with_v1_name: Sha256,
+}
 
 impl ViewPin {
     fn add(&mut self, state: &Value, ordinal: usize) {
-        let view = ["numeric", "human"].map(|field| without_catalog_hash(&state[field]));
-        self.0.update(serde_json::to_vec(&view).unwrap());
-        self.0.update((ordinal as u64).to_le_bytes());
+        let mut view = ["numeric", "human"].map(|field| without_catalog_hash(&state[field]));
+        let ordinal = (ordinal as u64).to_le_bytes();
+        self.as_sent.update(serde_json::to_vec(&view).unwrap());
+        self.as_sent.update(ordinal);
+        for view in &mut view {
+            assert_eq!(view["profile"], PROFILE_V2);
+            view["profile"] = json!(PROFILE_V1);
+        }
+        self.with_v1_name.update(serde_json::to_vec(&view).unwrap());
+        self.with_v1_name.update(ordinal);
     }
 
-    fn finish(self) -> String {
-        self.0
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+    /// The digests of the views as sent and with the old profile name.
+    fn finish(self) -> [String; 2] {
+        [self.as_sent, self.with_v1_name].map(|hasher| {
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        })
     }
 }
 
@@ -176,7 +195,7 @@ fn play_with_pin(
     const MAX_ACTIONS: usize = 65_536;
     let mut process = Process::start();
     let reset = json!({"request_type": "reset", "expected_card_db_hash": KERNEL_CARDDB_HASH,
-        "expected_profile": PROFILE_V1, "episode_id": 460, "seed": 20261108,
+        "expected_profile": PROFILE_V2, "episode_id": 460, "seed": 20261108,
         "starting_player": starting});
     let mut reply = process.request(reset.clone());
     assert_eq!(reply["state"]["prompt"]["actor"], json!(starting));
@@ -287,6 +306,30 @@ fn feb_jsonl_subprocess_reaches_terminal_and_replays_both_starting_seats() {
     }
 }
 
+/// A recording from before #1793 stops at its reset, and its answers find no
+/// game.
+#[test]
+fn feb_jsonl_subprocess_refuses_a_recorded_v1_reset_both_starting_seats() {
+    for starting in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
+        let mut process = Process::start();
+        let refused = process.request(json!({"request_type": "reset",
+            "expected_card_db_hash": KERNEL_CARDDB_HASH,
+            "expected_profile": "mtg-kernel-premodern-feb-ordered/v1",
+            "episode_id": 460, "seed": 20261108, "starting_player": starting}));
+        assert_eq!(refused["code"], "profile_mismatch");
+        let step = process.request(json!({"request_type": "step", "native_ordinal": 0,
+            "submission": "human", "prompt": {"episode_id": 460, "authority_generation": 1,
+                "actor": starting, "prompt_seq": 0}}));
+        assert_eq!(step["code"], "no_session");
+        let current = process.request(json!({"request_type": "current"}));
+        assert_eq!(current["code"], "no_session");
+        process.finish();
+    }
+}
+
+/// Apart from the profile's name, the mirror's views are the measured ones. If
+/// this fails, something else has changed in them, such as an echo question of
+/// #1793 inside this game. Explain it before any pin is written anew.
 #[test]
 fn feb_jsonl_mirror_view_sequence_matches_its_pin_both_starting_seats() {
     let observed = MIRROR_VIEW_PINS.map(|(starting, _)| {
@@ -294,10 +337,13 @@ fn feb_jsonl_mirror_view_sequence_matches_its_pin_both_starting_seats() {
         play_with_pin(starting, None, Some(&mut pin));
         (starting, pin.finish())
     });
-    for ((starting, pinned), (_, actual)) in MIRROR_VIEW_PINS.iter().zip(&observed) {
+    for ((starting, pinned), (_, [as_sent, with_v1_name])) in MIRROR_VIEW_PINS.iter().zip(&observed)
+    {
+        assert_ne!(as_sent, pinned, "the views name the new profile");
         assert_eq!(
-            actual, pinned,
-            "frozen FEB mirror views changed for {starting:?}; observed {observed:?}"
+            with_v1_name, pinned,
+            "frozen FEB mirror views changed for {starting:?} beyond the profile's name; \
+             observed, as sent and with the old name: {observed:?}"
         );
     }
 }

@@ -1975,6 +1975,12 @@ fn export_versioned(
     }
     let state = input.state;
     require_curator_legacy_absence(state)?;
+    if crate::eternal_premodern_p2d_v1::waiting_question_source(state).is_some() {
+        return Err(refuse(
+            RefusalCodeV1::R3,
+            crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1,
+        ));
+    }
     let reveal_evidence_v4 = reveal_source
         .map(|source| reveal_evidence_v4(input, source))
         .transpose()?;

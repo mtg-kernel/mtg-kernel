@@ -8,8 +8,79 @@ fn request(server: &mut FebJsonlServerV1, id: &str, mut body: Value) -> Value {
 
 fn reset(actor: PlayerSeatV1) -> Value {
     json!({"request_type": "reset", "episode_id": 460, "seed": 20261108,
-        "expected_profile": PROFILE_V1, "expected_card_db_hash": KERNEL_CARDDB_HASH,
+        "expected_profile": PROFILE_V2, "expected_card_db_hash": KERNEL_CARDDB_HASH,
         "starting_player": actor})
+}
+
+/// The reset of a game recorded before #1793, letter by letter but for the
+/// catalog hash, which that change left alone.
+fn recorded_v1_reset(actor: PlayerSeatV1) -> Value {
+    json!({"request_type": "reset", "episode_id": 460, "seed": 20261108,
+        "expected_profile": "mtg-kernel-premodern-feb-ordered/v1",
+        "expected_card_db_hash": KERNEL_CARDDB_HASH, "starting_player": actor})
+}
+
+/// A recording from before #1793 stops at its reset: no game begins, so none
+/// of its bare ordinals can reach a question that means something else now.
+#[test]
+fn feb_jsonl_refuses_a_recorded_v1_reset_before_any_game_both_seats() {
+    for actor in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
+        let mut server = FebJsonlServerV1::default();
+        let refused = request(&mut server, "recorded-reset", recorded_v1_reset(actor));
+        assert_eq!(refused["response_type"], "error");
+        assert_eq!(refused["code"], "profile_mismatch");
+        assert_eq!(refused["profile"], "mtg-kernel-premodern-feb-ordered/v2");
+        assert!(refused.get("state").is_none());
+        let recorded = |prompt_seq: u64| {
+            json!({"request_type": "step", "native_ordinal": 0, "submission": "human",
+                "prompt": {"episode_id": 460, "authority_generation": 1, "actor": actor,
+                    "prompt_seq": prompt_seq}})
+        };
+        for prompt_seq in [0, 1] {
+            let id = format!("recorded-step-{prompt_seq}");
+            let step = request(&mut server, &id, recorded(prompt_seq));
+            assert_eq!(step["code"], "no_session");
+        }
+        let current = request(&mut server, "current", json!({"request_type": "current"}));
+        assert_eq!(current["code"], "no_session");
+        assert!(server.active.is_none() && server.accepted.is_none());
+        assert!(server.last_mutation.is_none());
+        assert_eq!(server.authority_generation, 0);
+    }
+}
+
+/// The same reset in the middle of a game neither replaces nor resets it.
+#[test]
+fn feb_jsonl_recorded_v1_reset_leaves_a_running_v2_game_alone_both_seats() {
+    for actor in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
+        let mut server = FebJsonlServerV1::default();
+        let initial = request(&mut server, "reset", reset(actor));
+        assert_eq!(initial["profile"], "mtg-kernel-premodern-feb-ordered/v2");
+        for view in ["numeric", "human"] {
+            assert_eq!(initial["state"][view]["profile"], initial["profile"]);
+        }
+        let saved = request(&mut server, "save", json!({"request_type": "snapshot"}));
+        let step = json!({"request_type": "step", "prompt": initial["state"]["prompt"],
+            "native_ordinal": 0, "submission": "human"});
+        let accepted = request(&mut server, "step", step.clone());
+
+        let refused = request(&mut server, "recorded-reset", recorded_v1_reset(actor));
+        assert_eq!(refused["code"], "profile_mismatch");
+        assert_eq!(server.authority_generation, 1);
+        let current = request(&mut server, "current", json!({"request_type": "current"}));
+        assert_eq!(current["state"], accepted["state"]);
+        let retry = request(&mut server, "retry", step);
+        assert_eq!(retry["receipt"], accepted["receipt"]);
+        assert_eq!(retry["state"], accepted["state"]);
+        let restored = request(
+            &mut server,
+            "restore",
+            json!({"request_type": "restore", "snapshot_id": saved["snapshot_id"]}),
+        );
+        for view in ["numeric", "human"] {
+            assert_eq!(restored["state"][view], initial["state"][view]);
+        }
+    }
 }
 
 #[test]

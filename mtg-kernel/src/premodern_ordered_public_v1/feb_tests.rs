@@ -832,79 +832,116 @@ fn frozen_feb_human_resolves_paid_and_declined_guide_echo_both_seats() {
     }
 }
 
-/// The deck plays Karmic Guide and Brushland together (#1793).
-#[test]
-fn frozen_feb_human_names_the_damaging_tap_that_pays_guide_echo_both_seats() {
-    for seat in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
-        let player = native_seat(seat);
-        let mut owner = main_phase_owner(460_623, seat);
-        let state = &mut owner.inner.game;
-        let guide = stage_deck_card(state, player, "Karmic Guide", Zone::Hand);
-        stage_deck_card(state, player, "Wall of Roots", Zone::Graveyard);
-        let brushland = stage_deck_card(state, player, "Brushland", Zone::Battlefield);
-        let mana = &mut state.players[player.index()].mana_pool;
+/// A game whose next resolution is the echo of Karmic Guide, or of a Volrath's
+/// Shapeshifter with its text, and whose player has Brushland and the other
+/// mana, `white` of it {W}. Two {W} are the cost; Brushland can add one.
+fn guide_echo_on_the_stack(
+    seat: PlayerSeatV1,
+    donated: bool,
+    white: u8,
+) -> (FebSessionV1, &'static str, ObjectId, ObjectId) {
+    let player = native_seat(seat);
+    let name = if donated {
+        "Volrath's Shapeshifter"
+    } else {
+        "Karmic Guide"
+    };
+    let mut owner = main_phase_owner(460_623, seat);
+    let state = &mut owner.inner.game;
+    let source = stage_deck_card(state, player, name, Zone::Hand);
+    stage_deck_card(state, player, "Wall of Roots", Zone::Graveyard);
+    if donated {
+        stage_deck_card(state, player, "Karmic Guide", Zone::Graveyard);
+    }
+    let brushland = stage_deck_card(state, player, "Brushland", Zone::Battlefield);
+    let mana = &mut state.players[player.index()].mana_pool;
+    if donated {
+        mana[ManaColor::U.pool_index()] = 2;
+        mana[ManaColor::C.pool_index()] = 1;
+    } else {
         mana[ManaColor::W.pool_index()] = 2;
         mana[ManaColor::C.pool_index()] = 3;
-        owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
-        choose_label(&mut owner, seat, "Begin casting Karmic Guide");
-        let echo_published = |state: &GameState| {
-            state.step == Step::Upkeep
-                && state.active_player == player
-                && state.stack.last().is_some_and(|item| item.source == guide)
-        };
-        for _ in 0..96 {
-            if echo_published(&owner.inner.game) {
-                break;
-            }
-            let viewer = acting(&owner);
-            let human = owner.human_current(viewer).unwrap().unwrap();
-            let progress = [
-                "Choose Wall of Roots",
-                "Pass priority",
-                "Attack with none",
-                "Discard ",
-            ];
-            let label = human
-                .actions
-                .iter()
-                .find_map(|row| match row {
-                    FebHumanActionV1::Supported { label, .. }
-                        if progress.iter().any(|prefix| label.starts_with(prefix)) =>
-                    {
-                        Some(label.clone())
-                    }
-                    _ => None,
-                })
-                .expect("native FEB cast, entry, or turn progression");
-            choose_label(&mut owner, viewer, &label);
+    }
+    owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
+    choose_label(&mut owner, seat, &format!("Begin casting {name}"));
+    let echo_published = |state: &GameState| {
+        state.step == Step::Upkeep
+            && state.active_player == player
+            && state.stack.last().is_some_and(|item| item.source == source)
+    };
+    for _ in 0..96 {
+        if echo_published(&owner.inner.game) {
+            break;
         }
-        let state = &mut owner.inner.game;
-        assert!(echo_published(state));
+        let viewer = acting(&owner);
+        let human = owner.human_current(viewer).unwrap().unwrap();
+        let progress = [
+            "Choose Wall of Roots",
+            "Pass priority",
+            "Attack with none",
+            "Discard ",
+        ];
+        let label = human
+            .actions
+            .iter()
+            .find_map(|row| match row {
+                FebHumanActionV1::Supported { label, .. }
+                    if progress.iter().any(|prefix| label.starts_with(prefix)) =>
+                {
+                    Some(label.clone())
+                }
+                _ => None,
+            })
+            .expect("native FEB cast, entry, or turn progression");
+        choose_label(&mut owner, viewer, &label);
+    }
+    let state = &mut owner.inner.game;
+    assert!(echo_published(state));
+    assert!(!state.objects.get(brushland).tapped);
+    let mana = &mut state.players[player.index()].mana_pool;
+    mana[ManaColor::W.pool_index()] = white;
+    mana[ManaColor::C.pool_index()] = 3;
+    owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
+    (owner, name, source, brushland)
+}
 
-        // One floating {W}: only Brushland's damaging ability adds the other.
-        assert!(!state.objects.get(brushland).tapped);
-        let life = state.players[player.index()].life;
-        let mana = &mut state.players[player.index()].mana_pool;
-        mana[ManaColor::W.pool_index()] = 1;
-        mana[ManaColor::C.pool_index()] = 3;
-        owner.inner.current = bind_next(state, &mut owner.inner.surface, owner.inner.step);
-        for _ in 0..8 {
-            if owner.inner.game.engine.pending_effect.is_some() {
-                break;
-            }
-            let viewer = acting(&owner);
-            choose_label(&mut owner, viewer, "Pass priority");
+fn resolve_guide_echo(owner: &mut FebSessionV1) {
+    for _ in 0..8 {
+        if owner.inner.game.engine.pending_effect.is_some() {
+            return;
         }
+        let viewer = acting(owner);
+        choose_label(owner, viewer, "Pass priority");
+    }
+    panic!("the echo trigger did not resolve");
+}
 
-        let pay = "Pay {3}{W}{W} to keep Karmic Guide (Karmic Guide echo, sacrifice if unpaid)";
-        let tap = "Tap Brushland for {W} and take its damage (Karmic Guide echo)";
-        let sacrifice = "Sacrifice Karmic Guide (Karmic Guide echo)";
-        let assert_labels = |owner: &FebSessionV1, expected: [&str; 2]| {
+/// The three answers about the echo of `name`: pay, tap, sacrifice.
+fn guide_echo_labels(name: &str) -> [String; 3] {
+    [
+        format!("Pay {{3}}{{W}}{{W}} to keep {name} (Karmic Guide echo, sacrifice if unpaid)"),
+        "Tap Brushland for {W} and take its damage (Karmic Guide echo)".to_owned(),
+        format!("Sacrifice {name} (Karmic Guide echo)"),
+    ]
+}
+
+/// The deck plays Karmic Guide and Brushland together (#1793). With one {W}
+/// the tap is asked for at once, with two the payment.
+#[test]
+fn frozen_feb_human_names_the_damaging_tap_that_pays_guide_echo_both_seats() {
+    for (seat, donated) in [
+        (PlayerSeatV1::P0, false),
+        (PlayerSeatV1::P1, false),
+        (PlayerSeatV1::P0, true),
+        (PlayerSeatV1::P1, true),
+    ] {
+        let player = native_seat(seat);
+        let assert_labels = |owner: &FebSessionV1, expected: [&String; 2]| {
             let human = owner.human_current(seat).unwrap().unwrap();
             let expected = expected.iter().enumerate().map(|(native_ordinal, label)| {
                 FebHumanActionV1::Supported {
                     native_ordinal,
-                    label: (*label).into(),
+                    label: (*label).clone(),
                 }
             });
             assert_eq!(human.actions, expected.collect::<Vec<_>>());
@@ -912,31 +949,166 @@ fn frozen_feb_human_names_the_damaging_tap_that_pays_guide_echo_both_seats() {
             let other = owner.human_current(player.opponent().into());
             assert!(other.unwrap().unwrap().actions.is_empty());
         };
-        assert_labels(&owner, [pay, sacrifice]);
-        choose_label(&mut owner, seat, pay);
-        assert_labels(&owner, [tap, sacrifice]);
+
+        let (mut owner, name, source, brushland) = guide_echo_on_the_stack(seat, donated, 1);
+        let life = owner.inner.game.players[player.index()].life;
+        resolve_guide_echo(&mut owner);
+        let [pay, tap, sacrifice] = guide_echo_labels(name);
+        assert_labels(&owner, [&tap, &sacrifice]);
         assert_eq!(owner.inner.game.players[player.index()].life, life);
         assert!(!owner.inner.game.objects.get(brushland).tapped);
-        choose_label(&mut owner, seat, tap);
-        assert_labels(&owner, [pay, sacrifice]);
+        let asked = owner.snapshot();
+        choose_label(&mut owner, seat, &sacrifice);
+        let state = &owner.inner.game;
+        assert!(state.stack.is_empty());
+        assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+        assert_eq!(state.players[player.index()].life, life);
+        assert!(!state.objects.get(brushland).tapped);
+
+        owner.restore(&asked).unwrap();
+        choose_label(&mut owner, seat, &tap);
+        assert_labels(&owner, [&pay, &sacrifice]);
         assert_eq!(owner.inner.game.players[player.index()].life, life - 1);
         assert!(owner.inner.game.objects.get(brushland).tapped);
-
         let snapshot = owner.snapshot();
         for (answer, zone, left) in [
-            (pay, Zone::Battlefield, [0, 0]),
-            (sacrifice, Zone::Graveyard, [2, 3]),
+            (&pay, Zone::Battlefield, [0, 0]),
+            (&sacrifice, Zone::Graveyard, [2, 3]),
         ] {
             owner.restore(&snapshot).unwrap();
-            assert_labels(&owner, [pay, sacrifice]);
+            assert_labels(&owner, [&pay, &sacrifice]);
             choose_label(&mut owner, seat, answer);
             let state = &owner.inner.game;
             assert!(state.stack.is_empty());
-            assert_eq!(state.objects.get(guide).zone, zone);
+            assert_eq!(state.objects.get(source).zone, zone);
             let mana = state.players[player.index()].mana_pool;
             let pool = [ManaColor::W, ManaColor::C].map(|color| mana[color.pool_index()]);
             assert_eq!(pool, left);
             assert_eq!(state.players[player.index()].life, life - 1);
+        }
+
+        // Payable without damage: neither answer costs life.
+        let (mut owner, name, source, brushland) = guide_echo_on_the_stack(seat, donated, 2);
+        let life = owner.inner.game.players[player.index()].life;
+        resolve_guide_echo(&mut owner);
+        let [pay, _, sacrifice] = guide_echo_labels(name);
+        assert_labels(&owner, [&pay, &sacrifice]);
+        let snapshot = owner.snapshot();
+        for (answer, zone) in [(&pay, Zone::Battlefield), (&sacrifice, Zone::Graveyard)] {
+            owner.restore(&snapshot).unwrap();
+            choose_label(&mut owner, seat, answer);
+            let state = &owner.inner.game;
+            assert_eq!(state.objects.get(source).zone, zone);
+            assert_eq!(state.players[player.index()].life, life);
+            assert!(!state.objects.get(brushland).tapped);
+        }
+    }
+}
+
+/// An older program asked "pay or sacrifice" where this one asks for the tap.
+/// Here the payable question waits and one {W} is taken away behind it, for
+/// the printed trigger and for a real donated one.
+#[test]
+fn a_waiting_old_guide_echo_question_is_refused_by_name_both_seats() {
+    use crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1;
+    for (seat, donated) in [
+        (PlayerSeatV1::P0, false),
+        (PlayerSeatV1::P1, false),
+        (PlayerSeatV1::P0, true),
+        (PlayerSeatV1::P1, true),
+    ] {
+        let player = native_seat(seat);
+        let (mut owner, _, source, brushland) = guide_echo_on_the_stack(seat, donated, 2);
+        resolve_guide_echo(&mut owner);
+        let mut state = owner.inner.game.clone();
+        assert!(crate::effect::validate_pending_effect_choice(&state).is_ok());
+        let white = ManaColor::W.pool_index();
+        state.players[player.index()].mana_pool[white] = 1;
+
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let refusal = crate::effect::validate_pending_effect_choice(&state).unwrap_err();
+        assert_eq!(refusal, ECHO_QUESTION_NEEDS_TAP_V1);
+        assert!(matches!(
+            crate::engine::advance_until_decision(&mut state),
+            crate::engine::Decision::Halted {
+                mechanic: UnsupportedMechanic::EchoQuestionNeedsDamagingTapV1,
+                source: halted,
+            } if halted == source
+        ));
+        for option in [0, 1] {
+            let refusal = crate::engine::step(&mut state, Action::ChooseEffectOption(option));
+            assert_eq!(refusal.unwrap_err(), ECHO_QUESTION_NEEDS_TAP_V1);
+            let refusal = crate::effect::choose_resumable_option(&mut state, option);
+            assert_eq!(refusal.unwrap_err(), ECHO_QUESTION_NEEDS_TAP_V1);
+        }
+        assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
+
+        // Nothing can pay: the old question is still this program's own.
+        state.objects.get_mut(brushland).tapped = true;
+        assert!(crate::effect::validate_pending_effect_choice(&state).is_ok());
+    }
+}
+
+/// On the wire, the damage needs an answer to the tap question itself. The
+/// requests before it, sent again, bring no damage, and neither does
+/// declining it or paying afterwards.
+#[test]
+fn a_v2_server_deals_guide_echo_damage_only_for_a_new_answer_both_seats() {
+    use crate::premodern_ordered_public_v1::feb_jsonl::{fixture_server, FebJsonlServerV1};
+    fn send(server: &mut FebJsonlServerV1, id: &str, mut body: Value) -> Value {
+        body["request_id"] = json!(id);
+        body["schema_version"] = json!(1);
+        serde_json::from_str(&server.handle_line(&body.to_string())).unwrap()
+    }
+    fn answer(reply: &Value, label: &str) -> Value {
+        let rows = reply["state"]["human"]["actions"].as_array().unwrap();
+        let ordinal = rows.iter().position(|row| row["label"] == label);
+        let ordinal = ordinal.unwrap_or_else(|| panic!("no {label:?} in {rows:?}"));
+        json!({"request_type": "step", "prompt": reply["state"]["prompt"],
+            "native_ordinal": ordinal, "submission": "human"})
+    }
+    for seat in [PlayerSeatV1::P0, PlayerSeatV1::P1] {
+        for donated in [false, true] {
+            for decline in [false, true] {
+                let (owner, name, _, _) = guide_echo_on_the_stack(seat, donated, 1);
+                let [pay, tap, sacrifice] = guide_echo_labels(name);
+                let mut server = fixture_server(owner);
+                let life = |reply: &Value| {
+                    reply["state"]["human"]["scene"]["life"][native_seat(seat).index()]
+                        .as_i64()
+                        .unwrap()
+                };
+                let mut reply = send(&mut server, "current", json!({"request_type": "current"}));
+                assert_eq!(reply["profile"], "mtg-kernel-premodern-feb-ordered/v2");
+                let before = life(&reply);
+                let mut passed = Value::Null;
+                for pass in ["pass-1", "pass-2"] {
+                    passed = answer(&reply, "Pass priority");
+                    reply = send(&mut server, pass, passed.clone());
+                }
+                let asked = reply.clone();
+                let labels = asked["state"]["human"]["actions"].as_array().unwrap();
+                let labels = labels.iter().map(|row| row["label"].clone());
+                assert_eq!(labels.collect::<Vec<_>>(), [json!(tap), json!(sacrifice)]);
+                assert_eq!(asked["state"]["prompt"]["actor"], json!(seat));
+                assert_eq!(life(&asked), before);
+
+                // The last request again, as it was and under a new id.
+                assert_eq!(send(&mut server, "pass-2", passed.clone()), asked);
+                let again = send(&mut server, "pass-again", passed);
+                assert_eq!(again["state"], asked["state"]);
+
+                let choice = answer(&asked, if decline { &sacrifice } else { &tap });
+                let chosen = send(&mut server, "chosen", choice.clone());
+                let after = before - i64::from(!decline);
+                assert_eq!(life(&chosen), after);
+                let again = send(&mut server, "chosen-again", choice);
+                assert_eq!(again["state"], chosen["state"]);
+                if !decline {
+                    let paid = send(&mut server, "paid", answer(&chosen, &pay));
+                    assert_eq!(life(&paid), after);
+                }
+            }
         }
     }
 }
@@ -1374,7 +1546,7 @@ fn registered_owner_step_snapshot_restore_stale_tokens_privacy_and_shroud_both_s
     ]);
     let sideboard = premodern_ids(&[("Swords to Plowshares", 4)]);
     let frozen = FebSessionV1::reset(460_701, PlayerSeatV1::P0).unwrap();
-    assert_eq!(frozen.profile(), PROFILE_V1);
+    assert_eq!(frozen.profile(), PROFILE_V2);
     assert!(frozen
         .registered_decision_view_v1(PlayerSeatV1::P0)
         .is_err());

@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from limited_session_v1 import LimitedSessionError
-from premodern_feb_session_v1 import FebClientV1, PROFILE, PROTOCOL
+from premodern_feb_session_v1 import FebClientV1, PROFILE, PROFILE_V1, PROTOCOL
 
 
 MOCK = r'''
@@ -30,6 +30,10 @@ for line in sys.stdin:
     reply = dict(protocol=protocol, profile=profile, card_db_hash=123, schema_version=1,
                  request_id=req["request_id"], response_type="state")
     cmd = req["request_type"]
+    if cmd == "reset" and req["expected_profile"] != profile:
+        reply.update(response_type="error", code="profile_mismatch")
+        print(json.dumps(reply), flush=True)
+        continue
     if cmd == "reset":
         generation += 1
         episode = req["episode_id"]
@@ -60,6 +64,10 @@ for line in sys.stdin:
         human["actor"] = "p1" if actor == "p0" else "p0"
     if mutation == "different_ordinal":
         human["actions"][0]["native_ordinal"] = 1
+    if mutation == "v1_numeric_view":
+        numeric["profile"] = "mtg-kernel-premodern-feb-ordered/v1"
+    if mutation == "v1_human_view":
+        human["profile"] = "mtg-kernel-premodern-feb-ordered/v1"
     if mutation == "different_catalog":
         numeric["card_db_hash"] = 124
     if mutation.startswith("tree:"):
@@ -81,8 +89,8 @@ class FebClientV1Tests(unittest.TestCase):
         self.engine = Path(temp.name) / "feb_mock.py"
         self.engine.write_text(MOCK, encoding="utf-8")
 
-    def client(self, mutation="none", protocol=PROTOCOL):
-        return FebClientV1([sys.executable, str(self.engine), protocol, PROFILE, mutation],
+    def client(self, mutation="none", protocol=PROTOCOL, profile=PROFILE):
+        return FebClientV1([sys.executable, str(self.engine), protocol, profile, mutation],
                            expected_card_db_hash=123)
 
     def test_framing_restore_and_retry_both_seats(self):
@@ -122,6 +130,21 @@ class FebClientV1Tests(unittest.TestCase):
         with self.client(protocol="kernel_limited_jsonl") as client:
             with self.assertRaisesRegex(LimitedSessionError, "protocol identity"):
                 client.reset()
+
+    def test_refuses_the_v1_profile_in_replies_and_views_both_seats(self):
+        self.assertEqual(PROFILE, "mtg-kernel-premodern-feb-ordered/v2")
+        self.assertEqual(PROFILE_V1, "mtg-kernel-premodern-feb-ordered/v1")
+        for seat in ("p0", "p1"):
+            for mutation, profile, message in (
+                ("none", PROFILE_V1, "protocol identity"),
+                ("v1_numeric_view", PROFILE, "views disagree"),
+                ("v1_human_view", PROFILE, "views disagree"),
+            ):
+                with self.subTest(seat=seat, mutation=mutation), \
+                        self.client(mutation, profile=profile) as client:
+                    with self.assertRaisesRegex(LimitedSessionError, message):
+                        client.reset(starting_player=seat)
+                    self.assertIsNone(client.last_reply)
 
     def test_rejects_malformed_numeric_observation_and_action_trees(self):
         valid_row = [0] * 12
