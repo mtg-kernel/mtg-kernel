@@ -592,21 +592,31 @@ mod eternal {
         let ring = state.players[me.index()].library[0];
         assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
         enter(&mut state, me, ring, face_down);
+        attack_and_boast(&mut state, me, &attackers, ring);
+        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
+        (state, lists, ring)
+    }
+
+    /// `attackers` attack, and the first one boasts by sacrificing `paid`.
+    fn attack_and_boast(
+        state: &mut GameState,
+        me: PlayerId,
+        attackers: &[ObjectId],
+        paid: ObjectId,
+    ) {
         let mut attacked = false;
-        drive(&mut state, |_, decision| match decision {
+        drive(state, |_, decision| match decision {
             Decision::DeclareAttackers { .. } => {
                 attacked = true;
-                Some(Action::DeclareAttackers(attackers.clone()))
+                Some(Action::DeclareAttackers(attackers.to_vec()))
             }
             Decision::CastSpellOrPass { player, .. } if attacked && *player == me => None,
             Decision::CastSpellOrPass { .. } => Some(Action::Pass),
             other => panic!("unexpected choice: {other:?}"),
         });
-        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-        act(&mut state, Action::ActivateAbility(attackers[0], 0)).unwrap();
-        pay_for_ability(&mut state, ring, me.opponent());
-        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
-        (state, lists, ring)
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(state, Action::ActivateAbility(attackers[0], 0)).unwrap();
+        pay_for_ability(state, paid, me.opponent());
     }
 
     /// Manifests `card`, or puts it onto the battlefield face up.
@@ -809,11 +819,40 @@ mod eternal {
         }
     }
 
+    /// The card in the graveyard is green and has no artifact type. Both
+    /// viewers must still be able to replay the search for mana value two.
+    #[test]
+    fn issue1622_oswald_keeps_the_coated_artifact_search_in_both_exports() {
+        for me in SEATS {
+            let hand = [
+                "Liquimetal Coating",
+                "Llanowar Elves",
+                "Oswald Fiddlebender",
+            ];
+            let deck = [&hand[..], &["Sol Ring", "Ichor Wellspring", "Trinisphere"]].concat();
+            let (mut state, lists) = game(me, &deck);
+            let [coating, elves, oswald] = hand.map(|name| hand_card(&state, me, def(name)));
+            for card in [coating, elves, oswald] {
+                copied_permanent::put(&mut state, card, Zone::Battlefield);
+            }
+            state.objects.get_mut(oswald).summoning_sick = false;
+            copied_permanent::activate(&mut state, me, coating, &[], &[elves]);
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            drive(&mut state, |_, _| None);
+            act(&mut state, Action::ActivateAbility(oswald, 0)).unwrap();
+            pay_for_ability(&mut state, elves, me);
+            let (found, exports) = offers(&state, &lists, "Coating");
+            assert_eq!(exports, 2 * EXPORT_MODES.len());
+            for (at, names) in found {
+                assert_eq!(names, ["Ichor Wellspring"], "{at}");
+            }
+        }
+    }
+
     /// For a copy, Oswald must never offer a card that the rules don't allow.
     /// Hollow One has mana value 5, so only Wurmcoil Engine is right. The
     /// payment names Phantasmal Image, and 1 more than its own mana value would
-    /// be Trinisphere. He doesn't offer Wurmcoil Engine yet, which is the open
-    /// part of #1622. This test holds with and without that.
+    /// be Trinisphere.
     #[test]
     fn issue1622_oswald_offers_no_wrong_card_for_a_copy() {
         for me in SEATS {
@@ -824,9 +863,399 @@ mod eternal {
             // Version 1 refuses every game with a copy.
             assert_eq!(exports, 2 * (EXPORT_MODES.len() - 1), "{label}");
             for (at, names) in found {
-                let right = names.iter().all(|&name| name == "Wurmcoil Engine");
-                assert!(right, "{at}: {names:?}");
+                assert_eq!(names, ["Wurmcoil Engine"], "{at}");
             }
+        }
+    }
+
+    /// The legacy record of an animated Sol Ring had only a timestamp.
+    #[test]
+    fn issue1663_an_absent_animation_source_preserves_old_bytes_and_hash() {
+        let old = concat!(
+            r#"{"is_token":false,"face_index":0,"effective_color_mask":0,"effective_subtype_ids":[],"chosen_color":null,"#,
+            r#""entered_battlefield_turn":null,"ability_uses_this_turn":[],"skip_next_untap":false,"goaded_by":[],"#,
+            r#""attached_to":null,"exiled_by":null,"ward_generic":0,"minimum_blockers_override":null,"landwalk_mask":0,"#,
+            r#""spell_cast_origin":null,"animation_timestamp":7}"#
+        );
+        let obj: crate::state::ObjectStateV4 = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&obj).unwrap(), old);
+        let mut h = DefaultHasher::new();
+        obj.is_token.hash(&mut h);
+        obj.face_index.hash(&mut h);
+        obj.effective_color_mask.hash(&mut h);
+        obj.effective_subtype_ids.hash(&mut h);
+        obj.chosen_color.hash(&mut h);
+        obj.entered_battlefield_turn.hash(&mut h);
+        obj.ability_uses_this_turn.hash(&mut h);
+        obj.skip_next_untap.hash(&mut h);
+        obj.deathtouch_damage.hash(&mut h);
+        obj.lifelink_keyword_counters.hash(&mut h);
+        obj.goaded_by.hash(&mut h);
+        obj.attached_to.hash(&mut h);
+        obj.exiled_by.hash(&mut h);
+        obj.ward_generic.hash(&mut h);
+        obj.minimum_blockers_override.hash(&mut h);
+        obj.landwalk_mask.hash(&mut h);
+        obj.spell_cast_origin.hash(&mut h);
+        obj.finalized_cast_binding.hash(&mut h);
+        obj.on_adventure.hash(&mut h);
+        "animation_timestamp/v1".hash(&mut h);
+        7_u64.hash(&mut h);
+        assert_eq!(hash_of(&obj), h.finish());
+    }
+
+    fn animated_copy(me: PlayerId) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let mine = [
+            "Iron Man Armor",
+            "Sol Ring",
+            "Saheeli, Sublime Artificer",
+            "Summon: Bahamut",
+            "Island",
+        ];
+        let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+        let [armor, ring, saheeli, _, _] = mine.map(|name| hand_card(&state, me, def(name)));
+        for card in [armor, ring] {
+            copied_permanent::put(&mut state, card, Zone::Battlefield);
+        }
+        copied_permanent::cast(
+            &mut state,
+            me,
+            saheeli,
+            &[(ManaColor::U, 2), (ManaColor::C, 1)],
+            &[],
+        );
+        copied_permanent::activate(&mut state, me, armor, &[(ManaColor::C, 2)], &[]);
+        copied_permanent::activate(&mut state, me, saheeli, &[], &[armor, ring]);
+        (state, lists, armor)
+    }
+
+    // These two journals travel separately from the engine save.
+    fn replay_for_export(state: &GameState) -> GameState {
+        let mut saved = reloaded(state);
+        saved.observation_journal = state.observation_journal.clone();
+        saved.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+        saved
+    }
+
+    /// Both games have the same public copy and the same deck. V1 rejects
+    /// the copy record. Later exports must refuse the opponent identically
+    /// before inspecting which face-down permanent is the Saga.
+    #[test]
+    fn issue1725_the_animation_record_cannot_reveal_a_manifested_saga() {
+        for me in SEATS {
+            let (state, lists, _) = animated_copy(me);
+            for name in ["Summon: Bahamut", "Island"] {
+                let mut branch = state.clone();
+                let hidden = hand_card(&branch, me, def(name));
+                enter(&mut branch, me, hidden, true);
+                drive(&mut branch, |_, _| None);
+                for game in [&branch, &replay_for_export(&branch)] {
+                    assert_eq!(game.objects.get(hidden).counters.lore, 0);
+                    for &(mode, export) in copied_permanent::modes(game, &lists, name) {
+                        assert_export_refused(
+                            export(&token_input(game, me.opponent(), &lists)),
+                            RefusalCodeV1::R2,
+                            "active face-down object is not representable in infoset v2",
+                            mode,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A permanent that became a copy as it entered.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Copied {
+        /// It counts 5, and its own card 2.
+        ImageOfHollowOne,
+        /// It counts 1, and its own card 4.
+        MetamorphOfSolRing,
+    }
+
+    impl Copied {
+        const BOTH: [Self; 2] = [Self::ImageOfHollowOne, Self::MetamorphOfSolRing];
+
+        /// What it copies, and which card it is.
+        fn cards(self) -> [&'static str; 2] {
+            match self {
+                Self::ImageOfHollowOne => ["Hollow One", "Phantasmal Image"],
+                Self::MetamorphOfSolRing => ["Sol Ring", "Phyrexian Metamorph"],
+            }
+        }
+
+        fn mana_value(self) -> i32 {
+            match self {
+                Self::ImageOfHollowOne => 5,
+                Self::MetamorphOfSolRing => 1,
+            }
+        }
+    }
+
+    /// `me` sacrifices the copy for `reader`, which waits. No card of `me` is
+    /// hidden except their library.
+    fn copy_paid(me: PlayerId, copied: Copied, reader: &str) -> (GameState, [Vec<u16>; 2]) {
+        let [donor, own] = copied.cards();
+        let hand = [donor, own, reader];
+        let library = [
+            "Nihil Spellbomb",
+            "Ichor Wellspring",
+            "Trinisphere",
+            "Wurmcoil Engine",
+            // Not a second one of what is copied.
+            match copied {
+                Copied::ImageOfHollowOne => "Sol Ring",
+                Copied::MetamorphOfSolRing => "Hollow One",
+            },
+        ];
+        let (mut state, lists) = game(me, &[&hand[..], &library[..]].concat());
+        let [donor, copy, payer] = hand.map(|name| hand_card(&state, me, def(name)));
+        copied_permanent::put(&mut state, donor, Zone::Battlefield);
+        copied_permanent::play_copy(&mut state, me, copy, donor);
+        if reader == "Reckoner's Bargain" {
+            float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            act(&mut state, Action::CastSpell(payer)).unwrap();
+            pay(&mut state, copy, me);
+        } else {
+            copied_permanent::put(&mut state, payer, Zone::Battlefield);
+            if reader == BOMBARDIERS {
+                attack_and_boast(&mut state, me, &[payer], copy);
+            } else {
+                state.objects.get_mut(payer).summoning_sick = false;
+                float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::U, 1)]);
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                drive(&mut state, |_, _| None);
+                act(&mut state, Action::ActivateAbility(payer, 0)).unwrap();
+                pay_for_ability(&mut state, copy, me);
+            }
+        }
+        // It is its own card again.
+        assert_eq!(payment(&state).card_def, def(own));
+        assert!(payment(&state).face_down_v1.is_empty());
+        (state, lists)
+    }
+
+    /// Version 1 refuses every game with a copy.
+    fn copies(mode: &str) -> Expect {
+        if mode == "v1" {
+            Expect::Refused
+        } else {
+            Expect::Right
+        }
+    }
+
+    /// The boast deals 2 damage plus the mana value of the permanent as it last
+    /// was on the battlefield (608.2h). A copy has the mana value of what it
+    /// copies (707.2), whatever card lies in the graveyard now.
+    #[test]
+    fn issue1622_a_boast_counts_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for copied in Copied::BOTH {
+                let (state, lists) = copy_paid(me, copied, BOMBARDIERS);
+                let target = me.opponent();
+                let expected = life(&state, target) - 2 - copied.mana_value();
+                let label = format!("{me:?}, {copied:?}");
+                check_life(&state, &lists, (target, expected), &label, |mode, _| {
+                    copies(mode)
+                });
+            }
+        }
+    }
+
+    /// The same for a spell.
+    #[test]
+    fn issue1622_reckoners_bargain_counts_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for copied in Copied::BOTH {
+                let (state, lists) = copy_paid(me, copied, "Reckoner's Bargain");
+                let expected = life(&state, me) + copied.mana_value();
+                let label = format!("{me:?}, {copied:?}");
+                check_life(&state, &lists, (me, expected), &label, |mode, _| {
+                    if_exported(copies(mode))
+                });
+            }
+        }
+    }
+
+    /// Both cards look for exactly 1 more than the permanent had: Wurmcoil
+    /// Engine for a copy of Hollow One, not Trinisphere, and Ichor Wellspring
+    /// for a copy of Sol Ring, not Hollow One.
+    #[test]
+    fn issue1622_searches_count_a_sacrificed_copy_as_it_was() {
+        for me in SEATS {
+            for reader in ["Oswald Fiddlebender", "Repurposing Bay"] {
+                for (copied, wanted) in [
+                    (Copied::ImageOfHollowOne, "Wurmcoil Engine"),
+                    (Copied::MetamorphOfSolRing, "Ichor Wellspring"),
+                ] {
+                    let (state, lists) = copy_paid(me, copied, reader);
+                    let label = format!("{me:?}, {reader}, {copied:?}");
+                    let (found, exports) = offers(&state, &lists, &label);
+                    assert_eq!(exports, 2 * (EXPORT_MODES.len() - 1), "{label}");
+                    for (at, names) in found {
+                        assert_eq!(names, [wanted], "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rest in Peace exiles the copy. It counts as it was all the same.
+    #[test]
+    fn issue1622_a_copy_that_is_exiled_counts_as_it_was() {
+        for me in SEATS {
+            let hand = ["Hollow One", "Phantasmal Image", BOMBARDIERS];
+            let cards = [&hand[..], &["Rest in Peace", "Island"]].concat();
+            let (mut state, lists) = game(me, &cards);
+            let [hollow, image, attacker] = hand.map(|name| hand_card(&state, me, def(name)));
+            copied_permanent::put(&mut state, hollow, Zone::Battlefield);
+            copied_permanent::play_copy(&mut state, me, image, hollow);
+            let rest = state.players[me.index()].library[0];
+            for card in [rest, attacker] {
+                copied_permanent::put(&mut state, card, Zone::Battlefield);
+            }
+            attack_and_boast(&mut state, me, &[attacker], image);
+            assert_eq!(payment(&state).zone, Zone::Exile);
+            let target = me.opponent();
+            let expected = life(&state, target) - 7;
+            let label = format!("{me:?}, exiled");
+            check_life(&state, &lists, (target, expected), &label, |mode, _| {
+                if_exported(copies(mode))
+            });
+        }
+    }
+
+    /// Saheeli makes a Sol Ring a copy of Hollow One until end of turn. It
+    /// counts 5 while that lasts, and 1 again two turns later.
+    #[test]
+    fn issue1622_a_copy_that_ended_counts_with_its_own_mana_value() {
+        const SAHEELI: &str = "Saheeli, Sublime Artificer";
+        for me in SEATS {
+            for ended in [false, true] {
+                let mine = ["Hollow One", "Sol Ring", SAHEELI, BOMBARDIERS];
+                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let [hollow, ring, saheeli, attacker] =
+                    mine.map(|name| hand_card(&state, me, def(name)));
+                for card in [hollow, ring] {
+                    copied_permanent::put(&mut state, card, Zone::Battlefield);
+                }
+                let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+                copied_permanent::cast(&mut state, me, saheeli, &mana, &[]);
+                copied_permanent::activate(&mut state, me, saheeli, &[], &[ring, hollow]);
+                assert_eq!(state.objects.get(ring).card_def, def("Hollow One"));
+                if ended {
+                    copied_permanent::pass_turns(&mut state, 2, &[]);
+                    assert_eq!(state.active_player, me);
+                    assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
+                }
+                copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+                attack_and_boast(&mut state, me, &[attacker], ring);
+                let target = me.opponent();
+                let expected = life(&state, target) - if ended { 3 } else { 7 };
+                let label = format!("{me:?}, ended: {ended}");
+                check_life(&state, &lists, (target, expected), &label, |_, _| {
+                    Expect::RightIfAny
+                });
+            }
+        }
+    }
+
+    /// What shows Reflection of Kiki-Jiki, the back of Fable of the
+    /// Mirror-Breaker, as it is sacrificed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Back {
+        /// The card itself, turned over.
+        Turned,
+        /// A token that was created as a copy of it.
+        Token,
+        /// A Servo that Saheeli made a copy of it until end of turn.
+        Servo,
+        /// Phantasmal Image, which entered as a copy of it.
+        Image,
+    }
+
+    /// The back of a card has the mana value of the front, here 3. So has the
+    /// back of a token that has both faces (707.8a). Any other copy of a back has
+    /// 0 (202.3b), whatever its own card says: that of the Image says 2.
+    #[test]
+    fn issue1622_a_sacrificed_copy_of_a_back_face_counts_zero() {
+        const FABLE: &str = "Fable of the Mirror-Breaker";
+        const SAHEELI: &str = "Saheeli, Sublime Artificer";
+        for me in SEATS {
+            for back in [Back::Turned, Back::Token, Back::Servo, Back::Image] {
+                let mine = [FABLE, "Phantasmal Image", SAHEELI, BOMBARDIERS];
+                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let [fable, image, saheeli, attacker] =
+                    mine.map(|name| hand_card(&state, me, def(name)));
+                let turned = ProposedEvent::transformed_battlefield_return(fable, 1, me);
+                propose_and_commit(&mut state, turned);
+                let created = |state: &mut GameState, token: ProposedEvent| {
+                    propose_and_commit(state, token);
+                    *state.players[me.index()].battlefield.last().unwrap()
+                };
+                let paid = match back {
+                    Back::Turned => fable,
+                    Back::Token => {
+                        let copy = ProposedEvent::create_transformed_copy(def(FABLE), me);
+                        created(&mut state, copy)
+                    }
+                    Back::Servo => {
+                        let servo = ProposedEvent::create_token(def("Servo Token"), me);
+                        let servo = created(&mut state, servo);
+                        let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+                        copied_permanent::cast(&mut state, me, saheeli, &mana, &[]);
+                        copied_permanent::activate(&mut state, me, saheeli, &[], &[servo, fable]);
+                        servo
+                    }
+                    Back::Image => {
+                        copied_permanent::play_copy(&mut state, me, image, fable);
+                        image
+                    }
+                };
+                let live = state.objects.get(paid);
+                assert_eq!((live.card_def, live.v4.face_index), (def(FABLE), 1));
+                copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+                attack_and_boast(&mut state, me, &[attacker], paid);
+                let (own, mana_value) = match back {
+                    Back::Turned | Back::Token => (FABLE, 3),
+                    Back::Servo => ("Servo Token", 0),
+                    Back::Image => ("Phantasmal Image", 0),
+                };
+                let record = payment(&state);
+                assert_eq!(record.card_def, def(own));
+                let label = format!("{me:?}, {back:?}");
+                let target = me.opponent();
+                let expected = life(&state, target) - 2 - mana_value;
+                check_life(&state, &lists, (target, expected), &label, |_, _| {
+                    Expect::RightIfAny
+                });
+            }
+        }
+    }
+
+    /// A manifested Phantasmal Image copies nothing. It counts 0 like every
+    /// face-down permanent (708.2a), not its own 2.
+    #[test]
+    fn issue1622_a_manifested_phantasmal_image_counts_zero() {
+        for me in SEATS {
+            let cards = ["Hollow One", BOMBARDIERS, "Island", "Phantasmal Image"];
+            let (mut state, lists) = game(me, &cards);
+            let [hollow, attacker] =
+                ["Hollow One", BOMBARDIERS].map(|name| hand_card(&state, me, def(name)));
+            copied_permanent::put(&mut state, hollow, Zone::Battlefield);
+            let image = state.players[me.index()].library[0];
+            assert_eq!(state.objects.get(image).card_def, def("Phantasmal Image"));
+            enter(&mut state, me, image, true);
+            copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+            attack_and_boast(&mut state, me, &[attacker], image);
+            assert!(!payment(&state).face_down_v1.is_empty());
+            let target = me.opponent();
+            let expected = life(&state, target) - 2;
+            let label = format!("{me:?}, manifested");
+            check_life(&state, &lists, (target, expected), &label, |_, _| {
+                Expect::RightIfAny
+            });
         }
     }
 
