@@ -101,7 +101,7 @@ class StrictDealerTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def _args(self, form: str, base: bool = False, **replaced: Path) -> list[str]:
+    def _args(self, form: str, include_base: bool = False, **replaced: Path) -> list[str]:
         paths = {**self.paths, **replaced}
         args = ["--pool", str(paths["pool"]), "--constants", str(paths["constants"])]
         args += ["--namespace", "strict", "--run", "r1"]
@@ -109,13 +109,17 @@ class StrictDealerTests(unittest.TestCase):
             args += ["--update-start", "0", "--update-end", "2"]
         else:
             args += ["--read-b-deck", str(paths["deck"]), "--index", "2"]
-        return args + (["--base", str(paths["base"])] if base else [])
+        return args + (["--base", str(paths["base"])] if include_base else [])
 
     def _run(self, tool: Any, args: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = tool.main(args)
         return code, out.getvalue(), err.getvalue()
+
+    def _run_script(self, script: str, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        command = [sys.executable, str(CUBE_V1_DIR / script), *args]
+        return subprocess.run(command, capture_output=True, check=False)
 
     def _assert_same_bytes(self, args: list[str]) -> dict[str, Any]:
         """Both dealers accept `args` and write the same file; returns the document."""
@@ -133,7 +137,7 @@ class StrictDealerTests(unittest.TestCase):
         folder = self.tmp / "refused"
         code, out, err = self._run(deal_strict, args + ["--out", str(folder / "out.json")])
         self.assertEqual((code, out), (1, ""))
-        self.assertIn(f"{bad}: duplicate JSON key {key!r}", err)
+        self.assertEqual(err, f"deal.py: failed to parse JSON {bad}: duplicate JSON key {key!r}\n")
         self.assertFalse(folder.exists())
         self.assertEqual(self._run(deal_strict, args), (1, "", err))
 
@@ -174,7 +178,7 @@ class StrictDealerTests(unittest.TestCase):
                         with self.subTest(source=source, path=path, form=form, spell=spell.__name__, first=first):
                             data = _duplicated(self.docs[source], path, value, spell(path[-1]), first)
                             bad = self._write("bad.json", data)
-                            args = self._args(form, base=source == "base", **{source: bad})
+                            args = self._args(form, include_base=source == "base", **{source: bad})
                             # Nothing but the second member is wrong: the pinned dealer deals this input.
                             self.assertEqual(self._run(deal, args)[0], 0)
                             self._assert_refused(args, bad, path[-1])
@@ -202,14 +206,14 @@ class StrictDealerTests(unittest.TestCase):
                 deck = self._write("valid.json", text.encode("utf-8"))
                 doc = self._assert_same_bytes(self._args("read_b", deck=deck))
                 self.assertEqual(doc["drafted_deck_sha256"], hashlib.sha256(deck.read_bytes()).hexdigest())
-                self._assert_same_bytes(self._args("read_b", base=True, deck=deck))
+                self._assert_same_bytes(self._args("read_b", include_base=True, deck=deck))
         for form in ("schedule", "read_b"):
             with self.subTest(form=form):
                 doc = self._assert_same_bytes(self._args(form))
                 for source in ("pool", "constants"):
                     digest = hashlib.sha256(self.paths[source].read_bytes()).hexdigest()
                     self.assertEqual(doc[f"{source}_sha256"], digest)
-                stamped = self._assert_same_bytes(self._args(form, base=True))
+                stamped = self._assert_same_bytes(self._args(form, include_base=True))
                 self.assertEqual(stamped["output_directory"], "out/strict")
                 self._assert_same_bytes(
                     self._args(form) + ["--max-physical-decisions", "500", "--max-policy-steps", "900"]
@@ -244,21 +248,37 @@ class StrictDealerTests(unittest.TestCase):
         deal.build_schedule_from_paths(bad, *schedule[1:])
 
     def test_command_line_writes_the_same_stdout_bytes_and_nothing_on_refusal(self):
-        def run(script: str, args: list[str]) -> subprocess.CompletedProcess[bytes]:
-            command = [sys.executable, str(CUBE_V1_DIR / script), *args]
-            return subprocess.run(command, capture_output=True, check=False)
-
         for form in ("schedule", "read_b"):
             with self.subTest(form=form):
-                pinned, strict = (run(script, self._args(form)) for script in ("deal.py", "deal_strict.py"))
+                pinned, strict = (self._run_script(name, self._args(form)) for name in ("deal.py", "deal_strict.py"))
                 self.assertEqual(pinned.returncode, 0, pinned.stderr.decode("utf-8", "replace"))
                 self.assertEqual(strict.returncode, 0, strict.stderr.decode("utf-8", "replace"))
                 self.assertTrue(strict.stdout)
                 self.assertEqual(strict.stdout, pinned.stdout)
         bad = self._write("bad.json", b'{"mainboard": [1], "mainboard": [1]}')
-        refused = run("deal_strict.py", self._args("read_b", deck=bad))
+        refused = self._run_script("deal_strict.py", self._args("read_b", deck=bad))
         self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+        self.assertTrue(refused.stderr.startswith(b"deal.py: failed to parse JSON "), refused.stderr)
         self.assertIn(b"duplicate JSON key 'mainboard'", refused.stderr)
+
+    def test_wrong_arguments_give_the_message_of_the_pinned_dealer(self):
+        schedule, read_b = self._args("schedule"), self._args("read_b")
+        cases = {
+            "read (b) without an index": (read_b[:-2], b"--read-b-deck requires --index"),
+            "read (b) with an update range": (read_b + ["--update-start", "0"], b"does not take --update-start"),
+            "an index without read (b)": (schedule + ["--index", "2"], b"--index is only valid with --read-b-deck"),
+            "neither form": (schedule[:-4], b"--update-start and --update-end are required"),
+            "an index that is no integer": (read_b[:-1] + ["two"], b"argument --index: invalid int value"),
+            "no pool": (schedule[2:], b"the following arguments are required: --pool"),
+            "an unknown option": (schedule + ["--unknown"], b"unrecognized arguments: --unknown"),
+        }
+        for name, (args, message) in cases.items():
+            with self.subTest(case=name):
+                pinned, strict = (self._run_script(script, args) for script in ("deal.py", "deal_strict.py"))
+                self.assertEqual((pinned.returncode, pinned.stdout), (2, b""))
+                self.assertIn(b"deal.py: error: ", pinned.stderr)
+                self.assertIn(message, pinned.stderr)
+                self.assertEqual((strict.returncode, strict.stdout, strict.stderr), (2, b"", pinned.stderr))
 
 
 if __name__ == "__main__":

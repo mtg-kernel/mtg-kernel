@@ -15,18 +15,23 @@ Usage: the arguments of deal.py, for both of its forms:
                  [--max-physical-decisions N] [--max-policy-steps N] [--out OUT.json]
 
 deal.py is pinned by its sha256 and stays as it is. This file runs the code of deal.py in a module
-of its own, where only the JSON decoder differs. Any other input gives the output bytes, the
-recorded digests and the error messages (which name deal.py) that deal.py gives. A module that
+of its own, where only the JSON decoder and this help text differ. Any other input gives the output
+bytes, the recorded digests and the error messages that deal.py gives. Every message, those for
+duplicate members and wrong arguments included, and the usage line name deal.py. A module that
 imports `deal` is not affected.
 """
 
 from __future__ import annotations
 
+import argparse
+from functools import partial
 import importlib.util
 import json
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+
+DEALER_PATH = Path(__file__).resolve().with_name("deal.py")
 
 
 class DuplicateMemberError(ValueError):
@@ -48,7 +53,7 @@ def _strict_loads(text: str) -> Any:
 
 def _load_strict_dealer() -> ModuleType:
     """A separate copy of the deal.py beside this file, with the strict decoder in its one JSON reader."""
-    spec = importlib.util.spec_from_file_location("cube_v1_deal_strict_dealer", Path(__file__).with_name("deal.py"))
+    spec = importlib.util.spec_from_file_location("cube_v1_deal_strict_dealer", DEALER_PATH)
     assert spec is not None and spec.loader is not None
     dealer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(dealer)
@@ -64,6 +69,12 @@ def _load_strict_dealer() -> ModuleType:
             raise DuplicateMemberError(f"failed to parse JSON {path}: {exc}") from exc
 
     dealer._read_json_with_sha256 = read_naming_the_file
+
+    # argparse would name this file in its usage and error lines. These are the two names deal.py uses.
+    dealer.argparse = SimpleNamespace(
+        ArgumentParser=partial(argparse.ArgumentParser, prog=DEALER_PATH.name),
+        RawDescriptionHelpFormatter=argparse.RawDescriptionHelpFormatter,
+    )
     dealer.__doc__ = __doc__  # the text of --help
     return dealer
 
