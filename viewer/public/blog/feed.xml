@@ -14,7 +14,7 @@
     <id>https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/</id>
     <published>2027-01-01T08:00:00-05:00</published>
     <updated>2027-01-01T13:00:00Z</updated>
-    <summary>External search bot GORGE-TD92-400P-GEN2 entered third on the Dec 25 public Spellbench Pauper leaderboard at 1,646.8 Elo across 4,608 rated games, a 102,400-game learning-rate test finished near even at 50.10% (keeping 1e-4), live delayed Pauper self-play crossed 236.25 million games, and rules and Vintage Cube diagnostic checks merged.</summary>
+    <summary>External search bot GORGE-TD92-400P-GEN2 entered third on the Dec 25 public Spellbench Pauper leaderboard at 1,646.8 Elo (303-81 in 384 entrant games on a 4,608-game board), a 102,400-game learning-rate test finished near even at 50.10% (keeping 1e-4), live delayed Pauper self-play passed 236 million games, and rules and Vintage Cube diagnostic checks merged.</summary>
   </entry>
   <entry>
     <title>#6: Basilisk 5 crosses 1,700 Elo, 176 million games, and a faster Cube</title>

@@ -122,7 +122,7 @@ th { color: var(--ink-3); font-weight: 500; }
     <div class="chart-head">
       <div>
         <p class="chart-title" id="c1t">Public Pauper leaderboard (Spellbench snapshot, Dec 25, 2026)</p>
-        <p class="chart-sub">Elo ratings across 14 bots and 4,608 rated games (zero draws, forfeits, or halts), anchored at 1,000 for random play. Whiskers show 95% confidence ranges across seat-swapped pairs.</p>
+        <p class="chart-sub">Elo ratings across 14 bots and 4,608 total rated games (384 games per entrant, zero draws, forfeits, or halts), anchored at 1,000 for random play. Whiskers show 95% confidence ranges across seat-swapped pairs.</p>
       </div>
       <div class="big"><div class="n" id="bigN">1,646.8</div><div class="l" id="bigL">Elo for GORGE-TD92-400P-GEN2, rank 3 of 14</div></div>
     </div>
@@ -143,13 +143,13 @@ th { color: var(--ink-3); font-weight: 500; }
 
   <article class="prose">
     <h2>An external bot joins the top three</h2>
-    <p>In the December 25 public Spellbench Pauper snapshot (4,608 rated games, 14 bots, zero draws or halts), external bot GORGE-TD92-400P-GEN2 entered third at 1,646.8 Elo (303 wins, 81 losses). That places an independent graph network with lookahead search ahead of Basilisk 3 (1,618.5) and behind Basilisk 5 (1,657.8) and Basilisk 5 with search (1,709.9). Entrants face three shared reference bots rather than each other, so top four 95% ranges overlap. This fixed eight-deck board omits mulligans and action windows, and ratings measure each whole agent without proving why one piece beat another.</p>
+    <p>In the December 25 Spellbench Pauper snapshot (4,608 board games, 14 bots, zero draws or halts), external search bot GORGE-TD92-400P-GEN2 took third at 1,646.8 Elo (303-81 in 384 entrant games), ahead of Basilisk 3 (1,618.5) and behind Basilisk 5 (1,657.8) and Basilisk 5 with search (1,709.9). The top four bots each played the same three reference bots. They never played each other. Their 95% confidence ranges overlap. This eight-deck board omits mulligans and action windows, and ratings measure each whole agent rather than one piece.</p>
 
-    <h2>A flat learning-rate test and 236 million games</h2>
-    <p>Testing a lower learning rate taught us to stay put. After a 24,576-game midpoint scored 51.80%, a 102,400-game averaged check on January 1 finished at 50.10% (95% range 49.91% to 50.30%), while the direct endpoint check ended incomplete, so the project kept 1e-4. Separately from playing strength, live delayed Pauper self-play passed 200 million games on December 28 and reached 236.25 million games (1,968,736 updates) by January 1.</p>
+    <h2>Learning-rate test and 236 million games</h2>
+    <p>We tried changing how much the bot learns from each update. The new setting scored 51.80% after 24,576 games. In the larger test on January 1, it scored 50.10% across 102,400 games (95% range 49.91% to 50.30%). A separate check on the final models did not finish. We kept the current learning rate. Separately from playing strength, live delayed Pauper self-play passed 236 million games (1,968,736 updates) by January 1.</p>
 
-    <h2>Rules fixes and Cube test checks</h2>
-    <p>Engine updates fixed eight rules edge cases around payments, untap choices, Eldrazi Scion mana, ward removal, and face-down costs, and hid face-down cards in the decision graph. Vintage Cube added its test-match runner, game-ending checks, and pool validation as diagnostics rather than playing strength.</p>
+    <h2>Rules fixes and Cube checks</h2>
+    <p>An Eldrazi Scion can now be sacrificed for colorless mana, and a face-down card counts as zero mana value when it pays a cost. Other engine fixes hid face-down cards in the decision graph. New Vintage Cube tests check the card pool and record how each game ends, tracking diagnostics rather than playing strength.</p>
 
     <h2>Next week</h2>
     <p>Follow the <a href="../feed.xml">RSS feed</a>, read the <a href="https://github.com/mtg-kernel/mtg-kernel">code on GitHub</a>, or <a href="../../">play Basilisk 4 in the browser</a>.</p>
@@ -159,16 +159,16 @@ th { color: var(--ink-3); font-weight: 500; }
     <details>
       <summary>Show the numbers</summary>
       <h3>Spellbench Pauper leaderboard (snapshot 2026-12-25)</h3>
-      <p>4,608 rated games across 14 bots (36 matchup blocks, zero draws, forfeits, or halts), anchored at 1,000.0 Elo for random play. Published December 26, 2026. GORGE-TD92-400P-GEN2 is an external graph neural network running PUCT search (up to 1,024 simulations across eight worlds, maximum depth 32, on one CPU core). It scored 100-28 against Basilisk 1, 97-31 against Basilisk 1 argmax, and 106-22 against Archon 3. Entrants face shared reference bots rather than each other, top confidence ranges overlap, and this board plays without London mulligans or action windows.</p>
+      <p>4,608 rated games total across 14 bots (36 matchup blocks, 384 games per entrant, zero draws, forfeits, or halts), anchored at 1,000.0 Elo for random play. Published December 26, 2026. GORGE-TD92-400P-GEN2 is an external graph neural network running PUCT search (up to 1,024 simulations across eight worlds, maximum depth 32, on one CPU core). It scored 100-28 against Basilisk 1, 97-31 against Basilisk 1 argmax, and 106-22 against Archon 3. The top four bots each played the same three reference bots, never played each other, and have overlapping 95% confidence ranges. This board plays without London mulligans or action windows.</p>
       <div class="tbl"><table id="tbl-board"><thead><tr><th scope="col">Rank</th><th scope="col">Bot</th><th scope="col">Elo</th><th scope="col">95% range</th><th scope="col">Record (W-L)</th></tr></thead><tbody></tbody></table></div>
 
       <h3>Tests and engineering checks (Dec 25 to Jan 1, 2027)</h3>
       <div class="tbl"><table><thead><tr><th scope="col">Area</th><th scope="col">Measured result</th><th scope="col">Status</th></tr></thead><tbody>
         <tr><td>Learning-rate test midpoint (Dec 25)</td><td>51.80% common-deal mean (95% range 51.36% to 52.25%) across 24,576 games at 81,920 updates</td><td>Continued</td></tr>
-        <tr><td>Learning-rate averaged check (Jan 1)</td><td>50.10% common-deal mean (95% range 49.91% to 50.30%) across 102,400 games, direct endpoint incomplete</td><td>Kept 1e-4</td></tr>
-        <tr><td>Live delayed Pauper run (Jan 1, 12:14 UTC)</td><td>1,968,736 updates and 236.25M games (+59.54M since Dec 25, 461,550 games/h latest window)</td><td>Volume (not strength)</td></tr>
-        <tr><td>Rules and decision-graph fixes (Dec 25 to Dec 31)</td><td>Eight rules edge-case fixes and face-down cards hidden in decision graph</td><td>Merged (engine)</td></tr>
-        <tr><td>Vintage Cube test and pool checks (Dec 26 to Jan 1)</td><td>Test-match runner, game-ending proofs, batch supervision, and duplicate-key input rejection</td><td>Merged (diagnostics)</td></tr>
+        <tr><td>Learning-rate averaged check (Jan 1)</td><td>50.10% common-deal mean (50.10449%, 95% range 49.91% to 50.30%, exact 49.90723% to 50.29785%) across 102,400 games, separate direct check on final models incomplete</td><td>Kept 1e-4</td></tr>
+        <tr><td>Live delayed Pauper run (Jan 1, 12:14 UTC)</td><td>1,968,736 updates and 236,248,320 games (+59.54M since Dec 25, 461,550 games/h latest window)</td><td>Volume (not strength)</td></tr>
+        <tr><td>Rules and decision-graph fixes (Dec 25 to Dec 31)</td><td>Eldrazi Scion colorless mana, face-down zero mana value for costs, other rules edge cases, and face-down cards hidden in decision graph</td><td>Merged (engine)</td></tr>
+        <tr><td>Vintage Cube test and pool checks (Dec 26 to Jan 1)</td><td>Test-match runner, game-ending proofs, batch supervision, and duplicate-key pool checks</td><td>Merged (diagnostics)</td></tr>
       </tbody></table></div>
     </details>
     <p>Leaderboard ratings come from the public Spellbench Pauper snapshot from December 25, 2026 (2026-12-25), where top confidence ranges overlap and mulligans and action windows are off. Live game totals, engine rules fixes, and Vintage Cube test checks are training volume or engineering diagnostics rather than playing-strength ratings.</p>
