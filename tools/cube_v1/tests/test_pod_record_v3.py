@@ -183,7 +183,7 @@ class PodRecordV3Tests(unittest.TestCase):
             if g["game"] == 0:
                 return "halt", {"kind": "panic", "message": "synthetic"}, 1, 10
             if g["game"] == 1:
-                return "halt", {"kind": "decision_cap"}, 1, 16384
+                return "halt", {"kind": "decision_cap"}, 2, 16384
             return "draw"
 
         rec_v2 = synth.record(plan, outcome)
@@ -193,8 +193,8 @@ class PodRecordV3Tests(unittest.TestCase):
                 pid = plan["pod_index"]
                 counts, _ = readers._halts_and_lengths("aa", {pid: rec}, {pid: plan}, {pid: rec["games"]})
                 self.assertEqual(counts["by_stop_kind"], {"panic": 1, "decision_cap": 1})
-                self.assertEqual(counts["by_last_action_source"], {"1": 2})
-                self.assertEqual(counts["by_card_charged"], {"1": 1})
+                self.assertEqual(counts["by_last_action_source"], {"1": 1, "2": 1})
+                self.assertEqual(counts["by_card_charged"], {"2": 1})
 
     def test_readers_halts_and_lengths_emits_v3_breakdowns_and_preserves_v2(self):
         plan = synth.plan("aa", 0, mirror=0)

@@ -2011,6 +2011,12 @@ class D13Tests(unittest.TestCase):
         with self.assertRaisesRegex(readers.ReadError, "pilot"):
             self._read(pilot, pilot)
 
+    def test_one_set_cannot_mix_pilot_ordinals(self):
+        pilot = self._pilot(0, lambda p, g, pos: "draw")
+        pilot["plans"][1]["mark"] = {"kind": "pilot", "label": "pilot-1", "ordinal": 1}
+        with self.assertRaisesRegex(readers.ReadError, "pilot"):
+            self._read(pilot)
+
 
 # ---------------------------------------------------------------------------------------------
 # A6.18 sizing, declaration, determinism, D5 records
