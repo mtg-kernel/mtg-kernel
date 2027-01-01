@@ -828,6 +828,61 @@ fn issue1734_a_shuffled_raptor_still_exiles_for_its_hand_cast() {
     }
 }
 
+/// After Phlage leaves, a mistaken sacrifice would have no effect.
+/// Check the exact cast the waiting trigger reads in each loaded game.
+#[test]
+fn issue1734_a_shuffled_phlage_keeps_its_escape_cast() {
+    let phlage = "Phlage, Titan of Fire's Fury";
+    for me in BOTH {
+        let mine = [phlage, "Forest", "Island", "Plains", "Swamp", "Mountain"];
+        let (mut state, lists) = deal(me, &mine, &[BOLT]);
+        propose_and_commit(&mut state, ProposedEvent::draw(me));
+        let card = in_hand(&state, me, phlage);
+        for cost in state.players[me.index()].hand.clone() {
+            put(&mut state, cost, Zone::Graveyard);
+        }
+        float(&mut state, me, &[(ManaColor::R, 2), (ManaColor::W, 2)]);
+        act(&mut state, Action::CastSpell(card)).unwrap();
+        for _ in 0..40 {
+            let decision = advance_until_decision(&mut state);
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } if state.stack.len() == 2 => break,
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    Action::ChooseCostTarget(candidates[0])
+                }
+                Decision::ChooseTargets { .. } => {
+                    Action::ChooseTarget(Target::Player(me.opponent()))
+                }
+                _ => reply(&decision, &[]),
+            };
+            act(&mut state, action).unwrap();
+        }
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        assert_eq!(state.stack.len(), 2);
+        put(&mut state, card, Zone::Library);
+        state.shuffle_library(me).unwrap();
+        advance_until_decision(&mut state);
+        let label = format!("Phlage, {me:?}");
+        for (at, mut game, _) in with_loaded_games(&state, &lists, &label, []) {
+            let casts = &game.eternal_v1.as_ref().unwrap().e5b.escaped_casts;
+            assert_eq!(casts.len(), 1, "{at}");
+            assert_eq!(game.stack.len(), 2, "{at}");
+            for trigger in &game.stack {
+                let source = trigger.v4.ability_source_contract.unwrap();
+                assert_eq!(casts[0].object, source.source, "{at}");
+                assert_eq!(
+                    casts[0].zone_change_count.checked_add(1),
+                    Some(source.zone_change_count),
+                    "{at}"
+                );
+            }
+            settle(&mut game, &[]);
+            assert_eq!(game.players[me.index()].life, 23, "{at}");
+            assert_eq!(game.players[me.opponent().index()].life, 17, "{at}");
+        }
+    }
+}
+
 #[test]
 fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
     let white = [(ManaColor::W, 1), (ManaColor::C, 2)];
@@ -894,6 +949,8 @@ fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
     }
 }
 
+/// Control for resolving the ability after import. Explosives is still
+/// visible in the graveyard, so this does not test retention after a shuffle.
 #[test]
 fn issue1734_waiting_explosives_still_destroy_the_one_mana_creature() {
     for me in BOTH {
