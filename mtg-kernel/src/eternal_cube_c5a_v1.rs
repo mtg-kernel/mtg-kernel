@@ -405,7 +405,7 @@ fn baloth_triggers(
 /// battlefield. A front that is a creature would show a creature type there, or
 /// the type that replaced it, and an instant or sorcery can't be up. A token or
 /// a copy may have had other characteristics than its card, so it isn't judged.
-fn was_land(
+pub(crate) fn was_land(
     state: &GameState,
     events: &[CommittedEvent],
     index: usize,

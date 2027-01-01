@@ -436,12 +436,8 @@ pub(crate) fn trigger_matches(
             else {
                 return false;
             };
-            let land_card = state
-                .objects
-                .try_get(object)
-                .is_some_and(|card| CARD_DEFS[usize::from(card.card_def)].has_type(CardType::Land));
             if object == source
-                || !land_card
+                || !left_as_land(state, events, index, object)
                 || definition(state, source).is_none_or(|def| def.name != TITANIA)
             {
                 return false;
@@ -502,6 +498,78 @@ pub(crate) fn trigger_matches(
             titania_controller == controller_before
         }
     }
+}
+
+/// Whether the permanent `object` that `events[index]` moved off the
+/// battlefield was a land. A card with a land on its front counts, as before.
+///
+/// Otherwise it can have been the land on the back of a double-faced card, and
+/// Titania looks back at the face that was up (712.6e, 603.10a). A sacrifice
+/// notes what it was. For any other departure there is the record of the
+/// creatures that left: these cards have a creature, an instant or a sorcery on
+/// the front, and only the creature can be up, so what wasn't a creature was the
+/// land.
+///
+/// Nothing tells these apart, so they don't count, as before: a land side that
+/// left as a creature, and a permanent under Swift Reconfiguration, a token or a
+/// copy.
+fn left_as_land(
+    state: &GameState,
+    events: &[CommittedEvent],
+    index: usize,
+    object: ObjectId,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return false;
+    };
+    if def.has_type(CardType::Land) {
+        return true;
+    }
+    if !def.types_for_face(1).contains(&CardType::Land) {
+        return false;
+    }
+    let sacrificed = (0..index).rev().find_map(|at| match &events[at] {
+        CommittedEvent::Sacrificed {
+            object: sacrificed,
+            effective_subtype_ids_before,
+            ..
+        } if *sacrificed == object
+            && crate::eternal_cards_v1::until_departure(events, at, object).count()
+                == index - at =>
+        {
+            Some((at, effective_subtype_ids_before))
+        }
+        _ => None,
+    });
+    if let Some((at, subtypes)) = sacrificed {
+        return crate::eternal_cube_c5a_v1::was_land(state, events, at, object, subtypes);
+    }
+    let front_is_no_other_type = def.has_type(CardType::Creature)
+        || def.has_type(CardType::Instant)
+        || def.has_type(CardType::Sorcery);
+    let was_copy = events[..index]
+        .iter()
+        .rev()
+        .take_while(|event| {
+            !matches!(event, CommittedEvent::ZoneChange { object: moved, .. } if *moved == object)
+        })
+        .any(|event| {
+            matches!(event, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == object)
+        });
+    front_is_no_other_type
+        && !live.v4.is_token
+        && !was_copy
+        && crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
+            .is_some_and(|departed| {
+                !crate::eternal_legacy_e9a_v1::left_as_creature(state, object, departed)
+                    && !crate::eternal_cube_c9b_v1::may_have_left_reconfigured(
+                        state, events, object, departed,
+                    )
+            })
 }
 
 // ---- Engine hooks -------------------------------------------------------------------
