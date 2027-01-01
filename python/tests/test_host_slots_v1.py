@@ -1971,18 +1971,61 @@ class BackgroundPolicyTests(unittest.TestCase):
         claims = [{"cores": [0, 1, 4]}, {"cores": [3], "background": True}]
         head = ticket("head", 3, None)
         self.assertIsNone(admits(config, FREE, claims, [head, ticket("b", 1, core_pool=[2])], "b"))
-        # state 2: preference 0 to 3, ordinary on 1, 3, background on 2, a three-core head, a backfill on 0
+        # State 2 assumed the owner of 2 would keep yielding through command
+        # exit. A completed demotion gives that guarantee under the drain policy.
         config4 = {"cores": [0, 1, 2, 3], "keep_free": 0, "priority": "below_normal"}
-        claims2 = [{"cores": [1, 3]}, {"cores": [2], "background": True}]
+        yielded = {"cores": [2], "background": True, "draining": False, "state": "running",
+                   "on_overdue": "demote", "overdue": True, "overdue_action": "demote"}
+        claims2 = [{"cores": [1, 3]}, yielded]
         self.assertEqual(admits(config4, FREE, claims2, [head, ticket("b", 1, core_pool=[0])], "b"), [0])
-        # after the ordinary claim ends, the head's prediction is the cores it really takes, with and without the
-        # backfill, and the handoffs (background core 2) are the same either way: no unbudgeted suspension
-        for rest in ([{"cores": [2], "background": True}],
-                     [{"cores": [2], "background": True}, {"cores": [0], "backfill": True}]):
+        flag = ticket("b", 1, core_pool=[0], on_overdue="flag", backfill_policy=0)
+        self.assertEqual(admits(config4, FREE, claims2, [head, flag], "b"), [0])
+        # The same handoff is needed with and without the backfill.
+        for rest in ([yielded], [yielded, {"cores": [0], "backfill": True}]):
             chosen, handoffs = slots._head_start(config4, FREE, rest, head)
             actual = slots.available(config4, FREE, rest, background=False)[:3]   # run()'s ordinary choice
             self.assertEqual(chosen, set(actual))
             self.assertEqual(handoffs, {2})
+
+    def test_matching_handoffs_now_do_not_rule_out_a_first_exclusive_drain(self):
+        config = {**CONFIG4, "keep_free": 0}
+        head = ticket("head", 3, None)
+        small = ticket("b", 1, core_pool=[0])
+        flag = dict(small, on_overdue="flag", backfill_policy=0)
+        holder = {"cores": [1, 3]}
+        legacy = {"cores": [2], "background": True}
+        # The original placement fixture predates drains. The launcher rejects
+        # legacy records before backfill. A missing field cannot prove demotion.
+        with self.assertRaisesRegex(slots.Refused, "lacks the draining field"):
+            slots._check_drain_rollout([dict(legacy, id="g", state="running")])
+        owner = dict(legacy, id="g", state="running", draining=False)
+        slots._check_drain_rollout([owner])
+        backfill = {"cores": [0], "backfill": True}
+        for peer in (legacy, owner, dict(owner, state="suspended"), dict(owner, on_overdue="demote")):
+            with self.subTest(peer=peer):
+                for rest, chosen in (([peer], {0, 1, 2}), ([peer, backfill], {1, 2, 3})):
+                    self.assertEqual(slots._head_start(config, FREE, rest, head), (chosen, {2}))
+                    self.assertEqual(set(slots.available(config, FREE, rest, background=False)[:3]), chosen)
+                self.assertIsNone(admits(config, FREE, [holder, peer], [head, small], "b"))
+                self.assertIsNone(admits(config, FREE, [holder, peer], [head, flag], "b"))
+        # The leader can exit before the holder releases 1 and 3. Now the
+        # helper owns 2 exclusively, so the head needs the backfill's core.
+        drain = dict(owner, draining=True)
+        self.assertIsNone(admits(config, FREE, [holder, drain], [head, flag], "b"))
+        self.assertEqual(slots._head_start(config, FREE, [drain], head), ({0, 1, 3}, set()))
+        self.assertIsNone(slots._head_start(config, FREE, [drain, backfill], head))
+        self.assertEqual(slots.available(config, FREE, [drain, backfill], background=False), [1, 3])
+
+    def test_a_first_drain_still_allows_backfill_when_the_head_has_a_spare_core(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}
+        head = ticket("head", 3, None)
+        owner = {"cores": [2], "background": True, "draining": False, "state": "running"}
+        claims = [{"cores": [1, 3, 4]}, owner]
+        small = ticket("b", 1, core_pool=[0], on_overdue="flag", backfill_policy=0)
+        self.assertEqual(admits(config, FREE, claims, [head, small], "b"), [0])
+        # After the holder exits and 2 starts draining, 4 can replace 0.
+        rest = [dict(owner, draining=True), {"cores": [0], "backfill": True}]
+        self.assertEqual(slots._head_start(config, FREE, rest, head), ({1, 3, 4}, set()))
 
     def test_old_and_new_copies_agree_whichever_placed_the_background_claims(self):
         """A background claim placed by an old copy (front of the order) or a new one (far end): every copy's
