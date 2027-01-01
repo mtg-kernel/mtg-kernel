@@ -93,15 +93,19 @@ def record_launch(folder, key, claim, pid, digest):
 
 
 @contextmanager
-def transaction(*, timeout=5.0):
+def transaction(*, timeout=5.0, existing=None):
     """Serialize only queue bookkeeping. Never await CPUs or a child with a transaction open."""
     path = state_dir() / "dev-queue.sqlite3"
-    with closing(sqlite3.connect(path, timeout=timeout, isolation_level=None)) as db:
+    uri = path.as_uri() + ("?mode=rwc" if existing is None else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""CREATE TABLE IF NOT EXISTS requests(
-            id TEXT PRIMARY KEY, pid INTEGER NOT NULL, born INTEGER NOT NULL, lane TEXT NOT NULL,
-            work TEXT NOT NULL, policy TEXT NOT NULL, demand TEXT NOT NULL, active INTEGER NOT NULL)""")
+        if existing is None:
+            db.execute("""CREATE TABLE IF NOT EXISTS requests(
+                id TEXT PRIMARY KEY, pid INTEGER NOT NULL, born INTEGER NOT NULL, lane TEXT NOT NULL,
+                work TEXT NOT NULL, policy TEXT NOT NULL, demand TEXT NOT NULL, active INTEGER NOT NULL)""")
+        elif not os.path.samestat(existing, path.stat()):
+            raise ValueError("resource ledger was replaced")
         yield db
         db.commit()
 
@@ -323,6 +327,7 @@ def schedule(args, demand, command, argv, attempt=None):
     key = uuid.uuid4().hex
     while True:
         token = uuid.uuid4().hex if deadline is not None or args.no_room_token else ""
+        path = retry_path(token) if token else None
         context = dict(digest=digest, started=started, key=key, token=token)
         if deadline is not None and needs_supervisor():
             context["parent"] = slots.self_identity()
@@ -334,9 +339,8 @@ def schedule(args, demand, command, argv, attempt=None):
                 code = proc.wait()
         else:
             code = supervise(args, demand, command, limits, **context)
-        if code != slots.EXIT_HELD or not token or not present(retry_path(token)):
+        if code != slots.EXIT_HELD or path is None or not present(path):
             return code
-        path = retry_path(token)
         receipt = decode(slots.read_shared(path))
         if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
             raise slots.Refused("invalid prelaunch receipt")
@@ -363,6 +367,9 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
     returned = False
     result = cleanup_error = None
     reason = None
+    # A child can legitimately exit 3. A later binding conflict belongs to
+    # cleanup and must not replace that result while checking for a retry.
+    retry = retry_path(token) if token else None
 
     def check_wait():
         if parent and slots.process_state(*parent) != "alive":
@@ -383,9 +390,10 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
         acquired = time.monotonic()
         report(admitted=key, cores=claim["cores"], queued_seconds=round(acquired - started, 3))
 
+    request = (key, pid, born, args.lane, args.work_id, digest, json.dumps(asdict(demand)))
     with transaction() as db:
-        db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,0)",
-                   (key, pid, born, args.lane, args.work_id, digest, json.dumps(asdict(demand))))
+        db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,0)", request)
+        ledger = (state_dir() / "dev-queue.sqlite3").stat()
     try:
         while True:
             check_wait()
@@ -404,7 +412,7 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                                  wait_timeout=deadline - time.monotonic() if deadline is not None else None,
                                  max_seconds=args.max_seconds, on_overdue="kill")
                 returned = True
-                if code == slots.EXIT_HELD and token and present(retry_path(token)):
+                if code == slots.EXIT_HELD and retry is not None and present(retry):
                     return code
                 if args.cargo_cache and code == 0 and time.monotonic() < expires:
                     # The command and its postflight succeeded. Only optional
@@ -432,9 +440,13 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
         try:
             # The CPU mutex is no longer held. Allow a transient ledger
             # writer to finish without extending any admission or job limit.
-            with transaction(timeout=30.0 if returned else 5.0) as db:
-                db.execute("DELETE FROM requests WHERE id=? AND (active=0 OR ?)", (key, returned))
-        except (sqlite3.Error, OSError) as exc:
+            with transaction(timeout=30.0 if returned else 5.0, existing=ledger) as db:
+                deleted = db.execute("""DELETE FROM requests WHERE id=? AND pid=? AND born=? AND
+                                     lane=? AND work=? AND policy=? AND demand=? AND active=?""",
+                                     (*request, int(returned)))
+                if returned and deleted.rowcount != 1:
+                    raise ValueError("missing or changed active resource request")
+        except (sqlite3.Error, OSError, ValueError) as exc:
             if result is None:
                 # A prelaunch retry requires positive proof of cleanup.
                 raise

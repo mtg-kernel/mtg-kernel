@@ -15,6 +15,7 @@ import time
 import tomllib
 import unittest
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -709,11 +710,11 @@ class AdmissionTests(QueueCase):
             completed.append(claim_id)
             return 19
 
-        def locked(*, timeout=5):
+        def locked(*, timeout=5, existing=None):
             if completed:
                 self.assertEqual(timeout, 30)
                 raise sqlite3.OperationalError("database is locked")
-            return transaction(timeout=timeout)
+            return transaction(timeout=timeout, existing=existing)
 
         with patch.object(slots, "run", side_effect=finish), patch.object(queue, "report") as events, \
                 patch.object(queue, "transaction", side_effect=locked):
@@ -724,14 +725,71 @@ class AdmissionTests(QueueCase):
         self.assertEqual((last["cleanup_failed"], last["exit_code"]), (key, 19))
         self.assertNotIn("released", last)
 
+    def assert_cleanup_failure(self, disrupt, result):
+        def finish(*args, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            on_claim(dict(id=claim_id, cores=self.cpus[:1]))
+            (self.folder / f"claim-{claim_id}.json").unlink()
+            disrupt()
+            return result
+
+        with patch.object(slots, "run", side_effect=finish) as run, patch.object(queue, "report") as events:
+            self.assertEqual(queue.main(self.cli("--no-room-token", uuid.uuid4().hex)[4:]), result)
+        run.assert_called_once()
+        key = run.call_args.kwargs["claim_id"]
+        last = events.call_args.kwargs
+        self.assertEqual((last["cleanup_failed"], last["exit_code"]), (key, result))
+        self.assertFalse(any("released" in call.kwargs or "not_started" in call.kwargs
+                             for call in events.call_args_list))
+        return key
+
+    def test_binding_conflict_preserves_child_exit_three_and_holds(self):
+        state = self.root / "state"
+        state.mkdir()
+        site = self.root / "site.json"
+        slots.write_json(site, dict(version=queue.version(), cpu=resources.directory_identity(self.folder),
+                                    state=resources.directory_identity(state)))
+        (self.folder / "dev-queue.json").rename(state / "dev-queue.json")
+        with patch.object(queue, "SITE", site):
+            key = self.assert_cleanup_failure(self.save_policy, slots.EXIT_HELD)
+            (self.folder / "dev-queue.json").unlink()
+            self.assertEqual([(r["id"], r["active"]) for r in self.rows()], [(key, 1)])
+
+    def test_removed_ledger_is_not_recreated_at_release(self):
+        path = self.folder / "dev-queue.sqlite3"
+        old = self.folder / "old"
+        key = self.assert_cleanup_failure(lambda: path.rename(old), 19)
+        self.assertFalse(path.exists())
+        old.rename(path)
+        self.assertEqual([(r["id"], r["active"]) for r in self.rows()], [(key, 1)])
+
+    def test_replaced_ledger_with_identical_rows_cannot_attest_release(self):
+        path = self.folder / "dev-queue.sqlite3"
+        old = self.folder / "old"
+
+        def replace_ledger():
+            path.rename(old)
+            shutil.copyfile(old, path)
+
+        key = self.assert_cleanup_failure(replace_ledger, 0)
+        self.assertEqual([(r["id"], r["active"]) for r in self.rows()], [(key, 1)])
+
+    def test_changed_active_row_does_not_count_as_release(self):
+        def replace_owner():
+            with queue.transaction() as db:
+                db.execute("UPDATE requests SET born=1")
+
+        key = self.assert_cleanup_failure(replace_owner, 0)
+        self.assertEqual([(r["id"], r["born"]) for r in self.rows()], [(key, 1)])
+
     def test_no_retry_if_prelaunch_grant_could_not_be_released(self):
         transaction = queue.transaction
         token = uuid.uuid4().hex
 
-        def locked(*, timeout=5):
+        def locked(*, timeout=5, existing=None):
             if any(self.folder.glob("*.retry")):
                 raise sqlite3.OperationalError("database is locked")
-            return transaction(timeout=timeout)
+            return transaction(timeout=timeout, existing=existing)
 
         with patch.object(slots, "run", side_effect=self.lose_capacity) as run, \
                 patch.object(queue, "report") as events, \
@@ -743,6 +801,20 @@ class AdmissionTests(QueueCase):
         self.assertEqual(len(list(self.folder.glob("*.retry"))), 1)
         self.assertIn("refused", events.call_args.kwargs)
         self.assertFalse(any("not_started" in call.kwargs for call in events.call_args_list))
+
+    def test_missing_active_row_blocks_prelaunch_retry(self):
+        def lose_row(*args, **kwargs):
+            code = self.lose_capacity(*args, **kwargs)
+            with queue.transaction() as db:
+                db.execute("DELETE FROM requests")
+            return code
+
+        with patch.object(slots, "run", side_effect=lose_row) as run, patch.object(queue, "report") as events:
+            cmd = self.cli("--wait-timeout", "3", "--build-jobs", "1")
+            self.assertEqual(queue.main(cmd[4:]), slots.EXIT_REFUSED)
+        run.assert_called_once()
+        self.assertIn("missing or changed", events.call_args.kwargs["refused"])
+        self.assertEqual(len(list(self.folder.glob("*.retry"))), 1)
 
     def test_interrupted_owner_leaves_hold(self):
         def interrupt(*a, claim_id, on_claim, **kw):
@@ -1161,6 +1233,44 @@ class CargoTests(QueueCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 cargo.run(self.cache, ["cargo", "test"], build, queue.report, reuse=True, request=key)
             self.assertEqual(len(paths), 3)
+
+    def test_failed_receipt_write_or_close_never_publishes(self):
+        original = Path.open
+
+        def build(*, env, prepare):
+            prepare()
+            return SimpleNamespace(wait=lambda: 0)
+
+        for fault in ("write", "close"):
+            @contextmanager
+            def unreliable(path, *args, **kwargs):
+                with original(path, *args, **kwargs) as stream:
+                    if fault == "write":
+                        stream.write("{")
+                        raise OSError("full volume")
+                    yield stream
+                raise OSError("late flush failure")
+
+            with self.subTest(fault=fault), patch.object(cargo, "inputs", return_value="a" * 64), \
+                    patch.object(Path, "open", unreliable):
+                report = Mock()
+                key = uuid.uuid4().hex
+                self.assertEqual(cargo.run(self.cache, ["cargo", "test"], build, report,
+                                           reuse=True, request=key), 0)
+                self.assertEqual(report.call_args.kwargs["cache_error"], key)
+            self.assertFalse((self.cache / f"{key}.pending").exists())
+            cargo.publish(self.cache, key)
+            self.assertFalse(list(self.cache.glob("*.json")))
+
+    def test_unexpected_pending_receipt_prevents_launch(self):
+        key = uuid.uuid4().hex
+        pending = self.cache / f"{key}.pending"
+        pending.write_bytes(b"old")
+        start = Mock()
+        with patch.object(cargo, "inputs", return_value="a" * 64), self.assertRaisesRegex(ValueError, "existing"):
+            cargo.run(self.cache, ["cargo", "test"], start, queue.report, reuse=True, request=key)
+        start.assert_not_called()
+        self.assertEqual(pending.read_bytes(), b"old")
 
     def test_preparation_loses_permission_and_dirty_postflight(self):
         def stop(**kwargs):

@@ -58,13 +58,15 @@ those codes, so keep the events with its output.
 Allow the enclosing shell time for the queue wait, runtime, physical
 return and cleanup. A supervisor can wait up to 30 seconds for a ledger
 writer after returning its CPUs. Keep it running through cleanup.
-If the final ledger write fails, `cleanup_failed` carries the request ID
+Release requires deleting the matching active row in the original ledger.
+If that cannot be confirmed, `cleanup_failed` carries the request ID
 and exit status instead of `released`. Preserve the output and ask the
 operator to reconcile the hold. An exit without a matching release does
 not establish cleanup. Never resubmit a command on that basis.
 
-An I/O error publishing an optional cache receipt after a successful
-postflight emits `cache_error` without replacing the command's result.
+An I/O error writing or publishing an optional cache receipt after a
+successful postflight emits `cache_error` without replacing the command's
+result. Only a completely written and closed receipt can be published.
 Check the receipt before relying on reuse. A changed input during a run
 still invalidates the result.
 
