@@ -5,6 +5,8 @@
 
 #[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
 mod metamorph_copy;
+#[path = "eternal_cube_c8b_v1/animation.rs"]
+mod animation;
 
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
