@@ -1807,6 +1807,9 @@ fn try_drive(
         EternalOpV1::P2bV1(op) => {
             crate::eternal_premodern_p2b_v1::drive(state, continuation, op, path)
         }
+        EternalOpV1::P2dV1(op) => {
+            return crate::eternal_premodern_p2d_v1::drive(state, continuation, op, path);
+        }
         EternalOpV1::P3bV1(op) => {
             crate::eternal_premodern_p3b_v1::drive(state, continuation, op, path)
         }

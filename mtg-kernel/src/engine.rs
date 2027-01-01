@@ -12586,12 +12586,40 @@ fn effect_mana_plan(
     state: &GameState,
     nonartifact_cast: bool,
 ) -> Option<EffectManaPlan> {
+    effect_mana_plan_with(player, colored, generic, state, nonartifact_cast, &[])
+}
+
+/// `effect_mana_plan` if the player also used some of `damaging`, taps the
+/// plan never makes by itself. Only for asking whether a cost is payable.
+fn effect_mana_plan_with(
+    player: PlayerId,
+    colored: &[mana::ManaColor],
+    generic: u8,
+    state: &GameState,
+    nonartifact_cast: bool,
+    damaging: &[(ObjectId, mana::ManaColor)],
+) -> Option<EffectManaPlan> {
     let pips = colored
         .iter()
         .copied()
         .map(mana::Pip::Colored)
         .collect::<Vec<_>>();
     let mut sources = mana::gather_sources(player, state);
+    for &(id, color) in damaging {
+        match sources.iter_mut().find(|source| source.id == id) {
+            Some(source) if source.choices.contains(&color) => {}
+            Some(source) => source.choices.push(color),
+            None => sources.push(mana::ManaSource {
+                id,
+                choices: vec![color],
+                yield_per_tap: 1,
+                #[cfg(feature = "eternal-fixtures")]
+                granted_colors: 0,
+                #[cfg(feature = "popular-202612-fixtures")]
+                tablet_double: false,
+            }),
+        }
+    }
     // Preserve every predecessor plan when floating mana/repeatable taps suffice.
     if let Some(ordinary) =
         mana::can_pay_owned_from_sources(&pips, generic, player, state, &sources, nonartifact_cast)
@@ -12673,6 +12701,102 @@ pub(crate) fn can_pay_effect_mana(
     state: &GameState,
 ) -> bool {
     effect_mana_plan(player, colored, generic, state, false).is_some()
+}
+
+/// The mana abilities `player` can activate now that tap a permanent for one
+/// mana and deal damage to them (a painland's or a Talisman's colors). A plan
+/// never uses them: the player has to choose the damage.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+fn damaging_taps(player: PlayerId, state: &GameState) -> Vec<(ObjectId, mana::ManaColor)> {
+    let mut taps = Vec::new();
+    for &source in &state.players[player.index()].battlefield {
+        let Some(definition) = crate::full_text_v1::mana_definition(state, source) else {
+            continue;
+        };
+        let colors = definition
+            .additional_mana_abilities
+            .iter()
+            .filter(|additional| {
+                additional.mana_cost.generic == 0
+                    && additional.mana_cost.x_count == 0
+                    && additional.mana_cost.pips.is_empty()
+                    && additional.ability.cost == ManaAbilityCostDef::TapSelf
+                    && additional.ability.amount == ManaAbilityAmountDef::Fixed(1)
+                    && additional.ability.controller_damage > 0
+            })
+            .flat_map(|additional| additional.colors.iter().copied())
+            .collect::<Vec<_>>();
+        if colors.is_empty()
+            || !crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+        {
+            continue;
+        }
+        // Under Contamination the tap would not add the color it names.
+        #[cfg(feature = "eternal-fixtures")]
+        if replaced_mana_v1::replacement(state, source).is_some_and(|effect| effect.applies(false))
+        {
+            continue;
+        }
+        let choices = available_mana_ability_choices(player, source, state);
+        taps.extend(
+            colors
+                .into_iter()
+                .filter(|color| choices.contains(color))
+                .map(|color| (source, color)),
+        );
+    }
+    taps
+}
+
+/// The damaging taps that help `player` pay a cost `can_pay_effect_mana`
+/// refuses: after each of them the cost is payable, or is with more of them.
+/// Empty if the cost is payable without them, or not even with them. Reads
+/// only permanents and floating mana, never a hand.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn damaging_taps_for_effect_mana(
+    player: PlayerId,
+    colored: &[mana::ManaColor],
+    generic: u8,
+    state: &GameState,
+) -> Vec<(ObjectId, mana::ManaColor)> {
+    if can_pay_effect_mana(player, colored, generic, state) {
+        return Vec::new();
+    }
+    damaging_taps(player, state)
+        .into_iter()
+        .filter(|&(source, color)| {
+            // Try the activation on a copy, so that what it adds besides its
+            // own mana (Wild Growth) counts too.
+            let mut trial = state.clone();
+            activate_damaging_tap(&mut trial, player, source, color).is_ok()
+                && !step_bound_v1::work_exceeded_v1(&trial)
+                && effect_mana_plan_with(
+                    player,
+                    colored,
+                    generic,
+                    &trial,
+                    false,
+                    &damaging_taps(player, &trial),
+                )
+                .is_some()
+        })
+        .collect()
+}
+
+/// Activates a damaging tap the player chose while an effect asks for mana
+/// (CR 605.3a, 608.2g). Triggers and state-based actions wait for the end of
+/// the resolution, as with a Treasure in `pay_effect_mana`.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn activate_damaging_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: mana::ManaColor,
+) -> Result<(), String> {
+    if !damaging_taps(player, state).contains(&(source, color)) {
+        return Err(format!("{source} has no damaging tap for {color:?} now"));
+    }
+    activate_mana_ability_for_with_checkpoint(state, player, source, color, &[], false)
 }
 
 /// `can_pay_effect_mana` for the mana cost of casting a spell from a

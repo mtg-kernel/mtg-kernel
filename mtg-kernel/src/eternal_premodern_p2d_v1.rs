@@ -18,7 +18,8 @@
 //!   Triumph); a spell tax on every noncreature spell (Glowrider);
 //! - echo (702.30): the upkeep trigger exists only for a creature that came
 //!   under its controller's control since their last upkeep, and pays the
-//!   echo cost on resolution or sacrifices the creature;
+//!   echo cost on resolution or sacrifices the creature. If only mana that
+//!   deals damage to its controller can pay, they choose each such tap;
 //! - Veteran Brawlers' attack and block restrictions on untapped lands;
 //! - "destroy all enchantments", "X damage to each creature without flying
 //!   and each player", "destroy target artifact or land, it can't be
@@ -29,7 +30,7 @@ pub mod statics;
 pub(crate) mod targets;
 
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
-use crate::effect::{EffectOp, ExecCtx, PlayerRef};
+use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_legacy_e9a_v1::{battlefield, definition_name, live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{
@@ -41,7 +42,7 @@ use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
-use crate::step_bound_v1::{crossed_v1, ChargeV1};
+use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -124,13 +125,22 @@ pub enum P2dOpV1 {
     DonatedGuideEchoPayV1,
     /// A donated echo trigger retains the captured donor's cost after text changes.
     DonatedEchoPayV1 { donor_card_def: u16 },
+    /// Echo: tap `source` for `color` and take its damage, as the player
+    /// chose when asked to pay. Only the options of that question hold it.
+    EchoTapV1 {
+        source: ObjectLinkV4,
+        color: ManaColor,
+    },
 }
 
 impl P2dOpV1 {
-    /// Whether this leaf can yield a player decision by itself. The echo
-    /// choice is an `EffectOp::Choice`, not a leaf.
+    /// Whether this leaf can yield a player decision by itself. Paying echo
+    /// can ask which damaging mana to use.
     pub(crate) fn contains_player_choice(&self) -> bool {
-        false
+        matches!(
+            self,
+            Self::EchoPayV1 | Self::DonatedGuideEchoPayV1 | Self::DonatedEchoPayV1 { .. }
+        )
     }
 }
 
@@ -202,6 +212,73 @@ fn echo_choice(payment: P2dOpV1) -> EffectOp {
     EffectOp::Choice {
         controller: PlayerRef::Controller,
         options: vec![p2d(payment), p2d(P2dOpV1::EchoSacrificeV1)],
+    }
+}
+
+/// The question for a player who can pay an echo cost only with mana that
+/// deals damage to them: one option for each such tap, which then goes on
+/// with `again`, and `sacrifice` last. `None` if no such tap is needed or
+/// helps. The engine never makes one of these taps by itself.
+pub(crate) fn echo_mana_menu(
+    player: PlayerId,
+    (colors, generic): (&[ManaColor], u8),
+    again: &EffectOp,
+    sacrifice: EffectOp,
+    state: &GameState,
+) -> Option<EffectOp> {
+    let taps = crate::engine::damaging_taps_for_effect_mana(player, colors, generic, state);
+    if taps.is_empty() {
+        return None;
+    }
+    let options = taps
+        .into_iter()
+        .map(|(source, color)| {
+            EffectOp::Sequence(vec![
+                p2d(P2dOpV1::EchoTapV1 {
+                    source: live_link(state, source),
+                    color,
+                }),
+                again.clone(),
+            ])
+        })
+        .chain([sacrifice])
+        .collect();
+    Some(EffectOp::Choice {
+        controller: PlayerRef::Controller,
+        options,
+    })
+}
+
+/// `echo_mana_menu` after the answer `payment` to this module's echo choice.
+/// After a tap the same choice comes again, so the player can still decline.
+pub(crate) fn payment_mana_menu(
+    payment: &EffectOp,
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> Option<EffectOp> {
+    let EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::P2dV1(op))) = payment else {
+        return None;
+    };
+    echo_mana_menu(
+        ctx.controller,
+        payment_cost(op, ctx, state)?,
+        &echo_choice(op.clone()),
+        p2d(P2dOpV1::EchoSacrificeV1),
+        state,
+    )
+}
+
+/// The permanent and color an option of `echo_mana_menu` taps.
+pub(crate) fn menu_tap(option: &EffectOp) -> Option<(ObjectId, ManaColor)> {
+    let EffectOp::Sequence(steps) = option else {
+        return None;
+    };
+    match steps.first()? {
+        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::P2dV1(P2dOpV1::EchoTapV1 {
+            source,
+            color,
+        }))) => Some((source.object, *color)),
+        _ => None,
     }
 }
 
@@ -308,43 +385,79 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
                 destroy(ctx, state, land)?;
             }
         }
-        P2dOpV1::EchoPayV1 => {
-            // The ability retains its printed payment after its source leaves.
-            let cost = ctx
-                .ability_source_contract
-                .filter(|source| {
-                    source.source == ctx.source
-                        && source.controller == ctx.controller
-                        && source.zone == Zone::Battlefield
-                        && crate::engine::validate_historical_ability_source_contract(
-                            state, *source,
-                        )
-                        .is_ok()
-                })
-                .and_then(|source| CARD_DEFS.get(usize::from(source.card_def)))
-                .and_then(|definition| echo_cost(definition.name));
+        P2dOpV1::EchoPayV1 | P2dOpV1::DonatedGuideEchoPayV1 | P2dOpV1::DonatedEchoPayV1 { .. } => {
+            let cost = payment_cost(op, ctx, state);
             pay_or_sacrifice(ctx, state, cost);
         }
         P2dOpV1::EchoSacrificeV1 => echo_sacrifice(ctx, state),
-        P2dOpV1::DonatedGuideEchoPayV1 => {
-            pay_or_sacrifice(
-                ctx,
-                state,
-                echo_cost(crate::eternal_premodern_p2c_v1::KARMIC_GUIDE),
-            );
-        }
-        P2dOpV1::DonatedEchoPayV1 { donor_card_def } => {
-            let cost = CARD_DEFS
-                .get(usize::from(*donor_card_def))
-                .filter(|definition| {
-                    definition.is_executable()
-                        && definition.name != crate::eternal_premodern_p2c_v1::KARMIC_GUIDE
-                })
-                .and_then(|definition| echo_cost(definition.name));
-            pay_or_sacrifice(ctx, state, cost);
+        P2dOpV1::EchoTapV1 { source, color } => {
+            let current = state
+                .objects
+                .try_get(source.object)
+                .is_some_and(|live| live.zone_change_count == source.zone_change_count);
+            if !current
+                || crate::engine::activate_damaging_tap(
+                    state,
+                    ctx.controller,
+                    source.object,
+                    *color,
+                )
+                .is_err()
+            {
+                halt(state, ctx.source);
+            }
         }
     }
     crossed_v1(state)
+}
+
+/// Runs a leaf inside the resumable interpreter. An echo payment that needs
+/// damaging mana pushes the question which to use; the rest stages nothing.
+pub(crate) fn drive(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    op: &P2dOpV1,
+    path: Vec<u16>,
+) -> Result<bool, StopV1> {
+    if let Some(menu) = payment_mana_menu(&p2d(op.clone()), &continuation.ctx, state) {
+        continuation
+            .frames
+            .push(EffectFrame::Program { op: menu, path });
+        return Ok(false);
+    }
+    execute(op, &continuation.ctx, state)?;
+    Ok(false)
+}
+
+/// The echo cost the payment `op` asks for.
+fn payment_cost(
+    op: &P2dOpV1,
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> Option<(&'static [ManaColor], u8)> {
+    match op {
+        // The ability retains its printed payment after its source leaves.
+        P2dOpV1::EchoPayV1 => ctx
+            .ability_source_contract
+            .filter(|source| {
+                source.source == ctx.source
+                    && source.controller == ctx.controller
+                    && source.zone == Zone::Battlefield
+                    && crate::engine::validate_historical_ability_source_contract(state, *source)
+                        .is_ok()
+            })
+            .and_then(|source| CARD_DEFS.get(usize::from(source.card_def)))
+            .and_then(|definition| echo_cost(definition.name)),
+        P2dOpV1::DonatedGuideEchoPayV1 => echo_cost(crate::eternal_premodern_p2c_v1::KARMIC_GUIDE),
+        P2dOpV1::DonatedEchoPayV1 { donor_card_def } => CARD_DEFS
+            .get(usize::from(*donor_card_def))
+            .filter(|definition| {
+                definition.is_executable()
+                    && definition.name != crate::eternal_premodern_p2c_v1::KARMIC_GUIDE
+            })
+            .and_then(|definition| echo_cost(definition.name)),
+        _ => None,
+    }
 }
 
 fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaColor], u8)>) {

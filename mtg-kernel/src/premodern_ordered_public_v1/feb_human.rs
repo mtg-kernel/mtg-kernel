@@ -301,8 +301,17 @@ pub(super) fn guide_echo_menu(
     let (pending, path, options) = pending_generic_options(state, viewer)?;
     let item = &pending.resolving_item;
     let captured = item.v4.ability_source_contract?;
+    // A damaging tap of the mana question leads back to the first question.
+    let rounds = path.chunks_exact(3);
+    let asks_for_mana = match rounds.remainder() {
+        [] => false,
+        [0] => true,
+        _ => return None,
+    };
     if item.kind != StackItemKind::TriggeredAbility
-        || !path.is_empty()
+        || rounds
+            .into_iter()
+            .any(|round| round[0] != 0 || round[2] != 1)
         || captured.zone != Zone::Battlefield
         || captured.controller != viewer
         || captured.source != item.source
@@ -329,9 +338,20 @@ pub(super) fn guide_echo_menu(
     else {
         return None;
     };
-    if options != canonical.as_slice() {
+    let taps = if asks_for_mana {
+        let menu = echo::payment_mana_menu(canonical.first()?, &pending.ctx, state)?;
+        if !matches!(&menu, EffectOp::Choice { options: offered, .. } if offered == options) {
+            return None;
+        }
+        let (_, taps) = options.split_last()?;
+        taps.iter()
+            .map(echo::menu_tap)
+            .collect::<Option<Vec<_>>>()?
+    } else if options == canonical.as_slice() {
+        Vec::new()
+    } else {
         return None;
-    }
+    };
     crate::engine::validate_historical_ability_source_contract(state, captured).ok()?;
     effect::validate_pending_effect_choice(state).ok()?;
 
@@ -344,7 +364,7 @@ pub(super) fn guide_echo_menu(
         .collect();
     let payment = format!("{{{generic}}}{colored_cost}");
     let live = crate::eternal_premodern_p1a_v1::live_ability_source(&pending.ctx, state);
-    let labels = match live {
+    let mut labels = match live {
         Some(live) if state.objects.get(live).controller == viewer => vec![
             format!("Pay {payment} to keep {name} (Karmic Guide echo, sacrifice if unpaid)"),
             format!("Sacrifice {name} (Karmic Guide echo)"),
@@ -358,6 +378,18 @@ pub(super) fn guide_echo_menu(
             format!("Decline Karmic Guide echo from {name} (original source left)"),
         ],
     };
+    if asks_for_mana {
+        let taps = taps
+            .into_iter()
+            .map(|(permanent, color)| {
+                let permanent = public_name(&rl::card_ref(state, permanent).ok()?).ok()?;
+                Some(format!(
+                    "Tap {permanent} for {{{color:?}}} and take its damage (Karmic Guide echo)"
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        labels.splice(..1, taps);
+    }
     Some(NativeEffectOptionMenu { source, labels })
 }
 
