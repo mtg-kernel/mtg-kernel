@@ -570,6 +570,68 @@ fn offered(state: &mut GameState, source: ObjectId) -> Vec<u8> {
         .collect()
 }
 
+/// The printed slots precede Longbow's slot in the controller's action.
+/// They must not show up in the opponent's view of the shot (708.2, 708.5).
+#[test]
+fn issue1506_a_longbow_shot_does_not_reveal_a_manifests_printed_abilities() {
+    use mtg_kernel::infoset_v1::{export_reveal_v4, export_v2, export_v3, ExportInputV1};
+    use mtg_kernel::rl::{observe_policy_v5, policy_legal_action_candidates_v5};
+
+    for player in [P0, P1] {
+        let viewer = player.opponent();
+        let (mut games, hidden) = face_down_games(player, HIDDEN);
+        for (state, other) in games.iter_mut().zip(HIDDEN.into_iter().rev()) {
+            dress_down(state);
+            equip_longbow(state, hidden);
+            let index = offered(state, hidden)[0];
+            activate(state, hidden, index, &[Target::Player(viewer)]);
+            settled(state);
+            assert_eq!(state.players[viewer.index()].life, 19);
+            assert_eq!(state.objects.get(hidden).v4.ability_uses_this_turn.len(), 1);
+            // The same two cards trade places between library and battlefield.
+            put(state, player, other, Zone::Library);
+            put(state, viewer, "Lightning Bolt", Zone::Hand);
+            pool(state, viewer, &[R], 0);
+            act(state, Action::Pass);
+            assert!(matches!(
+                next(state),
+                Decision::CastSpellOrPass { player: p, .. } if p == viewer
+            ));
+        }
+        let mut decks = [Vec::new(), Vec::new()];
+        for (_, card) in games[0].objects.iter() {
+            decks[card.owner.index()].push(card.card_def);
+        }
+        let seen = |state: &GameState| {
+            let input = ExportInputV1 {
+                state,
+                journal: state.observation_journal.notes(),
+                viewer,
+                decklists: [&decks[0], &decks[1]],
+                marks: None,
+            };
+            // Active manifests currently refuse export for a nonlooker.
+            let exports = [
+                export_v2(&input),
+                export_v3(&input),
+                export_reveal_v4(&input),
+            ]
+            .map(|result| result.map(|out| out.bytes));
+            let mut surface = PolicySurfaceV5::new();
+            let mut game = state.clone();
+            let decision = surface.next_decision(&mut game).unwrap();
+            assert_eq!(decision.actor(&game), Some(viewer));
+            let actions = policy_legal_action_candidates_v5(&decision, &surface, &game).unwrap();
+            let view = observe_policy_v5(&game, &surface, viewer, 0, 0, 0, 1).unwrap();
+            (view, actions, exports)
+        };
+        let first = seen(&games[0]);
+        for game in [&games[1], &restored(&games[0]), &restored(&games[1])] {
+            assert_eq!(seen(game), first);
+        }
+    }
+}
+
 /// An older save can be in the middle of using an earlier Viridian Longbow on a
 /// face-down Brainstorm under Dress Down. While its target is chosen the loaded game
 /// stops, and nothing was paid. On the stack the ability resolves (113.7a). A later

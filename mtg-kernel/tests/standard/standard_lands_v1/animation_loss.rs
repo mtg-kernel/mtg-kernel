@@ -131,6 +131,11 @@ impl Scene {
 
     /// All `blockers` block, and both players pass until combat damage.
     fn block(&mut self) {
+        self.declare_blocks();
+        self.game.pass_both();
+    }
+
+    fn declare_blocks(&mut self) {
         self.game.pass_both();
         assert!(matches!(
             self.game.decision,
@@ -138,7 +143,6 @@ impl Scene {
         ));
         let blocks = self.blockers.iter().map(|&id| (id, self.land)).collect();
         self.game.act(Action::DeclareBlockers(blocks));
-        self.game.pass_both();
     }
 
     fn check_zones(&self, land: Zone, blocker: Zone) {
@@ -363,21 +367,73 @@ fn issue1840_an_older_save_at_a_vinestalks_wrong_division_stops() {
             .suppressed_by
             .push(TidebinderSuppressionV1 { source, timestamp });
 
-        for mut loaded in [old.clone(), reload(&old)] {
-            let mut answered = loaded.clone();
-            assert!(engine::step(&mut answered, LOWER_HALF).is_err());
-            assert!(matches!(
-                engine::advance_until_decision(&mut loaded),
-                Decision::Halted {
-                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                    ..
-                }
-            ));
-            for state in [&answered, &loaded] {
-                assert_eq!(state.players[opponent.index()].life, 20);
-                let elves = state.objects.get(scene.blockers[0]);
-                assert_eq!((elves.zone, elves.damage), (Zone::Battlefield, 0));
+        check_stale_split(&old, opponent, scene.blockers[0]);
+    }
+}
+
+/// The real counter leaves the Elves 1/1. Model the old Standard driver's
+/// trample mistake only while it builds the split, then put the actual
+/// Tidebinder effect back before saving or answering.
+#[test]
+fn issue1840_an_older_vinestalk_split_after_tidebinder_countered_the_trigger_stops() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut scene = Scene::new(player, VINESTALK, &["Llanowar Elves"]);
+        let elves = scene.blockers[0];
+        scene.attack(Target::Object(elves));
+        scene.tidebinder(true);
+        scene.declare_blocks();
+        assert_eq!(engine::effective_toughness(&scene.game.live, elves), 1);
+        let land = scene.land;
+        let suppression = |state: &mut GameState| {
+            state
+                .objects
+                .get_mut(land)
+                .v4
+                .creature_upgrade
+                .as_mut()
+                .unwrap()
+                .suppressed_by
+                .pop()
+                .unwrap()
+        };
+        let effect = suppression(&mut scene.game.live);
+        assert_eq!(effect.source.object, scene.tidebinder);
+        assert_eq!(suppression(&mut scene.game.restored), effect);
+        scene.game.pass_both();
+        assert!(matches!(
+            scene.game.decision,
+            Decision::ChooseCombatDamageRange {
+                player: p, recipient: Target::Object(target), minimum: 1, maximum: 5, ..
+            } if p == player && target == elves
+        ));
+        let mut old = scene.game.live;
+        old.objects
+            .get_mut(land)
+            .v4
+            .creature_upgrade
+            .as_mut()
+            .unwrap()
+            .suppressed_by
+            .push(effect);
+        check_stale_split(&old, player.opponent(), elves);
+    }
+}
+
+fn check_stale_split(old: &GameState, opponent: PlayerId, blocker: ObjectId) {
+    for mut loaded in [old.clone(), reload(old)] {
+        let mut answered = loaded.clone();
+        assert!(engine::step(&mut answered, LOWER_HALF).is_err());
+        assert!(matches!(
+            engine::advance_until_decision(&mut loaded),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
             }
+        ));
+        for state in [&answered, &loaded] {
+            assert_eq!(state.players[opponent.index()].life, 20);
+            let elves = state.objects.get(blocker);
+            assert_eq!((elves.zone, elves.damage), (Zone::Battlefield, 0));
         }
     }
 }
