@@ -1,6 +1,6 @@
-//! #1821: Karn, the Great Creator's +1 or a Tezzeret, Cruel Captain emblem animates a
-//! permanent under Swift Reconfiguration. Both change card types, so the later one
-//! wins (613.1d, 613.7).
+//! #1821: Karn, the Great Creator's +1, a Tezzeret, Cruel Captain emblem or The
+//! Fantasticar's own trigger animates a permanent under Swift Reconfiguration. All of
+//! them change card types, so the later one wins (613.1d, 613.7).
 
 use super::*;
 use std::cell::Cell;
@@ -74,16 +74,27 @@ fn disenchant(state: &mut GameState, player: PlayerId, target: ObjectId) {
     assert_eq!(zone(state, target), Zone::Graveyard);
 }
 
+/// `player` casts the permanent `name` in a main phase, and it resolves.
+fn enter(
+    state: &mut GameState,
+    player: PlayerId,
+    name: &str,
+    mana: (&[ManaColor], u8),
+    targets: &[Target],
+) -> ObjectId {
+    let card = put(state, player, name, Zone::Hand);
+    pool(state, player, mana.0, mana.1);
+    cast(state, card, targets);
+    settled(state);
+    assert_eq!(zone(state, card), Zone::Battlefield);
+    card
+}
+
 /// `me` has the emblem from Tezzeret's -7, and three Moxen.
 fn emblem(state: &mut GameState, me: PlayerId) {
-    let tezzeret = put(state, me, "Tezzeret, Cruel Captain", Zone::Hand);
-    pool(state, me, &[], 3);
-    cast(state, tezzeret, &[]);
-    settled(state);
+    let tezzeret = enter(state, me, "Tezzeret, Cruel Captain", (&[], 3), &[]);
     for name in ["Mox Pearl", "Mox Jet", "Mox Ruby"] {
-        let mox = put(state, me, name, Zone::Hand);
-        cast(state, mox, &[]);
-        settled(state);
+        enter(state, me, name, (&[], 0), &[]);
     }
     activate(state, tezzeret, 2, &[]);
     settled(state);
@@ -108,10 +119,7 @@ fn emblem_targets(state: &mut GameState, target: ObjectId) {
 
 /// `me` casts Karn, whose +1 animates `target`.
 fn karn_animates(state: &mut GameState, me: PlayerId, target: ObjectId) {
-    let karn = put(state, me, "Karn, the Great Creator", Zone::Hand);
-    pool(state, me, &[], 4);
-    cast(state, karn, &[]);
-    settled(state);
+    let karn = enter(state, me, "Karn, the Great Creator", (&[], 4), &[]);
     activate(state, karn, 0, &[Target::Object(target)]);
     settled(state);
 }
@@ -251,10 +259,9 @@ fn issue1821_each_animation_keeps_its_own_place_between_two_auras() {
             let mut bared = state.clone();
             disenchant(&mut bared, me, newer);
             assert_animated(&bared, host, ROBOT, 3);
-            // Without any Aura it has its own creature types again.
+            // "Becomes a Robot artifact creature" replaced its own creature types.
             disenchant(&mut bared, me, older);
-            let types = [Subtype::Elf, Subtype::Druid, Subtype::Robot];
-            assert_animated(&bared, host, &types, 3);
+            assert_animated(&bared, host, &[Subtype::Robot], 3);
 
             pass_until(&mut state, |state| state.step == Step::Main2);
             karn_animates(&mut state, me, host);
@@ -294,6 +301,32 @@ fn issue1821_a_later_robot_dies_as_a_creature() {
     }
 }
 
+/// The same position as an older program saved it: without the record, and with the
+/// timestamp of the record still free.
+fn older_save(state: &GameState, field: &str) -> GameState {
+    let mut saved = serde_json::to_value(state).unwrap();
+    let c9b = saved["eternal_v1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("c9b")
+        .unwrap();
+    let c9b = c9b.as_object().unwrap();
+    assert_eq!(c9b.keys().collect::<Vec<_>>(), [field]);
+    let row = c9b[field][0].as_array().unwrap();
+    let timestamp = row.last().unwrap().as_u64().unwrap();
+    assert_eq!(state.engine.next_effect_timestamp, timestamp + 1);
+    saved["engine"]["next_effect_timestamp"] = timestamp.into();
+    let older: GameState = serde_json::from_value(saved.clone()).unwrap();
+    // Loading and saving it again adds nothing, and its hash has no trace of a record.
+    assert_eq!(serde_json::to_value(&older).unwrap(), saved);
+    let mut cleared = state.clone();
+    cleared.engine.next_effect_timestamp = timestamp;
+    cleared.eternal_v1.as_mut().unwrap().c9b = Default::default();
+    assert_eq!(older.state_hash(), cleared.state_hash());
+    assert_ne!(older.state_hash(), state.state_hash());
+    older
+}
+
 /// A save from before these records doesn't say which effect is older. The permanent
 /// stays what it was there, a noncreature, until it is animated again.
 #[test]
@@ -304,13 +337,176 @@ fn issue1821_an_older_save_keeps_the_aura_in_front() {
         let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
         reconfigure(&mut state, me, host);
         emblem_targets(&mut state, host);
-        let mut saved = serde_json::to_value(&state).unwrap();
-        let c9b = saved["eternal_v1"]["c9b"].as_object_mut().unwrap();
-        assert!(c9b.remove("robots_after_reconfig").is_some());
-        let mut older: GameState = serde_json::from_value(saved).unwrap();
+        let mut older = older_save(&state, "robots_after_reconfig");
         assert_vehicle(&older, host);
         emblem_targets(&mut older, host);
         assert_animated(&older, host, ROBOT, 6);
+
+        let mut state = start(me);
+        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
+        reconfigure(&mut state, me, angler);
+        karn_animates(&mut state, me, angler);
+        let mut older = older_save(&state, "karn_after_reconfig");
+        assert_vehicle(&older, angler);
+        pass_until(&mut older, |state| state.active_player != me);
+        pass_until(&mut older, |state| {
+            state.active_player == me && state.step == Step::Main1
+        });
+        assert_vehicle(&older, angler);
+        karn_animates(&mut older, me, angler);
+        assert_animated(&older, angler, &[Subtype::Vehicle], 7);
+    }
+}
+
+/// A record without the animation that it belongs to can only come from an edited save.
+/// It does nothing.
+#[test]
+fn issue1821_a_record_without_its_animation_does_nothing() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
+        reconfigure(&mut state, me, host);
+        let mut robot = state.clone();
+        emblem_targets(&mut robot, host);
+        robot.eternal_v1.as_mut().unwrap().vintage.robots.clear();
+        karn_animates(&mut state, me, host);
+        state
+            .eternal_v1
+            .as_mut()
+            .unwrap()
+            .vintage
+            .karn_animated
+            .clear();
+        for state in [robot, state] {
+            for state in both(&state) {
+                assert!(serde_json::to_value(&state).unwrap()["eternal_v1"]
+                    .get("c9b")
+                    .is_some());
+                assert_vehicle(&state, host);
+            }
+        }
+    }
+}
+
+/// The opponent's Karn animates `me`'s Vehicle, which attacks in `me`'s turn. The effect
+/// ends as the opponent's next turn begins.
+#[test]
+fn issue1821_the_opponents_karn_animates_until_their_next_turn() {
+    for me in [P0, P1] {
+        let them = me.opponent();
+        let mut state = start(me);
+        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
+        reconfigure(&mut state, me, angler);
+        pass_until(&mut state, |state| {
+            state.active_player == them && state.step == Step::Main1
+        });
+        karn_animates(&mut state, them, angler);
+        for mut state in both(&state) {
+            assert_animated(&state, angler, &[Subtype::Vehicle], 7);
+            pass_until(&mut state, |state| {
+                state.active_player == me && state.step == Step::Main1
+            });
+            for mut state in both(&state) {
+                assert_animated(&state, angler, &[Subtype::Vehicle], 7);
+                attack_with(&mut state, vec![angler], |_, _| None);
+                assert_eq!(life(&state, them), 13);
+                pass_until(&mut state, |state| state.active_player == them);
+                assert_vehicle(&state, angler);
+            }
+        }
+    }
+}
+
+/// The Robot has a record and the Aura is gone. Karn's later +1 still sets the size:
+/// Gurmag Angler has mana value 7 and three counters. To be a target for Karn, it is
+/// Imprisoned in the Moon and an artifact through Mycosynth Lattice for a while.
+#[test]
+fn issue1821_karn_after_the_aura_has_left_is_newer_than_the_robot() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
+        let swift = reconfigure(&mut state, me, angler);
+        emblem_targets(&mut state, angler);
+        disenchant(&mut state, me, swift);
+        assert_animated(&state, angler, &[Subtype::Robot], 3);
+        pass_until(&mut state, |state| state.step == Step::Main2);
+        let target = [Target::Object(angler)];
+        let moon = enter(
+            &mut state,
+            me,
+            "Imprisoned in the Moon",
+            (&[ManaColor::U], 2),
+            &target,
+        );
+        enter(&mut state, me, "Mycosynth Lattice", (&[], 6), &[]);
+        for mut state in both(&state) {
+            karn_animates(&mut state, me, angler);
+            disenchant(&mut state, me, moon);
+            for mut state in both(&state) {
+                assert_animated(&state, angler, &[Subtype::Robot], 10);
+                pass_until(&mut state, |state| state.active_player != me);
+                pass_until(&mut state, |state| state.active_player == me);
+                assert_animated(&state, angler, &[Subtype::Robot], 3);
+            }
+        }
+    }
+}
+
+/// Unable to Scream makes its host a 0/2 Toy artifact creature in addition to its other
+/// types, so a Robot stays one.
+#[test]
+fn issue1821_unable_to_scream_adds_to_a_later_robot() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        emblem(&mut state, me);
+        let host = put(&mut state, me, "Elvish Mystic", Zone::Battlefield);
+        reconfigure(&mut state, me, host);
+        emblem_targets(&mut state, host);
+        pass_until(&mut state, |state| state.step == Step::Main2);
+        let target = [Target::Object(host)];
+        enter(
+            &mut state,
+            me,
+            "Unable to Scream",
+            (&[ManaColor::U], 0),
+            &target,
+        );
+        for state in both(&state) {
+            assert!(is(&state, host, CardType::Creature));
+            let types = [Subtype::Vehicle, Subtype::Robot, Subtype::Toy];
+            assert_subtypes(&state, host, &types);
+            assert_eq!(power_toughness(&state, host), (3, 5));
+        }
+    }
+}
+
+/// The Fantasticar becomes a creature until end of turn whenever its controller casts a
+/// noncreature spell, Swift Reconfiguration included. That first trigger resolves before
+/// the Aura, and the next one after it.
+#[test]
+fn issue1821_the_fantasticar_animates_itself_again_under_the_aura() {
+    for me in [P0, P1] {
+        let mut state = start(me);
+        let car = put(&mut state, me, "The Fantasticar", Zone::Battlefield);
+        let animating = |state: &mut GameState, name: &str, mana: &[ManaColor], on: &[Target]| {
+            let card = put(state, me, name, Zone::Hand);
+            pool(state, me, mana, 0);
+            cast(state, card, on);
+            settle_option(state, 0);
+            assert_eq!(zone(state, card), Zone::Battlefield);
+        };
+        animating(&mut state, SWIFT, &[ManaColor::W], &[Target::Object(car)]);
+        for mut state in both(&state) {
+            assert_vehicle(&state, car);
+            animating(&mut state, "Mox Pearl", &[], &[]);
+            for mut state in both(&state) {
+                assert_animated(&state, car, &[Subtype::Vehicle], 4);
+                pass_until(&mut state, |state| state.active_player != me);
+                assert_vehicle(&state, car);
+            }
+        }
     }
 }
 
@@ -367,8 +563,7 @@ fn issue1821_a_land_that_is_a_robot_vehicle_has_no_land_mana() {
             disenchant(&mut state, me, swift);
             assert!(is(&state, arbor, CardType::Land));
             assert!(is(&state, arbor, CardType::Creature));
-            let types = [Subtype::Forest, Subtype::Dryad, Subtype::Robot];
-            assert_subtypes(&state, arbor, &types);
+            assert_subtypes(&state, arbor, &[Subtype::Forest, Subtype::Robot]);
             assert_eq!(tap_for_green(&state, arbor), Some(1));
         }
     }
@@ -389,10 +584,14 @@ fn issue1821_a_figure_and_a_robot_apply_in_timestamp_order_under_the_aura() {
         };
         become_spirit(&mut state);
         assert_eq!(power_toughness(&state, figure), (2, 2));
-        reconfigure(&mut state, me, figure);
+        let swift = reconfigure(&mut state, me, figure);
         emblem_targets(&mut state, figure);
         for mut state in both(&state) {
             assert_animated(&state, figure, ROBOT, 3);
+            let mut bared = state.clone();
+            disenchant(&mut bared, me, swift);
+            assert_animated(&bared, figure, &[Subtype::Robot], 3);
+
             become_spirit(&mut state);
             let types = [Subtype::Vehicle, Subtype::Kithkin, Subtype::Spirit];
             assert_animated(&state, figure, &types, 5);
