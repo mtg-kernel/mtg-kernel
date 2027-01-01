@@ -382,7 +382,10 @@ fn issue1557_load_refuses_a_mark_that_does_not_fit() {
 fn issue1557_tapped_absorbing_man_keeps_the_ability_until_untap() {
     for actor in [P0, P1] {
         let (mut state, [man, stage, sea]) = man_copies_the_land(actor, true);
-        act(&mut state, Action::ActivateManaAbilityChoice(man, ManaColor::U));
+        act(
+            &mut state,
+            Action::ActivateManaAbilityChoice(man, ManaColor::U),
+        );
         for state in [reload(&state), state.clone()] {
             assert!(state.objects.get(man).tapped);
             let mut save = serde_json::to_value(&state).unwrap();
