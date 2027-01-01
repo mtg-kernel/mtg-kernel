@@ -566,9 +566,7 @@ fn left_as_land(
         && crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
             .is_some_and(|departed| {
                 !crate::eternal_legacy_e9a_v1::left_as_creature(state, object, departed)
-                    && !crate::eternal_cube_c9b_v1::may_have_left_reconfigured(
-                        state, events, object, departed,
-                    )
+                    && !crate::eternal_cube_c9b_v1::may_have_left_reconfigured(state, events)
             })
 }
 
