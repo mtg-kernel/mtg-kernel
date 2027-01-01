@@ -932,7 +932,9 @@ fn live_storm_markers_v1(
 }
 
 /// The rows on the stack and the one that resolves.
-fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
+pub(super) fn waiting_rows_v1(
+    state: &GameState,
+) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
     let resolving = state.engine.pending_effect.iter();
     state
         .stack

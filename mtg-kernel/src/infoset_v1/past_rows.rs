@@ -5,7 +5,7 @@
 //! names, and refuses them. In all versions a row goes when the viewer has lost
 //! its card.
 
-use super::export::contract_incarnations;
+use super::export::{contract_incarnations, waiting_rows_v1};
 use super::projection::ProjectionV1;
 use super::rewrite::parse_tag;
 use super::{ExportErrorV1, RefusalCodeV1};
@@ -177,9 +177,9 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 }
 
 /// Lists in which each row is about one card, or about a card and the source
-/// of an effect on it, as they were at one time. The engine reads such a row
-/// only while the card is still that object or, for a spell, the permanent it
-/// became. So it never reads one about a card that has been hidden since. When
+/// of an effect on it, as they were at one time. The engine can still read
+/// the row for a current object or a waiting ability, including the cast
+/// of the permanent whose ability waits even after it has left play. When
 /// the same card is played again, most lists replace its old row. A row that
 /// stayed would tell that it was the other one of two equal cards.
 const PAST_ROWS_V1: [&str; 26] = [
@@ -256,7 +256,25 @@ pub(super) fn drop_lost_rows(
         let Some(rows) = tagged.pointer_mut(path).and_then(Value::as_array_mut) else {
             continue;
         };
+        // Raptor and Phlage look back from their battlefield contracts
+        // to the spell that entered. No other list gets this exception.
+        let cast = matches!(
+            path,
+            "/eternal_v1/e5b/hand_casts" | "/eternal_v1/e5b/escaped_casts"
+        );
+        let still_needed = |(card, count)| {
+            waiting_rows_v1(state)
+                .filter_map(|item| item.v4.ability_source_contract)
+                .any(|source| {
+                    source.source == card
+                        && source.zone == crate::state::Zone::Battlefield
+                        && source.zone_change_count.checked_sub(1) == Some(count)
+                })
+        };
         rows.retain(|row| {
+            if cast && link(row).is_some_and(still_needed) {
+                return true;
+            }
             let named = [row.get("host"), row.get("land"), row.get("spell")];
             let parts = [Some(row), row.get(0), row.get(1)];
             let mut parts = named.into_iter().chain(parts).flatten();
