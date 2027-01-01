@@ -2920,6 +2920,72 @@ class BoundedDelayBackfillTests(unittest.TestCase):
         self.assertEqual(cores, [0])
         self.assertEqual(terms["delays_head"], "head")
 
+    def test_a_drain_can_narrow_to_an_outside_guarantee_and_still_consume_the_reserve(self):
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        kill = bounded("t", 1, on_overdue="kill")
+        demoted = {"cores": [2], "background": True}
+        # A failed narrowing left an extra core in the drain. Returning it can free
+        # an in-pool core or just enough budget, even though the drain keeps 2.
+        for config, pool, held in ((CONFIG4, [1, 3], [1, 2]),
+                                   ({**CONFIG4, "cores": [0, 1, 2, 3, 5], "keep_free": 2}, [1, 5], [2, 3])):
+            with self.subTest(pool=pool):
+                head = ticket("head", 2, 3600.0, core_pool=pool)
+                holder = {"cores": held, "guaranteed": [2], "shared": True, "draining": True,
+                          "on_overdue": "demote"}
+                self.assertEqual(slots._head_start(config, FREE, [demoted], head), (set(pool), set()))
+                self.assertIsNone(slots._head_start(config, FREE, [demoted, {"cores": [0]}], head))
+                self.assertIsNone(admits(config, FREE, [holder], [head, flag], "t"))
+                cores, terms = slots._backfill_cores(config, FREE, [holder], head, kill, now=1000.0)
+                self.assertEqual((cores, terms["delays_head"]), ([0], "head"))
+
+    def test_demoting_drainers_can_add_a_handoff_even_without_a_reserve(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}
+        head = ticket("head", 2, 3600.0)
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        claims = [{"cores": cores, "guaranteed": cores, "shared": True, "draining": True,
+                   "on_overdue": "demote"} for cores in ([1, 3], [2, 4])]
+        # Both demote before the head polls. Taking 0 would make it wait for a second owner.
+        demoted = [{"cores": claim["cores"], "background": True} for claim in claims]
+        self.assertEqual(slots._head_start(config, FREE, demoted, head), ({0, 1}, {1}))
+        self.assertEqual(slots._head_start(config, FREE, demoted + [{"cores": [0]}], head), ({1, 2}, {1, 2}))
+        for small in (flag, bounded("t", 1, on_overdue="kill"), bounded("t", 1, on_overdue="demote")):
+            with self.subTest(action=small["on_overdue"]):
+                self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+        # An initially background drainer also ends its exclusive drain on demotion.
+        background = {"cores": [2, 4], "background": True, "draining": True, "on_overdue": "demote"}
+        with self.subTest(background=True):
+            self.assertIsNone(admits(config, FREE, [claims[0], background], [head, flag], "t"))
+
+    def test_a_drainer_exit_can_expose_an_older_background_backfills_handoff(self):
+        config = {**CONFIG4, "keep_free": 0}
+        head = ticket("head", 1, core_pool=[1])
+        small = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        older = {"cores": [1], "background": True, "backfill": True, "state": "suspended",
+                 "delays_head": "earlier", "on_overdue": "demote", "overdue_action": "demote"}
+        drainer = {"cores": [1], "shared": True, "guaranteed": [1], "draining": True, "on_overdue": "demote"}
+        # Demotion alone hides the older handoff. On exit the head would take 1 without waiting.
+        self.assertIsNone(admits(config, FREE, [older, drainer], [head, small], "t"))
+        self.assertEqual(admits(config, FREE, [drainer], [head, small], "t"), [0])
+
+    def test_zero_reserve_handoff_checks_preserve_order_pools_and_the_proof_cap(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 4, 0], "keep_free": 0}
+        head = ticket("head", 2, 3600.0)
+        small = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        claims = [{"cores": cores, "draining": True, "background": True,
+                   "on_overdue": "demote"} for cores in ([1, 3], [2, 4])]
+        # With 0 last the head already takes 1 and 2 after both demotions.
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 2):  # four outcomes suffice without a reserve
+            self.assertEqual(admits(config, FREE, claims, [head, small], "t"), [0])
+            pooled = dict(head, core_pool=[1, 2, 3, 4])
+            self.assertEqual(admits(config, FREE, claims, [pooled, small], "t"), [0])
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 1):
+            self.assertIsNone(admits(config, FREE, claims, [head, small], "t"))
+        for action in ("kill", "demote"):
+            # When the head needs every core, an enforced limit can cover the backfill's own handoff.
+            cores, terms = slots._backfill_cores(config, FREE, claims, dict(head, cores_wanted=5),
+                                                bounded("t", 1, on_overdue=action), now=1000.0)
+            self.assertEqual((cores, terms["delays_head"], terms["deadline_mono"]), ([0], "head", 1060.0))
+
     def test_demotion_can_add_a_background_handoff_even_when_the_head_still_fits(self):
         config = {**CONFIG4, "cores": [1, 2, 3, 6, 5, 0]}
         background = {"cores": [6], "background": True}
@@ -5147,6 +5213,60 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertEqual(states, (["suspended"] * 2 if reached_disk else ["running"] * 2) + ["running"])
                 self.assertFalse(claim.exists())
 
+    def test_shutdown_retains_a_partial_handoff_across_a_failed_registry_check(self):
+        folder = slots.slots_dir()
+        claim = folder / f"claim-{'a' * 32}.json"
+        borrower = folder / "claim-borrower.json"
+
+        def unavailable():
+            slots.root_dir.side_effect = None
+            raise failure("registry unavailable")
+
+        def observe(now, record, tree):
+            nonlocal process
+            if now < 1.5:
+                return
+            self.assertIsNotNone(record, "released a surviving helper's claim")
+            if now == 1.5:
+                self.assertTrue(record["background"])
+                self.write("claim-borrower", {"id": "borrower", "cores": [7], "state": "running"})
+                tree.child = slots._PosixCommand(tree.start.return_value)
+                process = tree.child.process
+                process.returncode = process.wait.side_effect = None
+                process.wait.reset_mock()
+                process.wait.return_value = 23
+                suspend = tree.set_suspended.side_effect
+
+                def interrupt(stop):
+                    self.assertTrue(stop)
+                    tree.suspended = {120}  # interrupted before the stop was confirmed
+                    tree.set_suspended.side_effect = suspend
+                    raise KeyboardInterrupt
+
+                def partial_kill():
+                    slots.root_dir.side_effect = unavailable  # constructing the next mutex fails once
+
+                tree.set_suspended.side_effect = interrupt
+                tree.kill.side_effect = partial_kill
+                return
+            tree.kill.assert_called_once_with()
+            tree.child.process.wait.assert_not_called()
+            states.append((now, record["state"], bool(tree.suspended)))
+            if now == 2.5:
+                borrower.unlink()
+                members = tree.members.side_effect
+                tree.members.side_effect = lambda: None if slots.time.monotonic() == 3.0 else members()
+
+        for failure in (OSError, slots.Refused):
+            with self.subTest(failure=failure):
+                states, process = [], None
+                with self.assertRaises(KeyboardInterrupt):
+                    self.drain("demote", shared=False, system="posix", finish=4.0, observe=observe)
+                self.assertEqual(states, [(2.0, "running", True), (2.5, "suspended", True),
+                                          (3.0, "suspended", True), (3.5, "running", False)])
+                process.wait.assert_called_once_with()
+                self.assertFalse(claim.exists())
+
     def test_demotion_preserves_an_existing_background_handoff_until_the_borrower_exits(self):
         lender_id, borrower_id = "0" * 32, "a" * 32
         lender_path = slots.slots_dir() / f"claim-{lender_id}.json"
@@ -5726,6 +5846,78 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 143)
         self.assertEqual(interrupts, [15, 2])
         self.assertEqual([a for a in self.actions if a[0] != 19], [(9, 0.5), (18, 1.0), ("reap", 23)])
+
+    def check_deadline_interrupt(self, when, signum, *, refused=False):
+        self.member(120, "R")
+        handlers = {}
+        slots.signal.getsignal.side_effect = lambda sig: handlers.get(sig, slots.signal.SIG_DFL)
+        slots.signal.signal.side_effect = handlers.__setitem__
+        slots.signal.raise_signal.side_effect = lambda sig: handlers[sig](sig, None)
+        kill = self.tree.kill_members
+
+        def dispatch():
+            mutex = slots.Mutex.return_value
+            self.assertEqual(mutex.__enter__.call_count, mutex.__exit__.call_count)
+            if when == "entry":
+                handlers[signum](signum, None)
+            if when == "cleanup":
+                handlers[2](2, None)  # interrupted inside the emergency attempt
+            return kill(timeout=0.125)
+
+        def peek(*args):
+            if when == "ownership" and self.tree.kill_members.called:
+                self.api.waitid.side_effect = self.observe
+                handlers[signum](signum, None)
+            return self.observe(*args)
+
+        def deliver(group, sig):
+            self.assertIsNone(self.child.returncode)
+            if not refused:
+                self.signal(group, sig)
+            if when == "return":
+                handlers[signum](signum, None)
+            if refused:
+                raise PermissionError("signal refused")
+
+        def tick(delay):
+            self.assertIsNone(self.child.returncode)
+            self.advance(delay)
+            if self.now == 1.0 and when == "cleanup":
+                handlers[signum](signum, None)  # before the runner decides the deadline
+            if self.now == 1.5:
+                handlers[2](2, None)  # cleanup still owns the survivor
+                self.member(120, "Z")
+
+        self.tree.kill_members = MagicMock(side_effect=dispatch)
+        self.api.waitid.side_effect = peek
+        self.api.killpg.side_effect = deliver
+        slots.time.sleep.side_effect = tick
+        with self.assertRaises(SystemExit) as error:
+            self.run_claim()
+        self.assertEqual(error.exception.code, 128 + signum)
+        self.tree.kill_members.assert_called_once_with()
+        self.api.killpg.assert_called_once_with(110, 9)
+        self.child.wait.assert_called_once_with()
+        self.assertEqual(self.actions, ([] if refused else [(9, "owned")]) + [("reap", 23)])
+        self.assertEqual(self.now, 1.5 if refused else 1.0)
+
+    def test_sigint_at_deadline_kill_entry_cannot_skip_the_attempt(self):
+        self.check_deadline_interrupt("entry", 2)
+
+    def test_sigterm_during_the_deadline_ownership_check_cannot_skip_the_attempt(self):
+        self.check_deadline_interrupt("ownership", 15)
+
+    def test_sigterm_after_deadline_signal_delivery_cannot_repeat_the_attempt(self):
+        self.check_deadline_interrupt("return", 15)
+
+    def test_sigint_during_the_ownership_check_keeps_a_refused_kill_survivor(self):
+        self.check_deadline_interrupt("ownership", 2, refused=True)
+
+    def test_sigterm_after_a_refused_deadline_signal_keeps_the_survivor(self):
+        self.check_deadline_interrupt("return", 15, refused=True)
+
+    def test_sigint_inside_shutdown_cannot_skip_the_emergency_kill(self):
+        self.check_deadline_interrupt("cleanup", 15, refused=True)
 
     def test_interrupt_after_a_failed_deadline_kill_does_not_signal_the_group_twice(self):
         self.member(120, "R")

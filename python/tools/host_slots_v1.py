@@ -1273,13 +1273,14 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
 
 
 def _demoted_claim(claim: dict, pool: set[int], same_window: bool) -> dict | None:
-    """With a reserve, demotion can differ from both staying and ending. Cores outside the
-    head's pool still cost budget, and even a full overlap can change which owners must yield."""
+    """Demotion can change which owners must yield to the head. With a reserve,
+    retained cores outside the head's pool can also cost budget."""
     # Demotion ends a drain's exclusive hold, even when only helpers remain.
     if (pool and claim.get("on_overdue") == "demote"
             and (not claim.get("background") or claim.get("draining"))):
         cores = _guaranteed_cores(claim)
-        if pool.intersection(cores):
+        # A drain that finally narrows can free budget even entirely outside the pool.
+        if pool.intersection(cores) or len(cores) < len(held(claim)):
             # A demotion outside this delay window is background work the head would
             # also face without the proposed backfill.
             return {"cores": cores, "background": True, "backfill": same_window}
@@ -1318,14 +1319,19 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         return None
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
-    # With a reserve, check the handoffs and remaining budget after demotions too.
     pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
     check_demotion = bool(pool) and ticket.get("on_overdue") == "demote"
     outcomes, pending = [], []
+    drainer_handoffs = set()
     window_handoffs = set(cores) if check_demotion else set()
     for i, claim in enumerate(claims):
         same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
         demoted = _demoted_claim(claim, pool, same_window)
+        if (not config["keep_free"] and claim.get("draining") and claim.get("on_overdue") == "demote"
+                and not same_window):
+            # Without a reserve, demotion and exit expose the same cores in the
+            # same order. Check the possible handoffs in the release states below.
+            drainer_handoffs.update(_guaranteed_cores(claim))
         outcomes.append((claim, None, demoted) if demoted else (claim, None))
         if same_window:
             if demoted or claim.get("on_overdue") == "kill":
@@ -1353,6 +1359,10 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
                     continue
                 return None
         if not with_backfill[1] <= without[1] | window_handoffs:
+            return None
+        # A claim still holding these cores would keep them out of either placement.
+        # If it demotes instead of exiting, only newly chosen cores add handoffs.
+        if drainer_handoffs and drainer_handoffs.intersection(with_backfill[0] - without[0]):
             return None
     if not delays:
         return cores, None
@@ -2581,8 +2591,15 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
             if kill_pending:
                 # Outside the admission mutex: other runners keep admitting while this claim's own processes end.
                 kill_pending = False
-                kill_started = True
-                ended = tree.kill_members()   # its own job's members only, never this runner or another claim
+                # An interrupt between marking this attempt and signalling the pinned
+                # group must neither skip the kill nor make cleanup dispatch it twice.
+                signals = _HeldSignals() if isinstance(child, _PosixCommand) else None
+                try:
+                    kill_started = True
+                    ended = tree.kill_members()
+                finally:
+                    if signals is not None:
+                        signals.deliver()
                 with Mutex():
                     _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
                     if not ended:
@@ -2669,17 +2686,21 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
         elif child.returncode is None:
             if not kill_started:
                 tree.kill()
-            while _member_snapshot(tree) != []:
+            while True:
                 # A partial kill can leave a stopped helper. Keep any acknowledged
                 # handoff until the same locked check permits the survivor to run.
                 try:
-                    with Mutex():
-                        if _interrupted_conflict(tree, claim, claim_id, guard):
-                            _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
-                        else:
-                            _resume_tree_locked(tree, claim)
-                except OSError:
-                    pass  # a failed mutex or registry operation cannot authorize release
+                    members = _member_snapshot(tree)
+                    if members == []:
+                        break
+                    if members is not None:
+                        with Mutex():
+                            if _interrupted_conflict(tree, claim, claim_id, guard):
+                                _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
+                            else:
+                                _resume_tree_locked(tree, claim)
+                except (OSError, Refused):
+                    pass  # an unavailable registry cannot authorize resume or release
                 time.sleep(poll_seconds())
             child.process.wait()
         raise
