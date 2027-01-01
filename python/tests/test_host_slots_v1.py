@@ -5624,17 +5624,28 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertTrue(slots.claim_conflicts([1], True, "mine"))
 
     def test_a_blocked_demoted_owner_cannot_deadlock_a_shared_drain_and_its_borrower(self):
+        self.check_blocked_demoted_owner(draining=True)
+
+    def test_a_blocked_demoted_owner_cannot_deadlock_a_live_lender_and_its_borrower(self):
+        self.check_blocked_demoted_owner(draining=False)
+
+    def check_blocked_demoted_owner(self, *, draining):
         for order in (("b", "s", "d"), ("d", "s", "b")):
             original = {"id": "b", "cores": [0, 2], "state": "suspended", "background": True,
                         "overdue_action": "demote"}
             shared = {"id": "s", "cores": [0, 1], "state": "suspended", "shared": True,
-                      "guaranteed": [0], "draining": True}
+                      "guaranteed": [0], "draining": draining}
             borrower = dict(original, id="d", cores=[1, 2])
+            if not draining:
+                borrower.update(took_lent=[1], draining=False)
             owners = {"b": original, "s": shared, "d": borrower}
             claims = [owners[key] for key in order]
 
             def blocked(owner):
                 if owner is shared:
+                    if not draining:
+                        # While narrowing fails, S must stay stopped until it owes no cores.
+                        return bool(slots.give_back(shared, FREE, claims))
                     return slots._drain_conflict(MagicMock(cores=[0, 1]), Path("unused"), "s", [0],
                                                  False, True, True)
                 return slots.claim_conflicts(owner["cores"], True, owner["id"])
@@ -5659,6 +5670,115 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertTrue(blocked(original))
                 claims.remove(shared)
                 self.assertFalse(blocked(original))
+
+    def test_demoted_helper_finishes_while_a_live_shared_lender_cannot_narrow(self):
+        folder = slots.slots_dir()
+        lender_id = "5" * 32
+        path = folder / f"claim-{lender_id}.json"
+        timed = self.host / "TESTHOST.lock"
+        foreground = folder / "claim-foreground.json"
+        share = {"guaranteed": [5], "max_cores": 2, "pool": None}
+
+        def suspend_lender(stop):
+            lender.suspended = {100} if stop else set()
+            return True
+
+        def observe(now, record, tree):
+            self.assertEqual(record["took_lent"], [7])
+            self.assertEqual(record["state"], "suspended" if now in (0.0, 2.0, 3.0) else "running")
+            if now == 0.0:
+                # Startup waits for the lender's acknowledgment. The helper
+                # later needs a running poll to finish, even after demotion.
+                tree.start.assert_not_called()
+                members = tree.members.side_effect
+                tree.members.side_effect = lambda: [120] if tree.suspended else members()
+            else:
+                self.assertEqual(bool(tree.suspended), now in (2.0, 3.0))
+            if now >= 1.5:
+                self.assertTrue(record["background"])
+                self.assertFalse(record["draining"])
+            if now == 2.0:
+                timed.unlink()
+            if now == 3.0:
+                foreground.unlink()
+            # Poll S before or after D's demotion and each subsequent resume.
+            if now == 0.0 or now in ((1.0, 2.0, 3.0) if lender_first else (1.5, 2.5, 3.5)):
+                with slots.Mutex():
+                    self.assertFalse(slots._share_step(lender, path, lender_id, share, grow=False))
+                    lender.set_cores.assert_called_with([5])
+                    if now == 0.0:
+                        self.assertTrue(slots._acknowledge_suspension_locked(path, lender.set_suspended(True), False))
+                    current = slots.read_json(path)
+                    self.assertEqual((current["state"], current["draining"], current["cores"]),
+                                     ("suspended", False, [5, 7]))
+            if now == 1.5:
+                lock(self.host, cores=[7])
+            if now == 2.5:
+                self.write(foreground.stem, {"id": "foreground", "cores": [7], "state": "running"})
+
+        for system in ("nt", "posix"):
+            for lender_first in (False, True):
+                with self.subTest(system=system, lender_first=lender_first):
+                    self.write(path.stem, {"id": lender_id, "shared": True, "guaranteed": [5], "cores": [5, 7],
+                                           "state": "running", "draining": False})
+                    lender = MagicMock(cores=[5, 7], applied=[5, 7], suspended=set())
+                    lender.set_cores.return_value = False
+                    lender.set_suspended.side_effect = suspend_lender
+                    try:
+                        _, events, tree = self.drain("demote", shared=False, system=system, finish=4.0, observe=observe)
+                        self.assertEqual(events, [(1.5, {"action": "demote"})])
+                        tree.kill_members.assert_not_called()
+                        with patch.object(slots, "cpu_total", return_value=16), slots.Mutex():
+                            self.assertTrue(slots._share_step(lender, path, lender_id, share, grow=False))
+                            self.assertTrue(slots._resume_tree_locked(lender, path))
+                            self.assertFalse(lender.suspended)
+                            self.assertEqual(slots.read_json(path)["state"], "running")
+                    finally:
+                        path.unlink(missing_ok=True)
+                        timed.unlink(missing_ok=True)
+                        foreground.unlink(missing_ok=True)
+
+    def test_demoted_loan_eligibility_agrees_for_recovery_and_suspended_peers(self):
+        lender = {"id": "s", "cores": [0, 1], "guaranteed": [0], "shared": True, "draining": False}
+        borrower = {"id": "d", "cores": [1, 2], "background": True, "draining": False,
+                    "overdue_action": "demote", "took_lent": [1]}
+        peer = {"id": "z", "cores": [2], "background": True, "draining": False, "state": "suspended"}
+        path = slots.slots_dir() / "claim-d.json"
+        tree = MagicMock(cores=[1, 2])
+        self.write("claim-z", peer)
+        for s in ("running", "resuming", "suspended"):
+            for d in ("running", "resuming", "suspended"):
+                self.write("claim-s", dict(lender, state=s))
+                self.write(path.stem, dict(borrower, state=d))
+                with self.subTest(lender=s, borrower=d, check="recovery"), slots.Mutex():
+                    self.assertEqual(slots._interrupted_conflict(tree, path, "d", [1, 2]), s != "suspended")
+                with self.subTest(lender=s, borrower=d, check="peer"), slots.Mutex():
+                    # Z on 2 yields to an active D, or to a suspended D that can resume on 1.
+                    self.assertEqual(slots.claim_conflicts([2], True, "z"), d != "suspended" or s == "suspended")
+
+    def test_demotion_preserves_only_verified_loans_from_suspended_lenders(self):
+        lender = {"id": "s", "cores": [0, 1, 2], "guaranteed": [0], "shared": True,
+                  "state": "suspended", "draining": False}
+        borrower = {"id": "d", "cores": [1], "background": True, "state": "suspended", "draining": False,
+                    "overdue_action": "demote", "took_lent": [1]}
+        for claims in (
+                [lender], [lender, borrower, borrower],
+                [lender, dict(borrower, overdue_action="flag")],
+                [lender, dict(borrower, took_lent=None)],
+                [lender, dict(borrower, took_lent=[True])],
+                [lender, dict(borrower, took_lent=[2])],
+                [lender, dict(borrower, cores=[1, 2])],
+                [dict(lender, guaranteed=[1]), borrower],
+                [dict(lender, guaranteed=[9]), borrower],
+                [dict(lender, shared=False), borrower],
+                [dict(lender, draining=None), borrower],
+                [lender, borrower, {"id": "f", "cores": [1], "state": "suspended"}],
+                [lender, borrower, {"id": "b", "cores": [1], "background": True, "state": "resuming"}]):
+            with self.subTest(claims=claims), patch.object(slots, "_claims_or_none", return_value=claims), \
+                    patch.object(slots, "conflicts", return_value=False):
+                owner = next((c for c in claims if c["id"] == "d"), borrower)
+                self.assertTrue(slots.claim_conflicts(owner["cores"], True, "d"))
+                self.assertTrue(slots.claim_conflicts([1], True))
 
     def test_only_eligible_suspended_peers_take_precedence(self):
         first = {"id": "a", "cores": [0, 2], "state": "suspended", "background": True,

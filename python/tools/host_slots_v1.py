@@ -1115,21 +1115,30 @@ def conflicts(cores) -> bool:
     return timed["held"] and (timed["cores"] is None or bool(set(timed["cores"]) & set(cores)))
 
 
-def _foreground_overlap(cores: set[int], claims: list[dict], *, draining: bool = False) -> bool:
+def _foreground_overlap(cores: set[int], claims: list[dict], *, draining: bool = False,
+                        owner: dict | None = None) -> bool:
     """A suspended shared drainer still owns its guarantee. A draining
     borrower can also resume on a suspended lender's extra cores."""
+    # Demotion keeps an existing loan. Until this borrower leaves, give_back
+    # prevents the live lender from resuming on those cores if it cannot narrow.
+    borrowed = set()
+    if owner and owner.get("background") and owner.get("overdue_action") == "demote":
+        borrowed = set(owner["cores"]).intersection(_core_list(owner.get("took_lent")) or ())
     for claim in claims:
         if claim.get("background"):
             continue
         occupied = claim["cores"]
-        if claim.get("state") == "suspended" and (draining or claim.get("draining") is True):
-            occupied = _guaranteed_cores(claim)
+        if claim.get("state") == "suspended":
+            if draining or claim.get("draining") is True:
+                occupied = _guaranteed_cores(claim)
+            elif borrowed and claim.get("draining") is False:
+                occupied = set(occupied) - borrowed.intersection(lent(claim))
         if not cores.isdisjoint(occupied):
             return True
     return False
 
 
-def _background_overlap(cores, claims: list[dict], claim_id: str) -> bool:
+def _background_blocked(cores, claims: list[dict], claim_id: str, *, draining: bool = False) -> bool:
     """A borrower can demote while the original background owner is suspended.
     Keep the active owner. Among suspended owners that can resume, prefer a
     demoted borrower, then use claim ID independently of polling order."""
@@ -1143,6 +1152,8 @@ def _background_overlap(cores, claims: list[dict], claim_id: str) -> bool:
                                or (c.get("background") and c.get("shared")) for c in claims):
         return True
     mine = owners[0]
+    if _foreground_overlap(cores, claims, draining=draining, owner=mine):
+        return True
     for other in claims:
         if other["id"] == claim_id or not other.get("background") or cores.isdisjoint(other["cores"]):
             continue
@@ -1152,7 +1163,7 @@ def _background_overlap(cores, claims: list[dict], claim_id: str) -> bool:
             # A preferred peer can itself be waiting on a lender's guarantee
             # while that lender waits for us to finish on a different core.
             peer = set(other["cores"])
-            if _foreground_overlap(peer, claims, draining=other.get("draining") is True):
+            if _foreground_overlap(peer, claims, draining=other.get("draining") is True, owner=other):
                 continue
             if any(c.get("background") and c.get("state") != "suspended"
                    and not peer.isdisjoint(c["cores"]) for c in claims):
@@ -1169,9 +1180,11 @@ def claim_conflicts(cores, background: bool, claim_id: str | None = None) -> boo
     if not background:
         return False
     claims = _claims_or_none()
-    if claims is None or (claim_id is not None and _background_overlap(cores, claims, claim_id)):
+    if claims is None:
         return True
-    return _foreground_overlap(set(cores), claims)
+    if claim_id is None:
+        return _foreground_overlap(set(cores), claims)
+    return _background_blocked(cores, claims, claim_id)
 
 
 def background_busy(cores, claim_id: str) -> bool:
@@ -2462,8 +2475,7 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     claims = _claims_or_none()
     if claims is None:
         return True
-    if background and (_background_overlap(cores, claims, claim_id)
-                       or _foreground_overlap(cores, claims, draining=True)):
+    if background and _background_blocked(cores, claims, claim_id, draining=True):
         return True
     for other in claims:
         if other["id"] == claim_id:
