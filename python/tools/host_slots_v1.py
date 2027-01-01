@@ -154,6 +154,8 @@ EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
 MUTEX_TIMEOUT_SECONDS = 45.0  # longer than the stale limit: whoever comes to a mutex without an owner outlasts it
 FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
+# An owner record for nobody. No system has this process id, so every user, and every older copy, sees it as absent.
+NO_PROCESS = {"pid": 0xFFFFFFFC, "creation_time": 1}
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
 BACKFILL_MAX_SECONDS = 30 * 86400.0
@@ -706,8 +708,8 @@ def write_json(path: Path, value: dict) -> None:
 
 def create_json(path: Path, value: dict) -> None:
     """As write_json, but it never replaces a file: FileExistsError when there is one. The whole
-    record appears in one step, or nothing does, and no temp file is left."""
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    record appears in one step, or nothing does. The temp file is beside the folder, never in it."""
+    tmp = path.parent.with_name(f"{path.parent.name}.{uuid.uuid4().hex}.tmp")
     pauses = retry_pauses()
     try:
         tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -947,11 +949,13 @@ class Mutex:
             # Read only is enough for the lock, and the file can belong to another user.
             guard = os.open(self.path.with_name(".mutex.breaking"), os.O_RDONLY | os.O_CREAT, 0o666)
             _lock_now(guard)
-            # Look for the record first: one that comes after this look makes _seal fail.
-            recorded = os.path.lexists(self.path / "owner.json")
-            if self._stale():
-                if not recorded:
-                    self._seal()
+            why = self._stale()
+            if why:
+                # Without a record, its holder may be about to wake up. It must not record itself in a directory that is
+                # being removed, so a record for nobody takes the place. This fails if the holder was faster. If the
+                # removal fails after it, every waiter can try again at once.
+                if why != "recorded":
+                    create_json(self.path / "owner.json", NO_PROCESS)
                 stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
                 os.rename(self.path, stale)
                 shutil.rmtree(stale, ignore_errors=True)
@@ -963,21 +967,28 @@ class Mutex:
                 os.close(guard)
             signals.deliver()
 
-    def _seal(self) -> None:
-        """Before an unrecorded mutex is removed: its holder may be about to wake up, and must not record itself in
-        it any more. This record names no process (the pid is this one's, the creation time is not), so if the
-        removal fails, every waiter can try again at once."""
-        with open(self.path / "owner.json", "x", encoding="utf-8") as record:
-            json.dump({"pid": os.getpid(), "creation_time": 1}, record)
-
-    def _stale(self) -> bool:
-        owner = read_json(self.path / "owner.json")
-        if owner is not None:
-            return process_state(owner.get("pid"), owner.get("creation_time")) == "absent"
+    def _stale(self) -> str | None:
+        """Why the mutex counts as left behind, from one look at its record, or None. "recorded": the record's process
+        is gone, or the record is damaged and older than the stale limit. "unrecorded": there has been none for that
+        long. A record that cannot be read now says nothing about its holder, so the mutex stays."""
         try:
-            return time.time() - self.path.stat().st_mtime > MUTEX_STALE_SECONDS
+            body = read_shared(self.path / "owner.json")
+        except FileNotFoundError:
+            body = None
         except OSError:
-            return False
+            return None
+        try:
+            owner = None if body is None else json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            owner = None
+        if isinstance(owner, dict):
+            return "recorded" if process_state(owner.get("pid"), owner.get("creation_time")) == "absent" else None
+        try:
+            if time.time() - self.path.stat().st_mtime <= MUTEX_STALE_SECONDS:
+                return None
+        except OSError:
+            return None
+        return "unrecorded" if body is None else "recorded"
 
     def __exit__(self, *_):
         try:
