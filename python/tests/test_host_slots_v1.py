@@ -551,33 +551,33 @@ class MutexSignalProcessTests(unittest.TestCase):
 class SuspensionHandshakeTests(unittest.TestCase):
     def test_failed_windows_suspend_never_acknowledges_vacated_cores(self):
         tree = object.__new__(slots.Tree)
-        tree.suspended = set()
+        tree.job, tree.suspended = object(), {}
         tree.members = MagicMock(return_value=[11, 12])
         with patch.object(slots, "os", name="nt") as fake_os, \
-                patch.object(slots, "_suspend_pid", side_effect=lambda pid, suspend: pid == 11, create=True):
+                patch.object(slots, "_suspend_pid", side_effect=lambda _, pid, *_args: pid if pid == 11 else None):
             fake_os.name = "nt"
             self.assertFalse(tree.set_suspended(True))
-            self.assertEqual(tree.suspended, {11})
+            self.assertEqual(set(tree.suspended), {11})
         with patch.object(slots, "os") as fake_os, \
-                patch.object(slots, "_suspend_pid", return_value=True, create=True):
+                patch.object(slots, "_suspend_pid", side_effect=lambda tree, pid, stop, handles: pid):
             fake_os.name = "nt"
             self.assertTrue(tree.set_suspended(True))
-            self.assertEqual(tree.suspended, {11, 12})
+            self.assertEqual(set(tree.suspended), {11, 12})
 
     def test_failed_resume_remains_tracked_for_the_next_attempt(self):
         tree = object.__new__(slots.Tree)
-        tree.suspended = {11, 12}
+        tree.job, tree.suspended = object(), {11: 11, 12: 12}
         tree.members = MagicMock(return_value=[11, 12])
         with patch.object(slots, "os") as fake_os, \
-                patch.object(slots, "_suspend_pid", side_effect=lambda pid, suspend: pid == 11, create=True):
+                patch.object(slots, "_suspend_pid", side_effect=lambda _, pid, *_args: pid if pid == 11 else None):
             fake_os.name = "nt"
             self.assertFalse(tree.set_suspended(False))
-            self.assertEqual(tree.suspended, {12})
+            self.assertEqual(set(tree.suspended), {12})
         with patch.object(slots, "os") as fake_os, \
-                patch.object(slots, "_suspend_pid", return_value=True, create=True):
+                patch.object(slots, "_suspend_pid", return_value=12):
             fake_os.name = "nt"
             self.assertTrue(tree.set_suspended(False))
-            self.assertEqual(tree.suspended, set())
+            self.assertFalse(tree.suspended)
 
     def test_start_resume_and_acknowledgement_share_the_admission_mutex(self):
         claim = Path("unused-claim.json")
@@ -931,7 +931,7 @@ class HostSlotsTests(unittest.TestCase):
         claim = slots.slots_dir() / f"claim-{claim_id}.json"
         lock_path = self.host / "TESTHOST.lock"
         tree = slots.Tree.__new__(slots.Tree)
-        tree.cores, tree.suspended, tree.job = [core], set(), object()
+        tree.cores, tree.suspended, tree.job = [core], {}, object()
         tree.end_idle_helpers = MagicMock(return_value=[])
         tree.start, tree.kill = MagicMock(), MagicMock()
         group = {110, 120}
@@ -942,11 +942,11 @@ class HostSlotsTests(unittest.TestCase):
             lock(self.host, cores=[core])
             return 23
 
-        def suspend(pid, stop):
+        def suspend(tree, pid, stop, handles):
             if not stop:
                 self.assertEqual(slots.read_json(claim)["state"], "resuming")
                 self.assertGreaterEqual(phase, 3, "resumed without a confirmed busy record")
-            return not ((phase == 0 and stop or phase == 3 and not stop) and pid == 120)
+            return None if (phase == 0 and stop or phase == 3 and not stop) and pid == 120 else pid
 
         def publish(path, record):
             if path == claim and phase == 2 and record["state"] != "suspended":
@@ -959,7 +959,7 @@ class HostSlotsTests(unittest.TestCase):
             stopped = [{110}, group, group, {120}, set()]
             self.assertLess(phase, len(states))
             self.assertEqual(slots.read_json(claim)["state"], states[phase])
-            self.assertEqual(tree.suspended, stopped[phase])
+            self.assertEqual(set(tree.suspended), stopped[phase])
             if phase == 1:
                 lock_path.unlink()
             if phase == 4:
@@ -987,7 +987,7 @@ class HostSlotsTests(unittest.TestCase):
         tree = MagicMock()
         tree.cores, tree.suspended, tree.job = [core], {worker, 120}, None
         process_state = slots.process_state
-        phase = 0
+        phase = -1
         worker_exited = False
 
         def suspend(stop):
@@ -1000,6 +1000,12 @@ class HostSlotsTests(unittest.TestCase):
         def pause(_delay):
             nonlocal phase
             self.assertTrue(ready.exists())
+            if phase == -1:
+                # An unreadable first snapshot must leave the newly adopted tree suspended.
+                self.assertEqual(slots.read_json(claim)["state"], "suspended")
+                tree.set_suspended.assert_not_called()
+                phase += 1
+                return
             self.assertEqual(slots.read_json(claim)["state"], "running")
             self.assertFalse(tree.suspended)
             if phase == 0:
@@ -1012,7 +1018,7 @@ class HostSlotsTests(unittest.TestCase):
             phase += 1
 
         tree.set_suspended.side_effect = suspend
-        tree.members.side_effect = lambda: [120] if phase < 2 else []
+        tree.members.side_effect = [OSError("job unavailable"), [120], [120], []]
         with patch.object(slots, "Tree", return_value=tree), patch.object(slots, "time", wraps=time) as clock, \
                 patch.object(slots, "process_state", side_effect=lambda pid, creation: (
                     ("absent" if worker_exited else "alive") if pid == worker else process_state(pid, creation))):
@@ -1020,6 +1026,7 @@ class HostSlotsTests(unittest.TestCase):
             self.assertEqual(slots.run("lane", "adopt", 1, ["probe"], claim_id=claim_id, background=True,
                                        adopted={"pid": worker, "creation": 42, "ready": str(ready)}), 0)
         self.assertEqual(phase, 2)
+        tree.kill.assert_not_called()
         self.assertFalse(claim.exists())
         self.assertFalse(ready.exists())
 
@@ -1256,7 +1263,7 @@ class HostSlotsTests(unittest.TestCase):
         child_pid, helper_pid = 110, 120
         child = MagicMock()
         tree = slots.Tree.__new__(slots.Tree)
-        tree.cores, tree.suspended, tree.job = [core], set(), object()
+        tree.cores, tree.suspended, tree.job = [core], {}, object()
         tree.end_idle_helpers = MagicMock(return_value=[])
         tree.start = MagicMock(return_value=child)
         tree.kill = MagicMock()
@@ -1294,11 +1301,11 @@ class HostSlotsTests(unittest.TestCase):
                 pids.append(helper_pid)
             return pids
 
-        def suspend(pid, suspend):
+        def suspend(tree, pid, suspend, handles):
             nonlocal main_exited
             if exit_during_suspend and pid == child_pid and suspend:
                 main_exited = True
-            return True
+            return pid
 
         def tick(delay):
             nonlocal helper_ticks, released
@@ -4353,6 +4360,174 @@ class PoolReasonTransitionTests(unittest.TestCase):
         assert proc.returncode == 0 and "unspecified" in err and slots.POOL_REASON_REQUIRED_FROM in err, err
 
 
+class WindowsJob:
+    """Mock handles keep the process opened, even if its PID changes owners."""
+
+    def __init__(self):
+        self.job = object()
+        self.created = {120: 12, 130: 13}
+        self.foreign, self.unknown = set(), set()
+        self.handles, self.checked, self.actions = {}, set(), []
+        with patch.object(slots, "os") as api, self.calls():
+            api.name = "nt"
+            self.tree = slots.Tree([7], None, contain_self=False)
+
+    def open(self, access, inherit, pid):
+        handle = object()
+        self.handles[handle] = (pid, self.created[pid])
+        return handle
+
+    def in_job(self, handle, job, inside):
+        pid, _ = self.handles[handle]
+        if pid in self.unknown:
+            return False
+        inside.value = job is self.job and pid not in self.foreign
+        if inside.value:
+            self.checked.add(handle)
+        return True
+
+    def change(self, handle, action):
+        self.actions.append((action, *self.handles[handle], handle in self.checked))
+        return 0
+
+    def calls(self):
+        return patch.multiple(slots, create=True, PROCESS_QUERY_LIMITED_INFORMATION=1, PROCESS_SUSPEND_RESUME=2,
+                              _CreateJobObjectW=lambda *_: self.job, _SetInformationJobObject=lambda *_: True,
+                              JOBOBJECT_EXTENDED_LIMIT_INFORMATION=MagicMock(), JOB_OBJECT_EXTENDED_LIMIT_INFORMATION=9,
+                              JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=1, JOB_OBJECT_LIMIT_AFFINITY=2,
+                              _OpenProcess=self.open, _CloseHandle=self.handles.pop, _IsProcessInJob=self.in_job,
+                              _creation_of=lambda handle: self.handles[handle][1],
+                              _NtSuspendProcess=lambda handle: self.change(handle, "stop"),
+                              _NtResumeProcess=lambda handle: self.change(handle, "resume"),
+                              wintypes=MagicMock(), ctypes=MagicMock(byref=lambda v: v))
+
+
+class WindowsMemberTests(unittest.TestCase):
+    def test_stop_pins_the_members_until_the_final_snapshot(self):
+        job = WindowsJob()
+        snapshots = iter([([120], set()), ([120, 130], {120}), ([120, 130], {120, 130})])
+
+        def members():
+            current, expected = next(snapshots)
+            self.assertEqual({pid for pid, _ in job.handles.values()}, expected)
+            return current
+
+        job.tree.members = members
+        with patch.object(slots, "os") as api, job.calls():
+            api.name = "nt"
+            self.assertTrue(job.tree.set_suspended(True))
+        self.assertFalse(job.handles)
+        self.assertEqual(job.actions, [("stop", 120, 12, True), ("stop", 130, 13, True)])
+
+    def test_suspend_rechecks_the_open_handle_and_retries_unverified_members(self):
+        job = WindowsJob()
+        tree = job.tree
+        tree.members = MagicMock(return_value=[120, 130])
+        with patch.object(slots, "os") as api, job.calls():
+            api.name = "nt"
+            job.foreign.add(120)
+            self.assertFalse(tree.set_suspended(True))
+            self.assertEqual(set(tree.suspended), {130})
+            job.foreign.clear()
+            job.unknown.add(120)
+            self.assertFalse(tree.set_suspended(True))
+            job.unknown.clear()
+            job.created[120] = None
+            self.assertFalse(tree.set_suspended(True))
+            job.created[120] = 12
+            self.assertTrue(tree.set_suspended(True))
+            job.unknown.add(130)
+            self.assertFalse(tree.set_suspended(False))
+            self.assertEqual(set(tree.suspended), {130})
+            job.unknown.clear()
+            self.assertTrue(tree.set_suspended(False))
+        self.assertEqual(job.actions, [("stop", 130, 13, True), ("stop", 120, 12, True),
+                                       ("resume", 120, 12, True), ("resume", 130, 13, True)])
+        self.assertFalse(job.handles)
+
+    def test_unverified_affinity_is_retried_before_the_new_mask_is_accepted(self):
+        job = WindowsJob()
+        tree = job.tree
+        tree.members = MagicMock(side_effect=[OSError(), [130]])
+
+        def affinity(handle, actual, system):
+            actual.value = 1 << 5
+            return True
+
+        with patch.object(slots, "os") as api, job.calls(), \
+                patch.object(slots, "_GetProcessAffinityMask", affinity, create=True):
+            api.name = "nt"
+            api.getpid.return_value = 120
+            self.assertFalse(tree.set_cores([5]))
+            self.assertEqual(tree.cores, [7])
+            self.assertIsNone(tree.applied)
+            self.assertTrue(tree.set_cores([5]))
+            self.assertEqual(tree.cores, [5])
+        self.assertFalse(job.handles)
+
+    def test_a_reused_pid_in_the_same_job_is_a_new_process_even_during_a_retry(self):
+        job = WindowsJob()
+        tree = job.tree
+        tree.members = MagicMock(return_value=[120])
+        with patch.object(slots, "os") as api, job.calls():
+            api.name = "nt"
+            self.assertTrue(tree.set_suspended(True))
+            job.created[120] = 22
+            self.assertTrue(tree.set_suspended(True))
+            job.created[120] = 32
+            self.assertTrue(tree.set_suspended(False))
+        self.assertEqual(job.actions, [("stop", 120, 12, True), ("stop", 120, 22, True)])
+        self.assertFalse(tree.suspended)
+        self.assertFalse(job.handles)
+
+    def test_a_missing_snapshot_cannot_acknowledge_suspension_or_forget_a_stopped_member(self):
+        job = WindowsJob()
+        tree = job.tree
+        tree.members = MagicMock(side_effect=[[120], [120], OSError(), OSError(), [120]])
+        with patch.object(slots, "os") as api, job.calls():
+            api.name = "nt"
+            self.assertFalse(tree.set_suspended(True))
+            self.assertFalse(tree.set_suspended(False))
+            self.assertEqual(set(tree.suspended), {120})
+            self.assertTrue(tree.set_suspended(False))
+        self.assertEqual(job.actions, [("stop", 120, 12, True), ("resume", 120, 12, True)])
+
+    def test_transient_snapshot_failures_during_kill_wait_for_confirmed_members_and_empty_job(self):
+        job = WindowsJob()
+        job.tree.members = MagicMock(side_effect=[OSError(), [120], OSError(), []])
+        with patch.object(slots, "os") as api, job.calls(), patch.object(slots, "time") as clock, \
+                patch.object(slots, "_TerminateProcess", lambda h, code: job.change(h, "kill") or True, create=True):
+            api.name = "nt"
+            clock.monotonic.return_value = 0.0
+            self.assertTrue(job.tree.kill_members())
+        self.assertEqual(job.actions, [("kill", 120, 12, True)])
+        self.assertEqual([call.args for call in clock.sleep.call_args_list], [(0.05,)] * 3)
+        self.assertFalse(job.handles)
+
+    def test_adopted_members_keep_the_verified_identity_until_resume(self):
+        job = WindowsJob()
+        tree = job.tree
+        tree.members = MagicMock(return_value=[120, 130])
+
+        def affinity(handle, actual, system):
+            actual.value = 1 << 7
+            return True
+
+        with patch.object(slots, "os") as api, job.calls(), \
+                patch.multiple(slots, create=True, _WaitForSingleObject=lambda *_: 258, WAIT_TIMEOUT=258,
+                               SYNCHRONIZE=4, _AssignProcessToJobObject=lambda *_: True,
+                               _GetProcessAffinityMask=affinity):
+            api.name = "nt"
+            tree.adopt(120, 12, suspend=True)
+            tree.adopt(130, 13, suspend=True)
+            self.assertTrue(tree.set_suspended(True))
+            job.created[120] = 42
+            self.assertTrue(tree.set_suspended(False))
+        self.assertEqual(job.actions, [("stop", 120, 12, False), ("stop", 130, 13, False),
+                                       ("resume", 130, 13, True)])
+        self.assertFalse(job.handles)
+
+
 class DrainingDeadlineTests(unittest.TestCase):
     """Drive the runner with a completed command and a descendant that outlives it."""
     setUp = HostSlotsTests.setUp
@@ -4399,6 +4574,7 @@ class DrainingDeadlineTests(unittest.TestCase):
 
         def tick(delay):
             now = clock.monotonic()
+            self.assertFalse((folder / ".mutex").exists())
             self.assertEqual(delay, 0.5)
             self.assertLess(now, finish)
             samples[now] = slots.read_json(claim)
@@ -4493,16 +4669,152 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertTrue(samples[2.0]["kill_failed"])
                 self.assertEqual(slots.held(samples[2.0]), [7])
 
-    def test_windows_failed_kill_never_resumes_a_descendant_during_a_timed_handoff(self):
+    def test_windows_unreadable_drain_snapshots_wait_for_a_confirmed_decision(self):
         tree_type = slots.Tree
+        mutex = slots.slots_dir() / ".mutex"
 
-        def suspend(pid, stop):
-            (stopped.add if stop else stopped.discard)(pid)
+        def snapshot(job):
+            now = slots.time.monotonic()
+            if now in (1.5, 2.0) and mutex.exists() == locked:
+                self.assertNotIn(now, failures, "snapshot retry did not wait for another poll")
+                failures.append(now)
+                raise OSError("cannot query the job")
+            return [os.getpid() + 1] if now < 2.5 or (survives and not killed) else []
+
+        def kill():
+            self.assertFalse(mutex.exists())
+            killed.append(slots.time.monotonic())
             return True
+
+        def observe(now, record, tree):
+            if now == 1.0:
+                tree.members.side_effect = lambda: tree_type.members(tree)
+                tree.kill_members.side_effect = kill
+
+        for shared in (False, True):
+            for locked in (False, True):
+                for survives in (False, True):
+                    with self.subTest(shared=shared, locked=locked, survives=survives), \
+                            patch.object(slots, "_job_members", snapshot, create=True):
+                        failures, killed = [], []
+                        samples, events, _ = self.drain("kill", shared=shared, system="nt", finish=3.0, observe=observe)
+                        self.assertEqual(failures, [1.5, 2.0])
+                        self.assertNotIn("overdue", samples[2.0])
+                        self.assertEqual(killed, [2.5] if survives else [])
+                        self.assertEqual(events, [(2.5, {"action": "kill", "ended": True})] if survives else [])
+
+    def test_other_errors_still_trigger_containment(self):
+        def observe(now, record, tree):
+            if now == 1.0:
+                trees.append(tree)
+                tree.members.side_effect = error("unexpected member failure")
+
+        for system, error in (("nt", RuntimeError), ("posix", OSError)):
+            with self.subTest(system=system):
+                trees = []
+                with self.assertRaisesRegex(error, "unexpected member failure"):
+                    self.drain("kill", shared=False, system=system, observe=observe)
+                trees[0].kill.assert_called_once_with()
+
+    def test_windows_unreadable_kill_or_subsequent_snapshot_does_not_release_a_live_claim(self):
+        tree_type = slots.Tree
+        helper = os.getpid() + 1
+
+        def kill():
+            if failure == "after":
+                return False
+            snapshots = [[helper]] * (failure - 1) + [OSError("job unavailable during kill")] * 2
+            with patch.object(slots, "_job_members", side_effect=snapshots, create=True), \
+                    patch.object(slots, "_OpenProcess", return_value=0, create=True), \
+                    patch.object(slots, "time") as timer:
+                timer.monotonic.side_effect = [0.0] * (failure + 1) + [1.0]
+                return tree_type.kill_members(current, timeout=0.5)
+
+        def snapshot(job):
+            now = slots.time.monotonic()
+            if current.kill_members.called and now in (1.5, 2.0):
+                self.assertNotIn(now, failures, "snapshot retry did not wait for another poll")
+                failures.append(now)
+                raise OSError("cannot confirm whether the last process exited")
+            return [helper] if now < 3.0 else []
+
+        def observe(now, record, tree):
+            nonlocal current
+            if now == 1.0:
+                current = tree
+                tree.members.side_effect = lambda: tree_type.members(tree)
+                tree.kill_members.side_effect = kill
+
+        for shared in (False, True):
+            for failure in (1, 2, "after"):
+                with self.subTest(shared=shared, failure=failure), \
+                        patch.object(slots, "_job_members", snapshot, create=True):
+                    current, failures = None, []
+                    samples, events, tree = self.drain("kill", shared=shared, system="nt", finish=3.0, observe=observe)
+                    self.assertEqual(failures, [1.5, 2.0])
+                    self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+                    tree.kill_members.assert_called_once_with()
+                    for now in (1.5, 2.0, 2.5):
+                        self.assertTrue(samples[now]["kill_failed"])
+                        self.assertEqual(slots.held(samples[now]), [7])
+
+    def test_windows_partial_kill_resumes_only_the_survivor_when_the_timed_hold_ends(self):
+        def terminate(handle, code):
+            pid, _ = job.handles[handle]
+            job.change(handle, "kill")
+            if pid == 120:
+                job.created[120] = 42
+                job.foreign.add(120)
+                return True
+            return False
+
+        def kill():
+            with job.calls(), patch.object(slots, "_TerminateProcess", terminate, create=True), \
+                    patch.object(slots, "time") as timer:
+                timer.monotonic.side_effect = [0.0, 0.0, 1.0]
+                return job.tree.kill_members(timeout=0.5)
+
+        def transition(stop):
+            with job.calls():
+                return job.tree.set_suspended(stop)
 
         def observe(now, record, tree):
             if now == 0.5:
                 lock(self.host, cores=[7])
+                tree.suspended = job.tree.suspended
+                tree.set_suspended.side_effect = transition
+                tree.kill_members.side_effect = kill
+                job.tree.members = lambda: [pid for pid in job.created if pid not in job.foreign]
+            if now == 1.5:
+                self.assertEqual(record["state"], "suspended")
+                self.assertTrue(record["kill_failed"])
+                (self.host / "TESTHOST.lock").unlink()
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                job = WindowsJob()
+                try:
+                    samples, events, _ = self.drain("kill", shared=shared, system="nt", observe=observe)
+                finally:
+                    (self.host / "TESTHOST.lock").unlink(missing_ok=True)
+                self.assertEqual(samples[2.0]["state"], "running")
+                self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+                self.assertEqual(job.actions, [("stop", 120, 12, True), ("stop", 130, 13, True),
+                                               ("kill", 120, 12, True), ("kill", 130, 13, True),
+                                               ("resume", 130, 13, True)])
+                self.assertFalse(job.handles)
+
+    def test_windows_failed_kill_never_resumes_a_descendant_during_a_timed_handoff(self):
+        tree_type = slots.Tree
+
+        def suspend(tree, pid, stop, handles):
+            (stopped.add if stop else stopped.discard)(pid)
+            return pid
+
+        def observe(now, record, tree):
+            if now == 0.5:
+                lock(self.host, cores=[7])
+                tree.suspended = {}
                 tree.set_suspended.side_effect = lambda stop: tree_type.set_suspended(tree, stop)
 
                 def kill():
@@ -4518,7 +4830,7 @@ class DrainingDeadlineTests(unittest.TestCase):
                 tree.kill_members.side_effect = kill
             if now >= 1.0:
                 self.assertEqual(record["state"], "suspended")
-                self.assertEqual(tree.suspended, {120})
+                self.assertEqual(set(tree.suspended), {120})
                 self.assertEqual(stopped, {120})
 
         for shared in (False, True):
@@ -4680,7 +4992,7 @@ class KillOutsideMutexTests(unittest.TestCase):
         tree.job, tree.suspended = object(), {120}
         runner, helper, reused = 100, 120, 130
         snapshot = [runner, helper, reused]
-        members = MagicMock(side_effect=[snapshot, snapshot, [runner]])
+        members = MagicMock(side_effect=[snapshot, [runner]])
         resume, terminate = MagicMock(), MagicMock()
 
         def in_job(handle, job, inside):

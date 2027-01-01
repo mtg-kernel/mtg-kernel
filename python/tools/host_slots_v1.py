@@ -126,6 +126,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from itertools import product
 from math import prod
@@ -460,15 +461,6 @@ if os.name == "nt":
         # Includes standalone Build Tools installed under the Visual Studio root.
         return any(path.is_relative_to(Path(root) / "Microsoft Visual Studio")
                    for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432") if (root := os.environ.get(key)))
-
-    def _suspend_pid(pid: int, suspend: bool) -> bool:
-        handle = _OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
-        if not handle:
-            return False
-        try:
-            return (_NtSuspendProcess if suspend else _NtResumeProcess)(handle) >= 0
-        finally:
-            _CloseHandle(handle)
 
     def current_affinity() -> list[int]:
         process, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
@@ -1474,6 +1466,41 @@ def backfill_admits(config: dict, timed: dict, claims: list[dict], tickets: list
 # ---------------------------------------------------------------- containment
 
 
+def _member_snapshot(tree: "Tree") -> list[int] | None:
+    """An unavailable Windows job list is distinct from a confirmed empty job."""
+    try:
+        return tree.members()
+    except OSError:
+        if os.name != "nt":
+            raise
+        return None
+
+
+def _suspend_pid(tree: "Tree", pid: int, suspend: bool, handles: ExitStack) -> int | None:
+    """Verify and operate on the same Windows handle. Return its creation time, or None to retry."""
+    if not tree.job or pid == os.getpid():
+        return None
+    handle = _OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    handles.callback(_CloseHandle, handle)
+    inside = wintypes.BOOL()
+    if not _IsProcessInJob(handle, tree.job, ctypes.byref(inside)) or not inside.value:
+        return None
+    creation = _creation_of(handle)
+    if creation is None:
+        return None
+    # Repeated stops must not increase the suspension count. A replacement
+    # in this same job needs its own stop and never inherits a pending resume.
+    previous = tree.suspended.get(pid)
+    if suspend:
+        if creation != previous and _NtSuspendProcess(handle) < 0:
+            return None
+    elif creation == previous and _NtResumeProcess(handle) < 0:
+        return None
+    return creation
+
+
 class Tree:
     """The pinned process tree of one claim or declaration."""
 
@@ -1485,7 +1512,8 @@ class Tree:
         self.priority = priority
         self.job = None
         self.child = None
-        self.suspended: set[int] = set()
+        # Windows records creation times for stopped PIDs. POSIX stops the entire process group.
+        self.suspended: dict[int, int] | set[int] = {} if os.name == "nt" else set()
         if os.name == "nt":
             if max(self.cores) >= 64:
                 raise ValueError("cores above 63 (a second processor group) are not supported")
@@ -1545,7 +1573,11 @@ class Tree:
             self.applied = cores      # the job limit took effect, even if a member's read-back disagrees below
             # Read back every member's affinity: the limit must have reached all of them (a nested job could
             # refuse it).
-            for pid in [os.getpid(), *self.members()]:
+            members = _member_snapshot(self)
+            if members is None:
+                self.applied = None
+                return False
+            for pid in [os.getpid(), *members]:
                 handle = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
                 if not handle:
                     continue          # it exited
@@ -1600,7 +1632,8 @@ class Tree:
             raise Refused(f"cannot open worker {pid} for containment")
         bound = frozen = False
         try:
-            if _creation_of(handle) != creation or _WaitForSingleObject(handle, 0) != WAIT_TIMEOUT:
+            if (pid == os.getpid() or not creation or _creation_of(handle) != creation
+                    or _WaitForSingleObject(handle, 0) != WAIT_TIMEOUT):
                 raise Refused(f"worker {pid} no longer has the declared identity")
             if suspend:
                 if _NtSuspendProcess(handle) < 0:
@@ -1610,7 +1643,7 @@ class Tree:
                 raise OSError(ctypes.get_last_error(), f"cannot contain worker {pid}")
             bound = True
             if frozen:
-                self.suspended.add(pid)
+                self.suspended[pid] = creation
             actual, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
             if not _GetProcessAffinityMask(handle, ctypes.byref(actual), ctypes.byref(system)):
                 raise Refused(f"cannot verify worker {pid} affinity after containment")
@@ -1696,17 +1729,32 @@ class Tree:
 
     def set_suspended(self, suspend: bool) -> bool:
         if os.name == "nt":
-            if suspend:
-                for _ in range(2):  # a second pass catches a process created during the first
-                    for pid in self.members():
-                        if pid not in self.suspended and _suspend_pid(pid, True):
-                            self.suspended.add(pid)
-                return set(self.members()) <= self.suspended
-            else:
-                for pid in sorted(self.suspended):
-                    if _suspend_pid(pid, False):
-                        self.suspended.discard(pid)
-                self.suspended.intersection_update(self.members())
+            # Keep handles open through the final snapshot so a new process
+            # cannot take a PID we have already confirmed in this pass.
+            with ExitStack() as handles:
+                if suspend:
+                    confirmed = set()
+                    for _ in range(2):  # catch a process created during the first pass
+                        members = _member_snapshot(self)
+                        if members is None:
+                            return False
+                        for pid in members:
+                            if pid in confirmed:
+                                continue
+                            creation = _suspend_pid(self, pid, True, handles)
+                            if creation is not None:
+                                self.suspended[pid] = creation
+                                confirmed.add(pid)
+                    members = _member_snapshot(self)
+                    return members is not None and set(members) <= confirmed
+                if self.suspended:
+                    members = _member_snapshot(self)
+                    if members is None:
+                        return False
+                    alive = set(members)
+                    for pid in sorted(self.suspended):
+                        if pid not in alive or _suspend_pid(self, pid, False, handles) is not None:
+                            del self.suspended[pid]
                 return not self.suspended
         elif self.child is not None:
             if not suspend and not self.suspended:
@@ -1761,10 +1809,16 @@ class Tree:
                     return False  # the runner records the failure and waits for the group to empty
             return True
         deadline = time.monotonic() + timeout
-        while self.members():
+        while True:
+            members = _member_snapshot(self)
+            if members == []:
+                self.suspended.clear()
+                return True
             if time.monotonic() > deadline:
                 return False
-            for pid in self.members():
+            # A failed query supplies no targets. Retry after the usual sleep,
+            # within this one kill attempt's original timeout.
+            for pid in members or ():
                 handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
                 if not handle:
                     continue
@@ -1775,8 +1829,6 @@ class Tree:
                 finally:
                     _CloseHandle(handle)
             time.sleep(0.05)
-        self.suspended.clear()
-        return True
 
     def kill(self) -> None:
         if os.name == "nt":
@@ -2271,6 +2323,10 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                     _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
                     if not ended:
                         _update_claim_locked(claim, kill_failed=True)
+            elif code is not None:
+                # A failed snapshot, including the locked recheck below, retries
+                # on the next poll outside the mutex. A pending kill never waits.
+                time.sleep(poll_seconds())
             if code is None:
                 try:
                     code = child.wait(timeout=poll_seconds())
@@ -2278,7 +2334,9 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                     pass
             # A member seen in this snapshot could spawn another before exiting. Wait for an empty snapshot.
             if code is not None:
-                members = tree.members()
+                members = _member_snapshot(tree)
+                if members is None:
+                    continue
                 if not members:
                     break
                 if os.name == "nt":
@@ -2289,8 +2347,12 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 # The limit covers the whole claim, including descendants left after command exit.
                 if overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]:
                     # The last helper may have exited while we waited for the mutex.
-                    if code is not None and not tree.members():
-                        break
+                    if code is not None:
+                        members = _member_snapshot(tree)
+                        if members is None:
+                            continue
+                        if not members:
+                            break
                     action = _overdue_step(tree, claim, claim_id, overdue, share)
                     if action == "demote":
                         share, background, guard = None, True, tree.cores
@@ -2323,8 +2385,6 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                             # The job's mask or record is not settled: suspend until a later step settles it.
                             vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
                         grow_at = time.monotonic() + grow_seconds()
-            if code is not None and not kill_pending:
-                time.sleep(poll_seconds())
         return code
     except BaseException:
         # Retain containment on every exit, including partial suspension errors.
@@ -2351,7 +2411,13 @@ def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
                                "cores": cores, "worker_pid": pid, "worker_creation": creation})
         vacated = True
         draining = False
-        while tree.members():
+        while True:
+            members = _member_snapshot(tree)
+            if members is None:
+                time.sleep(poll_seconds())
+                continue
+            if not members:
+                break
             with Mutex():
                 complete = None
                 draining = draining or process_state(pid, creation) == "absent"
@@ -2372,7 +2438,7 @@ def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
         return 0
     except BaseException:
         tree.kill()
-        while tree.members():
+        while _member_snapshot(tree) != []:
             time.sleep(0.1)
         raise
     finally:
