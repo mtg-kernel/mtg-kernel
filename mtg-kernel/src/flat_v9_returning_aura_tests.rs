@@ -459,7 +459,7 @@ fn issue1864_two_exiling_permanents_that_leave_together_keep_the_aura_apart() {
             let hole = put(&mut state, actor, "Portable Hole", Zone::Hand);
             let binding = put(&mut state, actor, "Leyline Binding", Zone::Hand);
             let upheaval = put(&mut state, actor, "Upheaval", Zone::Hand);
-            add_mana(&mut state, actor, &[(ManaColor::W, 7), (ManaColor::U, 6)]);
+            add_mana(&mut state, actor, &[(ManaColor::W, 7)]);
             let mut exiles: [Play<'_>; 2] = [(actor, hole, &[swift]), (actor, binding, &[angler])];
             if binding_first {
                 exiles.reverse();
@@ -467,6 +467,8 @@ fn issue1864_two_exiling_permanents_that_leave_together_keep_the_aura_apart() {
             play(&mut state, &exiles, reload);
             assert_eq!(zone(&state, swift), Zone::Exile);
             assert_eq!(zone(&state, angler), Zone::Exile);
+            // Reserve both blue mana until Binding's generic cost is paid.
+            add_mana(&mut state, actor, &[(ManaColor::U, 6)]);
             play(&mut state, &[(actor, upheaval, &[])], reload);
             for card in [hole, binding, host] {
                 assert_eq!(zone(&state, card), Zone::Hand);
