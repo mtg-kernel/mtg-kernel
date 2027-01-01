@@ -13,6 +13,10 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{FaceDownV1, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+#[path = "eternal_sideboard_s1f_v1/face_down.rs"]
+mod face_down;
+#[path = "eternal_sideboard_s1f_v1/painter_entry.rs"]
+mod painter_entry;
 #[path = "eternal_sideboard_s1f_v1/painter_order.rs"]
 mod painter_order;
 
@@ -248,6 +252,19 @@ fn choose_target(state: &mut GameState, target: Target) {
                 "{target:?} not in {legal_targets:?}"
             );
             act(state, Action::ChooseTarget(target));
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(
+                legal_targets.contains(&target),
+                "{target:?} not in {legal_targets:?}"
+            );
+            act(state, Action::ChooseEffectTarget(target));
+            if let Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } = next(state)
+            {
+                act(state, Action::FinishEffectSelection);
+            }
         }
         other => panic!("expected targets, got {other:?}"),
     }

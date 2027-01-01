@@ -84,6 +84,20 @@ pub(crate) fn bound(effect: &EffectOp) -> Option<(usize, PlayerId)> {
         _ => None,
     }
 }
+/// The history row in which the draws of the trigger `triggered_at` started,
+/// until the last of them is finished. It names Standstill as the source.
+pub(crate) fn draws_started_at(state: &GameState, triggered_at: usize) -> Option<usize> {
+    let started_at = state.eternal_owned_draw_progress_v1?.started_at;
+    let CommittedEvent::EternalOwnedDrawV1 { journal } =
+        state.engine.event_history.get(started_at)?
+    else {
+        return None;
+    };
+    let (started, _) = journal.start()?;
+    matches!(started.instruction,
+        super::InstructionV1::Standstill { triggered_at: at, .. } if at == triggered_at)
+    .then_some(started_at)
+}
 fn physical(state: &GameState, source: AbilitySourceContractV4) -> bool {
     state.objects.try_get(source.source).is_some_and(|live| {
         source == AbilitySourceContractV4::capture(state, source.source)

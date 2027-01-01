@@ -264,8 +264,14 @@ pub(super) fn selected(
         && paid.source == source
         && paid.stack_sha256 == digest
         && state.objects.try_get(source.source).is_some_and(|live| {
+            // The ability doesn't need its source any more (113.7a). The Ornament
+            // may have phased out or become a copy of something else since it
+            // paid. The contract check above has bound the permanent, and the
+            // record of how it entered stays as it was.
             live.zone_change_count > source.zone_change_count
-                || original_source(state, source) == Some(paid.original)
+                || !live.v4.is_token
+                    && live.spell_copy_origin.is_none()
+                    && recorded_source(state, source) == Some(paid.original)
         })
         && paid.tap_at < at
         && matches!(state.engine.event_history.get(paid.tap_at), Some(CommittedEvent::Tap { object }) if *object == source.source))
@@ -273,6 +279,7 @@ pub(super) fn selected(
 }
 
 fn eligible(state: &GameState, card_def: u16) -> [bool; 2] {
+    let name = CARD_DEFS[usize::from(card_def)].object_name;
     [PlayerId::P0, PlayerId::P1].map(|player| {
         state
             .players
@@ -282,7 +289,7 @@ fn eligible(state: &GameState, card_def: u16) -> [bool; 2] {
                 let live = state.objects.get(*id);
                 live.zone == Zone::Battlefield
                     && live.controller == player
-                    && live.card_def == card_def
+                    && crate::engine::effective_name(state, *id) == name
             })
     })
 }

@@ -4,7 +4,7 @@ use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, Keywords, TargetSpec};
 use ManaColor::{B, G, R, U, W};
 
-fn main_phase(player: PlayerId) -> GameState {
+pub(super) fn main_phase(player: PlayerId) -> GameState {
     let mut state = islands();
     if player == P1 {
         opponents_main_phase(&mut state);
@@ -12,7 +12,7 @@ fn main_phase(player: PlayerId) -> GameState {
     state
 }
 
-fn replay(state: &mut GameState, play: impl Fn(&mut GameState)) {
+pub(super) fn replay(state: &mut GameState, play: impl Fn(&mut GameState)) {
     let decision = next(state);
     let mut copy = restored(state);
     assert_eq!(next(&mut copy), decision);
@@ -40,7 +40,7 @@ fn assert_colors(state: &GameState, host: ObjectId, expected: &[ManaColor]) {
     }
 }
 
-fn painter(state: &mut GameState, chosen: ManaColor) -> ObjectId {
+pub(super) fn painter(state: &mut GameState, chosen: ManaColor) -> ObjectId {
     let player = state.active_player;
     let source = put(state, player, "Painter's Servant", Zone::Hand);
     pool(state, player, &[], 2);
@@ -84,7 +84,7 @@ fn lattice(state: &mut GameState) -> ObjectId {
     source
 }
 
-fn disenchant(state: &mut GameState, target: ObjectId) {
+pub(super) fn disenchant(state: &mut GameState, target: ObjectId) {
     let player = state.active_player;
     let remove = put(state, player, "Disenchant", Zone::Hand);
     pool(state, player, &[W], 1);

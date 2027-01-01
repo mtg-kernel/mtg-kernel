@@ -3,6 +3,9 @@
 #![cfg(feature = "eternal-fixtures")]
 #![allow(dead_code, unused_imports)]
 
+#[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
+mod metamorph_copy;
+
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
     card_id_by_name, mana_color_mask, mana_colors_mask, CardCapability, CardDef, CardType,
@@ -19,6 +22,9 @@ use mtg_kernel::planeswalker_v1::loyalty;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
+
+#[path = "eternal_cube_c8b_v1/saga_return.rs"]
+mod saga_return;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -4695,6 +4701,9 @@ fn cube_copies_planeswalker_uses_stages_and_an_equipments_ability() {
     }
 }
 
+#[path = "eternal_cube_c8b_v1/stage_exceptions.rs"]
+mod stage_exceptions;
+
 // ---- A newer copy over a permanent that entered as a copy -------------------------------
 
 /// `actor`'s main phase. Nissa, Who Shakes the World has made their `land` a
@@ -6912,6 +6921,263 @@ fn cube_copies_reflection_token_copies_the_prototype_values() {
             has_values(state, copy);
             assert!(hasty(state, copy));
             next(&mut reload(state));
+        });
+    }
+}
+
+// ---- #945: a copied creature is the target and the cost ---------------------------------
+
+/// Plays `check` for each player as the active one, live and with a reload at
+/// every checkpoint. Both games end in the same state.
+fn issue945_cases(check: impl Fn(PlayerId, bool) -> GameState) {
+    for actor in [P0, P1] {
+        let [live, reloaded] = [false, true].map(|reloaded| check(actor, reloaded).state_hash());
+        assert_eq!(live, reloaded, "{actor:?}");
+    }
+}
+
+fn issue945_checkpoint(state: &mut GameState, reloaded: bool) {
+    next(state);
+    if reloaded {
+        let hash = state.state_hash();
+        *state = reload(state);
+        assert_eq!(state.state_hash(), hash);
+        next(state);
+    }
+}
+
+/// `actor` casts `copier`, which enters as a copy of `model`.
+fn issue945_enters_as(
+    state: &mut GameState,
+    actor: PlayerId,
+    copier: &str,
+    model: ObjectId,
+) -> ObjectId {
+    let copy = put(state, actor, copier, Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 3);
+    cast(state, copy, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseEffectOption { option_count, .. } => {
+            Action::ChooseEffectOption(option_count - 1)
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&Target::Object(model)));
+            Action::ChooseEffectTarget(Target::Object(model))
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    let shown = state.objects.get(copy).card_def;
+    assert_eq!(shown, state.objects.get(model).card_def, "{copier}");
+    copy
+}
+
+/// `copy` was sacrificed for the spell or ability of `source`, which targets
+/// it. That has no legal target any more and does nothing, and the game goes
+/// on.
+fn issue945_assert_fizzles(
+    state: &mut GameState,
+    reloaded: bool,
+    actor: PlayerId,
+    (source, copy): (ObjectId, ObjectId),
+    own_name: &str,
+) {
+    issue945_checkpoint(state, reloaded);
+    assert_eq!(zone(state, copy), Zone::Graveyard, "{own_name}");
+    assert_eq!(state.objects.get(copy).card_def, id(own_name));
+    let waiting = state.stack.iter().find(|item| item.source == source);
+    let waiting = waiting.expect("the spell or ability waits");
+    assert_eq!(waiting.targets, [Target::Object(copy)]);
+    settled(state);
+    issue945_checkpoint(state, reloaded);
+    assert_eq!(zone(state, copy), Zone::Graveyard, "{own_name}");
+    assert_eq!([life(state, P0), life(state, P1)], [20, 20]);
+    to_next_main(state, actor.opponent());
+    issue945_checkpoint(state, reloaded);
+}
+
+/// The listed pair is Phyrexian Metamorph with Goblin Bombardment: the ability
+/// targets the copied creature, which is also sacrificed as its cost. With
+/// another creature the player chooses the cost. Without one it is paid
+/// automatically. Phantasmal Image and Bone Shards take the same way. Hypnotic
+/// Specter isn't in the Cube. It only stands in for the creature that is copied.
+#[test]
+fn issue945_a_copied_creature_is_both_the_target_and_the_sacrifice() {
+    for copier in ["Phyrexian Metamorph", "Phantasmal Image"] {
+        for spell in [false, true] {
+            for choice in [false, true] {
+                issue945_cases(|actor, reloaded| {
+                    let mut state = main_phase_of(actor);
+                    let opponent = actor.opponent();
+                    let model = put(&mut state, opponent, "Hypnotic Specter", Zone::Battlefield);
+                    let copy = issue945_enters_as(&mut state, actor, copier, model);
+                    let other = choice
+                        .then(|| put(&mut state, actor, "Thraben Inspector", Zone::Battlefield));
+                    let target = [Target::Object(copy)];
+                    let source = if spell {
+                        // The hand is empty then, so no card can be discarded instead.
+                        let shards = put(&mut state, actor, "Bone Shards", Zone::Hand);
+                        pool(&mut state, actor, &[ManaColor::B], 0);
+                        cast(&mut state, shards, &target);
+                        shards
+                    } else {
+                        let bombardment =
+                            put(&mut state, actor, "Goblin Bombardment", Zone::Battlefield);
+                        activate(&mut state, bombardment, 0, &target);
+                        bombardment
+                    };
+                    if let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) {
+                        assert_eq!(candidates.len(), 1 + usize::from(choice));
+                        assert!(candidates.contains(&copy));
+                        act(&mut state, Action::ChooseCostTarget(copy));
+                    } else {
+                        assert!(!choice, "two creatures can be sacrificed");
+                    }
+                    let both = (source, copy);
+                    issue945_assert_fizzles(&mut state, reloaded, actor, both, copier);
+                    assert_eq!(zone(&state, model), Zone::Battlefield);
+                    if let Some(other) = other {
+                        assert_eq!(zone(&state, other), Zone::Battlefield);
+                    }
+                    state
+                });
+            }
+        }
+    }
+}
+
+/// The listed pair is Phyrexian Metamorph with Cathar Commando. The copy is an
+/// artifact too, so its ability can target itself, and it is sacrificed for
+/// that ability. A Sol Ring that Saheeli makes a copy is only an extra control.
+#[test]
+fn issue945_a_copied_cathar_commando_targets_itself() {
+    for through_saheeli in [false, true] {
+        issue945_cases(|actor, reloaded| {
+            let mut state = main_phase_of(actor);
+            let model = put(&mut state, actor, "Cathar Commando", Zone::Battlefield);
+            let (copy, own_name) = if through_saheeli {
+                let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+                cast(&mut state, saheeli, &[]);
+                settled(&mut state);
+                let ring = put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+                saheeli_copies(&mut state, saheeli, ring, model);
+                (ring, "Sol Ring")
+            } else {
+                let metamorph = "Phyrexian Metamorph";
+                let copy = issue945_enters_as(&mut state, actor, metamorph, model);
+                (copy, metamorph)
+            };
+            issue945_checkpoint(&mut state, reloaded);
+            pool(&mut state, actor, &[], 1);
+            activate(&mut state, copy, 0, &[Target::Object(copy)]);
+            issue945_assert_fizzles(&mut state, reloaded, actor, (copy, copy), own_name);
+            assert_eq!(zone(&state, model), Zone::Battlefield);
+            state
+        });
+    }
+}
+
+/// What happens around Iron Man Armor's "Equip {2}" in the test below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Issue945Equip {
+    Alone,
+    AnimatedBefore,
+    AnimatedInResponse,
+    AnimatedLater,
+    BatDiesInResponse,
+    BatDiesLater,
+    ArmorLeavesInResponse,
+}
+
+/// The opponent of `actor`, who has priority, casts `spell` at `target`.
+fn issue945_opponent_casts(
+    state: &mut GameState,
+    actor: PlayerId,
+    (spell, color, colorless): (&str, ManaColor, u8),
+    target: ObjectId,
+) {
+    let opponent = actor.opponent();
+    next(state);
+    assert_eq!(state.priority_player, actor);
+    act(state, Action::Pass);
+    next(state);
+    assert_eq!(state.priority_player, opponent);
+    let card = put(state, opponent, spell, Zone::Hand);
+    pool(state, opponent, &[color], colorless);
+    cast(state, card, &[Target::Object(target)]);
+}
+
+/// The two cards of game 167030: Iron Man Armor's equip ability targets
+/// Deep-Cavern Bat. The game goes on through both players' next turns, whatever
+/// happens around it, and the Armor stays attached only to a living Bat and
+/// while it isn't a creature (301.5c). Lightning Bolt and Disenchant are only
+/// controls. This doesn't show why that game stopped, which is still unknown.
+#[test]
+fn issue945_the_game_goes_on_after_iron_man_armors_equip() {
+    use Issue945Equip as Case;
+    const BOLT: (&str, ManaColor, u8) = ("Lightning Bolt", ManaColor::R, 0);
+    const DISENCHANT: (&str, ManaColor, u8) = ("Disenchant", ManaColor::W, 1);
+    for case in [
+        Case::Alone,
+        Case::AnimatedBefore,
+        Case::AnimatedInResponse,
+        Case::AnimatedLater,
+        Case::BatDiesInResponse,
+        Case::BatDiesLater,
+        Case::ArmorLeavesInResponse,
+    ] {
+        issue945_cases(|actor, reloaded| {
+            let mut state = main_phase_of(actor);
+            let bat = put(&mut state, actor, "Deep-Cavern Bat", Zone::Battlefield);
+            let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+            let animate = |state: &mut GameState| {
+                pool(state, actor, &[], 2);
+                activate(state, armor, 0, &[]);
+            };
+            if case == Case::AnimatedBefore {
+                animate(&mut state);
+                settled(&mut state);
+            }
+            pool(&mut state, actor, &[], 2);
+            activate(&mut state, armor, 1, &[Target::Object(bat)]);
+            issue945_checkpoint(&mut state, reloaded);
+            match case {
+                Case::AnimatedInResponse => animate(&mut state),
+                Case::BatDiesInResponse => {
+                    issue945_opponent_casts(&mut state, actor, BOLT, bat);
+                }
+                Case::ArmorLeavesInResponse => {
+                    issue945_opponent_casts(&mut state, actor, DISENCHANT, armor);
+                }
+                _ => {}
+            }
+            issue945_checkpoint(&mut state, reloaded);
+            settled(&mut state);
+            issue945_checkpoint(&mut state, reloaded);
+            let host = |state: &GameState| {
+                let link = state.objects.get(armor).v4.attached_to;
+                link.map(|link| link.object)
+            };
+            let attaches = matches!(case, Case::Alone | Case::AnimatedLater | Case::BatDiesLater);
+            assert_eq!(host(&state), attaches.then_some(bat), "{case:?}");
+            match case {
+                Case::AnimatedLater => animate(&mut state),
+                Case::BatDiesLater => issue945_opponent_casts(&mut state, actor, BOLT, bat),
+                _ => {}
+            }
+            settled(&mut state);
+            let stays = (case == Case::Alone).then_some(bat);
+            for player in [actor.opponent(), actor] {
+                issue945_checkpoint(&mut state, reloaded);
+                assert_eq!(host(&state), stays, "{case:?}");
+                if case == Case::Alone {
+                    assert_eq!(power_toughness(&state, bat), (3, 2));
+                }
+                to_next_main(&mut state, player);
+            }
+            issue945_checkpoint(&mut state, reloaded);
+            assert!(!has_type(&state, armor, CardType::Creature), "{case:?}");
+            state
         });
     }
 }
