@@ -2242,7 +2242,8 @@ fn give_back(own: &[Target], chosen: &mut [Target]) {
 /// A slot can't keep a target that an earlier slot was given if the spell has
 /// to have different ones, such as Force of Vigor (CR 115.3). Then Commandeer is
 /// offered alone. If it isn't legal either, the earlier slot keeps its own
-/// target after all (CR 115.7d).
+/// target after all (CR 115.7d). In the two cases that
+/// `kept_target_is_taken_v1` misses, the spell gets the same target twice.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,

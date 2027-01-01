@@ -42172,7 +42172,8 @@ pub(crate) fn gain_control_of_spell_v1(
 /// `chosen.len()` of the spell `stack_item` after the new targets `chosen`
 /// of its earlier slots, for its current controller. A target that is still
 /// legal may be kept; the list is empty when no target is legal, and then the
-/// current one stays (115.7). `None` when the spell left the stack or has no
+/// current one stays (115.7), unless an earlier slot was given it (see
+/// [`kept_target_is_taken_v1`]). `None` when the spell left the stack or has no
 /// such target.
 pub(crate) fn spell_slot_retarget_candidates_v1(
     state: &GameState,
@@ -42209,8 +42210,13 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
 
 /// Whether the next slot after `chosen` can't keep its target, because one of
 /// the new targets `chosen` is the same and the spell can't have it twice
-/// (CR 115.3). Two slots of a spell that may name one object twice don't
-/// exclude each other.
+/// (CR 115.3). It compares the spell's list with and without that new target,
+/// so two slots that may name one object twice don't exclude each other.
+///
+/// It misses two cases and answers `false` there. The target is the resolving
+/// Commandeer, whose row is off the stack. Or the spell compares the controllers
+/// of its targets (Run Away Together), and this target isn't legal beside the
+/// one that the earlier slot gave up.
 pub(crate) fn kept_target_is_taken_v1(
     state: &GameState,
     stack_item: StackItemId,
