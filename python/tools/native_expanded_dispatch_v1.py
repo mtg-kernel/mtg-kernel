@@ -1591,6 +1591,9 @@ def check_fixed_claim(request):
             and os.environ.get(slots.CORES_ENV) == slots.format_cores(cores),
             "wrong host, claim or inherited cores for fixed dispatch")
     require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
+    # Check the grant after the process walk. A suspended monitor can miss
+    # an entire transition while walking the tree.
+    check_claim_tree(slots, grant["pid"], cores)
     with slots.Mutex():
         row = slots.read_json(slots.slots_dir() / ("claim-" + grant["id"] + ".json"))
         # A fresh foreground claim starts running without state_at. The
@@ -1605,7 +1608,6 @@ def check_fixed_claim(request):
                 and slots.process_state(grant["pid"], grant["creation_time"]) == "alive"
                 and not slots.claim_conflicts(cores, False),
                 "lost, conflicting or mismatched fixed timing claim")
-    check_claim_tree(slots, grant["pid"], cores)
     # Both the mutex and the process walk can block after the first check.
     require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
     require(row["deadline_mono"] > time.monotonic(), "fixed dispatch deadline reached")

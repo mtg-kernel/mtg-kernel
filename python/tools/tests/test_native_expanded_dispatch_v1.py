@@ -592,6 +592,13 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
             with self.assertRaises(ValueError):
                 dispatch.check_fixed_claim(request)
             conflicts.return_value = False
+            # A conflict which both monitors missed during the process walk
+            # has already returned to running by the time we get the lock.
+            with patch.object(dispatch, "check_claim_tree",
+                              side_effect=lambda *_: setattr(read, "return_value", row | {"state_at": slots.now_utc()})), \
+                    self.assertRaisesRegex(ValueError, "mismatched"):
+                dispatch.check_fixed_claim(request)
+            read.return_value = row
             # The final receipt checkpoint can wait while a stop is written.
             # The grant itself is still live when the mutex finally opens.
             with patch.object(slots, "Mutex") as lock:
@@ -659,7 +666,7 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
                 dispatch.STOP["signal"] = dispatch.signal.SIGTERM
 
         with patch.object(dispatch, "check_fixed_claim", side_effect=blocking_check):
-            self.assertIsNone(self.run_native(request, 0, fixed=True))
+            self.assertIsNone(self.run_native(request, 0, fixed=True, expected_error=dispatch.ExternalStop))
         self.assertEqual(self.spawned, 0)
         self.assertFalse(dispatch.read(root / "interruption.json")["child_started"])
         self.assertFalse((root / "report.json").exists())
@@ -992,7 +999,8 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
         self.assertEqual(dispatch.own_output_bytes(storage, other.name), 0)
         self.assertEqual(dispatch.own_output_bytes({k: v for k, v in storage.items() if k != "emergency"}, inside), 0)
 
-    def run_native(self, request, child_seconds, validate_seconds=0.0, child_wait=None, fixed=False, **patches):
+    def run_native(self, request, child_seconds, validate_seconds=0.0, child_wait=None, fixed=False,
+                   expected_error=Exception, **patches):
         """execute() on a stand-in native child that runs ``child_seconds``; samples every 0.05 s. Returns
         execution.json, or None when no native child was spawned."""
         request_ref = self.save(request)
@@ -1042,7 +1050,7 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
             for each in extra:
                 each.start()
             try:
-                with self.assertRaises(Exception):  # the stand-in writes no native result
+                with self.assertRaises(expected_error):  # the stand-in writes no native result
                     dispatch.execute(Path(request_ref["path"]), True, fixed=fixed)
                 if fixed:
                     record.assert_not_called()
