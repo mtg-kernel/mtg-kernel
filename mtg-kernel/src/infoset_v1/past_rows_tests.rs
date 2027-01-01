@@ -620,6 +620,39 @@ fn issue1734_old_rows_do_not_tell_which_of_two_equal_cards_they_mean() {
     }
 }
 
+/// Only Forests remain in the caster's hand and library. Both views can
+/// therefore discard the first two cards and compare the result of resolving
+/// the spell, including its move to exile.
+fn check_looting_resolution(state: &GameState, lists: &[Vec<u16>; 2], me: PlayerId, label: &str) {
+    let finish = |mut game: GameState, at: &str| {
+        let hand = &game.players[me.index()].hand;
+        let picks = [hand[0], hand[1]];
+        let library = game.players[me.index()].library.len();
+        resolve(&mut game, &picks);
+        assert_eq!(game.players[me.index()].library.len() + 2, library, "{at}");
+        assert_eq!(discard_rows(&game).len(), 2, "{at}");
+        assert!(
+            game.exile.iter().any(|&id| shown(&game, id) == LOOTING),
+            "{at}"
+        );
+        public_outcome(&game)
+    };
+    let expected = finish(state.clone(), label);
+    let template = import_template();
+    for (mode, export) in &EXPORT_MODES[1..] {
+        for viewer in BOTH {
+            let at = format!("{label}, {mode}, {viewer:?}");
+            let out = export(&token_input(state, viewer, lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+            let loaded = payload
+                .import()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(finish(loaded.game_state().clone(), &at), expected, "{at}");
+        }
+    }
+}
+
 /// Faithless Looting and Ancient Grudge have a flashback cost of their own, and
 /// Snapcaster Mage gives them a second one. The game checks the choice between
 /// the two while `me` chooses and while the spell waits. Every export after
@@ -674,7 +707,9 @@ fn issue1734_a_spell_with_two_flashback_costs_exports() {
                 assert_eq!(state.objects.get(spell).zone, Zone::Stack);
                 let label = format!("{name}, {me:?}, cost {cost}");
                 check_later_versions(&state, &lists, &label, detail, Next::Priority);
-                if name != LOOTING {
+                if name == LOOTING {
+                    check_looting_resolution(&state, &lists, me, &label);
+                } else {
                     check_later_versions(&state, &lists, &label, detail, Next::Settle);
                 }
             }
