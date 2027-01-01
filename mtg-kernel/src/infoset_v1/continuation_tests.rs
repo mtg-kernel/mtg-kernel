@@ -1601,7 +1601,18 @@ fn issue1664_every_step_of_the_return_is_needed_to_prove_the_payment() {
         at
     }
     for me in [PlayerId::P0, PlayerId::P1] {
-        let ([_, mut waiting], _, card) = enduring_bargain(me);
+        let ([mut waiting, _], _, card) = enduring_bargain(me);
+        // It lost its abilities in another stay, which proves nothing here. An
+        // edit below names the stay as the copy. A new row would also move the
+        // saved position of the Ouphe's cast.
+        let copy_stay = waiting.objects.get(card).zone_change_count - 2;
+        let lost = waiting.engine.event_history.len();
+        let other_stay = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+            object: card,
+            zone_change_count: copy_stay + 1,
+        };
+        waiting.engine.event_history.push(other_stay).unwrap();
+        bargain_with(&mut waiting, me, card);
         let printed = waiting.objects.get(card).card_def;
         let ouphe = waiting.stack[0].source;
         // An export names an earlier stay of a card by such a placeholder.
@@ -1664,19 +1675,14 @@ fn issue1664_every_step_of_the_return_is_needed_to_prove_the_payment() {
                 }
             }),
             ("no abilities", &|game| {
-                let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
-                    object,
+                let CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
                     zone_change_count,
-                } = rows(game)[creature]
+                    ..
+                } = &mut rows(game)[lost]
                 else {
                     unreachable!()
                 };
-                let lost = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
-                    object,
-                    zone_change_count,
-                };
-                let history = &mut game.engine.event_history;
-                history.insert(creature + 1, lost).unwrap();
+                *zone_change_count = copy_stay;
             }),
             ("exiled instead of dead", &|game| {
                 let death = rows(game)[creature..returned].iter_mut();
