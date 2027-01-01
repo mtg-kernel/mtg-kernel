@@ -280,7 +280,7 @@ fn issue1449_exports_keep_a_chosen_color_beside_a_painter_without_one() {
     }
 }
 
-/// This pins the late prompt kept since December (`1449-conditions-1.md`, line 62).
+/// This pins the late prompt kept since December.
 /// Dress Down entered from hand before this Painter was cast, so CR 614.12a
 /// gives it no choice. The export follows the engine's known limitation.
 #[test]

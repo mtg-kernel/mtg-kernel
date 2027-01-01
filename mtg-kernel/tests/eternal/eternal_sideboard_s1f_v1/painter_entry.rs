@@ -395,7 +395,7 @@ fn enter_together(
     }
 }
 
-/// This pins the late prompt kept since December (`1449-conditions-1.md`, line 62).
+/// This pins the late prompt kept since December.
 /// Show and Tell puts both cards in together, so CR 614.12 requires the color
 /// before either enters. The engine still waits until Dress Down leaves.
 #[test]
