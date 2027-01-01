@@ -144,7 +144,7 @@ fn issue1676_actor_graph_accepts_a_face_up_copy_only() {
 }
 
 /// The views without text and the newer one with text accept the copy, and don't tell which card
-/// is face down.
+/// is face down. Only its controller, who may look at it (CR 708.5), has a row that names it.
 #[test]
 fn issue1677_flat_and_newer_views_accept_the_copy_and_hide_the_card() {
     for player in [PlayerId::P0, PlayerId::P1] {
@@ -166,9 +166,15 @@ fn issue1677_flat_and_newer_views_accept_the_copy_and_hide_the_card() {
         });
         let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
         for viewer in [PlayerId::P0, PlayerId::P1] {
+            let may_look = viewer == player;
             let [left, right] = games.each_ref().map(|state| {
-                rl::observe_policy_v5_unhashed_for_flat_policy(state, &surface, viewer, 0, 0, 0, 1)
-                    .unwrap()
+                let mut seen = rl::observe_policy_v5_unhashed_for_flat_policy(
+                    state, &surface, viewer, 0, 0, 0, 1,
+                )
+                .unwrap();
+                let named = std::mem::take(&mut seen.known_face_down_cards).len();
+                assert_eq!(named, usize::from(may_look));
+                seen
             });
             assert_eq!(left, right);
             for observe in [
@@ -179,7 +185,7 @@ fn issue1677_flat_and_newer_views_accept_the_copy_and_hide_the_card() {
                 let [left, right] = games
                     .each_ref()
                     .map(|state| observe(state, &surface, viewer, 0, 0, 0, 1).unwrap());
-                assert_eq!(left, right);
+                assert_eq!(left == right, !may_look);
             }
         }
     }
