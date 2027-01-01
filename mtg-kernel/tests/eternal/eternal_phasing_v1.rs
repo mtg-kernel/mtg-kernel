@@ -1808,6 +1808,7 @@ mod bloodletter_payments {
                 attached_to: None,
                 lifelink: false,
                 deathtouch: false,
+                base_power: None,
             });
             e5a.ended_suppressions = EndedSuppressionsV1(vec![ended]);
             state.validate_attachment_relations().unwrap();

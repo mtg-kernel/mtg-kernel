@@ -15799,20 +15799,25 @@ fn validate_optional_additional_paid_refs(
     Ok(())
 }
 
+/// Whether a sacrificed permanent's recorded destination is one where everyone
+/// sees the card: its owner's graveyard, or exile when a replacement such as
+/// Leyline of the Void or Rest in Peace moves it there instead.
+fn sacrifice_destination(zone: Zone) -> bool {
+    matches!(zone, Zone::Graveyard | Zone::Exile)
+}
+
 /// Whether `payer` made the sacrifice that `paid` records, and whether a
 /// sacrifice can lead to that record. A card that left the battlefield is back
 /// with its owner, so the record names the owner as its controller. If that is
 /// another player, the history must show that `payer` sacrificed the permanent
 /// (#1645).
 ///
-/// Everyone sees the card in its owner's graveyard, or in exile if a
-/// replacement such as Leyline of the Void or Rest in Peace moves it there
-/// instead. Blightsteel Colossus is shuffled into a library, where nobody sees
-/// it (#1654).
+/// Everyone sees the card at an ordinary [`sacrifice_destination`]. Blightsteel
+/// Colossus is shuffled into a library, where nobody sees it (#1654).
 fn sacrificed_for_payment(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
     paid.controller == paid.owner
         && match paid.zone {
-            Zone::Graveyard | Zone::Exile => {
+            zone if sacrifice_destination(zone) => {
                 paid.visible_to_mask == 0b11
                     && (paid.owner == payer || move_of_sacrifice(state, payer, paid).is_some())
             }
