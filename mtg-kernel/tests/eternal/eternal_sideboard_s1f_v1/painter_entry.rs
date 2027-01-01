@@ -395,9 +395,9 @@ fn enter_together(
     }
 }
 
-/// Show and Tell puts a Painter and a Dress Down in together. The Painter had its
-/// ability as it entered (614.12), so it owes a color. The game asks once Dress Down
-/// is gone, as before.
+/// This pins the late prompt kept since December.
+/// Show and Tell puts both cards in together, so CR 614.12 requires the color
+/// before either enters. The engine still waits until Dress Down leaves.
 #[test]
 fn issue1449_a_painter_that_enters_together_with_dress_down_still_chooses() {
     for player in [P0, P1] {
@@ -479,11 +479,16 @@ fn issue1449_a_painter_beside_a_dress_down_without_its_ability_is_asked_as_befor
             activate(&mut state, oko, 1, &[Target::Object(dress)]);
             settled(&mut state);
             let source = early.unwrap_or_else(|| cast_without_ability(&mut state, player));
+            // Oko's Elk is no longer an enchantment or artifact.
+            let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, player, &[R], 0);
+            cast(&mut state, bolt, &[Target::Object(dress)]);
             assert_eq!(
-                disenchant_and_choose(&mut state, true, dress),
+                choices(&mut state, true, None, &[RED]),
                 [(source, 5)],
                 "the Painter first: {painter_first}"
             );
+            assert_eq!(zone(&state, dress), Zone::Graveyard);
         }
     }
 }

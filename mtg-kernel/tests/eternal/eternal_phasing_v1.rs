@@ -1676,11 +1676,12 @@ mod bloodletter_payments {
         }
     }
 
-    /// #1533: what the game no longer catches. The payment was doubled, and the
-    /// save is changed by hand: it leaves out the Bloodletter together with the
-    /// doubling. What is left adds up, so the save loads and plays on.
+    /// Known limit of #1533. A save edited by hand to remove a live
+    /// Bloodletter's link and halve both losses is accepted. No save the
+    /// engine writes loses the link or the doubling. Today's battlefield
+    /// cannot establish which abilities applied when the life was paid.
     #[test]
-    fn issue1533_a_save_without_a_bloodletter_and_its_doubling_loads() {
+    fn issue1533_known_limit_a_manually_omitted_bloodletter_and_halved_losses_load() {
         for active in SEATS {
             let caster = active.opponent();
             let mut state = start(active);
