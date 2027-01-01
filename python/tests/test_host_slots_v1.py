@@ -17,6 +17,7 @@ import unittest
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from queue import Queue
 from unittest.mock import MagicMock, patch
@@ -3177,6 +3178,89 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 earlier["delays_head"] = "head"
                 chosen, terms = slots._backfill_cores(config, FREE, [earlier], head, small, 1000.0, window)
                 self.assertEqual((chosen, terms["delay_bound_seconds"]), ([0], 70.0))
+
+    def test_ordinary_helpers_can_demote_without_a_drain_and_add_a_handoff(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}
+        head = ticket("head", 2, 3600.0)
+        owner = {"cores": [2, 3], "state": "running", "on_overdue": "demote"}
+        other = {"cores": [1, 4]}
+        candidate = {"cores": [0]}
+        # The ordinary leader has exited. Its helpers can demote before the
+        # other owner exits, with no draining bit to warn the backfill proof.
+        later = dict(owner, background=True, draining=False, overdue_action="demote")
+        self.assertEqual(slots._head_start(config, FREE, [owner, candidate], head), ({1, 4}, set()))
+        self.assertEqual(slots._head_start(config, FREE, [later], head), ({0, 1}, set()))
+        self.assertEqual(slots._head_start(config, FREE, [later, candidate], head), ({1, 2}, {2}))
+        for action in ("flag", "kill", "demote"):
+            with self.subTest(action=action):
+                small = bounded("t", 1, on_overdue=action, core_pool=[0])
+                self.assertIsNone(admits(config, FREE, [owner, other], [head, small], "t"))
+
+    def test_ordinary_demotion_keeps_safe_zero_reserve_backfill_when_placement_is_unchanged(self):
+        config = {**CONFIG4, "cores": [1, 2, 3, 4, 0], "keep_free": 0}
+        head = ticket("head", 2, None)
+        small = bounded("t", 1, on_overdue="flag", core_pool=[0])
+        owner = {"cores": [2, 3], "on_overdue": "demote"}
+        other = {"cores": [1, 4]}
+        later = dict(owner, background=True, draining=False, overdue_action="demote")
+        for claims in ([later], [later, {"cores": [0]}]):
+            self.assertEqual(slots._head_start(config, FREE, claims, head), ({1, 2}, {2}))
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 2):  # two stay/exit choices per claim
+            self.assertEqual(admits(config, FREE, [owner, other], [head, small], "t"), [0])
+            # A completed demotion already contributes its handoffs. The larger
+            # head waits on the same two cores with or without the backfill.
+            large = dict(head, cores_wanted=4)
+            self.assertEqual(admits(config, FREE, [later, other], [large, small], "t"), [0])
+
+    def test_zero_reserve_handoff_exemption_is_limited_to_the_heads_delay_window(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}
+        head = ticket("head", 2, 3600.0, core_pool=[0, 1, 2])
+        other = {"cores": [1, 4]}
+        # While 0 is held, only 2 is available to the head. The first backfill
+        # can take 2 and 3 together, opening a window for this head.
+        first = bounded("a", 2, on_overdue="demote", core_pool=[2, 3])
+        cores, terms = slots._backfill_cores(config, FREE, [other, {"cores": [0]}], head, first, 990.0)
+        window = terms.pop("delay_window")
+        earlier = {"cores": cores, "backfill": True, "on_overdue": "demote", **terms}
+        claims = [earlier, other]
+        small = bounded("t", 1, on_overdue="kill", core_pool=[0])
+        cores, terms = slots._backfill_cores(config, FREE, claims, head, small, 1000.0, window)
+        self.assertEqual((cores, terms["delay_bound_seconds"], terms["deadline_mono"]), ([0], 70.0, 1060.0))
+        self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1051.0, window))
+        earlier["delays_head"] = "other"
+        self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1000.0, window))
+
+    def test_zero_reserve_proof_matches_explicit_ordinary_demotion_outcomes(self):
+        head = ticket("head", 2, None)
+        small = bounded("t", 1, on_overdue="flag", core_pool=[0])
+
+        def outcomes(claim):
+            yield claim
+            yield None
+            if claim["on_overdue"] == "demote":
+                yield dict(claim, background=True, draining=False, overdue_action="demote")
+
+        def safe(config, claims):
+            for future in product(*(outcomes(c) for c in claims)):
+                remaining = [c for c in future if c is not None]
+                before = slots._head_start(config, FREE, remaining, head)
+                if before is None:
+                    continue
+                after = slots._head_start(config, FREE, remaining + [{"cores": [0]}], head)
+                if after is None or after[1] - before[1]:
+                    return False
+            return True
+
+        # Vary the candidate's preference and which ordinary owners can demote.
+        for actions in product(("flag", "demote"), repeat=2):
+            claims = [{"cores": [2, 3], "on_overdue": actions[0]}, {"cores": [1, 4], "on_overdue": actions[1]}]
+            for rank in range(5):
+                order = [1, 2, 3, 4]
+                order.insert(rank, 0)
+                config = {**CONFIG4, "cores": order, "keep_free": 0}
+                with self.subTest(actions=actions, rank=rank):
+                    expected = [0] if safe(config, claims) else None
+                    self.assertEqual(admits(config, FREE, claims, [head, small], "t"), expected)
 
     def test_demoting_drainers_can_add_a_handoff_even_without_a_reserve(self):
         config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}

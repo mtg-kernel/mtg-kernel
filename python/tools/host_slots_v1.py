@@ -1361,8 +1361,6 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     outcomes, pending = [], []
     demotion_handoffs = set()
     own_handoffs = set(cores) if check_demotion else set()
-    drain_release = any(c.get("draining") or (c.get("background") and c.get("overdue_action") != "demote")
-                        or (c.get("shared") and c.get("on_overdue") == "demote") for c in claims)
     for i, claim in enumerate(claims):
         same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
         choices = [claim, None]
@@ -1376,11 +1374,11 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
             # An interrupted kill can start the first exclusive drain even if
             # the leader survives. A demoted owner must keep yielding instead.
             choices.append({**claim, "draining": True})
-        if (drain_release and not pool and not same_window and claim.get("on_overdue") == "demote"
+        if (not pool and not same_window and claim.get("on_overdue") == "demote"
                 and claim.get("overdue_action") != "demote"):
-            # Without a reserve, demotion and exit expose the same cores in the
-            # same order. A concurrent release can shift the head onto either
-            # a drain's guarantee or another demoting owner's guarantee.
+            # Ordinary helpers can demote without ever publishing a drain.
+            # With no reserve, exit gives the same placement as demotion.
+            # Remember which newly chosen cores would still need a handoff.
             demotion_handoffs.update(_guaranteed_cores(claim))
         demoted = _demoted_claim(claim, pool, same_window)
         if demoted:
