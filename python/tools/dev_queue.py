@@ -327,7 +327,7 @@ def schedule(args, demand, command, argv, attempt=None):
     key = uuid.uuid4().hex
     while True:
         token = uuid.uuid4().hex if deadline is not None or args.no_room_token else ""
-        path = retry_path(token) if token else None
+        path = retry_path(token).with_suffix(".returned") if token else None
         context = dict(digest=digest, started=started, key=key, token=token)
         if deadline is not None and needs_supervisor():
             context["parent"] = slots.self_identity()
@@ -339,9 +339,16 @@ def schedule(args, demand, command, argv, attempt=None):
                 code = proc.wait()
         else:
             code = supervise(args, demand, command, limits, **context)
-        if code != slots.EXIT_HELD or path is None or not present(path):
+        if code != slots.EXIT_HELD or path is None:
             return code
-        receipt = decode(slots.read_shared(path))
+        try:
+            raw = slots.read_shared(path)
+        except FileNotFoundError:
+            return code
+        except OSError as exc:
+            report(retry_error=key, reason=str(exc), exit_code=code)
+            return code
+        receipt = decode(raw)
         if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
             raise slots.Refused("invalid prelaunch receipt")
         path.unlink()
@@ -412,8 +419,14 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                                  wait_timeout=deadline - time.monotonic() if deadline is not None else None,
                                  max_seconds=args.max_seconds, on_overdue="kill")
                 returned = True
-                if code == slots.EXIT_HELD and retry is not None and present(retry):
-                    return code
+                if code == slots.EXIT_HELD and retry is not None:
+                    try:
+                        if present(retry):
+                            break
+                    except OSError as exc:
+                        # A real command can return the same status. The
+                        # submitter must not consume an unconfirmed receipt.
+                        report(retry_error=key, reason=str(exc), exit_code=code)
                 if args.cargo_cache and code == 0 and time.monotonic() < expires:
                     # The command and its postflight succeeded. Only optional
                     # publication remains. Do not turn an I/O error here into
@@ -451,6 +464,11 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                 # A prelaunch retry requires positive proof of cleanup.
                 raise
             cleanup_error = str(exc)
+    if result is None:
+        # Only dispatch can attest nonlaunch. Only this supervisor can
+        # confirm that the corresponding reservation was returned.
+        retry.rename(retry.with_suffix(".returned"))
+        return code
     end = time.monotonic()
     event = dict(released=key) if cleanup_error is None else dict(cleanup_failed=key, reason=cleanup_error)
     report(**event, exit_code=result, run_seconds=round(end - acquired, 3), total_seconds=round(end - started, 3))

@@ -519,6 +519,65 @@ class AdmissionTests(QueueCase):
         self.assertFalse(list(self.folder.glob("*.retry")))
         self.assertFalse(self.rows())
 
+    def test_retry_lookup_failure_never_replaces_a_real_child_exit_three(self):
+        original_present, original_read = queue.present, slots.read_shared
+        marker = self.root / "launched"
+
+        def enter(lane, work, cores, wrapped, *, claim_id, on_claim, **kwargs):
+            self.cpu(claim_id)
+            try:
+                on_claim({"id": claim_id, "cores": self.cpus[:1]})
+                with patch.dict(os.environ, {slots.CLAIM_ENV: claim_id}):
+                    return queue.main(wrapped[4:])
+            finally:
+                (self.folder / f"claim-{claim_id}.json").unlink()
+
+        def lookup(path):
+            if path.suffix == ".retry" and failure == "supervisor":
+                raise PermissionError("receipt lookup failed")
+            return original_present(path)
+
+        def read(path):
+            if path.suffix == ".returned" and failure == "caller":
+                raise PermissionError("receipt read failed")
+            return original_read(path)
+
+        for failure in ("supervisor", "caller"):
+            with self.subTest(failure=failure), patch.object(slots, "run", side_effect=enter) as run, \
+                    patch.object(queue, "report") as events, patch.object(queue, "present", lookup), \
+                    patch.object(slots, "read_shared", read):
+                script = f"with open({str(marker)!r}, 'ab') as f: f.write(b'x')\nraise SystemExit(3)"
+                cmd = self.cli("--no-room-token", uuid.uuid4().hex, script=script)
+                self.assertEqual(queue.main(cmd[4:]), 3)
+                run.assert_called_once()
+                key = run.call_args.kwargs["claim_id"]
+                self.assertEqual(marker.read_bytes(), b"x")
+                marker.unlink()
+                records = [call.kwargs for call in events.call_args_list]
+                self.assertEqual([r["exit_code"] for r in records if r.get("retry_error") == key], [3])
+                self.assertEqual([r["exit_code"] for r in records if r.get("released") == key], [3])
+                self.assertFalse(any("not_started" in r or "retry" in r for r in records))
+                self.assertFalse(self.rows())
+
+    def test_unconfirmed_prelaunch_receipt_cannot_authorize_another_attempt(self):
+        present = queue.present
+
+        def deny(path):
+            if path.suffix == ".retry":
+                raise PermissionError("temporary failure")
+            return present(path)
+
+        with patch.object(slots, "run", side_effect=self.lose_capacity) as run, patch.object(queue, "present", deny), \
+                patch.object(queue, "report") as events:
+            cmd = self.cli("--wait-timeout", "3", "--build-jobs", "1")
+            self.assertEqual(queue.main(cmd[4:]), slots.EXIT_HELD)
+        run.assert_called_once()
+        self.assertEqual(len(list(self.folder.glob("*.retry"))), 1)
+        self.assertFalse(list(self.folder.glob("*.returned")))
+        self.assertTrue(any("retry_error" in call.kwargs for call in events.call_args_list))
+        self.assertFalse(any("not_started" in call.kwargs or "retry" in call.kwargs for call in events.call_args_list))
+        self.assertFalse(self.rows())
+
     def test_expired_cpu_grant_and_stop_after_admission(self):
         key = uuid.uuid4().hex
         self.cpu(key, deadline_mono=time.monotonic() - 1)
