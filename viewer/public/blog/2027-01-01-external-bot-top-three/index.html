@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Kernel Weekly #7</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Article and interactive chart share one reading column. */
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --ink: #12151b;
+  --ink-2: #4a505c;
+  --ink-3: #7a808c;
+  --rule: #dde1e8;
+  --grid: #e9ecf1;
+  --accent: #2a78d6;
+  --basilisk: #5f8dc9;
+  --ext: #1f8a5b;
+  --ext-prev: #2d8a7e;
+  --other: #8a909b;
+  --f-display: "Sora", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --basilisk: #7ea8dc; --ext: #38b87c; --ext-prev: #5bb3a5; --other: #6d7482; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --basilisk: #7ea8dc; --ext: #38b87c; --ext-prev: #5bb3a5; --other: #6d7482; color-scheme: dark }
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 16px; line-height: 1.6; }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 28px; }
+.nav { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; }
+.nav a, .prose a { color: var(--accent); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); display: flex; gap: 12px; flex-wrap: wrap; }
+h1 { font-family: var(--f-display); font-weight: 700; font-size: clamp(30px, 6vw, 46px); line-height: 1.08; margin: 6px 0 0; text-wrap: balance; letter-spacing: -.01em; }
+h1 em { font-style: normal; color: var(--ext); }
+.dek { font-size: 18px; color: var(--ink-2); margin: 12px 0 0; max-width: 60ch; }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; padding: 20px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.chart-head > div:first-child { flex: 1 1 380px; }
+.chart-title { font-family: var(--f-display); font-weight: 500; font-size: 15px; margin: 0; }
+.chart-sub { font-size: 13px; color: var(--ink-3); margin: 2px 0 0; }
+.big { text-align: right; }
+.big .n { font-family: var(--f-display); font-weight: 700; font-size: 40px; line-height: 1; color: var(--ext); font-variant-numeric: tabular-nums; }
+.big .l { font-size: 12px; color: var(--ink-3); }
+.svgbox { position: relative; margin-top: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: var(--f-mono); font-size: 11px; fill: var(--ink-3); }
+svg .lab { fill: var(--ink-2); font-size: 11.5px; }
+svg .lab-hi { fill: var(--ink); font-size: 11.5px; font-weight: 500; }
+svg .val-hi { fill: var(--accent); font-size: 11.5px; font-weight: 500; }
+svg .ext-hi { fill: var(--ext); font-size: 11.5px; font-weight: 600; }
+svg .ext-prev { fill: var(--ext-prev); font-size: 11.5px; font-weight: 500; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 10px; height: 10px; border-radius: 50%; background: var(--ext); }
+.sw.top { background: var(--accent); }
+.sw.bas { background: var(--basilisk); }
+.sw.extp { background: var(--ext-prev); }
+.sw.oth { background: var(--other); }
+.sw.ci { width: 18px; height: 0; border-top: 2px solid var(--ink-3); border-radius: 0; background: transparent; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-family: var(--f-mono); font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; width: max-content; max-width: 100%; transform: translateY(calc(-100% - 10px)); }
+.controls { display: flex; justify-content: flex-end; margin-top: 8px; }
+button { font: 500 13px var(--f-body); color: var(--accent); background: transparent; border: 1px solid var(--rule); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.intro { background: var(--card); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 10px; padding: 14px 18px; font-size: 15px; color: var(--ink-2); max-width: 64ch; }
+.intro p { margin: 0; }
+.intro b { color: var(--ink); }
+.prose { display: grid; gap: 14px; max-width: 64ch; }
+.prose p { margin: 0; }
+.prose h2 { font-family: var(--f-display); font-size: 20px; margin: 8px 0 0; }
+.foot { font-size: 13px; color: var(--ink-3); border-top: 1px solid var(--rule); padding-top: 16px; display: grid; gap: 8px; }
+.foot p { margin: 0; }
+.foot h3 { font-family: var(--f-display); font-size: 14px; font-weight: 500; color: var(--ink-2); margin: 14px 0 4px; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+.foot, .foot details { min-width: 0; }
+.tbl { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-family: var(--f-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink-3); font-weight: 500; }
+@media (max-width: 560px) { svg text, svg .lab, svg .lab-hi, svg .val-hi, svg .ext-hi, svg .ext-prev { font-size: 12.5px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+<meta name="description" content="External search bot GORGE-TD92-400P-GEN2 entered third on the Dec 25 Spellbench Pauper leaderboard at 1,646.8 Elo, a 102,400-game learning-rate test came back flat, live training crossed 236 million games, and engine rules and Cube checks merged.">
+<link rel="canonical" href="https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/">
+<link rel="alternate" type="application/atom+xml" title="MTG Kernel Weekly" href="../feed.xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MTG Kernel">
+<meta property="og:title" content="An external bot joins the top three, a flat learning-rate test, and 236 million games">
+<meta property="og:description" content="External search bot GORGE-TD92-400P-GEN2 entered third on the Dec 25 Spellbench Pauper leaderboard at 1,646.8 Elo, a 102,400-game learning-rate test came back flat, live training crossed 236 million games, and engine rules and Cube checks merged.">
+<meta property="og:url" content="https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/">
+<meta property="og:image" content="https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+
+<div class="wrap">
+  <nav class="nav" aria-label="Site"><a href="../">All weekly posts</a><a href="../../studio/">Watch the bot play (replay viewer)</a><a href="https://github.com/mtg-kernel/mtg-kernel">Code on GitHub</a></nav>
+  <header>
+    <div class="eyebrow"><span>MTG Kernel weekly</span><span>#7</span><span>Jan 1, 2027</span></div>
+    <h1>An external bot joins the <em>top three</em>, a flat learning-rate test, and 236 million games</h1>
+    <p class="dek">External search bot GORGE-TD92-400P-GEN2 took third place on the December 25 Spellbench Pauper leaderboard at 1,646.8 Elo. Meanwhile, a 102,400-game learning-rate test came back flat, live training passed 236 million games, and rules and Cube checks merged.</p>
+  </header>
+
+  <aside class="intro"><p><b>New here?</b> MTG Kernel is an open-source project teaching a computer to play Magic: The Gathering from scratch. It has never watched a human play. The bot learns by playing itself and earlier bots. Its only reward comes from winning. Each week we share one chart about what it learned.</p></aside>
+
+  <section class="card" aria-labelledby="c1t">
+    <div class="chart-head">
+      <div>
+        <p class="chart-title" id="c1t">Public Pauper leaderboard (Spellbench snapshot, Dec 25, 2026)</p>
+        <p class="chart-sub">Elo ratings across 14 bots and 4,608 rated games (zero draws, forfeits, or halts), anchored at 1,000 for random play. Whiskers show 95% confidence ranges across seat-swapped pairs.</p>
+      </div>
+      <div class="big"><div class="n" id="bigN">1,646.8</div><div class="l" id="bigL">Elo for GORGE-TD92-400P-GEN2, rank 3 of 14</div></div>
+    </div>
+    <div class="svgbox" id="box1">
+      <svg id="c1" viewBox="0 0 720 468" role="img" aria-label="Public Spellbench Pauper leaderboard snapshot from Dec 25, 2026 across 14 bots and 4,608 rated games with random anchored at 1,000.0 Elo. Basilisk 5 with search ranks first at 1,709.9 Elo, Basilisk 5 ranks second at 1,657.8 Elo, new external bot GORGE-TD92-400P-GEN2 enters third at 1,646.8 Elo (95 percent range 1,585.6 to 1,711.0), and Basilisk 3 ranks fourth at 1,618.5 Elo."></svg>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <div class="legend">
+      <span><i class="sw"></i>New external entrant (Dec 25)</span>
+      <span><i class="sw top"></i>Basilisk 5 entries</span>
+      <span><i class="sw bas"></i>Earlier Basilisk bots</span>
+      <span><i class="sw extp"></i>Earlier external entrant (Dec 22)</span>
+      <span><i class="sw oth"></i>Other bots</span>
+      <span><i class="sw ci"></i>95% confidence range</span>
+    </div>
+    <div class="controls"><button id="replay" type="button">Replay the ladder</button></div>
+  </section>
+
+  <article class="prose">
+    <h2>An external bot joins the top three</h2>
+    <p>In the December 25 public Spellbench Pauper snapshot (4,608 rated games, 14 bots, zero draws or halts), external bot GORGE-TD92-400P-GEN2 entered third at 1,646.8 Elo (303 wins, 81 losses). That places an independent graph network with lookahead search ahead of Basilisk 3 (1,618.5) and behind Basilisk 5 (1,657.8) and Basilisk 5 with search (1,709.9). Entrants face three shared reference bots rather than each other, so top four 95% ranges overlap. This fixed eight-deck board omits mulligans and action windows, and ratings measure each whole agent without proving why one piece beat another.</p>
+
+    <h2>A flat learning-rate test and 236 million games</h2>
+    <p>Testing a lower learning rate taught us to stay put. After a 24,576-game midpoint scored 51.80%, a 102,400-game averaged check on January 1 finished at 50.10% (95% range 49.91% to 50.30%), while the direct endpoint check ended incomplete, so the project kept 1e-4. Separately from playing strength, live delayed Pauper self-play passed 200 million games on December 28 and reached 236.25 million games (1,968,736 updates) by January 1.</p>
+
+    <h2>Rules fixes and Cube test checks</h2>
+    <p>Engine updates fixed eight rules edge cases around payments, untap choices, Eldrazi Scion mana, ward removal, and face-down costs, and hid face-down cards in the decision graph. Vintage Cube added its test-match runner, game-ending checks, and pool validation as diagnostics rather than playing strength.</p>
+
+    <h2>Next week</h2>
+    <p>Follow the <a href="../feed.xml">RSS feed</a>, read the <a href="https://github.com/mtg-kernel/mtg-kernel">code on GitHub</a>, or <a href="../../">play Basilisk 4 in the browser</a>.</p>
+  </article>
+
+  <footer class="foot">
+    <details>
+      <summary>Show the numbers</summary>
+      <h3>Spellbench Pauper leaderboard (snapshot 2026-12-25)</h3>
+      <p>4,608 rated games across 14 bots (36 matchup blocks, zero draws, forfeits, or halts), anchored at 1,000.0 Elo for random play. Published December 26, 2026. GORGE-TD92-400P-GEN2 is an external graph neural network running PUCT search (up to 1,024 simulations across eight worlds, maximum depth 32, on one CPU core). It scored 100-28 against Basilisk 1, 97-31 against Basilisk 1 argmax, and 106-22 against Archon 3. Entrants face shared reference bots rather than each other, top confidence ranges overlap, and this board plays without London mulligans or action windows.</p>
+      <div class="tbl"><table id="tbl-board"><thead><tr><th scope="col">Rank</th><th scope="col">Bot</th><th scope="col">Elo</th><th scope="col">95% range</th><th scope="col">Record (W-L)</th></tr></thead><tbody></tbody></table></div>
+
+      <h3>Tests and engineering checks (Dec 25 to Jan 1, 2027)</h3>
+      <div class="tbl"><table><thead><tr><th scope="col">Area</th><th scope="col">Measured result</th><th scope="col">Status</th></tr></thead><tbody>
+        <tr><td>Learning-rate test midpoint (Dec 25)</td><td>51.80% common-deal mean (95% range 51.36% to 52.25%) across 24,576 games at 81,920 updates</td><td>Continued</td></tr>
+        <tr><td>Learning-rate averaged check (Jan 1)</td><td>50.10% common-deal mean (95% range 49.91% to 50.30%) across 102,400 games, direct endpoint incomplete</td><td>Kept 1e-4</td></tr>
+        <tr><td>Live delayed Pauper run (Jan 1, 12:14 UTC)</td><td>1,968,736 updates and 236.25M games (+59.54M since Dec 25, 461,550 games/h latest window)</td><td>Volume (not strength)</td></tr>
+        <tr><td>Rules and decision-graph fixes (Dec 25 to Dec 31)</td><td>Eight rules edge-case fixes and face-down cards hidden in decision graph</td><td>Merged (engine)</td></tr>
+        <tr><td>Vintage Cube test and pool checks (Dec 26 to Jan 1)</td><td>Test-match runner, game-ending proofs, batch supervision, and duplicate-key input rejection</td><td>Merged (diagnostics)</td></tr>
+      </tbody></table></div>
+    </details>
+    <p>Leaderboard ratings come from the public Spellbench Pauper snapshot from December 25, 2026 (2026-12-25), where top confidence ranges overlap and mulligans and action windows are off. Live game totals, engine rules fixes, and Vintage Cube test checks are training volume or engineering diagnostics rather than playing-strength ratings.</p>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var bots = [
+    { rank: 1,  name: "Basilisk 5 + search",  short: "Basilisk 5 srch", elo: 1709.9, low: 1644.8, high: 1779.2, w: 324, l: 60,  g: 384,  group: "top", note: "vs Basilisk 1: 111-17 (86.7%)<br>vs Basilisk 1 argmax: 101-27 (78.9%)<br>vs Archon 3: 112-16 (87.5%)" },
+    { rank: 2,  name: "Basilisk 5",           short: "Basilisk 5",      elo: 1657.8, low: 1596.2, high: 1724.5, w: 307, l: 77,  g: 384,  group: "top", note: "vs Basilisk 1: 97-31 (75.8%)<br>vs Basilisk 1 argmax: 99-29 (77.3%)<br>vs Archon 3: 111-17 (86.7%)" },
+    { rank: 3,  name: "GORGE-TD92-400P-GEN2", short: "GORGE-TD92 gen2", elo: 1646.8, low: 1585.6, high: 1711.0, w: 303, l: 81,  g: 384,  group: "new", note: "New external entrant (Dec 25)<br>vs Basilisk 1: 100-28 (78.1%)<br>vs Basilisk 1 argmax: 97-31 (75.8%)<br>vs Archon 3: 106-22 (82.8%)" },
+    { rank: 4,  name: "Basilisk 3",           short: "Basilisk 3",      elo: 1618.5, low: 1558.8, high: 1681.9, w: 292, l: 92,  g: 384,  group: "bas" },
+    { rank: 5,  name: "Basilisk 2",           short: "Basilisk 2",      elo: 1546.6, low: 1491.7, high: 1610.4, w: 260, l: 124, g: 384,  group: "bas" },
+    { rank: 6,  name: "Basilisk 1 (argmax)",  short: "Basilisk 1 max",  elo: 1449.1, low: 1399.4, high: 1502.8, w: 475, l: 677, g: 1152, group: "bas" },
+    { rank: 7,  name: "Basilisk 1",           short: "Basilisk 1",      elo: 1440.6, low: 1392.4, high: 1491.3, w: 559, l: 721, g: 1280, group: "bas" },
+    { rank: 8,  name: "Basilisk 1 + search",  short: "Basilisk 1 srch", elo: 1397.6, low: 1341.5, high: 1457.7, w: 181, l: 203, g: 384,  group: "bas" },
+    { rank: 9,  name: "Archon 3",             short: "Archon 3",        elo: 1362.7, low: 1315.6, high: 1411.0, w: 603, l: 933, g: 1536, group: "oth" },
+    { rank: 10, name: "MageZero P1",          short: "MageZero P1",     elo: 1299.5, low: 1249.9, high: 1355.6, w: 193, l: 191, g: 384,  group: "ext", note: "External public Pauper bot (Dec 22)" },
+    { rank: 11, name: "gorge ar8",            short: "gorge ar8",       elo: 1287.9, low: 1244.9, high: 1332.9, w: 452, l: 444, g: 896,  group: "oth" },
+    { rank: 12, name: "Archon 2",             short: "Archon 2",        elo: 1242.7, low: 1199.6, high: 1289.4, w: 364, l: 404, g: 768,  group: "oth" },
+    { rank: 13, name: "heuristic",            short: "heuristic",       elo: 1163.1, low: 1122.0, high: 1208.2, w: 214, l: 298, g: 512,  group: "oth" },
+    { rank: 14, name: "random (anchor)",      short: "random",          elo: 1000.0, low: 1000.0, high: 1000.0, w: 81,  l: 303, g: 384,  group: "oth" }
+  ];
+
+  var NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function fmtElo(v) { return v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
+
+  var svg = document.getElementById("c1");
+  var narrow = svg.parentNode.clientWidth < 520;
+  var W = narrow ? 420 : 720, H = narrow ? 490 : 468;
+  var L = narrow ? 136 : 184, R = narrow ? 56 : 70, T = 14, B = 42;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+  var xMin = 980, xMax = 1825;
+  function X(v) { return L + (v - xMin) / (xMax - xMin) * (W - L - R); }
+  var rowStep = (H - T - B) / bots.length;
+  function Y(i) { return T + (i + 0.5) * rowStep; }
+
+  // Grid lines and x-axis ticks
+  [1000, 1150, 1300, 1450, 1600, 1750].forEach(function (v) {
+    el("line", { x1: X(v), x2: X(v), y1: T, y2: H - B, stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    el("text", { x: X(v), y: H - B + 18, "text-anchor": "middle" }, svg).textContent = v.toLocaleString("en-US");
+  });
+  el("text", { x: (L + W - R) / 2, y: H - 4, "text-anchor": "middle", class: "lab" }, svg).textContent = "Spellbench Pauper rating (Elo, random = 1,000)";
+
+  var rows = bots.map(function (b, i) {
+    var y = Y(i);
+    var g = el("g", {}, svg);
+    el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1, "stroke-opacity": 0.55 }, g);
+    var col = b.group === "new" ? "var(--ext)" : (b.group === "top" ? "var(--accent)" : (b.group === "bas" ? "var(--basilisk)" : (b.group === "ext" ? "var(--ext-prev)" : "var(--other)")));
+    var labCls = b.group === "new" ? "ext-hi" : (b.group === "top" ? "lab-hi" : (b.group === "ext" ? "ext-prev" : "lab"));
+    var valCls = b.group === "new" ? "ext-hi" : (b.group === "top" ? "val-hi" : (b.group === "ext" ? "ext-prev" : "lab"));
+
+    el("text", { x: L - 10, y: y + 4, "text-anchor": "end", class: labCls }, g).textContent = narrow ? b.short : b.name;
+
+    if (b.high > b.low) {
+      el("line", {
+        x1: X(b.low), x2: X(b.high), y1: y, y2: y,
+        stroke: col, "stroke-width": (b.group === "new" || b.group === "top") ? 3 : 2, "stroke-linecap": "round",
+        "stroke-opacity": (b.group === "new" || b.group === "top") ? 0.92 : 0.68
+      }, g);
+    }
+
+    el("circle", {
+      cx: X(b.elo), cy: y, r: (b.group === "new" || b.group === "top") ? 5.5 : 4.2,
+      fill: col, stroke: "var(--card)", "stroke-width": 2
+    }, g);
+
+    el("text", { x: X(b.high) + 7, y: y + 4, "text-anchor": "start", class: valCls }, g).textContent = (b.group === "new" || b.group === "top") ? fmtElo(b.elo) : Math.round(b.elo);
+
+    return { g: g, b: b, y: y };
+  });
+
+  // Hover tooltip
+  var tip = document.getElementById("tip"), box = document.getElementById("box1");
+  function show(evt) {
+    var r = svg.getBoundingClientRect(), sy = (evt.clientY - r.top) * H / r.height;
+    var best = null, bd = 1e9;
+    rows.forEach(function (row) {
+      var d = Math.abs(row.y - sy);
+      if (d < bd) { bd = d; best = row; }
+    });
+    if (!best || bd > rowStep * 0.6) { tip.hidden = true; return; }
+    var b = best.b;
+    var rangeText = b.high > b.low ? "95% range: " + fmtElo(b.low) + " to " + fmtElo(b.high) : "Anchor (fixed at 1,000.0)";
+    var html = "#" + b.rank + " " + b.name + "<br><b>" + fmtElo(b.elo) + " Elo</b> (" + b.w + "W-" + b.l + "L in " + b.g + " games)<br>" + rangeText;
+    if (b.note) html += "<br>" + b.note;
+    tip.innerHTML = html;
+    tip.hidden = false;
+    var px = X(b.elo) * r.width / W;
+    var centered = px - tip.offsetWidth / 2;
+    tip.style.left = Math.max(0, Math.min(centered, box.clientWidth - tip.offsetWidth)) + "px";
+    tip.style.top = (best.y * r.height / H) + "px";
+  }
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerleave", function () { tip.hidden = true; });
+
+  // Replay animation
+  var bigN = document.getElementById("bigN"), bigL = document.getElementById("bigL");
+  var timer = null;
+  document.getElementById("replay").addEventListener("click", function () {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    rows.forEach(function (row) { row.g.style.opacity = 0; });
+    var order = rows.slice().reverse();
+    var step = 0;
+    function tick() {
+      if (step >= order.length) {
+        bigN.textContent = "1,646.8";
+        bigL.textContent = "Elo for GORGE-TD92-400P-GEN2, rank 3 of 14";
+        timer = null;
+        return;
+      }
+      var cur = order[step];
+      cur.g.style.opacity = 1;
+      bigN.textContent = fmtElo(cur.b.elo);
+      bigL.textContent = "Elo for " + cur.b.name + ", rank " + cur.b.rank + " of 14";
+      step += 1;
+      timer = setTimeout(tick, 130);
+    }
+    tick();
+  });
+
+  // Leaderboard table
+  var tb = document.querySelector("#tbl-board tbody");
+  bots.forEach(function (b) {
+    var tr = tb.insertRow();
+    var range = b.high > b.low ? fmtElo(b.low) + " to " + fmtElo(b.high) : "1,000.0 (anchor)";
+    ["#" + b.rank, b.name, fmtElo(b.elo), range, b.w + "-" + b.l + " (" + b.g + ")"].forEach(function (val) {
+      tr.insertCell().textContent = val;
+    });
+  });
+})();
+</script>
+</body>
+</html>

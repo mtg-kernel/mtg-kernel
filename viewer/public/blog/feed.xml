@@ -5,9 +5,17 @@
   <link rel="self" href="https://mtg-kernel.github.io/mtg-kernel/blog/feed.xml"/>
   <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/"/>
   <id>https://mtg-kernel.github.io/mtg-kernel/blog/</id>
-  <updated>2026-12-25T13:00:00Z</updated>
+  <updated>2027-01-01T13:00:00Z</updated>
   <author><name>MTG Kernel</name></author>
   <!-- Newest first. The weekly task adds one <entry> per post and updates <updated> above. -->
+  <entry>
+    <title>#7: An external bot joins the top three, a flat learning-rate test, and 236 million games</title>
+    <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/"/>
+    <id>https://mtg-kernel.github.io/mtg-kernel/blog/2027-01-01-external-bot-top-three/</id>
+    <published>2027-01-01T08:00:00-05:00</published>
+    <updated>2027-01-01T13:00:00Z</updated>
+    <summary>External search bot GORGE-TD92-400P-GEN2 entered third on the Dec 25 public Spellbench Pauper leaderboard at 1,646.8 Elo across 4,608 rated games, a 102,400-game learning-rate test finished near even at 50.10% (keeping 1e-4), live delayed Pauper self-play crossed 236.25 million games, and rules and Vintage Cube diagnostic checks merged.</summary>
+  </entry>
   <entry>
     <title>#6: Basilisk 5 crosses 1,700 Elo, 176 million games, and a faster Cube</title>
     <link rel="alternate" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/"/>
