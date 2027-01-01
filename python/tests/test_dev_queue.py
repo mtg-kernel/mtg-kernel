@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -370,6 +371,44 @@ class AdmissionTests(QueueCase):
             with self.assertRaisesRegex(Busy, "no resource"):
                 queue.check(db, key, queue.policy()[1], queue.cpu_claims())
 
+    def test_live_declarations_follow_exact_incumbent_without_resetting_waiters(self):
+        directory = self.root / "legacy"
+        directory.mkdir()
+        self.settings["legacy_dir"] = str(directory)
+        self.save_policy()
+        limits, digest = queue.policy()
+        peer, key = uuid.uuid4().hex, uuid.uuid4().hex
+        path = directory / f"{peer}.json"
+        self.cpu(peer)
+        pid, birth = slots.self_identity()
+        row = dict(pid=pid, creation_time=birth, lane="tools", work_id="work",
+                   demand=dict(ram_mib=128, commit_mib=128, writes_mib={"work": 16}, build_jobs=0))
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(256, 256)):
+            self.add(db, key, self.job)
+
+            def check():
+                queue.check(db, key, digest, queue.cpu_claims())
+
+            with self.assertRaisesRegex(Busy, "no resource"):
+                check()
+            slots.write_json(path, row)
+            check()
+            with patch.object(resources, "available_memory", return_value=(256, 255)), \
+                    self.assertRaisesRegex(Busy, "commit"):
+                check()
+            duplicate = replace(limits, legacy={peer: limits.declaration(peer)})
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                duplicate.declaration(peer)
+            self.cpu(peer, creation_time=birth, work_id="different")
+            with self.assertRaisesRegex(Busy, "no resource"):
+                check()
+            self.cpu(peer)
+            path.write_text('{"pid": 1, "pid": 2}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                check()
+            (self.folder / f"claim-{peer}.json").unlink()
+            check()  # Neither historical files nor queue tickets consume capacity.
+
     def test_ambiguous_or_orphaned_claim_and_policy_change(self):
         key, peer = uuid.uuid4().hex, uuid.uuid4().hex
         with queue.transaction() as db:
@@ -441,6 +480,102 @@ class AdmissionTests(QueueCase):
 
 class ProcessTests(QueueCase):
     """Use the same adapter from unrelated working directories in a private registry."""
+
+    def test_independent_installation_pins_one_cpu_registry_and_resource_directory(self):
+        package, state = self.root / "installed", self.root / "state"
+        package.mkdir()
+        state.mkdir()
+        for module in (queue, cargo, resources, slots):
+            shutil.copyfile(module.__file__, package / Path(module.__file__).name)
+        site = package / "dev-queue-site.json"
+        binding = dict(version=queue.version(), cpu=resources.directory_identity(self.folder),
+                       state=resources.directory_identity(state))
+        slots.write_json(site, binding)
+        (self.folder / "dev-queue.json").rename(state / "dev-queue.json")
+        command = self.cli("--wait-timeout", "8", script="raise SystemExit(17)")
+        command[3] = str(package / "dev_queue.py")
+
+        def run(expected, *, host="DEVTEST"):
+            result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=20,
+                                    env=dict(os.environ, **{slots.HOST_ENV: host}))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertFalse((self.folder / "dev-queue.sqlite3").exists())
+
+        run(17)
+        self.assertTrue((state / "dev-queue.sqlite3").is_file())
+        self.assertTrue(list((self.root / "DEVTEST.util").glob("events-*.jsonl")))
+        run(slots.EXIT_REFUSED, host="OTHER")
+        self.save_policy()
+        run(slots.EXIT_REFUSED)
+        (self.folder / "dev-queue.json").unlink()
+        old = self.root / "old"
+        state.rename(old)
+        run(slots.EXIT_REFUSED)
+        state.mkdir()
+        shutil.copyfile(old / "dev-queue.json", state / "dev-queue.json")
+        run(slots.EXIT_REFUSED)
+        self.assertFalse((state / "dev-queue.sqlite3").exists())
+        binding["state"] = resources.directory_identity(state)
+        slots.write_json(site, binding)
+        with (package / "dev_queue_resources.py").open("ab") as stream:
+            stream.write(b"\n# changed\n")
+        run(slots.EXIT_REFUSED)
+        self.assertFalse((state / "dev-queue.sqlite3").exists())
+
+    def test_restricted_pool_relative_directory_and_actual_command_receipt(self):
+        work, receipts = self.root / "sub dir", self.root / "receipts"
+        work.mkdir()
+        receipts.mkdir()
+        self.settings["receipts_dir"] = str(receipts)
+        self.save_policy()
+        chosen = self.cpus[:2][-1]
+        command = self.cli("--cwd", work.name, "--wait", "--wait-timeout", "10", "--priority", "below_normal",
+                           "--on-overdue", "kill", "--core-pool", str(chosen), "--pool-reason", "isolation",
+                           "--stop-file", "STOP", script="import os; print(os.getpid()); "
+                           "open('private-argument', 'w').close(); raise SystemExit(3)")
+        stop = work / "STOP"
+        stop.touch()
+        result = subprocess.run(command, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, slots.EXIT_REFUSED, result.stderr)
+        self.assertFalse(list(receipts.iterdir()))
+        stop.unlink()
+        result = subprocess.run(command, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertTrue((work / "private-argument").exists())
+        release = json.loads(result.stderr.splitlines()[-1])
+        path, = receipts.iterdir()
+        self.assertEqual(path.name, release["released"] + ".json")
+        record = json.loads(path.read_text(encoding="ascii"))
+        self.assertEqual(record, dict(id=release["released"], pid=int(result.stdout), t=record["t"],
+                                     lane="tools", work_id="work", cores=[chosen], version=queue.version(),
+                                     policy=queue.status()["policy"]))
+        self.assertFalse(self.rows())
+
+    def test_failed_launch_is_unrecorded_and_existing_receipt_never_overwritten(self):
+        self.settings["receipts_dir"] = str(self.root)
+        self.save_policy()
+        cmd = self.cli()
+        cmd[cmd.index("--") + 1:] = [str(self.root / "no-such-program")]
+        result = subprocess.run(cmd, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, slots.EXIT_REFUSED, result.stderr)
+        self.assertFalse(list(self.root.glob("*.json")))
+        key = uuid.uuid4().hex
+        path = self.root / f"{key}.json"
+        path.write_bytes(b"old")
+        self.cpu(key)
+        with queue.transaction() as db:
+            self.add(db, key, self.job, active=True)
+        with patch.dict(os.environ, {slots.CLAIM_ENV: key}), patch.object(queue, "report") as report:
+            self.assertEqual(queue.dispatch(key, queue.policy()[1], [],
+                                            [sys.executable, "-I", "-B", "-c", "raise SystemExit(19)"], False), 19)
+        self.assertEqual(report.call_args.kwargs["unrecorded"], key)
+        self.assertEqual(path.read_bytes(), b"old")
+
+    def test_placement_and_wait_options_cannot_weaken_bounds(self):
+        with patch.object(slots, "run") as run:
+            for flags in (("--core-pool", "0"), ("--pool-reason", "isolation"), ("--wait",)):
+                self.assertEqual(queue.main(self.cli(*flags)[4:]), slots.EXIT_REFUSED)
+            run.assert_not_called()
 
     def test_broken_progress_pipe_cannot_change_process_exit(self):
         for options in ((), ("--wait-timeout", "10")):

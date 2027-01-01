@@ -12,8 +12,9 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import chdir, closing, contextmanager, nullcontext
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 
 # Also support an absolute invocation under python -I from a different checkout.
@@ -21,6 +22,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import host_slots_v1 as slots
 import dev_queue_cargo as cargo
+import dev_queue_resources as resources
 from dev_queue_resources import Busy, Demand, ID, Policy, decode, present
 
 
@@ -34,18 +36,66 @@ def report(**fields):
         pass  # A closed progress pipe cannot change admission or the command's result.
 
 
-def policy() -> tuple[Policy, str]:
+SITE = Path(__file__).resolve().with_name("dev-queue-site.json")
+
+
+@cache
+def installation(path):
+    """Freeze the operator binding for this process, including during teardown."""
+    if not present(path):
+        return None
+    data = decode(slots.read_shared(path))
+    if data.keys() != {"version", "cpu", "state"} or data["version"] != version():
+        raise ValueError("inconsistent dev queue installation")
+    return data
+
+
+def state_dir():
     folder = slots.slots_dir()
     if not folder.is_absolute():
         raise ValueError("use an absolute host slots root")
-    raw = slots.read_shared(folder / "dev-queue.json")
+    site = installation(SITE)
+    if site is None:
+        return folder
+    cpu = resources.bound_directory(site["cpu"])
+    state = resources.bound_directory(site["state"])
+    if cpu != folder or cpu == state:
+        raise ValueError("unexpected host slots or resource directory")
+    if any(present(cpu / name) for name in ("dev-queue.json", "dev-queue.sqlite3")):
+        raise ValueError("conflicting dev queue installation")
+    return state
+
+
+def policy() -> tuple[Policy, str]:
+    raw = slots.read_shared(state_dir() / "dev-queue.json")
     return Policy.load(decode(raw)), hashlib.sha256(raw).hexdigest()
+
+
+def version() -> str:
+    """Identify the installed adapter and its actual adjacent CPU client."""
+    digest = hashlib.sha256()
+    for source in (__file__, cargo.__file__, resources.__file__, slots.__file__):
+        digest.update(hashlib.sha256(Path(source).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def record_launch(folder, key, claim, pid, digest):
+    # A CPU start event only proves that _dispatch started. Publish after
+    # Popen returns and outside the CPU mutex. An incomplete or missing
+    # receipt is unknown, never a reason to start the program a second time.
+    try:
+        record = dict(id=key, lane=claim["lane"], work_id=claim["work_id"], cores=claim["cores"],
+                      pid=pid, t=slots.now_utc(), version=version(), policy=digest)
+        with (folder / f"{key}.json").open("x", encoding="ascii") as stream:
+            json.dump(record, stream)
+    except (OSError, ValueError) as exc:
+        report(unrecorded=key, reason=str(exc))
 
 
 @contextmanager
 def transaction(*, timeout=5.0):
     """Serialize only queue bookkeeping. Never await CPUs or a child with a transaction open."""
-    path = slots.slots_dir() / "dev-queue.sqlite3"
+    path = state_dir() / "dev-queue.sqlite3"
     with closing(sqlite3.connect(path, timeout=timeout, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
@@ -59,7 +109,7 @@ def transaction(*, timeout=5.0):
 def read_ledger():
     # A managed dispatch can be suspended. It must never take a writer
     # reservation or retain a reader across resource probes or process start.
-    path = slots.slots_dir() / "dev-queue.sqlite3"
+    path = state_dir() / "dev-queue.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         db.row_factory = sqlite3.Row
         return db.execute("SELECT * FROM requests ORDER BY rowid").fetchall()
@@ -68,7 +118,7 @@ def read_ledger():
 def status():
     """Read the resource ledger without creating a registry or reaping any owner."""
     _, digest = policy()
-    path = slots.slots_dir() / "dev-queue.sqlite3"
+    path = state_dir() / "dev-queue.sqlite3"
     requests = []
     if present(path):
         for row in read_ledger():
@@ -77,7 +127,7 @@ def status():
             item["demand"] = decode(row["demand"])
             item["policy_matches"] = item.pop("policy") == digest
             requests.append(item)
-    return {"policy": digest, "requests": requests}
+    return {"version": version(), "policy": digest, "requests": requests}
 
 
 def cpu_claims():
@@ -160,7 +210,7 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
     if job is None:
         raise slots.Refused("missing resource request")
     for other, peer in claims.items():
-        allowance = limits.legacy.get(other)
+        allowance = limits.declaration(other)
         if allowance is None or not allowance.matches(peer):
             raise Busy(f"no resource declaration for CPU claim {other}")
         active.append(allowance.demand)
@@ -179,7 +229,7 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
 def retry_path(token):
     if not ID.fullmatch(token):
         raise ValueError("invalid dispatch token")
-    return slots.slots_dir() / f".dev-queue-{token}.retry"
+    return state_dir() / f".dev-queue-{token}.retry"
 
 
 def dispatch(key, digest, stops, command, reuse, token=None):
@@ -199,13 +249,17 @@ def dispatch(key, digest, stops, command, reuse, token=None):
     def start(*, env=None, prepare=None):
         nonlocal started
         with admission() as claims:
-            _, demand = ready(claims)
+            claim = claims.get(key)
+            limits, demand = ready(claims)
             if env is None and demand.build_jobs:
                 env = dict(os.environ, CARGO_BUILD_JOBS=str(demand.build_jobs))
             if prepare:
                 prepare()
             started = True
-            return subprocess.Popen(command, env=env)
+            process = subprocess.Popen(command, env=env)
+        if limits.receipts_dir is not None:
+            record_launch(limits.receipts_dir, key, claim, process.pid, digest)
+        return process
 
     try:
         if cargo.is_cargo(command):
@@ -240,6 +294,10 @@ def schedule(args, demand, command, argv, attempt=None):
     cargo.validate(command, demand.build_jobs, args.cargo_cache)
     if not math.isfinite(args.wait_timeout) or args.wait_timeout < 0:
         raise ValueError("wait timeout must be finite and nonnegative")
+    if args.wait and not args.wait_timeout:
+        raise ValueError("--wait requires a positive --wait-timeout")
+    if (args.core_pool is None) != (args.pool_reason is None):
+        raise ValueError("use --core-pool and --pool-reason together")
     if not 0 < args.max_seconds <= slots.BACKFILL_MAX_SECONDS:
         raise ValueError("invalid runtime limit")
     if os.environ.get(slots.CLAIM_ENV):
@@ -326,6 +384,7 @@ def supervise(args, demand, command, limits, *, digest, started, key, token, par
                 check_wait()
                 code = slots.run(args.lane, args.work_id, args.cores, wrapped,
                                  claim_id=key, priority="below_normal", on_claim=admit,
+                                 core_pool=args.core_pool, pool_reason=args.pool_reason,
                                  wait=deadline is not None,
                                  wait_timeout=deadline - time.monotonic() if deadline is not None else None,
                                  max_seconds=args.max_seconds, on_overdue="kill")
@@ -370,6 +429,12 @@ def main(argv=None):
         parser.add_argument("--lane", required=True)
         parser.add_argument("--work-id", required=True)
         parser.add_argument("--cores", required=True, type=int)
+        parser.add_argument("--core-pool", type=slots.parse_cores)
+        parser.add_argument("--pool-reason", choices=[r for r in slots.POOL_REASONS if r != "timing"])
+        parser.add_argument("--cwd", help="working directory for the command and its relative STOP files")
+        parser.add_argument("--priority", choices=["below_normal"])
+        parser.add_argument("--on-overdue", choices=["kill"])
+        parser.add_argument("--wait", action="store_true", help="requires a positive --wait-timeout")
         parser.add_argument("--ram-mib", required=True, type=int)
         parser.add_argument("--commit-mib", required=True, type=int)
         parser.add_argument("--write-mib", required=True, action="append", metavar="VOLUME=MIB")
@@ -384,16 +449,19 @@ def main(argv=None):
             parser.error("expected -- COMMAND ...")
         sep = argv.index("--")
         args = parser.parse_args(argv[:sep])
-        command = slots.child_command(argv[sep + 1:])
         writes = {}
         for pair in args.write_mib:
             label, amount = pair.split("=", 1)
             if label in writes:
                 raise ValueError(f"duplicate volume {label}")
             writes[label] = int(amount)
-        target = os.path.normcase(str(Path.cwd().resolve())) if cargo.is_cargo(command) else None
-        demand = Demand(args.ram_mib, args.commit_mib, writes, args.build_jobs, target)
-        return schedule(args, demand, command, argv, attempt)
+        # Enter a relative directory exactly once. A Windows retry supervisor
+        # inherits it, as does every dispatch. Resolve Cargo identity here too.
+        with chdir(args.cwd) if args.cwd is not None and attempt is None else nullcontext():
+            command = slots.child_command(argv[sep + 1:])
+            target = os.path.normcase(str(Path.cwd().resolve())) if cargo.is_cargo(command) else None
+            demand = Demand(args.ram_mib, args.commit_mib, writes, args.build_jobs, target)
+            return schedule(args, demand, command, argv, attempt)
     except (Busy, slots.NoRoom) as exc:
         report(no_room=str(exc))
         return slots.EXIT_HELD

@@ -25,6 +25,12 @@ and applies its kill policy to this claim at `--max-seconds`. Allow time for
 setup, verification, process startup and helpers. Physical return can take
 longer than the deadline. Leave out `--wait-timeout` for immediate admission
 or refusal. A positive wait budget covers resource and CPU contention.
+Existing launchers can retain `--wait` with that positive budget,
+`--priority below_normal` and `--on-overdue kill`. Preserve required CPU
+restrictions with `--core-pool` and `--pool-reason` together. Timing runs
+keep their separate launcher. `--cwd` also sets the base for relative STOP
+paths and Cargo inputs. Let the queue assign the claim ID.
+
 Use foreground commands that stay in the scheduler's containment boundary.
 On Linux that is a process group. Do not run programs that detach helpers
 or move them to other groups.
@@ -62,10 +68,11 @@ absolute slots root. Follow the platform and filesystem requirements in the
 with SQLite locking. Never point a Linux process at Windows records. Do not
 nest claims or change a running job's launcher.
 
-The host owner supplies `<HOST>.slots/dev-queue.json` beside the existing
-slots configuration. The following example is for an isolated host. Choose
-actual reserves and compiler restrictions with the operators. All sizes are
-integer MiB. Each volume names an existing directory on a distinct device.
+By default the host owner supplies `<HOST>.slots/dev-queue.json` beside
+the existing slots configuration. This example is for an isolated host.
+Choose actual reserves and compiler restrictions with the operators. All
+sizes are integer MiB. Each volume names an existing directory on a
+distinct device.
 
 ```json
 {
@@ -87,6 +94,40 @@ CPU count. Set it to zero on a host closed to compilation. Optional external
 compiler markers are read only. Their presence, including a directory, blocks
 builds. An uncertain parent fails closed. Their absence cannot prove a host
 is free or acquire an external lock. Retain any required exclusive placement.
+
+### Separate installation
+
+The operator can keep the queue's policy, SQLite ledger and retry receipts
+in one private local directory while using the original CPU scheduler and
+its existing registry. Use this layout only in the absence of a policy and
+ledger at the default location. All enrolled versions must point at the
+same state directory. There is no per-request override.
+
+From the directory of the reviewed installation, with the correct CPU
+client and host identity already selected, the operator can create a
+`dev-queue-site.json` beside `dev_queue.py`. In this example `state` is the
+absolute path of an existing directory with its own `dev-queue.json`.
+
+```python
+import json
+from pathlib import Path
+import dev_queue as queue
+from dev_queue_resources import directory_identity
+
+binding = dict(version=queue.version(), cpu=directory_identity(queue.slots.slots_dir()),
+               state=directory_identity(Path(state)))
+with Path("dev-queue-site.json").open("x", encoding="utf-8") as out:
+    json.dump(binding, out)
+```
+
+The version hashes the bytes of the three adapter modules and the CPU
+client. The binding also pins both directory identities. Keep the package
+and binding immutable. Verify `--status` from each caller's environment.
+An unavailable or redirected directory, a different CPU root, a changed
+module or a conflicting default policy prevents submission. Fix the
+installation without starting a new ledger or bypassing the queue.
+
+### Admission and mixed clients
 
 Each request gets a separate row in `dev-queue.sqlite3`. Waiting rows and
 CPU tickets reserve no memory, storage or compiler jobs. The adapter checks
@@ -111,8 +152,9 @@ Windows uses `GlobalMemoryStatusEx`. Linux uses `MemAvailable` and
 `CommitLimit - Committed_AS`. Only use a host where those readings cover
 the participating processes and no tighter container limit applies.
 
-An existing CPU claim outside the adapter blocks new work unless the policy
-has an explicit `legacy` entry keyed by its exact 32-character claim ID.
+An existing CPU claim outside the adapter blocks new work unless the operator
+declares it by its exact 32-character claim ID. For fixed incumbents use
+the policy's `legacy` object keyed by that ID.
 Each value contains `pid`, `creation_time`, `lane` and `work_id` copied from
 the claim plus `demand` with `ram_mib`, `commit_mib`, `writes_mib` (a volume
 to MiB object) and `build_jobs`. Use only verified ceilings. A later claim
@@ -121,6 +163,38 @@ External compiler markers and whole-host locks can also change independently
 of the CPU mutex. Coordinate all launchers before relying on shared
 capacity. Keep current guards during migration. Never infer safety from
 a lane name.
+
+For changing incumbents the policy can name an existing absolute
+`legacy_dir` on a configured volume. Publish the same declaration as
+`<id>.json` there, once, under the CPU admission mutex. Verify the active
+claim and owner's bounds first. Publish a complete file without replacing
+an existing one. Keep it immutable. A claim cannot have both kinds of
+declaration. Each decision reads only the entries for current CPU claims.
+This lets a waiting command see a newly declared peer without a policy
+change. Historical entries never reserve resources.
+
+### Verify adoption and roll back
+
+Set `receipts_dir` to a separate existing absolute directory on a configured
+volume to record launches. After the requested process starts, the adapter
+writes `<id>.json` with the ID, lane, work ID, CPUs, process ID, UTC time,
+adapter version and policy digest. It omits arguments and environment.
+Keep receipts private and budget space for the queue's own small writes.
+
+For each eligible command, match that receipt to the host's `admit`,
+`start` and `end` events and the owner's result. Compare the installed
+version and policy with `--status`. A provisional CPU grant can end with
+a null exit before any start. A CPU start alone can be the dispatch
+helper. Investigate missing, incomplete or conflicting evidence with
+the owner. A receipt write failure is reported as `unrecorded` and does
+not change the command's exit status. Never launch a duplicate to obtain
+a missing receipt. Account for older clients and exceptions individually.
+
+To roll back, pause new submissions to the affected version. Have owners
+account for outstanding requests and actual returns, then point callers at
+the previous verified installation and its same ledger. If no compatible
+version exists, coordinate the original launchers after drain. Preserve
+receipts and any uncertain holds. There is no automatic fallback.
 
 Drain first before changing policy. Missing or inconsistent records, an
 unknown owner or a policy change can stop admission. `--status` reads the

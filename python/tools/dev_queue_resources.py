@@ -56,6 +56,30 @@ def present(path: Path) -> bool:
     return True
 
 
+def directory_identity(path: Path) -> dict:
+    """Bind a local directory by its absolute spelling and filesystem identity."""
+    info = path.lstat()
+    if (not path.is_absolute() or not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or path.resolve(strict=True) != path):
+        raise ValueError("uncertain dev queue directory")
+    device = info.st_dev
+    if os.name == "nt":
+        if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3:  # DRIVE_FIXED
+            raise ValueError("use a local fixed drive for the dev queue")
+        # Python 3.11 reports the 32-bit volume serial, newer Windows
+        # interpreters can also expose the upper half of the serial.
+        device &= 0xFFFFFFFF
+    return {"path": str(path), "device": device, "inode": info.st_ino}
+
+
+def bound_directory(binding: dict) -> Path:
+    path = path_value(binding["path"])
+    if directory_identity(path) != binding:
+        raise ValueError("dev queue directory identity changed")
+    return path
+
+
 def compiler_busy(path: Path) -> bool:
     # The marker itself can be a directory. Nobody other than the owner
     # clears it, even if its contents look stale or cannot be read.
@@ -125,6 +149,17 @@ class Legacy:
     work_id: str
     demand: Demand
 
+    @classmethod
+    def load(cls, row, volumes):
+        if (not isinstance(row, dict) or row.keys() != {"pid", "creation_time", "lane", "work_id", "demand"}
+                or not all(isinstance(row[f], str) and row[f].strip() for f in ("lane", "work_id"))
+                or not isinstance(row["demand"], dict) or "target" in row["demand"]):
+            raise ValueError("invalid legacy claim declaration")
+        demand = Demand(**row["demand"])
+        demand.validate(volumes)
+        return cls(count(row["pid"], "pid", 1), count(row["creation_time"], "birth", 1, 2**63 - 1),
+                   row["lane"], row["work_id"], demand)
+
     def matches(self, row):
         return (self.pid, self.creation_time, self.lane, self.work_id) == (
             row["pid"], row["creation_time"], row["lane"], row["work_id"])
@@ -139,11 +174,14 @@ class Policy:
     compiler_locks: tuple[Path, ...]
     legacy: dict[str, Legacy]
     cargo_cache: Path | None
+    legacy_dir: Path | None
+    receipts_dir: Path | None
 
     @classmethod
     def load(cls, data: dict) -> Policy:
         required = {"version", "ram_reserve_mib", "commit_reserve_mib", "build_jobs", "volumes"}
-        if not required <= data.keys() or data.keys() - required - {"compiler_locks", "legacy", "cargo_cache"}:
+        optional = {"compiler_locks", "legacy", "legacy_dir", "receipts_dir", "cargo_cache"}
+        if not required <= data.keys() or data.keys() - required - optional:
             raise ValueError("missing or unexpected dev queue policy fields")
         count(data["version"], "policy version", 1, 1)
         if not isinstance(data["volumes"], dict) or not data["volumes"]:
@@ -166,22 +204,32 @@ class Policy:
             raise ValueError("invalid compiler_locks or legacy records")
         allowances = {}
         for key, row in legacy.items():
-            if (not ID.fullmatch(key) or not isinstance(row, dict)
-                    or row.keys() != {"pid", "creation_time", "lane", "work_id", "demand"}
-                    or not all(isinstance(row[f], str) and row[f].strip() for f in ("lane", "work_id"))
-                    or not isinstance(row["demand"], dict) or "target" in row["demand"]):
+            if not ID.fullmatch(key):
                 raise ValueError("legacy budgets must name individual claim IDs")
-            demand = Demand(**row["demand"])
-            demand.validate(volumes)
-            allowances[key] = Legacy(count(row["pid"], "pid", 1), count(row["creation_time"], "birth", 1, 2**63 - 1),
-                                     row["lane"], row["work_id"], demand)
-        cache = path_value(data["cargo_cache"]).resolve(strict=True) if "cargo_cache" in data else None
-        if cache is not None and (not cache.is_dir() or cache.stat().st_dev not in devices):
-            raise ValueError("cargo_cache must be a directory on a configured volume")
+            allowances[key] = Legacy.load(row, volumes)
+        folders = {}
+        for name in ("cargo_cache", "legacy_dir", "receipts_dir"):
+            if name in data:
+                path = path_value(data[name]).resolve(strict=True)
+                if not path.is_dir() or path.stat().st_dev not in devices or path in folders.values():
+                    raise ValueError(f"{name} must be a separate directory on a configured volume")
+                folders[name] = path
         return cls(count(data["ram_reserve_mib"], "RAM reserve"),
                    count(data["commit_reserve_mib"], "commit reserve"),
                    count(data["build_jobs"], "host build jobs", 0, 4),
-                   volumes, tuple(map(path_value, locks)), allowances, cache)
+                   volumes, tuple(map(path_value, locks)), allowances,
+                   folders.get("cargo_cache"), folders.get("legacy_dir"), folders.get("receipts_dir"))
+
+    def declaration(self, key: str) -> Legacy | None:
+        """Look up one exact live ID, never a lane default or a waiting job."""
+        fixed = self.legacy.get(key)
+        if self.legacy_dir is not None:
+            path = self.legacy_dir / f"{key}.json"
+            if present(path):
+                if fixed is not None or path.resolve(strict=True) != path:
+                    raise ValueError(f"ambiguous legacy declaration {key}")
+                return Legacy.load(decode(path.read_bytes()), self.volumes)
+        return fixed
 
     def check(self, job: Demand, active: list[Demand]) -> None:
         """Charge each admitted job once, even while suspended or draining.
