@@ -1416,8 +1416,9 @@ fn issue1823_land_side(state: &mut GameState, player: PlayerId, name: &str) -> O
     card
 }
 
-/// Passes until nothing waits. With `saved`, the game is saved and loaded before
-/// every decision, and first of all before the game has looked for triggers.
+/// Passes until nothing waits, and declines a search. With `saved`, the game is
+/// saved and loaded before every decision, and first of all before the game has
+/// looked for triggers.
 fn issue1823_finish(state: &mut GameState, saved: bool) {
     for _ in 0..200 {
         if saved {
@@ -1433,6 +1434,9 @@ fn issue1823_finish(state: &mut GameState, saved: bool) {
             Decision::OrderTriggers { pending, .. } => {
                 Action::OrderTriggers((0..pending.len()).collect())
             }
+            Decision::ChooseEffectOption {
+                option_count: 2, ..
+            } => Action::ChooseEffectOption(0),
             other => panic!("unexpected {other:?}"),
         };
         act(state, action);
@@ -1554,6 +1558,42 @@ fn issue1823_titania_judges_each_permanent_that_leaves_at_once() {
                         "{context}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Boseiju, Who Endures destroys the land side and then asks about the search. A
+/// game saved at that question still knows what the permanent was.
+#[test]
+fn issue1823_titania_counts_a_land_side_across_an_open_question() {
+    for me in [P0, P1] {
+        for name in [WITCH, STUPOR] {
+            for saved in [false, true] {
+                let context = format!("{name}, {me:?}, saved {saved}");
+                let opponent = me.opponent();
+                let mut state = issue1823_game(me);
+                let land = issue1823_land_side(&mut state, me, name);
+                let boseiju = put(&mut state, opponent, "Boseiju, Who Endures", Zone::Hand);
+                pass_until(&mut state, |state| state.priority_player == opponent);
+                pool(&mut state, opponent, &[ManaColor::G], 1);
+                activate(&mut state, boseiju, 0, &[Target::Object(land)]);
+                match settle(&mut state) {
+                    Some(Decision::ChooseEffectOption {
+                        player,
+                        source,
+                        option_count,
+                    }) => assert_eq!((player, source, option_count), (me, boseiju, 2)),
+                    other => panic!("{context}: {other:?}"),
+                }
+                assert_eq!(zone(&state, land), Zone::Graveyard, "{context}");
+                assert_eq!(issue1823_elementals(&state), [0, 0], "{context}");
+                issue1823_finish(&mut state, saved);
+                assert_eq!(
+                    issue1823_elementals(&state),
+                    issue1823_only(me, 1),
+                    "{context}"
+                );
             }
         }
     }
