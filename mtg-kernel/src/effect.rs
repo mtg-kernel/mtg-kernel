@@ -18817,10 +18817,11 @@ fn drive_resumable_in_departure_scope_v1(
                     continuation.ctx.controller
                 };
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
-                    // A creature that changed hands explores for a player whose
-                    // library may be empty. No land is revealed, so it gets its
-                    // counter (701.44a). The older rules gave it one too, for a
-                    // nonland card of the ability's controller (#1735).
+                    // A creature that another player took explores for them,
+                    // and their library may be empty. No land is revealed, so
+                    // it gets its counter (701.44a), whatever lies on top of
+                    // the other library (#1735). One that explores for the
+                    // ability's own controller still gets none (#1772).
                     if explorer_on_battlefield && player != continuation.ctx.controller {
                         explore_counter_v1(state, target, player)?;
                     }
