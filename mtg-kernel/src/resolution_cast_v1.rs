@@ -418,15 +418,27 @@ pub(crate) fn can_cast_exiled_without_mana(
     card: EffectObjectBinding,
     maximum_mana_value: Option<u16>,
 ) -> bool {
+    let scene = std::borrow::Cow::Borrowed(state);
+    can_cast_exiled_in(scene, controller, card, maximum_mana_value)
+}
+
+/// [`can_cast_exiled_without_mana`] in `scene`, which is copied only if it is
+/// borrowed.
+fn can_cast_exiled_in(
+    scene: std::borrow::Cow<'_, GameState>,
+    controller: PlayerId,
+    card: EffectObjectBinding,
+    maximum_mana_value: Option<u16>,
+) -> bool {
     let hand = cfg!(feature = "eternal-fixtures") && card.expected_zone == Zone::Hand;
-    if !(card.expected_zone == Zone::Exile || hand) || !live(state, card) {
+    if !(card.expected_zone == Zone::Exile || hand) || !live(&scene, card) {
         return false;
     }
-    let def = &card_def::CARD_DEFS[state.objects.get(card.object).card_def as usize];
+    let def = &card_def::CARD_DEFS[scene.objects.get(card.object).card_def as usize];
     if !def.is_executable() || !def.is_castable() || def.has_type(CardType::Land) {
         return false;
     }
-    let mut projected = state.clone();
+    let mut projected = scene.into_owned();
     projected.engine.pending_effect = None;
     projected.engine.pending_cast = None;
     projected.engine.pending_triggers.clear();
@@ -575,7 +587,7 @@ pub(crate) fn stage(
             }
             _ => std::borrow::Cow::Borrowed(state),
         };
-        if !can_cast_exiled_without_mana(&scene, controller, card, maximum_mana_value) {
+        if !can_cast_exiled_in(scene, controller, card, maximum_mana_value) {
             return Err("resolution cast has no payable legal form".into());
         }
     }

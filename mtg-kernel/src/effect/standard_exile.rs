@@ -836,6 +836,10 @@ pub(crate) fn batch_candidates(
     pending: &EffectContinuation,
     choice: &ExileBatchChoice,
 ) -> Vec<EffectObjectBinding> {
+    let mut hits = choice.scans.iter().filter_map(|scan| scan.hit);
+    if hits.all(|card| choice.cast.contains(&card)) {
+        return Vec::new();
+    }
     // The offer and the check of the open choice must see the same stack.
     let scene = crate::engine::with_resolving_parent(state, &pending.resolving_item);
     let state: &GameState = &scene;
