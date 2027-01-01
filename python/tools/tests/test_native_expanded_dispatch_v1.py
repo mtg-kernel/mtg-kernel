@@ -592,7 +592,13 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
             with self.assertRaises(ValueError):
                 dispatch.check_fixed_claim(request)
             conflicts.return_value = False
-            (self.root / "STOP").touch()
+            # The final receipt checkpoint can wait while a stop is written.
+            # The grant itself is still live when the mutex finally opens.
+            with patch.object(slots, "Mutex") as lock:
+                lock.return_value.__enter__.side_effect = lambda: (self.root / "STOP").touch()
+                with self.assertRaisesRegex(ValueError, "STOP"):
+                    dispatch.check_fixed_claim(request)
+                lock.return_value.__enter__.assert_called_once()
             with self.assertRaisesRegex(ValueError, "STOP"):
                 dispatch.check_fixed_claim(request)
 
@@ -643,6 +649,20 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
         self.assertLess(result["child_seconds"], 5)
         self.assertFalse((Path(request["root"]) / "report.json").exists())
         self.assertEqual(dispatch.read(Path(request["root"]) / "started.json")["fixed_claim"], request["fixed_claim"])
+
+    def test_signal_latched_during_grant_validation_prevents_spawn(self):
+        request = self.request(1) | self.grant()
+        root = Path(request["root"])
+
+        def blocking_check(_):
+            if root.exists():  # inside the pre-spawn checkpoint, after admission
+                dispatch.STOP["signal"] = dispatch.signal.SIGTERM
+
+        with patch.object(dispatch, "check_fixed_claim", side_effect=blocking_check):
+            self.assertIsNone(self.run_native(request, 0, fixed=True))
+        self.assertEqual(self.spawned, 0)
+        self.assertFalse(dispatch.read(root / "interruption.json")["child_started"])
+        self.assertFalse((root / "report.json").exists())
 
     def test_fastest_choice_rejects_profiled_qualification(self):
         choice = self.choice()

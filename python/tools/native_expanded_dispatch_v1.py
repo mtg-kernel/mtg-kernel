@@ -1606,6 +1606,9 @@ def check_fixed_claim(request):
                 and not slots.claim_conflicts(cores, False),
                 "lost, conflicting or mismatched fixed timing claim")
     check_claim_tree(slots, grant["pid"], cores)
+    # Both the mutex and the process walk can block after the first check.
+    require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
+    require(row["deadline_mono"] > time.monotonic(), "fixed dispatch deadline reached")
 
 
 def execute(request_path, qualification, *, fixed=False):
@@ -1656,6 +1659,7 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
         check_stop(root, child)
         if "fixed_claim" in request:
             check_fixed_claim(request)
+            check_stop(root, child)
 
     barrier = start_barrier(request, qualification)
     barrier_seconds = 0.0 if barrier is None else await_release(barrier, request_path,
@@ -1663,13 +1667,16 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
     started += barrier_seconds  # waiting for the other packed trials is not this trial's time
     if request["placement"]["host"] == "runpod":
         require_host(request)  # the lease still has the work's time and allows new work, after the checks above
-    checkpoint(None)
+    if "fixed_claim" not in request:
+        checkpoint(None)
     failure = None
     with (root/"stdout.jsonl").open("x") as stdout, (root/"stderr.log").open("x") as stderr, \
             (root/"telemetry.jsonl").open("x") as telemetry:
         # Linux: nice 10 before exec, so every native thread inherits it.
         options = ({"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW}
                    if WINDOWS else {"preexec_fn": lambda: os.nice(10)})
+        if "fixed_claim" in request:
+            checkpoint(None)
         child_started = time.monotonic()
         child = subprocess.Popen(command, stdout=stdout, stderr=stderr,
                                  env=native_child_environment(request), **options)
