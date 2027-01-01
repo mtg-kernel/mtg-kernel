@@ -46,6 +46,8 @@ attempts, including failed checks, interrupted work and waiting. A fast
 admission or a cache hit alone says nothing about the test result. Before
 launch, `no_room` is exit 3 and `refused` is exit 6. A child can also return
 those codes, so keep the events with its output.
+On Linux a negative `exit_code` identifies the terminating signal. The
+launcher propagates that signal to its own caller after cleanup.
 
 ## Operator setup
 
@@ -89,9 +91,12 @@ check and process creation share the CPU mutex. The launcher closes its
 read-only database connection before probing capacity. A lost race returns
 CPUs before waiting again. A prelaunch refusal can retry with the remaining
 wait budget only when the launcher confirms it never started the command.
-The release event links to the new request ID. CPU ordering stays with host
-slots. Resource waits do not hold a place in that CPU queue. Timed work,
-including a partial reservation, blocks new grants through this adapter.
+The release event links to the new request ID. On Windows each retry gets
+a fresh supervisor so the previous job's affinity cannot constrain its
+placement. The launcher verifies its actual affinity before starting work.
+CPU ordering stays with host slots. Resource waits do not hold a place in
+that CPU queue. Timed work, including a partial reservation, blocks new
+grants through this adapter.
 
 An active reservation counts once per ID even if its lane or job name
 matches another. Suspended and draining work stays charged. Checks subtract

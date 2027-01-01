@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -144,6 +145,24 @@ class ResourceTests(QueueCase):
 
 
 class AdmissionTests(QueueCase):
+    def setUp(self):
+        super().setUp()
+        # In-process tests model one CPU and intercept slots.run. The real
+        # supervisor and actual affinity are exercised by ProcessTests.
+        self.enterContext(patch.object(slots, "current_affinity", return_value=self.cpus[:1]))
+        self.enterContext(patch.object(queue, "needs_supervisor", return_value=False))
+
+    def test_dispatch_refuses_incompatible_inherited_affinity(self):
+        key = uuid.uuid4().hex
+        self.cpu(key)
+        with queue.transaction() as db:
+            self.add(db, key, self.job, active=True)
+        with patch.dict(os.environ, {slots.CLAIM_ENV: key}), \
+                patch.object(slots, "current_affinity", return_value=[self.cpus[0] + 1]), \
+                patch.object(queue.subprocess, "Popen") as start, self.assertRaisesRegex(slots.Refused, "affinity"):
+            queue.dispatch(key, queue.policy()[1], [], ["command"], False)
+        start.assert_not_called()
+
     def test_simultaneous_cpu_grants_cannot_double_book(self):
         # Both CPU grants can exist before either on_claim callback runs.
         keys = [uuid.uuid4().hex for _ in range(2)]
@@ -422,6 +441,61 @@ class AdmissionTests(QueueCase):
 
 class ProcessTests(QueueCase):
     """Use the same adapter from unrelated working directories in a private registry."""
+
+    def test_real_retry_uses_new_placement_and_actual_affinity(self):
+        # Inject a marker precisely between the first grant and dispatch.
+        # Force the retry to another CPU when available, after physical return.
+        # The test shim changes only the reporting callback and the private
+        # fixture. Both attempts use the real scheduler and OS containment.
+        first, last = self.cpus[0], self.cpus[min(1, len(self.cpus) - 1)]
+        slots.write_json(self.folder / "config.json", {"cores": str(first)})
+        shim = self.root / "turnover.py"
+        shim.write_text(f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(TOOLS)!r})
+import dev_queue as queue
+queue.__file__ = __file__
+slots = queue.slots
+report = queue.report
+lock = Path("compile.lock")
+def turnover(**event):
+    if "admitted" in event:
+        event["supervisor"] = slots.self_identity()
+        if not Path("retried").exists():
+            lock.touch()
+    if event.get("started") is False:
+        assert not queue.status()["requests"]
+        assert not list(slots.slots_dir().glob("claim-*.json"))
+        slots.write_json(slots.slots_dir() / "config.json", {{"cores": str({last})}})
+        Path("retried").touch()
+        lock.unlink()
+    report(**event)
+queue.report = turnover
+queue.finish(queue.main())
+""", encoding="utf-8")
+        command = self.cli("--wait-timeout", "20", "--build-jobs", "1",
+                           script=f"import sys; sys.path.insert(0, {str(TOOLS)!r}); "
+                                  "import host_slots_v1 as slots; print(slots.current_affinity())")
+        command[3] = str(shim)
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        grants = [json.loads(line) for line in result.stderr.splitlines() if '"admitted"' in line]
+        self.assertEqual([event["cores"] for event in grants], [[first], [last]], result.stderr)
+        if os.name == "nt":
+            self.assertNotEqual(grants[0]["supervisor"], grants[1]["supervisor"])
+        self.assertEqual(json.loads(result.stdout), [last])
+        print(f"dev queue {sys.platform} CPU retry {first} to {last}, actual {result.stdout.strip()}")
+        self.assertFalse(self.rows())
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX signal exit semantics")
+    def test_signal_and_normal_exit_stay_distinct(self):
+        for script, expected in (("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", -signal.SIGTERM),
+                                 ("raise SystemExit(241)", 241)):
+            result = subprocess.run(self.cli(script=script), cwd=self.root, timeout=30,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(json.loads(result.stderr.splitlines()[-1])["exit_code"], expected)
+            self.assertFalse(self.rows())
 
     def test_cross_checkout_and_child_status(self):
         for code in (0, slots.EXIT_HELD, 19):

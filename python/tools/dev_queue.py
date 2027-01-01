@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -186,6 +187,8 @@ def dispatch(key, digest, stops, command, reuse, token=None):
     started = False
 
     def ready(claims):
+        if key not in claims or sorted(claims[key]["cores"]) != sorted(slots.current_affinity()):
+            raise slots.Refused("actual affinity differs from CPU grant")
         result = check(None, key, digest, claims, claimed=True, running=True)
         check_stops(stops)
         return result
@@ -218,7 +221,13 @@ def dispatch(key, digest, stops, command, reuse, token=None):
         raise
 
 
-def schedule(args, demand, command):
+def needs_supervisor():
+    # Windows job membership lasts until process exit. A second placement
+    # must never inherit the affinity or priority of a previous claim.
+    return os.name == "nt"
+
+
+def schedule(args, demand, command, argv, attempt=None):
     limits, digest = policy()
     demand.validate(limits.volumes)
     if not 0 <= demand.build_jobs <= args.cores:
@@ -233,15 +242,55 @@ def schedule(args, demand, command):
     if os.environ.get(slots.CLAIM_ENV):
         raise slots.Refused("cannot nest host slot requests")
     check_stops(args.stop_file)
+    if attempt is not None:
+        if attempt["digest"] != digest:
+            raise slots.Refused("dev queue policy changed before placement")
+        return supervise(args, demand, command, limits, **attempt)
+
     started = time.monotonic()
     deadline = started + args.wait_timeout if args.wait_timeout else None
-    pid, born = slots.self_identity()
     key = uuid.uuid4().hex
+    while True:
+        token = uuid.uuid4().hex if deadline is not None else ""
+        context = dict(digest=digest, started=started, key=key, token=token)
+        if token and needs_supervisor():
+            context["parent"] = slots.self_identity()
+            worker = [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                      "_supervise", json.dumps(context), *argv]
+            # Keep this caller outside the job. Never terminate a supervising
+            # process on Ctrl+C while it is still draining its own tree.
+            with subprocess.Popen(worker) as proc:
+                code = proc.wait()
+        else:
+            code = supervise(args, demand, command, limits, **context)
+        if code != slots.EXIT_HELD or not token or not present(retry_path(token)):
+            return code
+        path = retry_path(token)
+        receipt = decode(slots.read_shared(path))
+        if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
+            raise slots.Refused("invalid prelaunch receipt")
+        path.unlink()
+        # The supervisor has returned the full tree and its resources.
+        # Requeue with a new ID without resetting the original deadline.
+        previous, key = key, uuid.uuid4().hex
+        report(released=previous, started=False, retry=key, reason=receipt["reason"])
+        check_stops(args.stop_file)
+        if time.monotonic() >= deadline:
+            raise slots.NoRoom(f"wait expired: {receipt['reason']}")
+        time.sleep(min(slots.poll_seconds(), max(0.0, deadline - time.monotonic())))
+
+
+def supervise(args, demand, command, limits, *, digest, started, key, token, parent=None):
+    """Own one physical placement, including any waits before its grant."""
+    deadline = started + args.wait_timeout if args.wait_timeout else None
+    pid, born = slots.self_identity()
     acquired = expires = None
     returned = False
     reason = None
 
     def check_wait():
+        if parent and slots.process_state(*parent) != "alive":
+            raise slots.Refused("submitting process is gone")
         check_stops(args.stop_file)
         if deadline is not None and time.monotonic() >= deadline:
             raise slots.NoRoom(f"wait expired: {reason or 'CPU admission'}")
@@ -269,11 +318,9 @@ def schedule(args, demand, command):
                 # Recheck in on_claim. Losing a race returns the CPUs before waiting.
                 with admission() as claims, transaction(timeout=0) as db:
                     check(db, key, digest, claims)
-                token = uuid.uuid4().hex if deadline is not None else ""
                 wrapped = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "_dispatch",
                            key, digest, json.dumps(args.stop_file), str(int(args.cargo_cache)), token, *command]
                 check_wait()
-                returned = False
                 code = slots.run(args.lane, args.work_id, args.cores, wrapped,
                                  claim_id=key, priority="below_normal", on_claim=admit,
                                  wait=deadline is not None,
@@ -281,19 +328,7 @@ def schedule(args, demand, command):
                                  max_seconds=args.max_seconds, on_overdue="kill")
                 returned = True
                 if code == slots.EXIT_HELD and token and present(retry_path(token)):
-                    path = retry_path(token)
-                    receipt = decode(slots.read_shared(path))
-                    if receipt.get("id") != key or not isinstance(receipt.get("reason"), str):
-                        raise slots.Refused("invalid prelaunch receipt")
-                    path.unlink()
-                    # The CPU supervisor has now drained the entire wrapper.
-                    # Give the next grant its own identity and keep the deadline.
-                    new_key = uuid.uuid4().hex
-                    with transaction() as db:
-                        db.execute("UPDATE requests SET id=?, active=0 WHERE id=? AND active=1", (new_key, key))
-                    previous, acquired, key = key, None, new_key
-                    report(released=previous, started=False, retry=key)
-                    raise Busy(receipt["reason"])
+                    return code
                 if args.cargo_cache and code == 0 and time.monotonic() < expires:
                     cargo.publish(limits.cargo_cache, key)
                 break
@@ -322,6 +357,9 @@ def main(argv=None):
     try:
         if argv[:1] == ["_dispatch"]:
             return dispatch(argv[1], argv[2], json.loads(argv[3]), argv[6:], argv[4] == "1", argv[5])
+        attempt = None
+        if argv[:1] == ["_supervise"]:
+            attempt, argv = decode(argv[1]), argv[2:]
         if argv == ["--status"]:
             print(json.dumps(status(), indent=2))
             return 0
@@ -350,7 +388,7 @@ def main(argv=None):
             writes[label] = int(amount)
         target = os.path.normcase(str(Path.cwd().resolve())) if cargo.is_cargo(command) else None
         demand = Demand(args.ram_mib, args.commit_mib, writes, args.build_jobs, target)
-        return schedule(args, demand, command)
+        return schedule(args, demand, command, argv, attempt)
     except (Busy, slots.NoRoom) as exc:
         report(no_room=str(exc))
         return slots.EXIT_HELD
@@ -360,5 +398,17 @@ def main(argv=None):
         return slots.EXIT_REFUSED
 
 
+def finish(code):
+    # Preserve a signal exit across both process boundaries. Passing -N to
+    # sys.exit would instead report a normal exit with code 256-N.
+    if os.name == "posix" and code < 0:
+        sig = -code
+        if sig not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(sig, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {sig})
+        os.kill(os.getpid(), sig)
+    sys.exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    finish(main())
