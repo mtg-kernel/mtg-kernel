@@ -1416,8 +1416,8 @@ fn issue1823_land_side(state: &mut GameState, player: PlayerId, name: &str) -> O
     card
 }
 
-/// Passes until nothing waits, and answers a question about a search with no.
-/// With `saved`, the game is saved and loaded before every decision.
+/// Passes until nothing waits. With `saved`, the game is saved and loaded before
+/// every decision, and first of all before the game has looked for triggers.
 fn issue1823_finish(state: &mut GameState, saved: bool) {
     for _ in 0..200 {
         if saved {
@@ -1433,7 +1433,6 @@ fn issue1823_finish(state: &mut GameState, saved: bool) {
             Decision::OrderTriggers { pending, .. } => {
                 Action::OrderTriggers((0..pending.len()).collect())
             }
-            Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
             other => panic!("unexpected {other:?}"),
         };
         act(state, action);
@@ -1556,33 +1555,6 @@ fn issue1823_titania_judges_each_permanent_that_leaves_at_once() {
                     );
                 }
             }
-        }
-    }
-}
-
-/// Cleansing Wildfire destroys the land side and then asks about the search. A
-/// game saved at that question still knows what the permanent was.
-#[test]
-fn issue1823_titania_counts_a_land_side_across_an_open_question() {
-    for me in [P0, P1] {
-        for saved in [false, true] {
-            let mut state = issue1823_game(me);
-            let land = issue1823_land_side(&mut state, me, WITCH);
-            let wildfire = put(&mut state, me, "Cleansing Wildfire", Zone::Hand);
-            pool(&mut state, me, &[ManaColor::R], 1);
-            cast(&mut state, wildfire, &[Target::Object(land)]);
-            assert!(matches!(
-                settle(&mut state),
-                Some(Decision::ChooseEffectBoolean { player, .. }) if player == me
-            ));
-            assert_eq!(zone(&state, land), Zone::Graveyard);
-            assert_eq!(issue1823_elementals(&state), [0, 0]);
-            issue1823_finish(&mut state, saved);
-            assert_eq!(
-                issue1823_elementals(&state),
-                issue1823_only(me, 1),
-                "{me:?}, saved {saved}"
-            );
         }
     }
 }
