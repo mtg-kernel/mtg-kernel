@@ -1,0 +1,543 @@
+"""Ordinary development queue. Never use a live registry, compiler lock or checkout."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+import uuid
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import dev_queue as queue
+import dev_queue_cargo as cargo
+import dev_queue_resources as resources
+import host_slots_v1 as slots
+from dev_queue_resources import Busy, Demand, MIB, Policy
+
+
+class QueueCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        env = patch.dict(os.environ, {slots.ROOT_ENV: str(self.root), slots.HOST_ENV: "DEVTEST",
+                                      slots.POLL_ENV: "0.03"})
+        env.start()
+        self.addCleanup(env.stop)
+        # Only the nested fixture's private namespace. The outer test runner
+        # remains pinned to its real host claim throughout.
+        for key in (slots.CLAIM_ENV, slots.CORES_ENV, "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR",
+                    "CARGO_BUILD_BUILD_DIR"):
+            os.environ.pop(key, None)
+        self.folder = self.root / "DEVTEST.slots"
+        self.folder.mkdir()
+        self.cpus = slots.current_affinity()
+        slots.write_json(self.folder / "config.json", {"cores": slots.format_cores(self.cpus[:2])})
+        self.lock = self.root / "compile.lock"
+        self.cache = self.root / "cache"
+        self.cache.mkdir()
+        self.settings = {
+            "version": 1, "ram_reserve_mib": 0, "commit_reserve_mib": 0, "build_jobs": 4,
+            "volumes": {"work": {"path": str(self.root), "reserve_mib": 0}},
+            "compiler_locks": [str(self.lock)], "cargo_cache": str(self.cache),
+        }
+        self.save_policy()
+        self.job = Demand(128, 128, {"work": 16}, 0)
+
+    def save_policy(self):
+        slots.write_json(self.folder / "dev-queue.json", self.settings)
+
+    def add(self, db, key, demand, active=False, lane="tools", born=None, digest=None):
+        pid, birth = slots.self_identity()
+        db.execute("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?)",
+                   (key, pid, birth if born is None else born, lane, "work", digest or queue.policy()[1],
+                    json.dumps(asdict(demand)), active))
+
+    def cpu(self, key, lane="tools", **kw):
+        pid, creation = slots.self_identity()
+        record = dict(schema=slots.SCHEMA, id=key, lane=lane, work_id="work", pid=pid, creation_time=creation,
+                      cores=self.cpus[:1], deadline_mono=time.monotonic() + 60)
+        record.update(kw)
+        slots.write_json(self.folder / f"claim-{key}.json", record)
+
+    def cli(self, *args, script="pass"):
+        return [sys.executable, "-I", "-B", str(TOOLS / "dev_queue.py"),
+                "--lane", "tools", "--work-id", "work", "--cores", "1",
+                "--ram-mib", "128", "--commit-mib", "128", "--write-mib", "work=16",
+                "--max-seconds", "15", *args, "--", sys.executable, "-I", "-B", "-c", script]
+
+    def rows(self):
+        with queue.transaction() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM requests")]
+
+
+class ResourceTests(QueueCase):
+    def test_reserves_and_cap_edges(self):
+        self.settings.update(ram_reserve_mib=25, commit_reserve_mib=80)
+        self.settings["volumes"]["work"]["reserve_mib"] = 50
+        limits = Policy.load(self.settings)
+        with patch.object(resources, "available_memory", return_value=(281, 336)), \
+                patch.object(resources.shutil, "disk_usage", return_value=SimpleNamespace(free=82 * MIB)):
+            limits.check(self.job, [self.job])
+            for field, reason in (("ram_mib", "RAM"), ("commit_mib", "commit"), ("writes_mib", "disk work")):
+                with self.subTest(field=field), self.assertRaisesRegex(Busy, reason):
+                    limits.check(replace(self.job, **{field: {"work": 17} if field == "writes_mib" else 129}),
+                                 [self.job])
+
+    def test_disjoint_writes_and_zero_reserve(self):
+        limits = Policy.load(self.settings)
+        limits.volumes["cold"] = (self.root / "other", 1024)
+        with patch.object(resources, "available_memory", return_value=(500, 500)), \
+                patch.object(resources.shutil, "disk_usage", return_value=SimpleNamespace(free=16 * MIB)) as read:
+            limits.check(self.job, [replace(self.job, writes_mib={"cold": 4})])
+            read.assert_called_once_with(self.root)
+
+    def test_malformed_missing_or_aliased_volumes_and_unknown_legacy(self):
+        for data in ({"version": 2}, {"build_jobs": True}, {"ram_reserve_mib": -1}, {"legacy": {"tools": {}}},
+                     {"extra": 1}, {"commit_reserve_mib": 1.1},
+                     {"volumes": dict.fromkeys(("a", "b"), self.settings["volumes"]["work"])}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                Policy.load({**self.settings, **data})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            resources.decode('{"ram_mib": 1, "ram_mib": 2}')
+        for job in (replace(self.job, writes_mib={}), replace(self.job, writes_mib={"missing": 0}),
+                    replace(self.job, commit_mib=0), replace(self.job, ram_mib=False),
+                    replace(self.job, build_jobs=5), replace(self.job, writes_mib={"work": -1})):
+            with self.subTest(job=job), self.assertRaises(ValueError):
+                job.validate(self.settings["volumes"])
+
+    def test_compilers_targets_and_markers(self):
+        limits = Policy.load(self.settings)
+        build = replace(self.job, build_jobs=2, target="checkout1")
+        other = replace(build, target="checkout2")
+        with patch.object(resources, "available_memory", return_value=(1000, 1000)):
+            limits.check(build, [other])
+            with self.assertRaisesRegex(Busy, "target"):
+                limits.check(build, [build])
+            with self.assertRaisesRegex(Busy, "compiler"):
+                limits.check(build, [replace(other, build_jobs=3)])
+            self.lock.mkdir()
+            limits.check(self.job, [build])
+            with self.assertRaisesRegex(Busy, "external"):
+                limits.check(build, [])
+            self.assertTrue(self.lock.is_dir())
+            with self.assertRaises(OSError):
+                replace(limits, compiler_locks=(self.root / "missing" / "lock",)).check(build, [])
+
+    def test_local_memory_probe(self):
+        ram, commit = resources.available_memory()
+        self.assertGreater(ram, 0)
+        self.assertGreaterEqual(commit, 0)
+
+
+class AdmissionTests(QueueCase):
+    def test_simultaneous_cpu_grants_cannot_double_book(self):
+        # Both CPU grants can exist before either on_claim callback runs.
+        keys = [uuid.uuid4().hex for _ in range(2)]
+        digest = queue.policy()[1]
+        with queue.transaction() as db:
+            for key in keys:
+                self.add(db, key, self.job)
+                self.cpu(key)
+        claims = queue.snapshot()
+        barrier = threading.Barrier(2, timeout=10)
+        results = []
+
+        def compete(key):
+            barrier.wait()
+            try:
+                with queue.transaction() as db:
+                    queue.check(db, key, digest, claims.copy(), claimed=True)
+                    db.execute("UPDATE requests SET active=1 WHERE id=?", (key,))
+            except Busy as error:
+                results.append(str(error))
+            else:
+                results.append("admitted")
+
+        with patch.object(resources, "available_memory", return_value=(200, 512)):
+            callers = [threading.Thread(target=compete, args=(key,)) for key in keys]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join(15)
+        self.assertCountEqual(results, ["admitted", "RAM"])
+        self.assertEqual(sum(r["active"] for r in queue.status()["requests"]), 1)
+
+    def test_inspection_never_creates_or_cleans_a_request(self):
+        self.assertFalse(queue.status()["requests"])
+        self.assertFalse((self.folder / "dev-queue.sqlite3").exists())
+        with queue.transaction() as db:
+            self.add(db, uuid.uuid4().hex, self.job, active=True, born=1)
+        self.assertEqual(queue.status()["requests"][0]["owner"], "absent")
+        self.assertEqual(1, len(self.rows()))
+
+    def test_expired_cpu_grant_and_stop_after_admission(self):
+        key = uuid.uuid4().hex
+        self.cpu(key, deadline_mono=time.monotonic() - 1)
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(512, 512)):
+            self.add(db, key, self.job)
+            with self.assertRaisesRegex(slots.Refused, "expired"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot(), claimed=True)
+            db.execute("UPDATE requests SET active=1")
+        self.cpu(key)
+        stop = self.root / "STOP"
+        stop.touch()
+        with patch.dict(os.environ, {slots.CLAIM_ENV: key}), \
+                patch.object(resources, "available_memory", return_value=(512, 512)), \
+                self.assertRaisesRegex(slots.Refused, "STOP"):
+            queue.dispatch(key, queue.policy()[1], [str(stop)], ["never-start"], False)
+
+    def test_queue_is_not_usage_and_distinct_owners_share_a_lane(self):
+        # A queued replay, a small practice job, a status check and the build.
+        # No lane-wide exemption, case-folded deduplication or peer name list.
+        key, replay, practice, status = [uuid.uuid4().hex for _ in range(4)]
+        self.cpu(practice, "Play")
+        self.cpu(status, "play")
+        slots.write_json(self.folder / "queue-01.json", {"id": replay, "cores_wanted": 8})
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(384, 384)):
+            self.add(db, key, self.job)
+            self.add(db, replay, replace(self.job, ram_mib=32768), lane="Play")
+            self.add(db, practice, self.job, True, "Play")
+            self.add(db, status, self.job, True, "play")
+            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            with patch.object(resources, "available_memory", return_value=(383, 384)), \
+                    self.assertRaisesRegex(Busy, "RAM"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            db.execute("DELETE FROM requests WHERE id=?", (status,))
+            with self.assertRaisesRegex(Busy, "no resource"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+
+    def test_legacy_is_charged_by_exact_claim_only(self):
+        legacy, key = uuid.uuid4().hex, uuid.uuid4().hex
+        self.cpu(legacy)
+        pid, birth = slots.self_identity()
+        self.settings["legacy"] = {legacy: {"pid": pid, "creation_time": birth, "lane": "tools",
+                                            "work_id": "work", "demand": asdict(self.job)}}
+        del self.settings["legacy"][legacy]["demand"]["target"]
+        self.save_policy()
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(256, 256)):
+            self.add(db, key, self.job)
+            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            with patch.object(resources, "available_memory", return_value=(255, 256)), \
+                    self.assertRaisesRegex(Busy, "RAM"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            self.cpu(legacy, work_id="different")
+            with self.assertRaisesRegex(Busy, "no resource"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            self.cpu(legacy)
+            self.cpu(uuid.uuid4().hex)
+            with self.assertRaisesRegex(Busy, "no resource"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+
+    def test_ambiguous_or_orphaned_claim_and_policy_change(self):
+        key, peer = uuid.uuid4().hex, uuid.uuid4().hex
+        with queue.transaction() as db:
+            self.add(db, key, self.job)
+            self.add(db, peer, self.job, True, born=1)
+            with self.assertRaisesRegex(slots.Refused, "interrupted"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            self.cpu(peer)
+            with self.assertRaisesRegex(slots.Refused, "identities"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            self.cpu(peer, work_id="")
+            with self.assertRaisesRegex(slots.Refused, "uncertain"):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            (self.folder / f"claim-{peer}.json").write_text("{", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                queue.check(db, key, queue.policy()[1], queue.snapshot())
+            with self.assertRaisesRegex(slots.Refused, "policy changed"):
+                queue.check(db, key, "different", {})
+
+    def test_dead_waiter_does_not_poison_new_policy(self):
+        key, old = uuid.uuid4().hex, uuid.uuid4().hex
+        with queue.transaction() as db, patch.object(resources, "available_memory", return_value=(1024, 1024)):
+            self.add(db, key, self.job)
+            self.add(db, old, self.job, born=1, digest="old")
+            queue.check(db, key, queue.policy()[1], queue.snapshot())
+            self.assertEqual([r[0] for r in db.execute("SELECT id FROM requests")], [key])
+
+    def test_timed_and_unreadable_locks_precede_cpu_entry(self):
+        for lock in ("{", json.dumps({"schema": slots.LOCK_SCHEMA, "token": "reserved", "cores": [0]})):
+            (self.root / "DEVTEST.lock").write_text(lock, encoding="utf-8")
+            with patch.object(slots, "run") as run:
+                self.assertEqual(slots.EXIT_HELD, queue.main(self.cli()[4:]))
+                run.assert_not_called()
+            self.assertEqual([], self.rows())
+
+    def test_lost_admission_race_does_not_start_or_leave_a_reservation(self):
+        def compete(*a, claim_id, on_claim, **kw):
+            self.cpu(claim_id)
+            self.cpu(uuid.uuid4().hex, lane="another")
+            on_claim({"id": claim_id, "cores": self.cpus[:1]})
+            self.fail("an unknown concurrent job passed admission")
+        with patch.object(slots, "run", side_effect=compete), \
+                patch.object(resources, "available_memory", return_value=(2048, 2048)):
+            self.assertEqual(slots.EXIT_HELD, queue.main(self.cli()[4:]))
+        self.assertEqual([], self.rows())
+
+    def test_interrupted_owner_leaves_hold_and_broken_progress_pipe_is_nonfatal(self):
+        def interrupt(*a, claim_id, on_claim, **kw):
+            self.cpu(claim_id)
+            on_claim({"id": claim_id, "cores": self.cpus[:1]})
+            raise KeyboardInterrupt
+        with patch.object(slots, "run", side_effect=interrupt), patch("builtins.print", side_effect=BrokenPipeError), \
+                patch.object(resources, "available_memory", return_value=(2048, 2048)), \
+                self.assertRaises(KeyboardInterrupt):
+            queue.main(self.cli()[4:])
+        self.assertEqual(1, self.rows()[0]["active"])
+
+    def test_stop_timeout_and_bad_input_never_start(self):
+        stop = self.root / "STOP"
+        stop.touch()
+        with patch.object(slots, "run") as run, patch.object(resources, "available_memory", return_value=(0, 0)):
+            self.assertEqual(slots.EXIT_REFUSED, queue.main(self.cli("--stop-file", str(stop))[4:]))
+            self.assertEqual(slots.EXIT_REFUSED, queue.main(self.cli("--wait-timeout", "nan")[4:]))
+            self.assertEqual(slots.EXIT_REFUSED, queue.main(self.cli("--write-mib", "work=1")[4:]))
+            self.assertEqual(slots.EXIT_HELD, queue.main(self.cli("--wait-timeout", "0.03")[4:]))
+            run.assert_not_called()
+        self.assertEqual([], self.rows())
+
+
+class ProcessTests(QueueCase):
+    """Use the same adapter from unrelated working directories in a private registry."""
+
+    def test_cross_checkout_and_child_status(self):
+        for code in (0, 19):
+            directory = self.root / f"repo {code}"
+            directory.mkdir()
+            result = subprocess.run(self.cli(script="import os, sys; print(os.environ['HOST_SLOTS_CLAIM']); "
+                                             f"sys.exit({code})"), cwd=directory, capture_output=True,
+                                    text=True, timeout=30)
+            self.assertEqual(result.returncode, code, result.stderr)
+            first, last = [json.loads(line) for line in result.stderr.splitlines()]
+            self.assertEqual(first["admitted"], result.stdout.strip())
+            self.assertEqual(first["admitted"], last["released"])
+            self.assertEqual(last["exit_code"], code)
+            self.assertGreaterEqual(last["total_seconds"], last["run_seconds"])
+            self.assertEqual(self.rows(), [])
+
+    def test_compatible_peer_can_start_during_a_build(self):
+        if len(self.cpus) < 2:
+            self.skipTest("real concurrency needs two allowed CPUs")
+        # The incumbent has its own grant, a second owner has the same lane
+        # and a third job wants more memory than the host can ever supply.
+        with queue.transaction() as db:
+            key = uuid.uuid4().hex
+            self.add(db, key, replace(self.job, build_jobs=4), active=True)
+            self.cpu(key, cores=[self.cpus[0]], state="running", priority="below_normal")
+            self.add(db, uuid.uuid4().hex, replace(self.job, ram_mib=2**40))
+        command = self.cli(script="print('ready')")
+        command[command.index("--work-id") + 1] = "independent"
+        run = subprocess.run(command, cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), "ready")
+        self.assertEqual(len(self.rows()), 2)
+        self.assertTrue((self.folder / f"claim-{key}.json").is_file())
+
+    def test_runtime_bound_releases_only_after_stop(self):
+        command = self.cli(script="import time; time.sleep(60)")
+        command[command.index("--max-seconds") + 1] = "1"
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('"released"', result.stderr)
+        self.assertFalse(self.rows())
+        self.assertFalse(list(self.folder.glob("claim-*.json")))
+
+    def test_descendant_holds_resources_after_command_exit(self):
+        child = ("from pathlib import Path; import time; Path('started').touch(); "
+                 "end=time.monotonic()+10\nwhile not Path('release').exists() and time.monotonic()<end: "
+                 "time.sleep(.03)\nPath('done').touch()")
+        parent = ("import sys, subprocess; "
+                  f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {child!r}])")
+        with subprocess.Popen(self.cli("--build-jobs", "1", script=parent), cwd=self.root,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                until = time.monotonic() + 12
+                while (not (self.root / "started").exists() and process.poll() is None
+                       and time.monotonic() < until):
+                    time.sleep(0.03)
+                self.assertTrue((self.root / "started").exists())
+                self.assertIsNone(process.poll())
+                self.assertEqual([r["active"] for r in self.rows()], [1])
+                self.assertFalse((self.root / "done").exists())
+            finally:
+                (self.root / "release").touch()
+                _, log = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, log)
+        self.assertTrue((self.root / "done").exists())
+        self.assertEqual(self.rows(), [])
+
+    def test_competition_waits_for_capacity_and_preserves_owner(self):
+        self.settings["build_jobs"] = 1
+        self.save_policy()
+        script = ("from pathlib import Path; import time; Path('first').touch(); "
+                  "end=time.monotonic()+15\nwhile not Path('release').exists() and time.monotonic()<end: "
+                  "time.sleep(.03)\nPath('first-done').touch()")
+        with subprocess.Popen(self.cli("--build-jobs", "1", script=script), cwd=self.root,
+                              text=True, stderr=subprocess.PIPE) as first:
+            try:
+                until = time.monotonic() + 10
+                while not (self.root / "first").exists() and first.poll() is None and time.monotonic() < until:
+                    time.sleep(0.03)
+                self.assertTrue((self.root / "first").exists())
+                contender = self.cli("--build-jobs", "1", "--wait-timeout", "10",
+                                     script="from pathlib import Path; assert Path('first-done').is_file()")
+                with subprocess.Popen(contender, cwd=self.root, text=True, stderr=subprocess.PIPE) as second:
+                    try:
+                        until = time.monotonic() + 6
+                        while len(self.rows()) < 2 and second.poll() is None and time.monotonic() < until:
+                            time.sleep(0.03)
+                        self.assertEqual(sorted(row["active"] for row in self.rows()), [0, 1])
+                        self.assertIsNone(first.poll())
+                        self.assertEqual(len(list(self.folder.glob("claim-*.json"))), 1)
+                    finally:
+                        (self.root / "release").touch()
+                        _, log = second.communicate(timeout=20)
+                    self.assertEqual(second.returncode, 0, log)
+            finally:
+                (self.root / "release").touch()
+                _, log = first.communicate(timeout=20)
+        self.assertEqual(first.returncode, 0, log)
+        self.assertFalse(self.rows())
+
+
+class CargoTests(QueueCase):
+    def test_reject_undeclared_builds_and_overrides(self):
+        for argv, jobs, cache in [(["cargo", "build"], 0, False), (["cargo", "test", "-j4"], 2, False),
+                                  (["cargo", "test", "--jobs=4"], 2, False),
+                                  (["cargo", "test", "--locked", "--target-dir", "tmp"], 1, True),
+                                  (["cargo", "test"], 2, True), (["python"], 1, True)]:
+            with self.subTest(args=argv), self.assertRaises(ValueError):
+                cargo.validate(argv, jobs, cache)
+        cargo.validate(["cargo", "test", "--locked", "--", "-j"], 2, True)
+
+    def test_reuse_reexecutes_and_a_failed_run_invalidates(self):
+        paths = []
+
+        def build(command, env):
+            path = Path(env["CARGO_TARGET_DIR"])
+            paths.append(path)
+            (path / "artifact").write_bytes(b"program")
+            return SimpleNamespace(returncode=1 if len(paths) == 2 else 0)
+
+        with patch.object(cargo, "inputs", return_value="a" * 64), patch.object(cargo.subprocess, "run", build):
+            for result in (0, 1, 0):
+                key = uuid.uuid4().hex
+                self.assertEqual(cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report,
+                                           reuse=True, request=key), result)
+                self.assertFalse(list(self.cache.glob("*.json")))
+                if result == 0:
+                    cargo.publish(self.cache, key)
+            self.assertEqual(paths[0], paths[1])
+            self.assertNotEqual(paths[1], paths[2])
+            (paths[-1] / "artifact").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report, reuse=True, request=key)
+            self.assertEqual(len(paths), 3)
+
+    def test_preparation_loses_permission_and_dirty_postflight(self):
+        def stop():
+            raise slots.Refused("STOP")
+
+        with patch.object(cargo, "inputs", side_effect=["a", "b", "c"]), \
+                patch.object(cargo.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as execute:
+            with self.assertRaises(slots.Refused):
+                cargo.run(self.cache, ["cargo", "test"], stop, queue.report, reuse=True, request="stopped")
+            execute.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "inputs changed"):
+                cargo.run(self.cache, ["cargo", "test"], lambda: None, queue.report, reuse=True, request="dirty")
+        self.assertFalse(list(self.cache.glob("*.json")))
+
+    def test_identity_covers_tracked_bytes_flags_and_configuration(self):
+        def output(*args):
+            if args[:2] == ("git", "ls-files"):
+                return b"Cargo.toml\0Cargo.lock\0lib.rs\0"
+            return b""
+
+        source = self.root / "lib.rs"
+        source.write_bytes(b"old")
+        (self.root / "Cargo.toml").touch()
+        (self.root / "Cargo.lock").touch()
+        (self.root / ".cargo").mkdir()
+        args = ["cargo", "test", "--lib", "--locked"]
+        with patch.object(Path, "cwd", return_value=self.root), patch.object(cargo, "_output", output), \
+                patch.object(cargo.shutil, "which", return_value="/toolchain/cargo"):
+            original = cargo.inputs(args)
+            before = source.stat()
+            source.write_bytes(b"new")
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertNotEqual(original, cargo.inputs(args))
+            source.write_bytes(b"old")
+            self.assertEqual(original, cargo.inputs(args + ["--", "--exact", "another_test"]))
+            self.assertNotEqual(original, cargo.inputs(args + ["--release"]))
+            with patch.dict(os.environ, RUSTFLAGS="--cfg changed"):
+                self.assertNotEqual(original, cargo.inputs(args))
+            (self.root / ".cargo" / "config.toml").write_bytes(b"[build]\n")
+            self.assertNotEqual(original, cargo.inputs(args))
+
+    @unittest.skipUnless(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                         or os.environ.get("MTG_DEV_QUEUE_CARGO_SMOKE") == "1",
+                         "requires a hosted runner or a separately placed compiler job")
+    def test_real_offline_cargo_cold_warm_and_changed_source(self):
+        repo = self.root / "crate"
+        repo.mkdir()
+        (repo / "Cargo.toml").write_text(
+            '[package]\nname = "queue_smoke"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\n',
+            encoding="utf-8")
+        (repo / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "queue_smoke"\nversion = "0.1.0"\n', encoding="utf-8")
+        cases = self.root / "executions"
+        source = repo / "lib.rs"
+        program = ('#[test] fn count() { use std::io::Write; '
+                   'std::fs::OpenOptions::new().create(true).append(true)'
+                   '.open(std::env::var_os("EXECUTION_LOG").unwrap()).unwrap().write_all(b"A").unwrap(); '
+                   'assert!(std::env::var_os("FAIL_SMOKE").is_none()); }\n')
+        source.write_text(program, encoding="utf-8")
+        rust = tomllib.loads((TOOLS.parents[1] / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        env = dict(os.environ, RUSTUP_TOOLCHAIN=rust["toolchain"]["channel"], CARGO_NET_OFFLINE="true",
+                   EXECUTION_LOG=str(cases))
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost.invalid",
+                            "-c", "commit.gpgsign=false", *args], cwd=repo, check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "fixture")
+        command = self.cli("--build-jobs", "1", "--cargo-cache")
+        command[command.index("--max-seconds") + 1] = "90"
+        command[command.index("--") + 1:] = [
+            "cargo", "test", "--lib", "--offline", "--locked", "--", "--exact", "count"]
+        command[command.index("--ram-mib") + 1] = "1024"
+        command[command.index("--commit-mib") + 1] = "1024"
+        command[command.index("--write-mib") + 1] = "work=128"
+        for index, expected in enumerate([b"A", b"AA", b"AAA", b"AAAA", b"AAAAB"]):
+            if index == 4:
+                source.write_text(program.replace('b"A"', 'b"B"'), encoding="utf-8")
+                git("commit", "-qam", "changed input")
+            fail = index == 2
+            run = subprocess.run(command, cwd=repo, env=dict(env, FAIL_SMOKE="1") if fail else env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 101 if fail else 0, run.stderr)
+            self.assertIn("1 failed" if fail else "1 passed", run.stdout)
+            self.assertEqual(cases.read_bytes(), expected)
+            events = [json.loads(line) for line in run.stderr.splitlines() if line.startswith('{"')]
+            target, = (event for event in events if "cargo_target" in event)
+            self.assertEqual(target["verified_reuse"], index in (1, 2))
+            self.assertEqual("Compiling queue_smoke" in run.stderr, index not in (1, 2), run.stderr)
+            self.assertEqual(events[-1]["exit_code"], run.returncode)
+            print(f"dev queue offline Cargo {index + 1}: {expected!r}, exit {run.returncode}, "
+                  f"reuse {target['verified_reuse']}, {events[-1]['total_seconds']}s")
+            self.assertFalse(self.rows())
