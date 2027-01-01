@@ -599,15 +599,41 @@ class NativeExpandedAdmissionTests(AdmissionTestCase):
                     self.assertRaisesRegex(ValueError, "mismatched"):
                 dispatch.check_fixed_claim(request)
             read.return_value = row
+            # Even a transition observed at the end of a slow stop check
+            # invalidates publication. Read the grant after that check.
+            with patch.object(dispatch, "bounded_stop_check",
+                              side_effect=lambda _: setattr(read, "return_value", row | {"state_at": slots.now_utc()})), \
+                    self.assertRaisesRegex(ValueError, "mismatched"):
+                dispatch.check_fixed_claim(request, final=True)
+            read.return_value = row
+            dispatch.check_fixed_claim(request, final=True)
             # The final receipt checkpoint can wait while a stop is written.
             # The grant itself is still live when the mutex finally opens.
             with patch.object(slots, "Mutex") as lock:
                 lock.return_value.__enter__.side_effect = lambda: (self.root / "STOP").touch()
                 with self.assertRaisesRegex(ValueError, "STOP"):
-                    dispatch.check_fixed_claim(request)
+                    dispatch.check_fixed_claim(request, final=True)
                 lock.return_value.__enter__.assert_called_once()
             with self.assertRaisesRegex(ValueError, "STOP"):
                 dispatch.check_fixed_claim(request)
+
+    def test_final_stop_check_is_bounded_on_a_stalled_volume(self):
+        blocked, release, done = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(_):
+            blocked.set()
+            release.wait(4)
+            done.set()
+            return False
+
+        try:
+            with patch.object(Path, "exists", slow), self.assertRaisesRegex(ValueError, "unconfirmed"):
+                dispatch.bounded_stop_check([str(self.root / "STOP")])
+            self.assertTrue(blocked.is_set())
+            self.assertFalse(done.is_set())
+        finally:
+            release.set()
+            self.assertTrue(done.wait(2))
 
     def test_fixed_claim_price_is_specific_to_one_grant(self):
         choice = self.choice()

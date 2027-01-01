@@ -1577,7 +1577,23 @@ def check_claim_tree(slots, pid, cores):
             "dispatcher outside the fixed BelowNormal slot tree")
 
 
-def check_fixed_claim(request):
+def bounded_stop_check(paths):
+    """A final stop read must not tie up the slot registry if a volume stalls."""
+    result = []
+
+    def scan():
+        try:
+            result.append(not any(Path(p).exists() for p in paths))
+        except OSError:
+            result.append(False)
+
+    worker = threading.Thread(target=scan, daemon=True)
+    worker.start()
+    worker.join(timeout=.5)
+    require(result == [True], "STOP or unconfirmed stop check during fixed dispatch")
+
+
+def check_fixed_claim(request, *, final=False):
     """Check the canonical foreground grant before launch and during the attempt."""
     import host_slots_v1 as slots
 
@@ -1595,6 +1611,10 @@ def check_fixed_claim(request):
     # an entire transition while walking the tree.
     check_claim_tree(slots, grant["pid"], cores)
     with slots.Mutex():
+        # The last post-wait STOP check and grant read form one decision.
+        # A controller cannot suspend and resume us between these checks.
+        if final:
+            bounded_stop_check(request["stop_files"])
         row = slots.read_json(slots.slots_dir() / ("claim-" + grant["id"] + ".json"))
         # A fresh foreground claim starts running without state_at. The
         # supervisor stamps every transition, even when both this monitor
@@ -1609,7 +1629,8 @@ def check_fixed_claim(request):
                 and not slots.claim_conflicts(cores, False),
                 "lost, conflicting or mismatched fixed timing claim")
     # Both the mutex and the process walk can block after the first check.
-    require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
+    if not final:
+        require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
     require(row["deadline_mono"] > time.monotonic(), "fixed dispatch deadline reached")
 
 
@@ -1795,8 +1816,18 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
     else:
         report["run"] = pin(Path(placed["output_directory"])/"run.json")
         report["exposure_inputs"] = exposure_pin
-    checkpoint(child)
-    write(root/"report.json", report)
+    if grant:
+        # Finish slow output I/O before the final grant check. Only the
+        # same-directory, no-replacement Windows rename remains after it.
+        staged = root / "report.pending"
+        write(staged, report)
+        check_stop(root, child)
+        check_fixed_claim(request, final=True)
+        check_stop(root, child)
+        staged.rename(root / "report.json")
+    else:
+        checkpoint(child)
+        write(root/"report.json", report)
     print(json.dumps({"complete": True, "report": pin(root/"report.json")}))
 
 
