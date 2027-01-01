@@ -3,10 +3,10 @@
 #![cfg(feature = "eternal-fixtures")]
 #![allow(dead_code, unused_imports)]
 
-#[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
-mod metamorph_copy;
 #[path = "eternal_cube_c8b_v1/animation.rs"]
 mod animation;
+#[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
+mod metamorph_copy;
 
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
@@ -1351,8 +1351,8 @@ fn springheart_nantuko_bestow_landfall_copy_decline_opponent_host_detach_and_fiz
 
 /// `actor` controls Summon: Bahamut at two lore counters with Springheart
 /// Nantuko attached, and pays for a copy of it as a land enters. Chapter I of
-/// the token destroys the opponent's Sol Ring. Returns Bahamut and the token.
-fn nantuko_copies_bahamut(state: &mut GameState, actor: PlayerId) -> (ObjectId, ObjectId) {
+/// the token can destroy the opponent's Sol Ring. Stop before choosing to pay.
+fn nantuko_landfall(state: &mut GameState, actor: PlayerId) -> (ObjectId, ObjectId) {
     let bahamut = put(state, actor, "Summon: Bahamut", Zone::Battlefield);
     state.objects.get_mut(bahamut).counters.lore = 2;
     let ring = put(state, actor.opponent(), "Sol Ring", Zone::Battlefield);
@@ -1364,6 +1364,10 @@ fn nantuko_copies_bahamut(state: &mut GameState, actor: PlayerId) -> (ObjectId, 
     let forest = put(state, actor, "Forest", Zone::Hand);
     next(state);
     act(state, Action::PlayLand(forest));
+    (bahamut, ring)
+}
+
+fn pay_for_bahamut_copy(state: &mut GameState, actor: PlayerId, ring: ObjectId) -> ObjectId {
     let mut chapter_prompts = 0;
     settle_with(state, |_, decision| match decision {
         Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
@@ -1381,7 +1385,7 @@ fn nantuko_copies_bahamut(state: &mut GameState, actor: PlayerId) -> (ObjectId, 
         .filter(|&object| state.objects.get(object).v4.is_token)
         .collect::<Vec<_>>();
     assert_eq!(tokens.len(), 1);
-    (bahamut, tokens[0])
+    tokens[0]
 }
 
 /// Fails on `main`: Springheart Nantuko creates its copy on a path of its
@@ -1394,50 +1398,55 @@ fn issue1725_nantukos_copy_of_bahamut_plays_its_chapters_turn_after_turn_and_is_
         let mut state = plains();
         state.active_player = actor;
         state.priority_player = actor;
-        let (bahamut, token) = nantuko_copies_bahamut(&mut state, actor);
-        let lore = |state: &GameState, object: ObjectId| state.objects.get(object).counters.lore;
-        let chapters = |state: &GameState| {
-            state
-                .engine
-                .event_history
-                .iter()
-                .filter_map(|event| match event {
-                    event::CommittedEvent::SagaChapter {
-                        source, chapter, ..
-                    } if *source == token => Some(*chapter),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(lore(&state, token), 1);
-        assert_eq!(lore(&state, bahamut), 2, "the counters aren't copied");
-        for chapter in 2..=4u8 {
-            for player in [actor.opponent(), actor] {
-                run_until(
-                    &mut state,
-                    |state| {
-                        state.active_player == player
-                            && state.step == Step::Main1
-                            && state.stack.is_empty()
-                            && state.engine.pending_triggers.is_empty()
-                    },
-                    |_, decision| {
-                        // Chapter II names no target.
-                        matches!(decision, Decision::ChooseTargets { .. })
-                            .then_some(Action::FinishEffectSelection)
-                    },
-                );
+        let (bahamut, ring) = nantuko_landfall(&mut state, actor);
+        let saved = reload(&state);
+        for mut state in [state, saved] {
+            let token = pay_for_bahamut_copy(&mut state, actor, ring);
+            let lore =
+                |state: &GameState, object: ObjectId| state.objects.get(object).counters.lore;
+            let chapters = |state: &GameState| {
+                state
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter_map(|event| match event {
+                        event::CommittedEvent::SagaChapter {
+                            source, chapter, ..
+                        } if *source == token => Some(*chapter),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lore(&state, token), 1);
+            assert_eq!(lore(&state, bahamut), 2, "the counters aren't copied");
+            for chapter in 2..=4u8 {
+                for player in [actor.opponent(), actor] {
+                    run_until(
+                        &mut state,
+                        |state| {
+                            state.active_player == player
+                                && state.step == Step::Main1
+                                && state.stack.is_empty()
+                                && state.engine.pending_triggers.is_empty()
+                        },
+                        |_, decision| {
+                            // Chapter II names no target.
+                            matches!(decision, Decision::ChooseTargets { .. })
+                                .then_some(Action::FinishEffectSelection)
+                        },
+                    );
+                }
+                assert_eq!(chapters(&state), (1..=chapter).collect::<Vec<_>>());
+                let in_play = state.players[actor.index()].battlefield.contains(&token);
+                assert_eq!(in_play, chapter < 4);
+                if in_play {
+                    assert_eq!(lore(&state, token), i16::from(chapter));
+                }
             }
-            assert_eq!(chapters(&state), (1..=chapter).collect::<Vec<_>>());
-            let in_play = state.players[actor.index()].battlefield.contains(&token);
-            assert_eq!(in_play, chapter < 4);
-            if in_play {
-                assert_eq!(lore(&state, token), i16::from(chapter));
-            }
+            to_next_main(&mut state, actor);
+            assert!(named(&state, actor, "Summon: Bahamut").is_empty());
+            assert_eq!(chapters(&state), [1, 2, 3, 4]);
         }
-        to_next_main(&mut state, actor);
-        assert!(named(&state, actor, "Summon: Bahamut").is_empty());
-        assert_eq!(chapters(&state), [1, 2, 3, 4]);
     }
 }
 

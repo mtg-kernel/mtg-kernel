@@ -2549,8 +2549,21 @@ fn issue1725_saga_token_lore_with_and_without_doubling_season_both_seats() {
                     .collect::<Vec<_>>()
             };
             let mut finished = false;
+            let mut replay = None;
             for _ in 0..256 {
-                let action = match engine::advance_until_decision(&mut state) {
+                let decision = engine::advance_until_decision(&mut state);
+                if replay.is_none()
+                    && state
+                        .stack
+                        .iter()
+                        .any(|item| tokens(&state).contains(&item.source))
+                {
+                    replay = Some(restore(&state));
+                }
+                if let Some(loaded) = replay.as_mut() {
+                    assert_eq!(engine::advance_until_decision(loaded), decision);
+                }
+                let action = match decision {
                     Decision::CastSpellOrPass { .. }
                         if !tokens(&state).is_empty()
                             && state.stack.is_empty()
@@ -2574,9 +2587,13 @@ fn issue1725_saga_token_lore_with_and_without_doubling_season_both_seats() {
                     Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
                     other => panic!("unexpected decision: {other:?}"),
                 };
+                if let Some(loaded) = replay.as_mut() {
+                    engine::issue_and_step_for_test(loaded, action.clone()).unwrap();
+                }
                 engine::issue_and_step_for_test(&mut state, action).unwrap();
             }
             assert!(finished);
+            assert_eq!(replay.expect("saved with a chapter on the stack"), state);
             assert_eq!((state.active_player, state.step), (actor, Step::Upkeep));
             let expected: &[u8] = if season { &[1, 2] } else { &[1] };
             let tokens = tokens(&state);
@@ -2631,14 +2648,16 @@ fn issue1725_a_face_down_saga_enters_without_a_counter_both_seats() {
                 change.battlefield_manifested_v1 = true;
             }
             event::propose_and_commit(&mut state, entry);
-            let live = state.objects.get(saga);
-            assert_eq!(live.zone, Zone::Battlefield);
-            assert!(live.v4.face_down_v1.is_some());
-            assert_eq!(live.counters.lore, 0);
-            assert!(!state.engine.event_history.iter().any(|event| matches!(
-                event,
-                event::CommittedEvent::SagaChapter { source, .. } if *source == saga
-            )));
+            for branch in [&state, &restore(&state)] {
+                let live = branch.objects.get(saga);
+                assert_eq!(live.zone, Zone::Battlefield);
+                assert!(live.v4.face_down_v1.is_some());
+                assert_eq!(live.counters.lore, 0);
+                assert!(!branch.engine.event_history.iter().any(|event| matches!(
+                    event,
+                    event::CommittedEvent::SagaChapter { source, .. } if *source == saga
+                )));
+            }
         }
     }
 }

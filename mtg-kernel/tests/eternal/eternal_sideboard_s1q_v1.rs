@@ -1576,11 +1576,14 @@ fn issue1725_reflections_copy_of_bahamut_enters_with_chapter_one_in_both_seats()
 #[test]
 fn issue1725_a_bahamut_token_under_dress_down_gets_no_counter_in_both_seats() {
     for actor in [P0, P1] {
-        let (mut state, _) = reflection_copies_bahamut(actor);
-        // Cast in response; everything on the stack then resolves.
-        dress_down(&mut state, actor);
-        let token = bahamut_token(&state, actor);
-        assert_eq!(state.objects.get(token).counters.lore, 0);
+        let (state, _) = reflection_copies_bahamut(actor);
+        // Cast in response, then let everything on the stack resolve.
+        let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for mut branch in [state, saved] {
+            dress_down(&mut branch, actor);
+            let token = bahamut_token(&branch, actor);
+            assert_eq!(branch.objects.get(token).counters.lore, 0);
+        }
     }
 }
 
@@ -1590,30 +1593,47 @@ fn issue1725_a_bahamut_token_under_dress_down_gets_no_counter_in_both_seats() {
 #[test]
 fn issue1725_a_manifested_bahamut_gets_no_counter_in_both_seats() {
     for actor in [P0, P1] {
-        let mut state = game(actor);
-        let bahamut = put(&mut state, actor, BAHAMUT, Zone::Library);
-        let mut entry = ProposedEvent::zone_change(bahamut, Zone::Battlefield);
-        if let ProposedEvent::ZoneChange(change) = &mut entry {
-            change.battlefield_controller = Some(actor);
-            change.battlefield_manifested_v1 = true;
+        let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+        let mut views = Vec::new();
+        for name in [BAHAMUT, "Island"] {
+            let mut state = game(actor);
+            let hidden = put(&mut state, actor, name, Zone::Library);
+            let mut entry = ProposedEvent::zone_change(hidden, Zone::Battlefield);
+            if let ProposedEvent::ZoneChange(change) = &mut entry {
+                change.battlefield_controller = Some(actor);
+                change.battlefield_manifested_v1 = true;
+            }
+            event::propose_and_commit(&mut state, entry);
+            settled(&mut state);
+            let saved: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut branch in [state, saved] {
+                for phase in [None, Some(actor.opponent()), Some(actor)] {
+                    if let Some(player) = phase {
+                        run_until(
+                            &mut branch,
+                            |s| s.active_player == player && s.step == Step::Main1,
+                            |_, _| None,
+                        );
+                    }
+                    let live = branch.objects.get(hidden);
+                    assert_eq!(live.zone, Zone::Battlefield);
+                    assert!(live.v4.face_down_v1.is_some());
+                    assert_eq!(live.counters.lore, 0);
+                    assert!(!branch.engine.event_history.iter().any(|event| matches!(
+                        event,
+                        event::CommittedEvent::SagaChapter { source, .. } if *source == hidden
+                    )));
+                    let view =
+                        mtg_kernel::rl::observe_v2(&branch, &surface, actor.opponent(), 0).unwrap();
+                    assert!(view.known_face_down_cards.is_empty());
+                    views.push(view);
+                }
+            }
         }
-        event::propose_and_commit(&mut state, entry);
-        assert!(state.objects.get(bahamut).v4.face_down_v1.is_some());
-        settled(&mut state);
-        assert_eq!(state.objects.get(bahamut).counters.lore, 0);
-        for player in [actor.opponent(), actor] {
-            run_until(
-                &mut state,
-                |s| s.active_player == player && s.step == Step::Main1,
-                |_, _| None,
-            );
+        for trace in views.chunks_exact(3) {
+            assert_eq!(trace, &views[..3]);
         }
-        assert_eq!(zone(&state, bahamut), Zone::Battlefield);
-        assert_eq!(state.objects.get(bahamut).counters.lore, 0);
-        assert!(!state.engine.event_history.iter().any(|event| matches!(
-            event,
-            event::CommittedEvent::SagaChapter { source, .. } if *source == bahamut
-        )));
     }
 }
 

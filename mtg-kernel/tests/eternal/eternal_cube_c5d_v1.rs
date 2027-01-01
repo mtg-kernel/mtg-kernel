@@ -1604,15 +1604,18 @@ mod saga_token_copies {
             let fable = opposing_fable(&mut state, actor, 0);
             event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
             fracture_as(&mut state, actor, fable);
-            settled(&mut state);
-            // `named` reads the card's definition, so it finds this face too.
-            let copies = named(&state, actor, FABLE);
-            assert_eq!(copies.len(), 1);
-            let token = copies[0];
-            assert_eq!(state.objects.get(token).v4.face_index, 1);
-            assert!(engine::object_has_type(&state, token, CardType::Creature));
-            assert_eq!(lore(&state, token), 0);
-            assert!(chapters(&state, token).is_empty());
+            let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut state in [state, saved] {
+                settled(&mut state);
+                // `named` reads the card's definition, so it finds this face too.
+                let copies = named(&state, actor, FABLE);
+                assert_eq!(copies.len(), 1);
+                let token = copies[0];
+                assert_eq!(state.objects.get(token).v4.face_index, 1);
+                assert!(engine::object_has_type(&state, token, CardType::Creature));
+                assert_eq!(lore(&state, token), 0);
+                assert!(chapters(&state, token).is_empty());
+            }
         }
     }
 
@@ -1630,14 +1633,17 @@ mod saga_token_copies {
             );
             let fable = opposing_fable(&mut state, actor, 1);
             fracture_as(&mut state, actor, fable);
-            settled(&mut state);
-            let tokens = named(&state, actor, FABLE);
-            assert_eq!(tokens.len(), 2);
-            for token in tokens {
-                assert_eq!(lore(&state, token), 1);
-                assert_eq!(chapters(&state, token), [1]);
+            let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut state in [state, saved] {
+                settled(&mut state);
+                let tokens = named(&state, actor, FABLE);
+                assert_eq!(tokens.len(), 2);
+                for token in tokens {
+                    assert_eq!(lore(&state, token), 1);
+                    assert_eq!(chapters(&state, token), [1]);
+                }
+                assert_eq!(goblins(&state, actor), 4, "two chapters, both doubled");
             }
-            assert_eq!(goblins(&state, actor), 4, "two chapters, both doubled");
         }
     }
 
@@ -1664,8 +1670,8 @@ mod saga_token_copies {
         }
     }
 
-    /// Waits for #1652, which keeps a token from coming back after its last
-    /// chapter. The token plays chapters I, II and III on three turns of its
+    /// With #1652, the token stays gone after its last chapter.
+    /// The token plays chapters I, II and III on three turns of its
     /// controller in a row (715.3a, 715.3c). The last one exiles it, and a
     /// token can't return (111.8).
     #[test]
@@ -1674,28 +1680,30 @@ mod saga_token_copies {
             let mut state = main_phase_of(actor);
             let fable = opposing_fable(&mut state, actor, 2);
             fracture_as(&mut state, actor, fable);
-            settled(&mut state);
-            let copies = named(&state, actor, FABLE);
-            assert_eq!(copies.len(), 1);
-            let token = copies[0];
-            assert_eq!(chapters(&state, token), [1]);
-            to_main_phase(&mut state, actor);
-            assert_eq!(chapters(&state, token), [1, 2]);
-            assert_eq!(lore(&state, token), 2);
-            to_main_phase(&mut state, actor);
-            assert_eq!(chapters(&state, token), [1, 2, 3]);
-            for _ in 0..2 {
-                assert!(named(&state, actor, FABLE).is_empty());
-                assert!(!state.exile.contains(&token));
+            let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut state in [state, saved] {
+                settled(&mut state);
+                let copies = named(&state, actor, FABLE);
+                assert_eq!(copies.len(), 1);
+                let token = copies[0];
+                assert_eq!(chapters(&state, token), [1]);
                 to_main_phase(&mut state, actor);
+                assert_eq!(chapters(&state, token), [1, 2]);
+                assert_eq!(lore(&state, token), 2);
+                to_main_phase(&mut state, actor);
+                assert_eq!(chapters(&state, token), [1, 2, 3]);
+                for _ in 0..2 {
+                    assert!(named(&state, actor, FABLE).is_empty());
+                    assert!(!state.exile.contains(&token));
+                    to_main_phase(&mut state, actor);
+                }
+                assert_eq!(chapters(&state, token), [1, 2, 3]);
             }
-            assert_eq!(chapters(&state, token), [1, 2, 3]);
         }
     }
 
-    /// Waits for one more line where Reflection of Kiki-Jiki creates its
-    /// token. The copy of a transformed Reflection has its back face up as it
-    /// enters (707.8a), so it is no Saga then and gets no counter.
+    /// Reflection creates a copy with its back face up (707.8a).
+    /// It is no Saga then and gets no counter.
     #[test]
     fn issue1725_reflections_copy_of_another_reflection_gets_no_counter() {
         for actor in [P0, P1] {
@@ -1707,14 +1715,17 @@ mod saga_token_copies {
             });
             settled(&mut state);
             pool(&mut state, actor, &[ManaColor::R], 0);
-            activate(&mut state, first, 0, &[Target::Object(second)]);
-            settled(&mut state);
-            let mut copies = named(&state, actor, FABLE);
-            copies.retain(|&object| state.objects.get(object).v4.is_token);
-            assert_eq!(copies.len(), 1);
-            assert_eq!(state.objects.get(copies[0]).v4.face_index, 1);
-            assert_eq!(lore(&state, copies[0]), 0);
-            assert!(chapters(&state, copies[0]).is_empty());
+            let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut state in [state, saved] {
+                activate(&mut state, first, 0, &[Target::Object(second)]);
+                settled(&mut state);
+                let mut copies = named(&state, actor, FABLE);
+                copies.retain(|&object| state.objects.get(object).v4.is_token);
+                assert_eq!(copies.len(), 1);
+                assert_eq!(state.objects.get(copies[0]).v4.face_index, 1);
+                assert_eq!(lore(&state, copies[0]), 0);
+                assert!(chapters(&state, copies[0]).is_empty());
+            }
         }
     }
 }
