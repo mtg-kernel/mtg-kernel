@@ -40,8 +40,9 @@ use serde_json::{json, Value};
 /// that is a copy leaves a card without a back face in exile, and a token
 /// doesn't come back (#1652). A Painter's Servant that was turned face up, or
 /// that entered when a Dress Down that was cast was already there, is no longer
-/// asked for a color later, and a face-down Dress Down is no reason to ask
-/// either, which would show the hidden card (#1449 in part). Dress Down takes
+/// asked for a color later, and a face-down Dress Down that stays on the
+/// battlefield or phased out is no reason to ask either, which would show the
+/// hidden card (#1449 in part). Dress Down takes
 /// the granted abilities of a face-down creature whatever card it hides
 /// (#1506). A creature that can't be blocked this turn stays so when it loses
 /// its abilities (#1506). The record of a Viridian Longbow shot no longer shows
