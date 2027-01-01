@@ -442,6 +442,36 @@ class AdmissionTests(QueueCase):
 class ProcessTests(QueueCase):
     """Use the same adapter from unrelated working directories in a private registry."""
 
+    @unittest.skipUnless(sys.platform == "linux", "POSIX parent traversal through a symlink")
+    def test_stop_beyond_symlink_parent_blocks_both_paths(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        work = self.root / "build" / "work"
+        work.mkdir(parents=True)
+        (repo / "link").symlink_to(work, target_is_directory=True)
+        (work.parent / "STOP").touch()
+        for path in ("link/../STOP", str(repo / "link" / ".." / "STOP")):
+            self.assertTrue((repo / path).samefile(work.parent / "STOP"))
+            command = self.cli("--stop-file", path, script="from pathlib import Path; Path('ran').touch()")
+            result = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, slots.EXIT_REFUSED, result.stderr)
+            self.assertIn("STOP present", result.stderr)
+            self.assertFalse((repo / "ran").exists())
+            self.assertFalse(self.rows())
+
+    @unittest.skipUnless(os.name == "nt", "Windows native process status")
+    def test_native_windows_status_through_each_supervisor(self):
+        # Return a high-bit DWORD normally, without causing an actual exception.
+        code = 0xC0000005
+        script = f"import ctypes; ctypes.windll.kernel32.ExitProcess(ctypes.c_ulong({code}))"
+        for options in ((), ("--wait-timeout", "10")):
+            with self.subTest(options=options):
+                result = subprocess.run(self.cli(*options, script=script), cwd=self.root,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(json.loads(result.stderr.splitlines()[-1])["exit_code"], code)
+                self.assertFalse(self.rows())
+
     def test_real_retry_uses_new_placement_and_actual_affinity(self):
         # Inject a marker precisely between the first grant and dispatch.
         # Force the retry to another CPU when available, after physical return.

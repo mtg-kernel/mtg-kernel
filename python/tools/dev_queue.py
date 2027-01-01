@@ -373,7 +373,9 @@ def main(argv=None):
         parser.add_argument("--build-jobs", default=0, type=int)
         parser.add_argument("--max-seconds", required=True, type=float)
         parser.add_argument("--wait-timeout", default=0, type=float, help="queue seconds, default no wait")
-        parser.add_argument("--stop-file", action="append", default=[], type=os.path.abspath)
+        # Every stage inherits the submitting directory. Preserve the kernel's
+        # path traversal, including '..' following a symlink and later retargets.
+        parser.add_argument("--stop-file", action="append", default=[])
         parser.add_argument("--cargo-cache", action="store_true", help="use verified, isolated Cargo targets")
         if "--" not in argv:
             parser.error("expected -- COMMAND ...")
@@ -399,6 +401,10 @@ def main(argv=None):
 
 
 def finish(code):
+    # On Windows CPython 3.11 converts sys.exit's argument through a signed
+    # C long. Keep all DWORD bits instead of overflowing to the error sentinel.
+    if os.name == "nt" and code >= 1 << 31:
+        code -= 1 << 32
     # Preserve a signal exit across both process boundaries. Passing -N to
     # sys.exit would instead report a normal exit with code 256-N.
     if os.name == "posix" and code < 0:

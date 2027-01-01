@@ -48,6 +48,8 @@ launch, `no_room` is exit 3 and `refused` is exit 6. A child can also return
 those codes, so keep the events with its output.
 On Linux a negative `exit_code` identifies the terminating signal. The
 launcher propagates that signal to its own caller after cleanup.
+On Windows the release event preserves the complete unsigned 32-bit status.
+Some shells display its signed equivalent.
 
 ## Operator setup
 
