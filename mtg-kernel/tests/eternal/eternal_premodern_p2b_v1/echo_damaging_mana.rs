@@ -4,8 +4,11 @@
 
 use super::*;
 use mtg_kernel::event::CommittedEvent;
-use mtg_kernel::infoset_v1::{export_v2, export_v3, ExportInputV1};
-use mtg_kernel::rl::{enable_public_shroud_v1, policy_legal_action_candidates_v5, ObservationV5};
+use mtg_kernel::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
+use mtg_kernel::rl::{
+    enable_public_shroud_v1, policy_legal_action_candidates_v5, ObservationV5,
+    PendingEffectChoiceSemanticV4,
+};
 use serde_json::Value;
 
 const SEATS: [PlayerId; 2] = [P0, P1];
@@ -78,6 +81,7 @@ fn always_asks(creature: &str) -> bool {
     ["Avalanche Riders", "Ghitu Slinger", "Karmic Guide"].contains(&creature)
 }
 
+#[derive(Clone)]
 struct Echo {
     state: GameState,
     seat: PlayerId,
@@ -92,6 +96,17 @@ fn start(seat: PlayerId) -> GameState {
     state.active_player = seat;
     state.priority_player = seat;
     state
+}
+
+/// Moves `name` to `zone` from the top of `seat`'s library if it lies there,
+/// else puts a new card there.
+fn bring(state: &mut GameState, seat: PlayerId, name: &str, zone: Zone) -> ObjectId {
+    let top = state.players[seat.index()].library.first().copied();
+    let Some(card) = top.filter(|&card| name_of(state, card) == name) else {
+        return put(state, seat, name, zone);
+    };
+    event::propose_and_commit(state, ProposedEvent::zone_change(card, zone));
+    card
 }
 
 fn reloaded(state: &GameState) -> GameState {
@@ -128,7 +143,7 @@ impl Echo {
         permanents: &[&str],
         prepare: impl FnOnce(&mut GameState, &[ObjectId]),
     ) -> Self {
-        let creature = put(&mut state, seat, name, Zone::Hand);
+        let creature = bring(&mut state, seat, name, Zone::Hand);
         enter(&mut state, creature);
         let opponent = Target::Player(seat.opponent());
         settle_with(&mut state, |_, decision| match decision {
@@ -139,7 +154,7 @@ impl Echo {
         });
         let permanents = permanents
             .iter()
-            .map(|name| put(&mut state, seat, name, Zone::Battlefield))
+            .map(|name| bring(&mut state, seat, name, Zone::Battlefield))
             .collect::<Vec<_>>();
         prepare(&mut state, &permanents);
         let turn = state.turn;
@@ -641,11 +656,15 @@ fn a_painland_that_cannot_make_its_color_now_is_not_offered() {
 
 /// A game in which `seat` holds `hidden`. `other` is at the bottom of their
 /// library, so the two cards the other way round make a game that differs
-/// only in a hidden card.
-fn with_hidden_card(seat: PlayerId, [hidden, other]: [&str; 2]) -> GameState {
+/// only in a hidden card. `board` is on top of the library: an export needs
+/// every card to come from a library through recorded moves.
+fn with_hidden_card(seat: PlayerId, board: &[&str], [hidden, other]: [&str; 2]) -> GameState {
     let islands = [id("Island"); 20];
     let mut own = islands;
     own[0] = id(hidden);
+    for (slot, name) in own[1..].iter_mut().zip(board) {
+        *slot = id(name);
+    }
     own[19] = id(other);
     let [first, second] = if seat == P0 {
         [own, islands]
@@ -668,8 +687,8 @@ fn with_hidden_card(seat: PlayerId, [hidden, other]: [&str; 2]) -> GameState {
     state
 }
 
-/// The exports of a game for `viewer`, or why there are none.
-fn exports(state: &GameState, viewer: PlayerId) -> [Result<Vec<u8>, String>; 2] {
+/// The two exports of a game for `viewer`, or the refusal of each.
+fn exports(state: &GameState, viewer: PlayerId) -> [Result<Vec<u8>, ExportErrorV1>; 2] {
     let mut decks = [Vec::new(), Vec::new()];
     for (_, object) in state.objects.iter() {
         decks[object.owner.index()].push(object.card_def);
@@ -684,11 +703,7 @@ fn exports(state: &GameState, viewer: PlayerId) -> [Result<Vec<u8>, String>; 2] 
         decklists: [&decks[0], &decks[1]],
         marks: None,
     };
-    [export_v2(&input), export_v3(&input)].map(|export| {
-        export
-            .map(|infoset| infoset.bytes)
-            .map_err(|refusal| format!("{refusal:?}"))
-    })
+    [export_v2(&input), export_v3(&input)].map(|export| export.map(|infoset| infoset.bytes))
 }
 
 /// An echo board and the Spirit Guide that could add the missing color.
@@ -729,19 +744,24 @@ fn with_and_without_guide(
     lands: &[&str],
     guide: &str,
 ) -> [Echo; 2] {
+    let board = [&[creature][..], lands].concat();
     [[guide, "Llanowar Elves"], ["Llanowar Elves", guide]].map(|cards| {
-        let state = with_hidden_card(seat, cards);
+        let state = with_hidden_card(seat, &board, cards);
         Echo::new(state, seat, creature, lands, |_, _| {})
     })
 }
 
+/// The opponent's view and both exports are the same. Each export has to
+/// succeed: two equal refusals would show nothing.
 fn assert_opponent_sees_no_difference([left, right]: &[Echo; 2]) {
     let opponent = left.seat.opponent();
     assert_eq!(left.saw(opponent), right.saw(opponent));
-    assert_eq!(
-        exports(&left.state, opponent),
-        exports(&right.state, opponent)
-    );
+    let [left, right] = [left, right].map(|game| {
+        exports(&game.state, opponent)
+            .map(|export| export.unwrap_or_else(|refusal| panic!("no export: {refusal:?}")))
+    });
+    assert!(left.iter().all(|bytes| !bytes.is_empty()));
+    assert_eq!(left, right);
 }
 
 /// The two games look the same to the opponent, and `seat` has the same
@@ -874,10 +894,263 @@ fn a_spirit_guide_exiled_before_the_question_is_where_the_games_part() {
     }
 }
 
+/// A loaded game has no exports, because no save holds the record of who saw
+/// each move. Every one is refused with this reason, whatever is in the hand.
+#[test]
+fn a_loaded_echo_question_has_no_exports_for_a_named_reason() {
+    const NO_RECORD: &str = "event-time visibility provenance unavailable for infoset v2";
+    for (creature, lands, guide) in GUIDE_BOARDS {
+        for seat in SEATS {
+            for mut game in with_and_without_guide(seat, creature, lands, guide) {
+                if game.question().is_none() {
+                    continue;
+                }
+                let loaded = reloaded(&game.state);
+                for viewer in SEATS {
+                    for export in exports(&loaded, viewer) {
+                        match export {
+                            Err(ExportErrorV1::Refused { code, detail }) => {
+                                assert_eq!(code, RefusalCodeV1::R2);
+                                assert_eq!(detail, NO_RECORD);
+                            }
+                            other => panic!("expected a refusal, got {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- What the answers mean -----------------------------------------------------
+
+/// All that the player who answers sees, and their answers in order.
+type Input = (ObservationV5, Vec<ActionSemanticV1>);
+
+/// What an answer did, up to the next question or the end of the trigger.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    tapped: Vec<ObjectId>,
+    life: i32,
+    pool: [u8; 6],
+    creature: Zone,
+    next: Option<Vec<(ObjectId, ManaColor)>>,
+}
+
+impl Echo {
+    fn input(&self) -> Input {
+        let mut surface = PolicySurfaceV5::new();
+        let mut state = self.state.clone();
+        let decision = surface.next_decision(&mut state).unwrap();
+        let rows = policy_legal_action_candidates_v5(&decision, &surface, &state)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.record.semantic)
+            .collect::<Vec<_>>();
+        for (index, row) in rows.iter().enumerate() {
+            let ActionSemanticV1::ChooseEffectOption {
+                option_index,
+                option_count,
+                ..
+            } = row
+            else {
+                panic!("unexpected answer: {row:?}");
+            };
+            assert_eq!(usize::from(*option_index), index);
+            assert_eq!(usize::from(*option_count), rows.len());
+        }
+        let seen = observe_policy_v5(&state, &surface, self.seat, 0, 0, 0, 1).unwrap();
+        (seen, rows)
+    }
+
+    /// The input of the waiting question, and what each answer does in a copy
+    /// of the game.
+    fn every_answer(&self) -> (Input, Vec<Outcome>) {
+        let input = self.input();
+        let outcomes = (0..input.1.len())
+            .map(|row| {
+                let mut copy = self.clone();
+                copy.answer(u16::try_from(row).unwrap());
+                let next = copy.question();
+                Outcome {
+                    tapped: copy.tapped(),
+                    life: copy.life(),
+                    pool: copy.pool(),
+                    creature: zone(&copy.state, copy.creature),
+                    next,
+                }
+            })
+            .collect();
+        (input, outcomes)
+    }
+}
+
+/// A board and the taps its first question about damaging mana offers.
+type Menu = (
+    &'static str,
+    &'static [&'static str],
+    &'static [(usize, ManaColor)],
+);
+
+const MENUS: [Menu; 5] = [
+    (
+        "Multani's Acolyte",
+        &["Forest", "Yavimaya Coast"],
+        &[(1, ManaColor::G)],
+    ),
+    (
+        "Ghitu Slinger",
+        &["Plains", "Plains", "Battlefield Forge"],
+        &[(2, ManaColor::R)],
+    ),
+    // Both lands have to add {G}, in either order.
+    (
+        "Multani's Acolyte",
+        &["Yavimaya Coast", "Karplusan Forest"],
+        &[(0, ManaColor::G), (1, ManaColor::G)],
+    ),
+    (
+        "Multani's Acolyte",
+        &["Karplusan Forest", "Yavimaya Coast"],
+        &[(0, ManaColor::G), (1, ManaColor::G)],
+    ),
+    // One land adds {R}. The other one's color can pay generic mana.
+    (
+        "Ghitu Slinger",
+        &["Plains", "Plains", "Battlefield Forge", "Karplusan Forest"],
+        &[
+            (2, ManaColor::R),
+            (2, ManaColor::W),
+            (3, ManaColor::R),
+            (3, ManaColor::G),
+        ],
+    ),
+];
+
+/// Each answer taps exactly the land it stands for, or sacrifices. If the
+/// player sees the same and has the same answers twice, each answer does the
+/// same both times.
+#[test]
+fn each_echo_answer_taps_its_own_land_and_equal_questions_mean_the_same() {
+    let mut questions: Vec<(Input, Vec<Outcome>)> = Vec::new();
+    for (creature, lands, menu) in MENUS {
+        for seat in SEATS {
+            for reload in RELOADS {
+                let mut game =
+                    Echo::new(start(seat), seat, creature, lands, |_, _| {}).with_reload(reload);
+                if always_asks(creature) {
+                    assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                    questions.push(game.every_answer());
+                    game.answer(0);
+                }
+
+                let taps = game.question().expect("a question about damaging mana");
+                let expected = menu
+                    .iter()
+                    .map(|&(land, color)| (game.permanents[land], color))
+                    .collect::<Vec<_>>();
+                assert_eq!(taps.len(), expected.len());
+                assert!(expected.iter().all(|tap| taps.contains(tap)), "{taps:?}");
+                let lands_of = |taps: &[(ObjectId, ManaColor)]| {
+                    taps.iter().map(|&(land, _)| land).collect::<Vec<_>>()
+                };
+                assert_eq!(lands_of(&taps), lands_of(&expected), "battlefield order");
+
+                let (input, outcomes) = game.every_answer();
+                let (last, tapping) = outcomes.split_last().unwrap();
+                assert_eq!(tapping.len(), taps.len());
+                for (&(land, color), outcome) in taps.iter().zip(tapping) {
+                    let mut pool = [0; 6];
+                    pool[color.pool_index()] = 1;
+                    assert_eq!(outcome.tapped, [land]);
+                    assert_eq!((outcome.life, outcome.pool), (19, pool));
+                    assert_eq!(outcome.creature, Zone::Battlefield);
+                    assert!(outcome.next.is_some(), "the player can still decline");
+                }
+                let sacrificed = Outcome {
+                    tapped: vec![],
+                    life: 20,
+                    pool: [0; 6],
+                    creature: Zone::Graveyard,
+                    next: None,
+                };
+                assert_eq!(*last, sacrificed);
+                questions.push((input, outcomes));
+
+                game.answer(0);
+                while game.question().is_some() {
+                    questions.push(game.every_answer());
+                    game.answer(0);
+                }
+                game.assert_resolved(Zone::Battlefield);
+            }
+        }
+    }
+
+    let mut repeated = 0;
+    for (index, (input, outcomes)) in questions.iter().enumerate() {
+        for (other, others) in &questions[index + 1..] {
+            if input == other {
+                assert_eq!(outcomes, others);
+                repeated += 1;
+            }
+        }
+    }
+    assert!(repeated > 0, "a loaded game asks the same again");
+}
+
+/// Ghitu Slinger's first two questions have the same answer rows, and nothing
+/// on the table has changed between them. What the player sees differs in one
+/// place only, the path of the question inside the effect. A reader that
+/// leaves the path out can't tell "pay" from "tap the Forge".
+#[test]
+fn only_the_path_tells_slingers_first_two_echo_questions_apart() {
+    fn path(seen: &mut ObservationV5) -> &mut Vec<u16> {
+        let context = &mut seen.projection.surface.engine_context;
+        let pending = context.pending_effect.as_mut().unwrap();
+        match pending.choice.as_mut() {
+            Some(PendingEffectChoiceSemanticV4::Options {
+                structural_path, ..
+            }) => structural_path,
+            other => panic!("unexpected choice: {other:?}"),
+        }
+    }
+
+    for seat in SEATS {
+        for reload in RELOADS {
+            let lands = ["Plains", "Plains", "Battlefield Forge"];
+            let mut game = Echo::new(start(seat), seat, "Ghitu Slinger", &lands, |_, _| {})
+                .with_reload(reload);
+            let forge = game.permanents[2];
+            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+            let (mut pay, pay_rows) = game.input();
+            game.answer(0);
+            assert_eq!(game.question(), Some(vec![(forge, ManaColor::R)]));
+            game.assert_untouched();
+            let (mut tap, tap_rows) = game.input();
+            game.answer(0);
+            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+            let (pay_again, again_rows) = game.input();
+
+            assert_eq!(pay_rows.len(), 2);
+            assert_eq!(pay_rows, tap_rows);
+            assert_eq!(pay_rows, again_rows);
+            assert_ne!(pay, tap);
+            assert_ne!(tap, pay_again);
+            assert_ne!(pay, pay_again);
+
+            path(&mut pay).clone_from(path(&mut tap));
+            pay.visible_projection_hash = tap.visible_projection_hash;
+            assert_eq!(pay, tap, "only the path differs");
+        }
+    }
+}
+
 // ---- Saves ---------------------------------------------------------------------
 
 /// Only a game saved at the new question holds something new, the option to
-/// take a damaging tap. A program that doesn't know an option refuses it.
+/// take a damaging tap. This program refuses an invented option. What an
+/// older program does with the real one is not shown here.
 #[test]
 fn only_the_new_question_saves_the_new_option() {
     for seat in SEATS {
