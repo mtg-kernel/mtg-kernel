@@ -1293,7 +1293,7 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     (None when it cannot), or None when it may not start.
 
     A head that can start now is never jumped. Otherwise try every combination of releases, including
-    narrowing a drain to its guarantee and demoting a claim to background work. If the head could start
+    a background owner starting to drain while another drain narrows or demotes. If the head could start
     without backfills, it must still start with this and earlier backfills running, without waiting on more
     background cores. If some combination would leave the head waiting on backfills, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
@@ -1322,8 +1322,13 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
     pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
     check_demotion = bool(pool) and ticket.get("on_overdue") == "demote"
     outcomes, pending = [], []
-    drainer_handoffs = set()
-    window_handoffs = set(cores) if check_demotion else set()
+    demotion_handoffs = set()
+    own_handoffs = set(cores) if check_demotion else set()
+    # A shared or background owner can enter a drain and demote before
+    # the next poll. Other owners may have entered exclusive drains by then.
+    drain_release = any(c.get("draining") or (
+        (c.get("shared") or c.get("background")) and c.get("on_overdue") == "demote"
+        and c.get("overdue_action") != "demote") for c in claims)
     for i, claim in enumerate(claims):
         same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
         choices = [claim, None]
@@ -1333,19 +1338,22 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
             keep = _guaranteed_cores(claim)
             if len(keep) < len(claim["cores"]):
                 choices.append({**claim, "cores": keep})
-            if not config["keep_free"] and claim.get("on_overdue") == "demote" and not same_window:
-                # Without a reserve, demotion and exit expose the same cores in the
-                # same order. Check the possible handoffs in the release states below.
-                drainer_handoffs.update(keep)
+        elif drain_release and claim.get("background") and claim.get("overdue_action") != "demote":
+            # Even a suspended owner can lose its leader before the head polls.
+            # Once demoted, it must keep yielding through helper exit instead.
+            choices.append({**claim, "draining": True})
+        if (drain_release and not pool and not same_window and claim.get("on_overdue") == "demote"
+                and claim.get("overdue_action") != "demote"):
+            # Without a reserve, demotion and exit expose the same cores in the
+            # same order. A concurrent release can shift the head onto either
+            # a drain's guarantee or another demoting owner's guarantee.
+            demotion_handoffs.update(_guaranteed_cores(claim))
         demoted = _demoted_claim(claim, pool, same_window)
         if demoted:
             choices.append(demoted)
         outcomes.append(choices)
-        if same_window:
-            if demoted or claim.get("on_overdue") == "kill":
-                pending.append((i, demoted))
-            if demoted:
-                window_handoffs.update(demoted["cores"])
+        if same_window and (demoted or claim.get("on_overdue") == "kill"):
+            pending.append((i, demoted))
     if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
         return None        # keep the same bound on work under the admission mutex
     delays = False
@@ -1366,11 +1374,18 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
                 if any(state[i] is not None and state[i] is not demotion for i, demotion in pending):
                     continue
                 return None
-        if not with_backfill[1] <= without[1] | window_handoffs:
-            return None
+        extra = with_backfill[1] - without[1] - own_handoffs
+        if extra:
+            # A previous backfill's handoff belongs to this window only while
+            # that owner is present. Its exit cannot excuse another owner.
+            for i, demotion in pending:
+                if demotion is not None and state[i] is demotion:
+                    extra.difference_update(demotion["cores"])
+            if extra:
+                return None
         # A claim still holding these cores would keep them out of either placement.
         # If it demotes instead of exiting, only newly chosen cores add handoffs.
-        if drainer_handoffs and drainer_handoffs.intersection(with_backfill[0] - without[0]):
+        if demotion_handoffs and demotion_handoffs.intersection(with_backfill[0] - without[0]):
             return None
     if not delays:
         return cores, None
@@ -2555,13 +2570,29 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     # A shared claim suspends only when timed work overlaps its guaranteed cores; on its lent cores it narrows.
     guard = share["guaranteed"] if share else cores
-    stopping = kill_started = False
+    stopping = kill_pending = kill_started = False
+    interrupted = None
 
     def stop(signum, _frame):
-        nonlocal stopping
+        nonlocal stopping, interrupted
         if not stopping:
             stopping = True
+            # The decision mutex can deliver a signal as it releases. Keep the
+            # first exit code through the one attempt and its bounded receipt.
+            if kill_pending:
+                interrupted = SystemExit(128 + signum)
+                return
             raise SystemExit(128 + signum)
+
+    def dispatch_kill():
+        nonlocal kill_started
+        # Both the normal and exceptional paths have released the decision mutex.
+        kill_started = True
+        ended = tree.kill_members()
+        with Mutex():
+            _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
+            if not ended:
+                _update_claim_locked(claim, kill_failed=True)
 
     for sig in previous:
         signal.signal(sig, stop)
@@ -2591,29 +2622,15 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 raise Refused("background or shared work did not vacate the requested CPUs")
             time.sleep(poll_seconds())
         code = None
-        kill_pending = False
         vacated = False
         protect_drain = background or share is not None
         grow_at = time.monotonic() + grow_seconds()
         while True:
             if kill_pending:
-                # Outside the admission mutex: other runners keep admitting while this claim's own processes end.
+                dispatch_kill()
                 kill_pending = False
-                # An interrupt between marking this attempt and signalling the pinned
-                # group must neither skip the kill nor make cleanup dispatch it twice.
-                signals = _HeldSignals() if isinstance(child, _PosixCommand) else None
-                try:
-                    kill_started = True
-                    ended = tree.kill_members()
-                    # Include one bounded mutex acquisition for the completed
-                    # attempt's receipt. Replay interrupts before waiting on survivors.
-                    with Mutex():
-                        _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
-                        if not ended:
-                            _update_claim_locked(claim, kill_failed=True)
-                finally:
-                    if signals is not None:
-                        signals.deliver()
+                if interrupted is not None:
+                    raise interrupted
             elif code is not None:
                 # A failed snapshot, including the locked recheck below, retries
                 # on the next poll outside the mutex. A pending kill never waits.
@@ -2691,9 +2708,19 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
         # Further interrupts must not release the claim while a helper survives.
         stopping = True
         child = getattr(tree, "child", None)
-        if not isinstance(child, _PosixCommand):
+        if kill_pending and not kill_started:
+            # An error after commitment must not turn this into an unrecorded
+            # emergency kill. A failed receipt cannot release a survivor.
+            try:
+                dispatch_kill()
+            except (OSError, Refused):
+                pass
+        posix = isinstance(child, _PosixCommand)
+        if not posix and not kill_started:
             tree.kill()
-        elif child.returncode is None:
+        elif not posix or child.returncode is None:
+            # On Windows a whole-job kill would also terminate this runner.
+            # After a deadline attempt, retain ownership on either platform.
             if not kill_started:
                 tree.kill()
             while True:
@@ -2712,7 +2739,10 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                 except (OSError, Refused):
                     pass  # an unavailable registry cannot authorize resume or release
                 time.sleep(poll_seconds())
-            child.process.wait()
+            if posix:
+                child.process.wait()
+        if interrupted is not None:
+            raise interrupted
         raise
     else:
         # The group is empty. Even an interruption between the kernel wait and

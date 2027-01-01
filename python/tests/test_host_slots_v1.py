@@ -2938,6 +2938,99 @@ class BoundedDelayBackfillTests(unittest.TestCase):
                 cores, terms = slots._backfill_cores(config, FREE, [holder], head, kill, now=1000.0)
                 self.assertEqual((cores, terms["delays_head"]), ([0], "head"))
 
+    def test_background_can_start_draining_before_another_drain_demotes(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4, 5]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3, 4])
+        flag = ticket("t", 1, on_overdue="flag", backfill_policy=0, core_pool=[0])
+        kill = bounded("t", 1, on_overdue="kill", core_pool=[0])
+        drain = {"cores": [2, 3, 5], "background": True, "draining": True, "on_overdue": "demote"}
+        owner = {"cores": [1], "background": True, "draining": False, "state": "running"}
+        later = [dict(drain, draining=False, overdue_action="demote"), dict(owner, draining=True)]
+        self.assertEqual(slots._head_start(config, FREE, later, head), ({2, 3, 4}, {2, 3}))
+        self.assertEqual(slots.available(config, FREE, later + [{"cores": [0]}], background=False,
+                                         core_pool=head["core_pool"]), [2, 3])
+        for other in (owner, dict(owner, state="suspended"), dict(owner, overdue=True, overdue_action="flag"),
+                      dict(owner, overdue=True, overdue_action="kill", kill_failed=True)):
+            claims = [drain, other]
+            with self.subTest(other=other, action="flag"):
+                self.assertIsNone(admits(config, FREE, claims, [head, flag], "t"))
+            with self.subTest(other=other, action="kill"):
+                cores, terms = slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0)
+                self.assertIsNotNone(terms)
+                self.assertEqual((cores, terms["delays_head"], terms["deadline_mono"]), ([0], "head", 1060.0))
+            with self.subTest(other=other, action="demote"):
+                self.assertIsNone(admits(config, FREE, claims, [head, dict(kill, on_overdue="demote")], "t"))
+        # A demoted owner keeps yielding after command exit, even when already suspended.
+        for state in ("running", "suspended"):
+            yielded = dict(owner, state=state, overdue=True, overdue_action="demote")
+            self.assertEqual(admits(config, FREE, [drain, yielded], [head, flag], "t"), [0])
+        self.assertEqual(admits({**config, "keep_free": 0}, FREE, [drain, owner], [head, flag], "t"), [0])
+        # The active owner and the existing drain each have three possible outcomes.
+        with patch.object(slots, "BACKFILL_MAX_RUNNING", 3):
+            self.assertIsNone(admits(config, FREE, [drain, owner], [head, kill], "t"))
+            self.assertEqual(admits(config, FREE, [drain, yielded], [head, flag], "t"), [0])
+
+    def test_a_borrower_can_exit_while_two_background_owners_drain(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4, 5]}
+        head = ticket("head", 3, 3600.0, core_pool=[1, 2, 3, 4])
+        flag = ticket("t", 1, on_overdue="flag", core_pool=[0])
+        kill = bounded("t", 1, on_overdue="kill", core_pool=[0])
+        owner = {"cores": [1], "background": True, "state": "suspended"}
+        peer = {"cores": [2, 3, 5], "background": True, "state": "suspended",
+                "draining": True, "on_overdue": "demote"}
+        # The borrower can also be holding 2 and 3 before either owner
+        # starts draining. Both leaders can then exit before the next poll.
+        for borrowed, draining in (([1], True), ([1, 5], True), ([2, 3], False)):
+            with self.subTest(borrowed=borrowed, draining=draining):
+                claims = [owner, dict(peer, draining=draining), {"cores": borrowed, "state": "running"}]
+                self.assertIsNone(admits(config, FREE, claims, [head, flag], "t"))
+                chosen, terms = slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0)
+                self.assertEqual((chosen, terms["delays_head"]), ([0], "head"))
+                self.assertEqual(admits({**config, "keep_free": 0}, FREE, claims, [head, flag], "t"), [0])
+
+    def test_an_earlier_shared_backfill_can_begin_draining_before_it_demotes(self):
+        head = ticket("head", 3, 3600.0)
+        small = bounded("t", 1, on_overdue="kill", core_pool=[3])
+        owner = {"cores": [1], "background": True, "state": "running"}
+        window = {"head_id": "head", "start_mono": 990.0, "end_mono": 1050.0}
+        for reserve in (0, 1):
+            config = {**CONFIG4, "cores": list(range(5 + reserve)), "keep_free": reserve}
+            for draining in (False, True):
+                with self.subTest(reserve=reserve, draining=draining):
+                    prior = {"cores": [0, 2, 4], "shared": True, "guaranteed": [0, 2, 4], "draining": draining,
+                             "backfill": True, "on_overdue": "demote", "delays_head": "other", "deadline_mono": 1050.0}
+                    claims = [owner, prior]
+                    # Once 1 is exclusive, taking 3 adds a handoff on 4. Only a
+                    # still-bounded backfill for this head can owe that handoff.
+                    self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1000.0, window))
+                    prior["delays_head"] = "head"
+                    cores, terms = slots._backfill_cores(config, FREE, claims, head, small, 1000.0, window)
+                    self.assertEqual((cores, terms["delay_bound_seconds"]), ([3], 70.0))
+                    # If the prior claim exits, its window cannot excuse a
+                    # different suspended owner still owing the handoff on 4.
+                    older = {"cores": [4], "background": True, "state": "suspended", "overdue_action": "demote"}
+                    self.assertIsNone(slots._backfill_cores(config, FREE, claims + [older], head, small,
+                                                            1000.0, window))
+                    prior["deadline_mono"] = 999.0
+                    self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, small, 1000.0, window))
+
+    def test_a_new_drain_can_force_an_extra_handoff_without_a_reserve(self):
+        config = {**CONFIG4, "cores": [0, 1, 2, 3, 4], "keep_free": 0}
+        head = ticket("head", 3, 3600.0)
+        owner = {"cores": [1], "background": True, "draining": False}
+        drain = {"cores": [0, 2, 4], "background": True, "draining": True, "on_overdue": "demote"}
+        later = [dict(owner, draining=True), dict(drain, draining=False, overdue_action="demote")]
+        self.assertEqual(slots._head_start(config, FREE, later, head), ({0, 2, 3}, {0, 2}))
+        self.assertEqual(slots._head_start(config, FREE, later + [{"cores": [3]}], head), ({0, 2, 4}, {0, 2, 4}))
+        for action in ("flag", "kill", "demote"):
+            small = ticket("t", 1, on_overdue=action, core_pool=[3],
+                           backfill_policy=0 if action == "flag" else slots.BACKFILL_POLICY)
+            with self.subTest(action=action):
+                self.assertIsNone(admits(config, FREE, [owner, drain], [head, small], "t"))
+                # If the drain exits altogether it leaves no handoff on 4.
+                self.assertEqual(admits(config, FREE, [owner, dict(drain, on_overdue="kill")], [head, small], "t"),
+                                 [3])
+
     def test_an_exclusive_drain_can_narrow_while_another_drain_demotes(self):
         config = {**CONFIG4, "cores": [0, 1, 2, 3, 4, 5]}
         head = ticket("head", 3, 3600.0, core_pool=[2, 3, 4])
@@ -5925,10 +6018,20 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(interrupts, [15, 2])
         self.assertEqual([a for a in self.actions if a[0] != 19], [(9, 0.5), (18, 1.0), ("reap", 23)])
 
-    def check_deadline_interrupt(self, when, signum, *, refused=False):
+    def check_deadline_interrupt(self, when, signum, *, refused=False, windows=False):
         self.member(120, "R")
         handlers = {}
         failures = []
+        if windows:
+            # Use the same clock and signal boundary probes with a member-only
+            # job kill. Terminating the whole job would also kill the runner.
+            self.api.name, self.now = "nt", 1.0
+            self.tree = MagicMock(cores=[7], suspended=set())
+            self.tree.child = self.tree.start.return_value
+            self.tree.child.wait.return_value = 23
+            self.tree.end_idle_helpers.return_value = []
+            self.tree.members.side_effect = lambda: (
+                [120] if self.now < 1.5 and (refused or not self.tree.kill_members.called) else [])
 
         def replay(sig):
             mutex = slots.Mutex.return_value
@@ -5936,10 +6039,26 @@ class PosixLeaderTests(unittest.TestCase):
             handlers[sig](sig, None)
 
         def publish(path, **fields):
+            if fields.get("overdue_action") == "kill" and when in ("decision", "unwind"):
+                # Reproduce Mutex delivering a signal saved during the decision,
+                # or an exception unwinding the same committed decision.
+                held = slots._HeldSignals()
+                handlers[signum](signum, None)
+
+                def release(*args):
+                    slots.Mutex.return_value.__exit__.side_effect = None
+                    held.deliver()
+                    if when == "unwind":
+                        raise OSError("decision release failed")
+                    return False
+
+                slots.Mutex.return_value.__exit__.side_effect = release
             if "kill_failed" in fields:
                 mutex = slots.Mutex.return_value
                 self.assertEqual(mutex.__enter__.call_count, mutex.__exit__.call_count + 1)
                 self.assertIsNone(self.child.returncode)
+                if when == "publication":
+                    handlers[signum](signum, None)
                 failures.append(fields)
             return True
 
@@ -5955,6 +6074,10 @@ class PosixLeaderTests(unittest.TestCase):
                 handlers[signum](signum, None)
             if when == "cleanup":
                 handlers[2](2, None)  # interrupted inside the emergency attempt
+            if windows:
+                if when == "receipt":
+                    slots.Mutex.side_effect = receipt_mutex
+                return not refused
             return kill(timeout=0.125)
 
         def peek(*args):
@@ -5985,6 +6108,9 @@ class PosixLeaderTests(unittest.TestCase):
             if self.now == 1.0 and when == "cleanup":
                 handlers[signum](signum, None)  # before the runner decides the deadline
             if self.now == 1.5:
+                if refused and when != "cleanup":
+                    self.assertEqual(failures, [{"kill_failed": True}])
+                    self.events.assert_any_call("overdue", {"id": "mine", "cores": [7]}, action="kill", ended=False)
                 handlers[2](2, None)  # cleanup still owns the survivor
                 self.member(120, "Z")
 
@@ -5996,9 +6122,14 @@ class PosixLeaderTests(unittest.TestCase):
             self.run_claim(publish=publish)
         self.assertEqual(error.exception.code, 128 + signum)
         self.tree.kill_members.assert_called_once_with()
-        self.api.killpg.assert_called_once_with(110, 9)
-        self.child.wait.assert_called_once_with()
-        self.assertEqual(self.actions, ([] if refused else [(9, "owned")]) + [("reap", 23)])
+        if windows:
+            self.tree.kill.assert_not_called()
+            self.api.killpg.assert_not_called()
+            self.tree.child.wait.assert_called_once_with(timeout=0.5)
+        else:
+            self.api.killpg.assert_called_once_with(110, 9)
+            self.child.wait.assert_called_once_with()
+            self.assertEqual(self.actions, ([] if refused else [(9, "owned")]) + [("reap", 23)])
         self.assertEqual(self.now, 1.5 if refused else 1.0)
         results = [(call.args[1], call.kwargs) for call in self.events.call_args_list if call.args[0] == "overdue"]
         # An emergency kill before the deadline decision is not an overdue action.
@@ -6007,6 +6138,29 @@ class PosixLeaderTests(unittest.TestCase):
             self.assertEqual(results, [] if when == "cleanup" else [receipt])
         with self.subTest(receipt="kill_failed"):
             self.assertEqual(failures, [{"kill_failed": True}] if refused and when != "cleanup" else [])
+
+    def test_sigterm_on_decision_mutex_exit_records_the_completed_kill(self):
+        self.check_deadline_interrupt("decision", 15)
+
+    def test_sigterm_on_decision_mutex_exit_records_the_refused_kill(self):
+        self.check_deadline_interrupt("decision", 15, refused=True)
+
+    def test_a_committed_kill_gets_its_receipt_even_during_unwind(self):
+        self.check_deadline_interrupt("unwind", 15, refused=True)
+
+    def test_sigterm_while_acquiring_the_receipt_mutex_preserves_the_completed_kill(self):
+        self.check_deadline_interrupt("receipt", 15)
+
+    def test_sigint_during_failure_publication_keeps_the_receipt(self):
+        self.check_deadline_interrupt("publication", 2, refused=True)
+
+    def test_windows_interrupts_preserve_the_committed_kill_and_its_receipt(self):
+        for when in ("decision", "entry", "receipt", "unwind"):
+            for refused in (False, True):
+                with self.subTest(when=when, refused=refused):
+                    self.check_deadline_interrupt(when, 15, refused=refused, windows=True)
+        with self.subTest(when="publication"):
+            self.check_deadline_interrupt("publication", 2, refused=True, windows=True)
 
     def test_sigint_at_deadline_kill_entry_cannot_skip_the_attempt(self):
         self.check_deadline_interrupt("entry", 2)
