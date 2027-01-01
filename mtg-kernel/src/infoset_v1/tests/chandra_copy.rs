@@ -864,6 +864,17 @@ fn issue1691_a_waiting_standstill_trigger_keeps_how_the_stolen_spell_left() {
     }
 }
 
+/// Passes until the top of the stack has resolved or asks for a choice. A
+/// player who can't respond isn't asked, so this can take one pass or two.
+fn resolve_top(state: &mut GameState) {
+    let mut decision = advance_until_decision(state);
+    let waiting = state.stack.len();
+    while state.stack.len() == waiting && matches!(decision, Decision::CastSpellOrPass { .. }) {
+        issue_and_step_for_test(state, Action::Pass).unwrap();
+        decision = advance_until_decision(state);
+    }
+}
+
 /// P1 has taken P0's Gigadrowse with Commandeer and turned it from one Island
 /// to another. P0's replicate trigger still waits (#1694).
 fn waiting_replicate(countered: bool) -> (GameState, [Vec<u16>; 2]) {
@@ -898,7 +909,7 @@ fn waiting_replicate(countered: bool) -> (GameState, [Vec<u16>; 2]) {
     issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     let original = Some(Target::Object(drowse));
     cast(&mut state, P1, "Commandeer", &blue(2), original);
-    pass_both(&mut state);
+    resolve_top(&mut state);
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::ChooseEffectTargets { player: P1, .. }
@@ -910,7 +921,7 @@ fn waiting_replicate(countered: bool) -> (GameState, [Vec<u16>; 2]) {
     ));
     if countered {
         cast(&mut state, P0, "Counterspell", &blue(2)[..1], original);
-        pass_both(&mut state);
+        resolve_top(&mut state);
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player: P0, .. }
@@ -931,7 +942,7 @@ fn check_replicate(restored: &GameState, at: &str) {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { .. }
     ) {
-        pass_both(&mut state);
+        resolve_top(&mut state);
     }
     let decision = advance_until_decision(&mut state);
     assert!(
@@ -961,7 +972,7 @@ fn check_replicate(restored: &GameState, at: &str) {
         panic!("{at}: Gigadrowse targets a permanent");
     };
     assert!(!state.objects.get(island).tapped, "{at}");
-    pass_both(&mut state);
+    resolve_top(&mut state);
     assert!(
         matches!(
             advance_until_decision(&mut state),
