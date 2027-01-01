@@ -1518,11 +1518,112 @@ def _signal_group(child, sig) -> None:
     os.killpg(child.pid, sig)
 
 
-def _linux_live_stat(entry: Path) -> list[str] | None:
-    """Fields starting at state. A zombie thread-group leader can still have live sibling threads."""
+def _linux_stat(entry: Path, group: int) -> list[str]:
+    """Fields starting at state, for a process or thread still in our command's group and session."""
     stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
     fields = stat[stat.rindex(")") + 2:].split()
-    return None if fields[0] in ("Z", "X") and int(fields[17]) <= 1 else fields
+    if stat.split(" ", 1)[0] != entry.name or int(fields[2]) != group or int(fields[3]) != group:
+        raise ValueError("process identity changed during group inspection")
+    return fields
+
+
+def _linux_group(group: int) -> dict[int, int] | None:
+    """Live group processes and their thread counts. A retained zombie keeps the group number pinned."""
+    members = {}
+    saw_leader = False
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == group:
+                saw_leader = True
+            else:
+                try:
+                    if os.getpgid(pid) != group:
+                        continue
+                except ProcessLookupError:
+                    continue
+            fields = _linux_stat(entry, group)
+            count = int(fields[17])
+            # A zombie thread-group leader can still have live sibling threads.
+            if fields[0] not in ("Z", "X") or count > 1:
+                members[pid] = count
+    except (OSError, ValueError, IndexError):
+        return None
+    return members if saw_leader else None
+
+
+def _linux_tasks(child) -> dict[tuple[int, int, int], str] | None:
+    """State by process, thread and start time. A partial task directory cannot confirm a handoff."""
+    group = child.pid
+    tasks = {}
+    try:
+        leader_alive = _peek_exit(child) is None
+        members = _linux_group(group)
+        if members is None or (group in members) != leader_alive:
+            return None
+        for pid, count in members.items():
+            entries = list((Path("/proc") / str(pid) / "task").iterdir())
+            if len(entries) != count or not any(entry.name == str(pid) for entry in entries):
+                return None
+            before = len(tasks)
+            for entry in entries:
+                fields = _linux_stat(entry, group)
+                if fields[0] not in ("Z", "X"):
+                    tasks[pid, int(entry.name), int(fields[19])] = fields[0]
+            if len(tasks) == before:
+                return None  # the process exited during inspection
+    except (OSError, ValueError, IndexError):
+        return None
+    return tasks
+
+
+def _linux_transition_complete(child, suspend: bool) -> bool:
+    """Group signal delivery can be partial and asynchronous. Check every surviving thread."""
+    previous = None
+    for _ in range(2):
+        tasks = _linux_tasks(child)
+        if tasks is None or (previous is not None and previous.keys() != tasks.keys()):
+            return False
+        # A tracing stop ('t') proves neither a job-control stop nor a successful resume.
+        if not all(state == "T" if suspend else state not in ("T", "t") for state in tasks.values()):
+            return False
+        previous = tasks
+    return True
+
+
+def _linux_set_cores(tree: "Tree", physical: set[int]) -> bool:
+    """A mask is per thread. Retry on any change of membership, including a concurrent clone."""
+    try:
+        child = tree.child
+        if child is None:
+            os.sched_setaffinity(0, physical)
+            return os.sched_getaffinity(0) == physical
+        tasks = _linux_tasks(child)
+        if tasks is None:
+            return False
+        # Only the command PID is pinned by our wait. Stop helpers before
+        # addressing them by numeric TID. The normal handoff decides when to resume.
+        stop = any(tid != child.pid for _, tid, _ in tasks)
+        if stop and not tree.set_suspended(True):
+            return False
+        os.sched_setaffinity(0, physical)
+        for pid, tid, start in tasks:
+            entry = Path("/proc") / str(pid) / "task" / str(tid)
+            fields = _linux_stat(entry, child.pid)
+            if fields[0] in ("Z", "X") or int(fields[19]) != start or (stop and fields[0] != "T"):
+                return False
+            os.sched_setaffinity(tid, physical)
+        # Verify after all writes. A new thread can have inherited a wider mask
+        # from a parent we had enumerated but had not yet narrowed.
+        if os.sched_getaffinity(0) != physical or any(os.sched_getaffinity(tid) != physical for _, tid, _ in tasks):
+            return False
+        current = _linux_tasks(child)
+        return (current is not None and current.keys() == tasks.keys()
+                and (not stop or all(state == "T" for state in current.values())))
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 class _PosixCommand:
@@ -1550,40 +1651,19 @@ class _PosixCommand:
             delay = min(delay * 2, 0.05)
         return code
 
-    def helpers(self) -> list[int] | None:
-        # killpg(..., 0) would also see the retained zombie. Count stopped helpers,
-        # but ignore dead ones even on hosts where PID 1 is slow to reap orphans.
-        members, seen = [], set()
-        proc = Path("/proc")
+    def members(self) -> list[int] | None:
+        # A live command alone disproves emptiness during a bounded kill.
         try:
-            for entry in proc.iterdir():
-                if not entry.name.isdigit():
-                    continue
-                seen.add(entry.name)
-                pid = int(entry.name)
-                if pid == self.pid:
-                    continue
-                try:
-                    group = os.getpgid(pid)
-                except ProcessLookupError:
-                    continue
-                if group != self.pid:
-                    continue
-                # A stat read failure for a known member needs another snapshot.
-                fields = _linux_live_stat(entry)
-                if fields and int(fields[2]) == self.pid:
-                    members.append(pid)
-            # A helper may have forked and exited during the walk. Retry an
-            # empty snapshot if the leader is hidden or a new group member appeared.
-            if not members:
-                if str(self.pid) not in seen:
-                    return None
-                for entry in proc.iterdir():
-                    if entry.name.isdigit() and entry.name not in seen and os.getpgid(int(entry.name)) == self.pid:
-                        return None
-        except (OSError, ValueError, IndexError):
+            if self.poll() is None:
+                return [self.pid]
+        except OSError:
             return None
-        return members
+        # A helper can inherit a PID we just saw outside the group. Walk the
+        # group again from scratch before crediting an empty snapshot.
+        members = _linux_group(self.pid)
+        if members == {}:
+            members = _linux_group(self.pid)
+        return None if members is None else list(members)
 
 
 class Tree:
@@ -1645,7 +1725,7 @@ class Tree:
         """Change the affinity of the whole tree (this runner, its command and every descendant) to cores.
         Returns False when the change could not be applied to every member; the caller then suspends the tree.
         On Windows the job's affinity limit applies to every process in the job at once; on Linux each thread of
-        each process in the claim's session is set."""
+        each process in the command's group is set."""
         cores = sorted(cores)
         if os.name == "nt":
             if max(cores) >= 64:
@@ -1688,36 +1768,11 @@ class Tree:
                     return False
             self.cores = self.applied = cores
             return True
-        physical = physical_cpus(cores)
-        ok = True
         self.applied = None           # some threads may already have the new mask
-        try:
-            os.sched_setaffinity(0, physical)
-        except OSError:
-            ok = False
-        if self.child is not None:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    fields = _linux_live_stat(entry)
-                    if not fields or int(fields[3]) != self.child.pid:
-                        continue
-                    tasks = [int(t.name) for t in (entry / "task").iterdir()]
-                except (OSError, ValueError, IndexError):
-                    continue
-                for tid in tasks:
-                    try:
-                        os.sched_setaffinity(tid, physical)
-                        if sorted(os.sched_getaffinity(tid)) != sorted(physical):
-                            ok = False
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        ok = False
-        if ok:
-            self.cores = self.applied = cores
-        return ok
+        if not _linux_set_cores(self, set(physical_cpus(cores))):
+            return False
+        self.cores = self.applied = cores
+        return True
 
     def adopt(self, pid: int, creation: int, *, suspend: bool = False) -> None:
         """Bind a verified existing process using the same handle for identity and assignment."""
@@ -1817,7 +1872,7 @@ class Tree:
         if self.child is None:
             return []
         if isinstance(self.child, _PosixCommand):
-            return self.child.helpers()
+            return self.child.members()
         # A timed declaration only probes its group and never sends it signals.
         try:
             os.killpg(self.child.pid, 0)
@@ -1862,12 +1917,21 @@ class Tree:
             try:
                 _signal_group(self.child, signal.SIGSTOP if suspend else signal.SIGCONT)
             except ProcessLookupError:
-                pass
+                if _member_snapshot(self) != []:
+                    return False
+                self.suspended.clear()
+                return True
             except (PermissionError, ChildProcessError):
                 # A group that refused SIGKILL may also refuse a handoff. Keep
                 # the claim and retry without acknowledging a change that failed.
                 return False
-            self.suspended = {self.child.pid} if suspend else set()
+            if suspend:
+                # Even an incomplete stop can have left some helpers stopped.
+                self.suspended.add(self.child.pid)
+            if not _linux_transition_complete(self.child, suspend):
+                return False
+            if not suspend:
+                self.suspended.clear()
         return True
 
     def end_idle_helpers(self, members: list[int]) -> list[str]:
@@ -1900,13 +1964,23 @@ class Tree:
         command's own process group (the runner is outside it). Neither platform needs to resume a stopped
         member to terminate it. A survivor must stay stopped while another claim holds its cores."""
         if os.name != "nt":
-            if self.child is not None:
-                try:
-                    _signal_group(self.child, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    return False  # the runner records the failure and waits for the group to empty
+            if self.child is None:
+                return True
+            deadline = time.monotonic() + timeout
+            try:
+                _signal_group(self.child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return False  # the runner records the failure and waits for the group to empty
+            # A successful signal may only have reached part of the group. Keep
+            # the one attempt outside the mutex and wait for confirmed exit.
+            while _member_snapshot(self) != []:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(remaining, 0.05))
+            self.suspended.clear()
             return True
         deadline = time.monotonic() + timeout
         while True:
@@ -2495,6 +2569,9 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                         if not _share_step(tree, claim, claim_id, share, grow=True):
                             # The job's mask or record is not settled: suspend until a later step settles it.
                             vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
+                        elif tree.suspended:
+                            # A Linux growth step can stop helpers while changing their masks.
+                            _resume_tree_locked(tree, claim)
                         grow_at = time.monotonic() + grow_seconds()
         if isinstance(child, _PosixCommand):
             child.process.wait()  # no further group signal can follow

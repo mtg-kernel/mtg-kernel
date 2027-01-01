@@ -4738,10 +4738,14 @@ class DrainingDeadlineTests(unittest.TestCase):
                 return False
             snapshots = [[helper]] * (failure - 1) + [OSError("job unavailable during kill")] * 2
             with patch.object(slots, "_job_members", side_effect=snapshots, create=True), \
-                    patch.object(slots, "_OpenProcess", return_value=0, create=True), \
+                    patch.object(slots, "PROCESS_QUERY_LIMITED_INFORMATION", 0x1000, create=True), \
+                    patch.object(slots, "_OpenProcess", return_value=0, create=True) as opened, \
                     patch.object(slots, "time") as timer:
                 timer.monotonic.side_effect = [0.0] * (failure + 1) + [1.0]
-                return tree_type.kill_members(current, timeout=0.5)
+                ended = tree_type.kill_members(current, timeout=0.5)
+                if failure == 2:
+                    opened.assert_called_once_with(0x1001, False, helper)
+                return ended
 
         def snapshot(job):
             now = slots.time.monotonic()
@@ -4892,6 +4896,7 @@ class DrainingDeadlineTests(unittest.TestCase):
         for shared in (False, True):
             for hold_at in (None, 0.5, 1.5):
                 with self.subTest(shared=shared, hold_at=hold_at), \
+                        patch.object(slots, "_linux_tasks", return_value={(120, 120, 1): "T"}, create=True), \
                         patch.object(slots, "signal", wraps=slots.signal) as signals:
                     signals.SIGKILL, signals.SIGSTOP, signals.SIGCONT = 9, 19, 18
                     sent = []
@@ -5085,7 +5090,8 @@ class PosixLeaderTests(unittest.TestCase):
         self.api.CLD_EXITED = 1
         self.api.waitid.side_effect = self.observe
         self.api.killpg.side_effect = self.signal
-        self.api.getpgid.side_effect = lambda pid: 110 if pid in (110, 120) else 999
+        self.groups = {}
+        self.api.getpgid.side_effect = self.groups.__getitem__
         signals = stack.enter_context(patch.object(slots, "signal"))
         signals.SIGKILL, signals.SIGSTOP, signals.SIGCONT = 9, 19, 18
         signals.getsignal.return_value = signals.SIG_DFL
@@ -5103,11 +5109,21 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(name, "/proc")
         return self.proc
 
-    def member(self, pid, state, group=110, threads=1):
+    def member(self, pid, state, group=110, threads=1, *, sibling="S", start=1):
+        self.groups[pid] = group
         folder = self.proc / str(pid)
         folder.mkdir(exist_ok=True)
         stat = folder / "stat"
-        stat.write_text(f"{pid} (helper ) name) {state} 1 {group} {group} " + "0 " * 13 + f"{threads} 0 0")
+
+        def row(tid, status):
+            return f"{tid} (helper ) name) {status} 1 {group} {group} " + "0 " * 13 + f"{threads} 0 {start}"
+
+        stat.write_text(row(pid, state))
+        for index in range(threads):
+            tid = pid + index
+            task = folder / "task" / str(tid)
+            task.mkdir(parents=True, exist_ok=True)
+            (task / "stat").write_text(row(tid, state if index == 0 else sibling))
         return stat
 
     def advance(self, delay):
@@ -5146,16 +5162,17 @@ class PosixLeaderTests(unittest.TestCase):
             self.helper = False
             self.member(120, "Z")
 
-    def run_claim(self, *, publish=None):
+    def run_claim(self, *, publish=None, share=None):
         with patch.object(slots, "Tree", return_value=self.tree), patch.object(slots, "Mutex"), \
                 patch.object(slots, "claim_conflicts", side_effect=lambda *_: self.handoff and self.now == 0.5), \
                 patch.object(slots, "_drain_conflict", side_effect=lambda *_: self.now == 0.5), \
                 patch.object(slots, "background_busy", return_value=False), \
                 patch.object(slots, "_budget_wait", return_value=False), \
                 patch.object(slots, "_update_claim_locked", side_effect=publish, return_value=True), \
-                patch.object(slots, "_event"), patch.object(slots, "poll_seconds", return_value=0.5):
+                patch.object(slots, "_event") as events, patch.object(slots, "poll_seconds", return_value=0.5):
+            self.events = events
             return slots._run_claimed(Path("unused"), [7], "normal", ["probe"], None, "mine",
-                                      background=self.handoff,
+                                      background=self.handoff, share=share,
                                       overdue={"action": "kill", "deadline_mono": 2.0 if self.handoff else 0.5})
 
     def test_zombies_and_foreign_groups_do_not_delay_normal_reaping(self):
@@ -5212,6 +5229,31 @@ class PosixLeaderTests(unittest.TestCase):
         self.assertEqual(self.run_claim(), 23)
         self.assertEqual(self.actions, [(9, "owned"), ("reap", 23)])
 
+    def test_a_helper_reusing_a_foreign_pid_is_found_on_the_empty_recheck(self):
+        self.member(120, "S")
+        entries = [self.proc / name for name in ("110", "999", "120")]
+        iterdir = type(self.proc).iterdir
+
+        def group(pid):
+            if pid == 120 and self.groups[999] == 999:
+                # The walk already classified 999 as foreign. The last helper
+                # forks its replacement under that number and exits.
+                self.member(999, "S", start=2)
+                self.member(120, "Z")
+            return self.groups[pid]
+
+        def finish(delay):
+            self.assertIsNone(self.child.returncode)
+            self.advance(delay)
+            self.member(999, "Z", start=2)
+
+        self.api.getpgid.side_effect = group
+        slots.time.sleep.side_effect = finish
+        with patch.object(type(self.proc), "iterdir", lambda p: iter(entries) if p == self.proc else iterdir(p)):
+            self.assertEqual(self.run_claim(), 23)
+        self.assertEqual(self.now, 0.5)
+        self.assertEqual(self.actions, [("reap", 23)])
+
     def test_the_last_helper_can_disappear_between_decision_and_group_kill(self):
         self.helper = True
         stat = self.member(120, "T")
@@ -5250,6 +5292,267 @@ class PosixLeaderTests(unittest.TestCase):
         self.api.killpg.assert_called_once_with(110, 9)
         self.assertEqual(self.actions, [("failure", 1.0), ("reap", 23)])
         self.assertEqual(self.now, 1.5)
+
+    def test_a_partial_group_kill_times_out_once_and_keeps_the_survivor_claimed(self):
+        self.member(120, "S")
+        self.member(130, "S")  # the signal mock only ends 120
+        kill = self.tree.kill_members
+        self.tree.kill_members = MagicMock(side_effect=lambda: kill(timeout=0.125))
+
+        def finish(delay):
+            self.assertIsNone(self.child.returncode)
+            self.advance(delay)
+            if self.now >= 1.5:
+                self.member(130, "Z")
+
+        def publish(path, **fields):
+            if fields.get("kill_failed"):
+                self.actions.append(("failure", self.now))
+            return True
+
+        slots.time.sleep.side_effect = finish
+        self.assertEqual(self.run_claim(publish=publish), 23)
+        self.tree.kill_members.assert_called_once_with()
+        self.api.killpg.assert_called_once_with(110, 9)
+        self.events.assert_called_with("overdue", {"id": "mine", "cores": [7]}, action="kill", ended=False)
+        self.assertEqual(self.actions, [(9, "owned"), ("failure", 1.125), ("reap", 23)])
+        self.assertEqual(self.now, 1.625)
+
+    def test_group_kill_waits_for_command_exit_and_a_readable_empty_group(self):
+        self.tree.child = slots._PosixCommand(self.child)
+        self.status = None
+        self.member(110, "R")
+        self.member(120, "S")
+        self.api.killpg.side_effect = None
+
+        def progress(delay):
+            self.advance(delay)
+            if self.now == 0.05:
+                self.status = -9
+                self.member(110, "Z")
+                self.member(120, "S").unlink()
+            else:
+                self.member(120, "Z")
+
+        slots.time.sleep.side_effect = progress
+        self.assertTrue(self.tree.kill_members(timeout=0.25))
+        self.api.killpg.assert_called_once_with(110, 9)
+        self.assertEqual(self.now, 0.1)
+        self.child.wait.assert_not_called()
+
+    def test_partial_stop_keeps_the_claim_busy_and_resumes_on_release(self):
+        self.handoff = True
+        self.member(120, "T")
+        self.member(130, "R")  # a successful group signal did not stop this helper
+        states = []
+
+        def publish(path, **fields):
+            if "state" in fields:
+                states.append(fields["state"])
+            return True
+
+        def deliver(group, sig):
+            self.signal(group, sig)
+            if sig == 18:
+                self.member(130, "Z")
+
+        self.api.killpg.side_effect = deliver
+        self.assertEqual(self.run_claim(publish=publish), 23)
+        self.assertNotIn("suspended", states)
+        self.assertEqual(states[-2:], ["resuming", "running"])
+        self.assertEqual(self.actions, [(19, "owned"), (18, "owned"), ("reap", 23)])
+        self.assertFalse(self.tree.suspended)
+
+    def test_stop_and_resume_verify_the_live_leader_and_every_sibling(self):
+        self.tree.child = slots._PosixCommand(self.child)
+        self.status = None
+        self.api.killpg.side_effect = None  # delivery and its effect are separate
+        self.member(110, "R")
+        self.member(120, "T", threads=2, sibling="T")
+        self.assertFalse(self.tree.set_suspended(True))
+        self.assertEqual(self.tree.suspended, {110})
+        self.member(110, "T")
+        self.member(120, "T", threads=2, sibling="R")
+        self.assertFalse(self.tree.set_suspended(True))
+        self.member(120, "T", threads=2, sibling="T")
+        (self.proc / "120/task/121/stat").unlink()
+        self.assertFalse(self.tree.set_suspended(True))
+        self.member(120, "T", threads=2, sibling="T")
+        self.assertTrue(self.tree.set_suspended(True))
+        self.member(110, "S")
+        self.member(120, "S", threads=2, sibling="T")
+        self.assertFalse(self.tree.set_suspended(False))
+        self.assertEqual(self.tree.suspended, {110})
+        self.member(120, "S", threads=2, sibling="R")
+        self.assertTrue(self.tree.set_suspended(False))
+        self.assertFalse(self.tree.suspended)
+
+    def affinity_group(self, threads):
+        self.tree.child = slots._PosixCommand(self.child)
+        self.tree.cores = self.tree.applied = [5, 7]
+        self.tree.suspended.clear()
+        self.member(120, "S", threads=threads)
+        masks = {tid: {5, 7} for tid in (0, *range(120, 120 + threads))}
+
+        def transition(group, sig):
+            self.assertEqual(group, 110)
+            self.assertIn(sig, (19, 18))
+            state = "T" if sig == 19 else "S"
+            self.member(120, state, threads=len(masks) - 1, sibling=state)
+
+        def change(tid, mask):
+            self.assertIn(tid, masks, "changed a zombie or foreign process")
+            masks[tid] = set(mask)
+
+        self.api.killpg.side_effect = transition
+        self.api.sched_setaffinity.side_effect = change
+        self.api.sched_getaffinity.side_effect = masks.__getitem__
+        return masks
+
+    def test_helper_affinity_waits_for_a_complete_stop_and_resumes_after_verification(self):
+        masks = self.affinity_group(2)
+        transition = self.api.killpg.side_effect
+        self.api.killpg.side_effect = None
+        self.assertFalse(self.tree.set_cores([7]))
+        self.api.sched_setaffinity.assert_not_called()
+        self.assertEqual(self.tree.suspended, {110})
+        self.api.killpg.side_effect = transition
+        self.assertTrue(self.tree.set_cores([7]))
+        self.assertEqual(masks, {0: {7}, 120: {7}, 121: {7}})
+        with patch.object(slots, "_set_state_locked", return_value=True) as publish:
+            self.assertTrue(slots._resume_tree_locked(self.tree, Path("unused")))
+        self.assertEqual([call.args[1] for call in publish.call_args_list], ["resuming", "running"])
+        self.assertFalse(self.tree.suspended)
+
+    def test_growth_resumes_a_group_stopped_for_affinity_in_the_same_poll(self):
+        self.status = None
+        self.tree.cores = self.tree.applied = [7]
+        self.member(110, "R")
+        self.member(120, "S")
+        masks = {0: {7}, 110: {7}, 120: {7}}
+        self.api.sched_setaffinity.side_effect = lambda tid, mask: masks.__setitem__(tid, set(mask))
+        self.api.sched_getaffinity.side_effect = masks.__getitem__
+
+        def transition(group, sig):
+            self.assertEqual((group, self.now), (110, 0.5))
+            self.actions.append(sig)
+            if sig == 18:
+                self.status = 23
+            for pid in (110, 120):
+                self.member(pid, "T" if sig == 19 else "Z")
+
+        def share_step(tree, *args, grow):
+            return not grow or tree.set_cores([5, 7])
+
+        self.api.killpg.side_effect = transition
+        with patch.object(slots, "_share_step", share_step), patch.object(slots, "grow_seconds", return_value=0.5):
+            self.assertEqual(self.run_claim(share={"guaranteed": [7]}), 23)
+        self.assertEqual(self.actions, [19, 18, ("reap", 23)])
+        self.assertEqual(masks, {0: {5, 7}, 110: {5, 7}, 120: {5, 7}})
+
+    def test_the_pinned_leader_alone_can_narrow_without_a_stop(self):
+        self.status = None
+        self.member(110, "R")
+        self.tree.child = slots._PosixCommand(self.child)
+        self.tree.cores = self.tree.applied = [5, 7]
+        masks = {0: {5, 7}, 110: {5, 7}}
+        self.api.sched_setaffinity.side_effect = lambda tid, mask: masks.__setitem__(tid, set(mask))
+        self.api.sched_getaffinity.side_effect = masks.__getitem__
+        self.assertTrue(self.tree.set_cores([7]))
+        self.assertEqual(masks, {0: {7}, 110: {7}})
+        self.api.killpg.assert_not_called()
+
+    def test_a_thread_born_during_narrowing_blocks_demotion_until_verified(self):
+        masks = self.affinity_group(1)
+        change = self.api.sched_setaffinity.side_effect
+
+        def clone(tid, mask):
+            if tid == 120 and 121 not in masks:
+                self.member(120, "S", threads=2)
+                masks[121] = masks[120].copy()
+            change(tid, mask)
+
+        self.api.sched_setaffinity.side_effect = clone
+        args = self.tree, Path("unused"), "mine", {"action": "demote"}, {"guaranteed": [7]}
+        with patch.object(slots, "_update_claim_locked", return_value=True) as publish, \
+                patch.object(slots, "_record_lends", return_value=False), \
+                patch.object(slots, "_set_lending_marker") as marker, patch.object(slots, "_event") as event:
+            self.assertIsNone(slots._overdue_step(*args))
+            self.assertEqual(masks[121], {5, 7})
+            self.assertEqual(self.tree.cores, [5, 7])
+            self.assertIsNone(self.tree.applied)
+            publish.assert_not_called()
+            marker.assert_not_called()
+            event.assert_not_called()
+            self.assertEqual(slots._overdue_step(*args), "demote")
+            self.assertEqual(masks, {0: {7}, 120: {7}, 121: {7}})
+            self.assertEqual(self.tree.applied, [7])
+            self.assertEqual(publish.call_args.kwargs["cores"], [7])
+            marker.assert_called_once_with("mine", False)
+            event.assert_called_once()
+
+    def test_unreadable_or_incomplete_task_lists_never_verify_a_narrowing(self):
+        for failure in ("member", "directory", "stat", "vanished", "runner", "final"):
+            with self.subTest(failure=failure):
+                masks = self.affinity_group(2)
+                change = self.api.sched_setaffinity.side_effect
+                task = self.proc / "120/task/121"
+                if failure == "member":
+                    (self.proc / "120/stat").write_text("unreadable")
+                if failure == "directory":
+                    (task / "stat").unlink()
+                    task.rmdir()
+                if failure == "stat":
+                    (task / "stat").unlink()
+
+                def apply(tid, mask):
+                    if failure == "vanished" and tid == 121:
+                        raise ProcessLookupError
+                    if failure == "runner" and tid == 0:
+                        return
+                    change(tid, mask)
+                    if failure == "final" and all(value == {7} for value in masks.values()):
+                        (self.proc / "120/stat").write_text("unreadable")
+
+                self.api.sched_setaffinity.side_effect = apply
+                self.assertFalse(self.tree.set_cores([7]))
+                self.assertIsNone(self.tree.applied)
+                self.assertEqual(self.tree.cores, [5, 7])
+
+    def test_affinity_rechecks_each_target_before_changing_it(self):
+        for group, start in ((999, 1), (110, 2)):
+            with self.subTest(group=group, start=start):
+                self.affinity_group(2)
+                change = self.api.sched_setaffinity.side_effect
+                written = []
+
+                def replace(tid, mask):
+                    change(tid, mask)
+                    if tid:
+                        written.append(tid)
+                        self.member(120, "T", group=group, threads=2, sibling="T", start=start)
+
+                self.api.sched_setaffinity.side_effect = replace
+                self.assertFalse(self.tree.set_cores([7]))
+                self.assertEqual(len(written), 1)
+                self.assertIsNone(self.tree.applied)
+
+    def test_affinity_rechecks_earlier_masks_after_the_last_thread_changes(self):
+        masks = self.affinity_group(2)
+        change = self.api.sched_setaffinity.side_effect
+        written = []
+
+        def widen(tid, mask):
+            change(tid, mask)
+            if tid:
+                written.append(tid)
+                if len(written) == 2:
+                    masks[written[0]] = {5, 7}
+
+        self.api.sched_setaffinity.side_effect = widen
+        self.assertFalse(self.tree.set_cores([7]))
+        self.assertIsNone(self.tree.applied)
+        self.assertEqual(self.tree.cores, [5, 7])
 
     def test_command_exit_during_suspend_keeps_the_group_pinned_through_resume(self):
         self.helper = self.handoff = True
@@ -5311,17 +5614,23 @@ class KillOutsideMutexTests(unittest.TestCase):
     def test_posix_kill_targets_only_the_exited_commands_process_group(self):
         tree = slots.Tree.__new__(slots.Tree)
         tree.child = MagicMock(pid=110, returncode=None)
+        tree.suspended = {110}
+        tree.members = MagicMock(return_value=[])
         with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
             api.name = "posix"
             api.waitid.return_value = MagicMock(si_code=api.CLD_EXITED, si_status=23)
             self.assertTrue(tree.kill_members())
+        tree.members.assert_called_once_with()
+        self.assertFalse(tree.suspended)
         api.waitid.assert_called_once_with(api.P_PID, 110, api.WEXITED | api.WNOHANG | api.WNOWAIT)
         api.killpg.assert_called_once_with(110, signals.SIGKILL)
 
     def test_posix_only_retries_resume_until_the_suspended_group_accepts_it(self):
         tree = slots.Tree.__new__(slots.Tree)
         tree.child, tree.suspended = MagicMock(pid=110, returncode=None), set()
-        with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
+        stopped, running = {(110, 110, 1): "T"}, {(110, 110, 1): "R"}
+        with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals, \
+                patch.object(slots, "_linux_tasks", side_effect=[stopped, stopped, running, running]):
             api.name = "posix"
             api.killpg.side_effect = [None, PermissionError("simulated denial"), None]
             self.assertTrue(tree.set_suspended(True))
