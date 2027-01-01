@@ -99,6 +99,16 @@ fn issue1663_dress_down_removes_flying_and_bonus_from_armor_showing_ring() {
             check_armor(&reload(state), host, (1, 1), false);
             event::propose_and_commit(state, ProposedEvent::zone_change(dress, Zone::Graveyard));
             settled(state);
+            // Casting Dress Down also triggered Saheeli. Both Rings and
+            // that Servo count once the bonus returns.
+            let servos = named(state, actor, "Servo Token");
+            assert_eq!(servos.len(), 1);
+            check_armor(state, host, (4, 4), true);
+            event::propose_and_commit(
+                state,
+                ProposedEvent::zone_change(servos[0], Zone::Graveyard),
+            );
+            settled(state);
             check_armor(state, host, (3, 3), true);
         });
     }

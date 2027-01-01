@@ -282,7 +282,8 @@ impl CheckRanges for PaidCostRefV4 {
                 "{field} marks a payment as face down outside the graveyard and exile"
             ));
         }
-        if !self.permanent_v1.is_empty() && !(left && self.face_down_v1.is_empty()) {
+        let face_up_sacrifice = left && self.face_down_v1.is_empty();
+        if !self.permanent_v1.is_empty() && !face_up_sacrifice {
             return Err(format!(
                 "{field} describes a permanent that wasn't sacrificed face up"
             ));
