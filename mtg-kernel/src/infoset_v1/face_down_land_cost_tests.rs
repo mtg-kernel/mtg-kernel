@@ -509,7 +509,7 @@ fn check_menu(session: &mut FastActorSessionV1, lands: usize, at: &str) {
 /// players, the menu has the same lands. What a later export gives the
 /// opponent, a payload or a refusal, is the same whichever card lies face
 /// down. Version 1 has always followed every permanent on the battlefield by
-/// its card, so only its menu is checked.
+/// its card, so only its menu is checked, and whether there is an export.
 #[test]
 fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
     let template = import_template();
@@ -517,6 +517,7 @@ fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
     let positions = positions.into_iter().chain([(Outlet::Robbery, 0)]);
     for ((outlet, lands), me) in positions.flat_map(|p| SEATS.map(|me| (p, me))) {
         let mut exports = Vec::new();
+        let mut refused = Vec::new();
         for hidden in HIDDEN {
             let label = format!("{outlet:?}, {lands}, {me:?}, {hidden}");
             let (mut state, table) = game(me, hidden, lands, outlet);
@@ -540,9 +541,18 @@ fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
                         check_menu(&mut imported, lands, &at);
                     }
                     // A later version may refuse a history with a card that
-                    // one player couldn't identify. Version 1 never does here.
+                    // one player couldn't identify.
                     Err(ExportErrorV1::Refused { .. }) if mode != "v1" => {}
+                    // Highway Robbery is still resolving, and the opponent saw
+                    // a card of that name leave the hand.
+                    Err(ExportErrorV1::Refused { detail, .. })
+                        if outlet == Outlet::Robbery
+                            && viewer != me
+                            && *detail == crate::infoset_v1::export::R1_SAME_NAME_HAND_DETAIL => {}
                     Err(error) => panic!("{at}: {error:?}"),
+                }
+                if mode == "v1" {
+                    refused.push(result.is_err());
                 }
                 if viewer != me && mode != "v1" {
                     exports.push(result.map(|out| out.bytes));
@@ -551,6 +561,8 @@ fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
         }
         let (forest, bolt) = exports.split_at(EXPORT_MODES.len() - 1);
         assert!(forest == bolt, "{outlet:?}, {lands}, {me:?}");
+        let (forest, bolt) = refused.split_at(SEATS.len());
+        assert_eq!(forest, bolt, "{outlet:?}, {lands}, {me:?}");
     }
 }
 
