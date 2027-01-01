@@ -3039,7 +3039,16 @@ class BoundedDelayBackfillTests(unittest.TestCase):
         claims = [holder, *owners]
         self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, flag))
         kill = bounded("t", 1, on_overdue="kill", core_pool=[0])
-        self.assertIsNotNone(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0))
+        terms = {"delays_head": "head", "delay_bound_seconds": 60.0, "delay_limit_seconds": 360.0,
+                 "deadline_mono": 1060.0,
+                 "delay_window": {"head_id": "head", "start_mono": 1000.0, "end_mono": 1060.0}}
+        self.assertEqual(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0), ([0], terms))
+        # The first backfill's start still counts after it exits.
+        window = {"head_id": "head", "start_mono": 700.0, "end_mono": 760.0}
+        extended = dict(terms, delay_bound_seconds=360.0, delay_window=dict(window, end_mono=1060.0))
+        self.assertEqual(slots._backfill_cores(config, FREE, claims, head, kill, 1000.0, window), ([0], extended))
+        earlier = {"head_id": "head", "start_mono": 699.0, "end_mono": 759.0}
+        self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, kill, 1000.0, earlier))
         # Two choices for the holder and three per background owner exceed 16 outcomes.
         with patch.object(slots, "BACKFILL_MAX_RUNNING", 4):
             self.assertIsNone(slots._backfill_cores(config, FREE, claims, head, kill, now=1000.0))
