@@ -919,7 +919,10 @@ mod tests {
     ) {
         use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatScoringOwnedBuffersV1};
 
-        let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        // The first encoder reads only a session of its own version.
+        let template = FastActorSessionV1::reset_with_limits(23, 91, 10_000, 10_000);
+        let session =
+            FastActorSessionV1::import_infoset_with_surface_v1(&template, state.clone(), 0, None);
         let FastActorResponseV1::Decision(current) = session.current_response() else {
             panic!("expected a decision");
         };

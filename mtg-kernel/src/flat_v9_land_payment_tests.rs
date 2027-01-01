@@ -167,7 +167,10 @@ fn issue1760_a_land_side_that_pays_sets_off_baloth_prime() {
         let beasts = state.players[actor.index()]
             .battlefield
             .iter()
-            .filter(|&&object| state.objects.get(object).name == "Baloth Beast Token")
+            .filter(|&&object| {
+                let definition = state.objects.get(object).card_def;
+                crate::card_def::CARD_DEFS[usize::from(definition)].name == "Baloth Beast Token"
+            })
             .count();
         assert_eq!(beasts, 1, "{}", run.text());
         assert_eq!(state.players[actor.index()].life, life + 2);
