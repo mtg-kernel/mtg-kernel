@@ -126,13 +126,20 @@ fn play(state: &mut GameState, plays: &[Play<'_>], reload: bool) {
     panic!("the plays never settled");
 }
 
-/// The network's input builds for both players, from the game and from a
-/// loaded save of it.
+/// Compare each seat's ordered observation and action menu with the same
+/// seat after a reload. The other seat sees the game after priority passes.
 fn check_input(state: &GameState) {
-    for state in [state.clone(), reloaded(state)] {
+    let input = |session: &FastActorSessionV1| {
+        let decision = decision_v1(session);
+        let observation = session.flat_v9_observation_json_v1(decision).unwrap();
+        let menu = session.actor_visible_semantics_v9().unwrap();
+        let (_, tensor, pairs) = v9_tensors_v1(session).unwrap();
+        (decision.acting_player, observation, menu, tensor, pairs)
+    };
+    let [live, loaded] = [state.clone(), reloaded(state)].map(|state| {
         let mut session = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state);
         let first = decision_v1(&session);
-        v9_tensors_v1(&session).unwrap();
+        let before = input(&session);
         let pass = session
             .diagnostic_current_action_semantics()
             .unwrap()
@@ -143,8 +150,9 @@ fn check_input(state: &GameState) {
             .step(first.episode_id, first.step, pass.try_into().unwrap())
             .unwrap();
         assert_ne!(decision_v1(&session).acting_player, first.acting_player);
-        v9_tensors_v1(&session).unwrap();
-    }
+        [before, input(&session)]
+    });
+    assert_eq!(live, loaded);
 }
 
 #[track_caller]
