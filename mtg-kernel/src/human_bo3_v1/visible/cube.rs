@@ -598,6 +598,9 @@ impl Renderer<'_> {
                 // These words are bound to this exact public issuer, which
                 // can be a historical activation from an opponent's hand.
                 if let Some(text) = self.facts.option(source, *option_index) {
+                    if source.zone == Zone::Library {
+                        return format!("Mox Diamond: {text}");
+                    }
                     if let Ok(name) = self.handles.name(source) {
                         return format!("{name}: {text}");
                     }
