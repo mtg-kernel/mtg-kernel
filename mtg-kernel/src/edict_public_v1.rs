@@ -261,12 +261,15 @@ fn targets(
         .collect()
 }
 
-fn identity(printing: u16) -> public::IdentityV1 {
-    match card_def::CARD_DEFS[usize::from(printing)].name {
-        "Face-down creature" => public::IdentityV1::FaceDown { disguised: true },
-        "Face-down card" => public::IdentityV1::FaceDown { disguised: false },
-        _ => public::IdentityV1::Known { card_id: printing },
-    }
+pub(crate) fn identity(state: &GameState, victim: &native::VictimV1) -> public::IdentityV1 {
+    let original = crate::state::ObjectLinkV4 {
+        object: victim.binding.object,
+        zone_change_count: victim.binding.expected_zone_change_count,
+    };
+    public::shown_identity(
+        victim.public_printing,
+        crate::copy_entry_v1::face_down_as_shown(state, original, victim.public_printing),
+    )
 }
 
 fn outcomes(state: &GameState) -> Result<Vec<OutcomeV1>, String> {
@@ -285,7 +288,7 @@ fn outcomes(state: &GameState) -> Result<Vec<OutcomeV1>, String> {
                         controller: victim.controller.into(),
                         zone: Zone::Battlefield,
                     },
-                    identity: identity(victim.public_printing),
+                    identity: identity(state, &victim),
                     committed_destination,
                 })
                 .collect::<Vec<_>>();

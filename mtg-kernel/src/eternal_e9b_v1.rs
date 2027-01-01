@@ -428,10 +428,11 @@ fn spell_controller(state: &GameState, spell: ObjectId) -> Option<PlayerId> {
 }
 
 /// The printed name a permanent shows: its land face's name for a modal
-/// double-faced card showing it. Face-down permanents have none.
+/// double-faced card showing it. Face-down permanents and their face-up copies
+/// have none.
 fn shown_name(state: &GameState, object: ObjectId) -> Option<&'static str> {
     let live = state.objects.try_get(object)?;
-    if live.v4.face_down_v1.is_some() {
+    if live.v4.face_down_v1.is_some() || crate::copy_entry_v1::is_face_down_form(live.card_def) {
         return None;
     }
     let def = CARD_DEFS.get(live.card_def as usize)?;

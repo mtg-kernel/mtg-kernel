@@ -1290,14 +1290,26 @@ fn face_down_form() -> Option<u16> {
     })
 }
 
-/// What a copy of the face-down permanent `object` is. `None` if `object` is
-/// face up. Nothing in it depends on the hidden card.
+/// Whether `object` is face up and shows the form, so that the same public
+/// definition as that of a face-down permanent doesn't mean face down here.
+pub(crate) fn is_face_up_form(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.face_down_v1.is_none() && is_face_down_form(live.card_def))
+}
+
+/// What a copy of the manifested or morphed permanent `object` is. `None` if
+/// `object` is face up. Nothing in it depends on the hidden card.
+///
+/// Also `None` for a disguised one: its ward {2} is a copiable value
+/// (CR 702.168a), and the form has no ward.
 pub(crate) fn face_down_copy_values(
     state: &GameState,
     object: ObjectId,
 ) -> Option<CopiableValuesV1> {
-    let face = state.objects.try_get(object)?.v4.face_down_v1?;
-    if !face.disguised {
+    let live = state.objects.try_get(object)?;
+    if !live.v4.face_down_v1?.disguised || live.v4.ward_generic != 0 {
         return None;
     }
     Some(CopiableValuesV1 {
@@ -1318,46 +1330,116 @@ pub(crate) fn donor_contract(state: &GameState, object: ObjectId) -> AbilitySour
     contract
 }
 
+/// Whether a receipt names `link` as the original of a copy that became the
+/// form. `eternal_legacy_e7a_v1` then keeps its record that `link` was
+/// manifested, also after `link` left.
+pub(crate) fn form_was_copied_from(state: &GameState, link: ObjectLinkV4) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[
+            EventKindV1::CopyEntryProvenanceV1,
+            EventKindV1::MeddlingMageEntryV1,
+        ])
+        .any(|(_, event)| match event {
+            CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
+                journal.as_ref(),
+                ProvenanceV1::EntryCopyApplied { donor, values, .. }
+                    if *donor == link && is_face_down_form(values.card_def)
+            ),
+            CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(
+                journal.as_ref(),
+                JournalV1::NoncastCopyPrepared { copy }
+                | JournalV1::ShowAndTellMetamorphChosen { copy }
+                | JournalV1::MetamorphCopied { copy, .. }
+                    if copy.copied.source == link.object
+                        && copy.copied.zone_change_count == link.zone_change_count
+                        && is_face_down_form(copy.copied.card_def)
+            ),
+            _ => false,
+        })
+}
+
+/// Whether `link` became the permanent it is by resolving as a spell that was
+/// cast face down.
+fn was_cast_face_down(state: &GameState, link: ObjectLinkV4) -> bool {
+    use crate::cast_identity_v1::PublicIdentityV1;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .any(|(_, event)| {
+            matches!(
+                event,
+                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                    if receipt.spell == link.object
+                        && receipt.stack_zone_change_count.checked_add(1)
+                            == Some(link.zone_change_count)
+                        && receipt.public_identity
+                            == PublicIdentityV1::Concealed { disguised: true }
+            )
+        })
+}
+
 /// Whether `card_def` is what a copy of `link` became because `link` was face
-/// down at `at`. A copy of a face-down permanent has the same definition, but
-/// is face up and has a record of it.
+/// down at `at`. That needs a record that `link` was face down: that it turned
+/// face up later, that it is face down now, or, if it left face down, that it
+/// was manifested or cast face down. No permanent turns face down.
 pub(crate) fn copied_face_down(
     state: &GameState,
     link: ObjectLinkV4,
     card_def: u16,
     at: usize,
 ) -> bool {
-    if face_down_form() != Some(card_def)
-        || crate::standard_cards_v1::had_card_def(
-            state,
-            link.object,
-            link.zone_change_count,
-            card_def,
-        )
-    {
+    if face_down_form() != Some(card_def) {
         return false;
     }
     let Some(live) = state.objects.try_get(link.object) else {
         return false;
     };
-    if live.v4.is_token {
-        return false;
+    let turned_up = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::TurnedFaceUp])
+        .find(|(_, event)| {
+            matches!(
+                event,
+                CommittedEvent::TurnedFaceUp { object, zone_change_count }
+                    if *object == link.object && *zone_change_count == link.zone_change_count
+            )
+        });
+    if let Some((turned_up, _)) = turned_up {
+        return turned_up > at;
     }
-    let turned_up = state.engine.event_history.iter().position(|event| {
-        matches!(
-            event,
-            CommittedEvent::TurnedFaceUp { object, zone_change_count }
-                if *object == link.object && *zone_change_count == link.zone_change_count
-        )
-    });
-    match turned_up {
-        Some(turned_up) => turned_up > at,
-        // It left the battlefield face down, or is there face down now.
-        None => {
-            !crate::state::battlefield_incarnation_holds(state, link)
-                || live.v4.face_down_v1.is_some_and(|face| face.disguised)
-        }
+    if crate::state::battlefield_incarnation_holds(state, link) {
+        return live.v4.face_down_v1.is_some_and(|face| face.disguised);
     }
+    live.zone_change_count > link.zone_change_count
+        && (crate::eternal_legacy_e7a_v1::was_manifested(state, link)
+            || was_cast_face_down(state, link))
+}
+
+/// The public face of `link` as it left the battlefield, for a receipt that
+/// has only its public definition: `Some(disguised)` if it was face down.
+pub(crate) fn face_down_as_shown(
+    state: &GameState,
+    link: ObjectLinkV4,
+    card_def: u16,
+) -> Option<bool> {
+    if card_id_by_name("Face-down card") == Some(card_def) {
+        return Some(false);
+    }
+    let was_form = crate::standard_cards_v1::had_card_def(
+        state,
+        link.object,
+        link.zone_change_count,
+        card_def,
+    ) || state
+        .objects
+        .try_get(link.object)
+        .is_some_and(|live| live.v4.is_token);
+    (is_face_down_form(card_def) && !was_form).then_some(true)
 }
 
 /// Reads the CR 707.2 copiable values of a battlefield permanent `object`,
@@ -1677,7 +1759,10 @@ pub(crate) fn requirement(
     use crate::card_def::CARD_DEFS;
     let contract = copy.copied;
     let live = state.objects.get(contract.source);
-    if live.v4.face_down_v1.is_some() && face_down_form() != Some(contract.card_def) {
+    if live.v4.face_down_v1.is_some()
+        && face_down_copy_values(state, contract.source)
+            .is_none_or(|values| values.card_def != contract.card_def)
+    {
         return Err("Eternal has no nameless face-up blueprint for a face-down copy".into());
     }
     let definition = &CARD_DEFS[usize::from(contract.card_def)];
@@ -4776,7 +4861,17 @@ mod tests {
     use crate::engine::{advance_until_decision, Action, Decision};
     use crate::state::{Step, Target, Zone};
 
+    mod face_down;
+
     fn offered_copy_state(player: PlayerId, donor_name: &str) -> (GameState, ObjectId, ObjectId) {
+        offered_copy_state_of(player, donor_name, |_, _| {})
+    }
+
+    fn offered_copy_state_of(
+        player: PlayerId,
+        donor_name: &str,
+        prepare: impl FnOnce(&mut GameState, ObjectId),
+    ) -> (GameState, ObjectId, ObjectId) {
         let cards = ["Island", "Reanimate", "Phyrexian Metamorph", donor_name]
             .map(|name| card_id_by_name(name).unwrap());
         let mut state = GameState::new_from_libraries(
@@ -4812,6 +4907,7 @@ mod tests {
         let spell = place("Reanimate", Zone::Hand);
         let entrant = place("Phyrexian Metamorph", Zone::Graveyard);
         let donor = place(donor_name, Zone::Battlefield);
+        prepare(&mut state, donor);
         state.players[player.index()].mana_pool[crate::mana::ManaColor::B.pool_index()] = 1;
         advance_until_decision(&mut state);
         crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();

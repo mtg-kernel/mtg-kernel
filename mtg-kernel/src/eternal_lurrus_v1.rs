@@ -1529,7 +1529,11 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
         let Some(def) = CARD_DEFS.get(live.card_def as usize) else {
             continue;
         };
-        if def.object_name.is_empty() || names.contains(&def.object_name) {
+        // A face-up copy of a face-down creature has no name either.
+        if def.object_name.is_empty()
+            || crate::copy_entry_v1::is_face_down_form(live.card_def)
+            || names.contains(&def.object_name)
+        {
             continue;
         }
         names.push(def.object_name);

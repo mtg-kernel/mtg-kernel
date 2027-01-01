@@ -636,7 +636,11 @@ fn card_name(state: &GameState, id: ObjectId) -> &str {
     state
         .objects
         .try_get(id)
-        .map_or("Null", |o| o.name.as_str())
+        .map_or("Null", |o| match o.name.as_str() {
+            // A face-up copy of a face-down creature has no name.
+            crate::copy_entry_v1::FACE_DOWN_FORM => "",
+            name => name,
+        })
 }
 
 /// The name of a face-down object if `viewer` may not look at its card

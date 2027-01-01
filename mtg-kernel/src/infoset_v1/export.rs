@@ -3508,15 +3508,17 @@ const HISTORY_RECORDS_V1: &[&str] = &[
 
 /// Records of what a permanent was on the battlefield, inside state that is
 /// otherwise live. They stay when it leaves, so they are history-like too.
-/// So do the last two, the colors of mana spent on a Phyrexian Metamorph (it
-/// may copy a sunburst artifact) and on Engineered Explosives or a copy of
-/// it. A game without a copy keeps those two live. Version 1 refuses a game
-/// with a copy.
-const COPY_RECORDS_V1: [(&str, &str); 4] = [
+/// So do the colors of mana spent on a Phyrexian Metamorph (it may copy a
+/// sunburst artifact) and on Engineered Explosives or a copy of it, and the
+/// manifested permanents, which stay listed if they were copied. A game
+/// without a copy keeps those three live. Version 1 refuses a game with a
+/// copy.
+const COPY_RECORDS_V1: [(&str, &str); 5] = [
     ("/standard_v1/copied_card_defs", "copied_card_defs"),
     ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
     ("/eternal_v1/lurrus/colors_spent", "colors_spent"),
     ("/eternal_v1/s1b/explosives", "explosives"),
+    ("/eternal_v1/e7a/manifested", "manifested"),
 ];
 
 /// The field that holds the first copy on a permanent, if the game has one.

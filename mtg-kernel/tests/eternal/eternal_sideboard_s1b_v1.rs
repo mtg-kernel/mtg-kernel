@@ -2649,6 +2649,12 @@ fn noncast_metamorph_peacekeeper_halts_only_on_selection_and_face_down_copies() 
         assert_eq!(zone(&nameless, metamorph), Zone::Battlefield);
         assert_eq!(power_toughness(&nameless, metamorph), (2, 2));
         assert!(engine::effective_names(&nameless, metamorph).is_empty());
+        assert!(nameless.objects.get(metamorph).v4.face_down_v1.is_none());
+        for card_type in [CardType::Artifact, CardType::Creature] {
+            assert!(engine::object_has_type(&nameless, metamorph, card_type));
+        }
+        // Reanimate costs the mana value of the card, not of the copy.
+        assert_eq!(life(&nameless, actor), 16);
 
         let mut declined = state.clone();
         act(&mut declined, Action::FinishEffectSelection);

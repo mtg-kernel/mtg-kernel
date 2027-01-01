@@ -77,7 +77,19 @@ impl FastActorSessionV1 {
         {
             return Err(Error::InvalidDecision);
         }
-        encode(&view, &actions)
+        // The view has no flag for a face-down permanent, and a face-up copy of
+        // one shows the same definition. Both players see which of them it is.
+        let state = self.game_state();
+        let face_up_forms = view.projection.surface.battlefield.iter().flatten();
+        let face_up_forms = face_up_forms
+            .map(|card| &card.stable)
+            .filter(|card| {
+                let object = crate::ids::ObjectId(card.arena_id);
+                crate::copy_entry_v1::is_face_up_form(state, object)
+            })
+            .cloned()
+            .collect();
+        encode_with(&view, &actions, face_up_forms)
     }
 }
 
@@ -121,7 +133,18 @@ struct Visible<'a> {
     db: u64,
 }
 
+#[cfg(test)]
 fn encode(view: &ObservationV6, actions: &[Action]) -> Result<ActorGraphV1> {
+    encode_with(view, actions, Vec::new())
+}
+
+/// `face_up_forms` are the face-up permanents with the definition of a
+/// face-down one.
+fn encode_with(
+    view: &ObservationV6,
+    actions: &[Action],
+    face_up_forms: Vec<Card>,
+) -> Result<ActorGraphV1> {
     if view.projection.phased_out.is_some() {
         return Err(Error::UnsupportedPhasing);
     }
@@ -144,6 +167,7 @@ fn encode(view: &ObservationV6, actions: &[Action]) -> Result<ActorGraphV1> {
         db: view.card_db_hash,
     };
     let mut b = Builder::new();
+    b.face_up_forms = face_up_forms;
     b.position(&visible)?;
     b.extensions(&view.extensions)?;
     b.actions(&visible, actions)
@@ -197,6 +221,8 @@ struct Builder {
     stop: usize,
     stack: Vec<usize>,
     objects: BTreeMap<u32, (Card, usize)>,
+    /// See [`encode_with`].
+    face_up_forms: Vec<Card>,
     leaves: BTreeMap<(i32, Option<i32>), usize>,
     names: BTreeMap<i32, String>,
     edges: BTreeMap<(usize, usize), usize>,
@@ -210,6 +236,7 @@ impl Builder {
             stop: 0,
             stack: vec![],
             objects: BTreeMap::new(),
+            face_up_forms: vec![],
             leaves: BTreeMap::new(),
             names: BTreeMap::new(),
             edges: BTreeMap::new(),

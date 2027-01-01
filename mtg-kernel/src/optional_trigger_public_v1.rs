@@ -141,6 +141,15 @@ pub(crate) fn reference(
     })
 }
 
+/// The public identity of an object with the public definition `printing`,
+/// which was face down if `face_down` is `Some(disguised)`. The definition
+/// alone doesn't say that: a face-up copy of a face-down creature has the same.
+pub(crate) fn shown_identity(printing: u16, face_down: Option<bool>) -> IdentityV1 {
+    face_down.map_or(IdentityV1::Known { card_id: printing }, |disguised| {
+        IdentityV1::FaceDown { disguised }
+    })
+}
+
 /// Whether `reference(state, id, viewer)` is visible with a known identity that `selected` accepts. A known
 /// identity is the object's own card and exists only face up, so the card test runs first and only a face-up
 /// object of a selected card pays for the visibility check. Debug builds compare every answer with the
