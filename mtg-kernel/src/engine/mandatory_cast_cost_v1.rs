@@ -506,28 +506,62 @@ pub(crate) fn linked_placeholder(state: &GameState, item: &StackItem) -> Result<
 pub(super) enum CastInPaymentV1<'a> {
     /// The replay ended in exactly this game. This is the cast it pays for.
     Genuine(&'a PendingCast),
+    /// The same advance started and paid for a child of a resolving effect.
+    /// No pending cast existed at its start to supply a public announcement.
+    ResolvingChild,
     /// The replay reached the step limit, so nothing was compared.
     StepLimit,
 }
-/// The cast that `item` belongs to, if an open question interrupts its payment.
-/// The cast has left `pending_cast` then, and its receipt is not written yet.
-/// The question's original world has to hold this exact row and still have this
-/// cast pending. Last, the replay of that world has to lead to this very game.
-/// It runs on a budget of its own, so it is no charge to the driver.
+/// A cascade selection can start a cast and pay its only legal cost in the
+/// same advance. Bind the new row to the paused parent and its exact exile
+/// permission. These are only eligibility checks. The full replay below
+/// must still reproduce the row, the payment prefix and the question.
+fn newly_cast_child(state: &GameState, item: &StackItem) -> bool {
+    use crate::linked_aura_operation_v1::{pending_original_operation, OperationV1};
+    let Some((original, OperationV1::Advance)) = pending_original_operation(state) else {
+        return false;
+    };
+    let Some(parent) = original.engine.pending_effect.as_ref() else {
+        return false;
+    };
+    let Some(permission) = resolution_cast_v1::permit(state, item.source) else {
+        return false;
+    };
+    crate::graveyard_order_v1::pending_original(state).is_none()
+        && !permission.land
+        && permission.card.expected_zone == Zone::Exile
+        && permission.controller == item.controller
+        && original.engine.pending_cast.is_none()
+        && original.objects.try_get(item.source).is_some_and(|card| {
+            card.zone == Zone::Exile
+                && card.zone_change_count == permission.card.expected_zone_change_count
+        })
+        && resolution_cast_v1::paused_parent(state) == Some(parent.resolving_item.v4.stack_item_id)
+        && state.stack.last() == Some(item)
+        && item.kind == StackItemKind::Spell
+        && !item.is_copy
+}
+
+/// A receipt can be absent only for the physical spell the operation
+/// actually stopped while paying for. No replay result is assumed here.
 pub(super) fn cast_in_payment<'a>(
     state: &'a GameState,
     item: &StackItem,
 ) -> Result<Option<CastInPaymentV1<'a>>, String> {
     use crate::graveyard_order_v1::QuestionCheckV1;
 
-    let Some((original, row)) = replay_owned_spell_row_v1(state, item.source) else {
-        return Ok(None);
-    };
-    let Some(cast) = original.engine.pending_cast.as_ref().filter(|cast| {
-        row == item
-            && cast.spell == item.source
-            && item.v4.source_contract == Some(cast.source_contract)
-    }) else {
+    let candidate = if let Some((original, row)) = replay_owned_spell_row_v1(state, item.source) {
+        let Some(cast) = original.engine.pending_cast.as_ref().filter(|cast| {
+            row == item
+                && cast.spell == item.source
+                && item.v4.source_contract == Some(cast.source_contract)
+        }) else {
+            return Ok(None);
+        };
+        CastInPaymentV1::Genuine(cast)
+    } else if newly_cast_child(state, item) {
+        CastInPaymentV1::ResolvingChild
+    } else {
         return Ok(None);
     };
     if authenticated_spell_cast_receipt(state, item)?.is_some()
@@ -542,7 +576,7 @@ pub(super) fn cast_in_payment<'a>(
         crate::linked_aura_operation_v1::check_question_v1(state)
     };
     Ok(match check {
-        QuestionCheckV1::Genuine => Some(CastInPaymentV1::Genuine(cast)),
+        QuestionCheckV1::Genuine => Some(candidate),
         QuestionCheckV1::Different => None,
         QuestionCheckV1::StepLimit => Some(CastInPaymentV1::StepLimit),
     })

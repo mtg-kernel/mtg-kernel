@@ -3719,7 +3719,7 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
             accept_divine,
             accept_conqueror,
             accept_fake,
-            text_mode.complete_source_scope(),
+            text_mode,
             conqueror_proof,
         )?,
         combat: combat_public_v2(state, acting_player)?,
@@ -15659,7 +15659,7 @@ fn stack_public_conqueror_v49_fake_v50(
     accept_divine: bool,
     accept_conqueror: bool,
     accept_fake: bool,
-    prepared_scope: Option<CommonProjectionScopeV42>,
+    text_mode: ObservationTextModeV2,
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
 ) -> Result<Vec<StackItemPublicV2>> {
     if let Some(proof) = conqueror_proof {
@@ -15671,6 +15671,19 @@ fn stack_public_conqueror_v49_fake_v50(
         .iter()
         .enumerate()
         .map(|(stack_index, item)| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if text_mode == ObservationTextModeV2::PublicShroudV5Artifact {
+                if let Some(row) =
+                    crate::engine::public_payment_row(state, item).map_err(RlContractError)?
+                {
+                    return stack_item_public_v2_from_frozen(
+                        state,
+                        acting_player,
+                        stack_index as u32,
+                        &row,
+                    );
+                }
+            }
             stack_item_public_conqueror_v49_fake_v50(
                 state,
                 acting_player,
@@ -15680,7 +15693,7 @@ fn stack_public_conqueror_v49_fake_v50(
                 accepted_sources,
                 (accept_divine, accept_conqueror),
                 accept_fake,
-                prepared_scope,
+                text_mode.complete_source_scope(),
                 conqueror_proof,
             )
         })
