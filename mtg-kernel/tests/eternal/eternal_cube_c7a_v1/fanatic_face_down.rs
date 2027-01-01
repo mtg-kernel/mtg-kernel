@@ -19,6 +19,9 @@ use mtg_kernel::rl::{
 use mtg_kernel::state::{GameState, Step, Target, Zone};
 use serde_json::{json, Value};
 
+#[path = "face_down_copies.rs"]
+mod face_down_copies;
+
 const METAMORPH: &str = "Phyrexian Metamorph";
 /// The cards that change places between the two games of a test.
 const MANIFESTED: [&str; 2] = ["Suplex", "Baleful Strix"];
@@ -205,6 +208,11 @@ fn at_choice(build: Build, actor: PlayerId, holder: PlayerId, cards: [&str; 2]) 
     let (mut state, original) = build(actor, holder, cards);
     let metamorph = put(&mut state, actor, METAMORPH, Zone::Graveyard);
     return_metamorph(&mut state, actor, metamorph, original);
+    stopped(state, metamorph, original)
+}
+
+/// The game at the question what `metamorph`, or another card that copies, becomes.
+fn stopped(state: GameState, metamorph: ObjectId, original: ObjectId) -> AtChoice {
     let mut decks = [Vec::new(), Vec::new()];
     for (_, object) in state.objects.iter() {
         decks[object.owner.index()].push(object.card_def);

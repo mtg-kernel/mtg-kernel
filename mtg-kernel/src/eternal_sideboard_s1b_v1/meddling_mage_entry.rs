@@ -625,6 +625,15 @@ impl MetamorphCopyV1 {
                     self.copied.source,
                     self.copied.zone_change_count,
                     self.copied.card_def,
+                )
+                || crate::copy_entry_v1::copied_face_down(
+                    state,
+                    ObjectLinkV4 {
+                        object: self.copied.source,
+                        zone_change_count: self.copied.zone_change_count,
+                    },
+                    self.copied.card_def,
+                    entry,
                 ))
     }
 

@@ -12259,6 +12259,7 @@ fn public_card(state: &GameState, id: ObjectId) -> Result<CardPublicV1> {
         } else if object.v4.face_index == 1
             || card_effective_identity_v1(state, id).is_some()
             || crate::continuous_characteristics_v1::creature_override(state, id).is_some()
+            || crate::copy_entry_v1::is_face_down_form(object.card_def)
         {
             engine::effective_name(state, id).to_string()
         } else {
@@ -12718,7 +12719,8 @@ fn public_card_v2_non_soul_fields(
                 | ObservationTextModeV2::KaitoV75Artifact
         ) && (object.v4.face_index == 1
             || card_effective_identity_v1(state, id).is_some()
-            || crate::continuous_characteristics_v1::creature_override(state, id).is_some())
+            || crate::continuous_characteristics_v1::creature_override(state, id).is_some()
+            || crate::copy_entry_v1::is_face_down_form(object.card_def))
         {
             engine::effective_name(state, id).to_string()
         } else {

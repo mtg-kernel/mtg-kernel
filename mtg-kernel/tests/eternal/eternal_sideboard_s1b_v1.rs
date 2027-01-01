@@ -2582,7 +2582,7 @@ fn shroud_copy_menu(state: &GameState, viewer: PlayerId) -> serde_json::Value {
 }
 
 #[test]
-fn noncast_metamorph_face_down_and_peacekeeper_halt_only_on_selection() {
+fn noncast_metamorph_peacekeeper_halts_only_on_selection_and_face_down_copies() {
     use mtg_kernel::engine::UnsupportedMechanic;
     for actor in [P0, P1] {
         let mut state = islands();
@@ -2626,21 +2626,30 @@ fn noncast_metamorph_face_down_and_peacekeeper_halt_only_on_selection() {
             .unwrap();
         face["card_def"] = id("Show and Tell").into();
         assert_copy_restore_refused(forged, Action::FinishEffectSelection);
-        for unsupported in [keeper, hidden] {
-            let mut selected = state.clone();
-            act(
-                &mut selected,
-                Action::ChooseEffectTarget(Target::Object(unsupported)),
-            );
-            assert!(matches!(
-                engine::advance_until_decision(&mut selected),
-                Decision::Halted {
-                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                    ..
-                }
-            ));
-            assert_eq!(zone(&selected, metamorph), Zone::Graveyard);
-        }
+        let mut selected = state.clone();
+        act(
+            &mut selected,
+            Action::ChooseEffectTarget(Target::Object(keeper)),
+        );
+        assert!(matches!(
+            engine::advance_until_decision(&mut selected),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+        assert_eq!(zone(&selected, metamorph), Zone::Graveyard);
+
+        let mut nameless = state.clone();
+        act(
+            &mut nameless,
+            Action::ChooseEffectTarget(Target::Object(hidden)),
+        );
+        settled(&mut nameless);
+        assert_eq!(zone(&nameless, metamorph), Zone::Battlefield);
+        assert_eq!(power_toughness(&nameless, metamorph), (2, 2));
+        assert!(engine::effective_names(&nameless, metamorph).is_empty());
+
         let mut declined = state.clone();
         act(&mut declined, Action::FinishEffectSelection);
         settled(&mut declined);
