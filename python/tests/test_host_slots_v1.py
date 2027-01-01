@@ -818,7 +818,7 @@ class StalledPublicationTests(StalledMutexCase):
 
     @unittest.skipIf(os.name == "nt", "Windows creates the record with a rename")
     def test_a_system_that_refuses_hard_links_is_named_and_nothing_is_left(self):
-        for code in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+        for code in (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOSYS):
             with self.subTest(errno=errno.errorcode[code]), \
                     patch.object(slots.os, "link", side_effect=OSError(code, os.strerror(code))), \
                     self.assertRaisesRegex(slots.Refused, "hard link"):
@@ -903,6 +903,36 @@ class StalledMutexRecoveryTests(StalledMutexCase):
         with slots.Mutex():
             self.assertEqual(self.owner(), self.A)
         self.assertFalse(self.path.exists())
+
+
+class StalledMutexLimitTests(StalledMutexCase):
+    """A directory without a record that cannot be closed is not removed. Without the correction it was, open to a late
+    record."""
+
+    def test_a_full_disk_leaves_the_directory_as_it_is_until_there_is_space(self):
+        self.path.mkdir()
+        self.expire()
+        with patch.object(Path, "write_text", side_effect=OSError(errno.ENOSPC, "simulated")):
+            self.assertFalse(slots.Mutex()._break())
+        self.assertEqual(list(self.path.iterdir()), [])
+        self.assertTrue(slots.Mutex()._break())
+        self.assertFalse(self.path.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_a_directory_that_may_not_be_written_stays_and_the_waiter_gives_up(self):
+        """As when another user made it. Nobody can close it, so nobody may remove it."""
+        self.path.mkdir()
+        self.expire()
+        self.path.chmod(0o555)
+        self.addCleanup(lambda: self.path.exists() and self.path.chmod(0o755))
+        if os.access(self.path, os.W_OK):
+            self.skipTest("this user may write everywhere")
+        with patch.object(slots, "MUTEX_TIMEOUT_SECONDS", 0.5), self.assertRaises(TimeoutError):
+            slots.Mutex().__enter__()
+        self.assertEqual(list(self.path.iterdir()), [])
+        self.path.chmod(0o755)
+        with slots.Mutex():
+            self.assertEqual(self.owner(), self.A)
 
 
 @unittest.skipUnless(sys.platform == "linux", "a real SIGTERM reaches a handler only there")

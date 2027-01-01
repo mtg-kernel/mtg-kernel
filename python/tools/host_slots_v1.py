@@ -157,7 +157,7 @@ FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file 
 MUTEX_STALE_SECONDS = 30.0
 # An owner record for nobody. No system has this process id, so every user, and every older copy, sees it as absent.
 NO_PROCESS = {"pid": 0xFFFFFFFC, "creation_time": 1}
-NO_HARD_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
+NO_HARD_LINKS = (errno.EPERM, errno.EACCES, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
 BACKFILL_MAX_SECONDS = 30 * 86400.0
@@ -723,13 +723,14 @@ def create_json(path: Path, value: dict) -> None:
                     os.link(tmp, path)
                 return
             except OSError as error:
-                if os.name != "nt" and error.errno in NO_HARD_LINKS:
+                pause = next(pauses, None) if isinstance(error, PermissionError) else None
+                if pause is not None:
+                    time.sleep(pause)
+                elif os.name != "nt" and error.errno in NO_HARD_LINKS:
                     raise Refused(f"this system refuses the hard link that {path} needs "
                                   f"({error.strerror}); host slots cannot work without it") from error
-                pause = next(pauses, None) if isinstance(error, PermissionError) else None
-                if pause is None:
+                else:
                     raise
-                time.sleep(pause)
     finally:
         try:
             os.remove(tmp)
@@ -963,6 +964,8 @@ class Mutex:
                 # being removed, so a record for nobody takes the place. This fails if the holder was faster. If the
                 # removal fails after it, every waiter can try again at once.
                 if why != "recorded":
+                    if not os.access(self.path, os.W_OK | os.X_OK):    # another user's: it cannot be closed, so it stays
+                        return False
                     create_json(self.path / "owner.json", NO_PROCESS)
                 stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
                 os.rename(self.path, stale)
