@@ -5123,7 +5123,8 @@ class DrainingDeadlineTests(unittest.TestCase):
                     def time_out_wait(timeout):
                         self.assertEqual(timeout, 0.5)
                         clock.monotonic.return_value = 0.5
-                        mutex.return_value.__enter__.side_effect = lambda: setattr(clock.monotonic, "return_value", 1.5)
+                        mutex.return_value.__enter__.side_effect = lambda _self=None: setattr(
+                            clock.monotonic, "return_value", 1.5)
                         child.wait.side_effect = None
                         child.wait.return_value = 23
                         raise subprocess.TimeoutExpired("probe", timeout)
