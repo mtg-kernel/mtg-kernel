@@ -12,13 +12,28 @@ pub(super) fn definition(id: u16) -> bool {
 }
 
 pub(super) fn waiting(state: &GameState) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && state.objects.iter().any(|(_, card)| {
-            // A library search only knows its selection when the effect resumes.
-            (card.zone != Zone::Library || state.engine.pending_effect.is_some())
-                && card.zone != Zone::Battlefield
-                && definition(card.card_def)
-        })
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    // A cast card and a Welder target are already known. Show and Tell
+    // has its own owner. A search only names its card as the effect resumes.
+    let mox = |id| {
+        state
+            .objects
+            .try_get(id)
+            .is_some_and(|card| card.zone != Zone::Battlefield && definition(card.card_def))
+    };
+    state.stack.last().is_some_and(|row| {
+        mox(row.source)
+            || row
+                .targets
+                .iter()
+                .any(|target| matches!(target, Target::Object(id) if mox(*id)))
+    }) || (state.engine.pending_effect.is_some()
+        && state
+            .objects
+            .iter()
+            .any(|(_, card)| card.zone != Zone::Battlefield && definition(card.card_def)))
 }
 
 pub(super) fn ask(

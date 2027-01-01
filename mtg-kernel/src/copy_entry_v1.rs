@@ -1509,8 +1509,8 @@ pub(crate) fn flat_requires_successor(state: &GameState) -> bool {
     flat_pending_requires_successor(state) || flat_history_requires_successor(state)
 }
 
-/// The pending part of [`flat_requires_successor`]: an entry checkpoint other
-/// than Show and Tell's private hand stage.
+/// Show and Tell's private hand stage and a printed Mox both have their
+/// own ordinary menus. Neither offers a copy or a choice of name.
 pub(crate) fn flat_pending_requires_successor(state: &GameState) -> bool {
     use crate::linked_aura_operation_v1::GeneralChoiceV36;
     printed_mox_menu(state).is_none()
