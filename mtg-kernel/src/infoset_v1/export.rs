@@ -2053,11 +2053,6 @@ fn minsc_links_v1(
             .and_then(serde_json::from_value)
             .map_err(|error| refuse(RefusalCodeV1::R2, format!("a sacrifice record: {error}")))?;
         links.waiting.insert((at, proof.source.source));
-        if let Some(start) =
-            crate::eternal_cards_v1::owned_draws_v1::minsc_draws_started_at(state, at)
-        {
-            links.waiting.insert((start, proof.source.source));
-        }
         let creature = (proof.creature.source, proof.creature.zone_change_count);
         let rows = [proof.sacrifice_at, proof.move_at, at];
         links.keep_together(export, creature, &rows, 0);
@@ -2177,9 +2172,9 @@ fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
 
 /// While the trigger of a Standstill that it has sacrificed still draws, the
 /// engine compares its record with the sacrifice and the departure, and its
-/// source with the row in which the draws started.
+/// source with the start row linked by active_draw_source.
 fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
-    use crate::eternal_cards_v1::owned_draws_v1::standstill::{bound, draws_started_at};
+    use crate::eternal_cards_v1::owned_draws_v1::standstill::bound;
     standstill_sacrifices_v1(state)
         .filter(move |&(triggered_at, _)| {
             waiting_effects_v1(state)
@@ -2187,8 +2182,7 @@ fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, Object
         })
         .filter_map(move |(triggered_at, rows)| {
             let card = standstill_v1(state, triggered_at)?;
-            let started = draws_started_at(state, triggered_at);
-            Some(rows.into_iter().chain(started).map(move |at| (at, card)))
+            Some(rows.into_iter().map(move |at| (at, card)))
         })
         .flatten()
 }
@@ -3510,6 +3504,11 @@ fn export_versioned(
         records.waiting.extend(bombardment_links_v1(state));
         minsc_links_v1(&export, &mut records)?;
         records.waiting.extend(standstill_links_v1(state));
+        records
+            .waiting
+            .extend(crate::eternal_cards_v1::owned_draws_v1::active_draw_source(
+                state,
+            ));
         fixed_damage_links_v1(&export, &mut records);
         records.waiting.extend(last_power_links_v1(state));
         undercity_links_v1(&export, &mut records);
