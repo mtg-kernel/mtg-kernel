@@ -118,11 +118,11 @@ fn issue1898_plain_value_loses_exclusions() {
 
 fn assert_duplicate_key(error: CubeDraftError, source: &str) {
     let CubeDraftError::Json(message) = error else {
-        panic!("expected a JSON error for {source}, got {error:?}");
+        panic!("expected a JSON error for {source}");
     };
     assert!(
         message.starts_with(&format!("{source}: duplicate JSON object key")),
-        "{message}"
+        "expected a duplicate key error for {source}"
     );
 }
 
