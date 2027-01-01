@@ -1658,7 +1658,10 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
             .push((host, index)),
         EntryAnswer::NeedleName(named) => crate::eternal_lurrus_v1::lurrus_state(state)
             .needle_names
-            .push((host, named)),
+            .push((
+                host,
+                crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named),
+            )),
         EntryAnswer::RevokerName(named) => crate::eternal_vintage_e7b_v1::e7b_state(state)
             .revoker_names
             .push((host, named)),
@@ -4641,10 +4644,10 @@ pub(crate) fn installed_values_match(
             .eternal_v1
             .as_ref()
             .is_some_and(|et| et.e5a.emissary_types.contains(&(host, index))),
-        Some(EntryAnswer::NeedleName(name)) => state
-            .eternal_v1
-            .as_ref()
-            .is_some_and(|et| et.lurrus.needle_names.contains(&(host, name))),
+        Some(EntryAnswer::NeedleName(name)) => state.eternal_v1.as_ref().is_some_and(|et| {
+            let name = crate::eternal_lurrus_v1::ChosenCardNameV1::Front(name);
+            et.lurrus.needle_names.contains(&(host, name))
+        }),
         Some(EntryAnswer::RevokerName(name)) => state
             .eternal_v1
             .as_ref()

@@ -22,6 +22,9 @@ pub struct ChosenNameV1 {
     pub source: CardStableRefV1,
     /// Publicly named printing, not a reference to any object with that name.
     pub named_card_id: u16,
+    /// Present only if the chosen name is that of the printing's back face.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_back_face: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,8 +56,16 @@ pub struct GrantedLeaveDrawV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryOptionV1 {
     CreatureType(Subtype),
-    CardName { printing: u16 },
-    PayLifeToEnterUntapped { life: u8, pay: bool },
+    CardName {
+        printing: u16,
+        /// Present only for the name of the printing's back face.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        back_face: bool,
+    },
+    PayLifeToEnterUntapped {
+        life: u8,
+        pay: bool,
+    },
 }
 
 /// Meanings of the finite entry-choice indices. The caller supplies the fresh
@@ -115,14 +126,17 @@ pub fn entry_option_v1(
         }
         "Pithing Needle" => {
             require_continuous_needle_sources(state)?;
-            let options = crate::eternal_lurrus_v1::needle_name_options(state, player);
+            let options = crate::eternal_lurrus_v1::needle_menu(state, player);
             if options.len() != usize::from(*option_count) {
                 return Err(RlContractError("stale public card-name menu".into()));
             }
+            let named = *options
+                .get(index)
+                .ok_or_else(|| RlContractError("missing public card name".into()))?;
+            let (printing, back_face) = named_printing(named);
             EntryOptionV1::CardName {
-                printing: *options
-                    .get(index)
-                    .ok_or_else(|| RlContractError("missing public card name".into()))?,
+                printing,
+                back_face,
             }
         }
         "Bridgeworks Battle" => {
@@ -136,6 +150,15 @@ pub fn entry_option_v1(
         }
         _ => unreachable!(),
     }))
+}
+
+/// The printing a chosen name is on, and whether it is the back face's name.
+fn named_printing(named: crate::eternal_lurrus_v1::ChosenCardNameV1) -> (u16, bool) {
+    use crate::eternal_lurrus_v1::ChosenCardNameV1 as Name;
+    match named {
+        Name::Front(id) => (id, false),
+        Name::Back { back } => (back, true),
+    }
 }
 
 /// The legacy native Needle menu follows physical stack sources. Until a new
@@ -318,17 +341,16 @@ pub fn capture_v1(state: &GameState) -> Result<PublicChoicesV1, RlContractError>
             }
         }
     }
-    for &(link, named_card_id) in &eternal.lurrus.needle_names {
+    for &(link, named) in &eternal.lurrus.needle_names {
         if let Some(source) = current_public(state, link, Zone::Battlefield)? {
-            if crate::card_def::CARD_DEFS
-                .get(usize::from(named_card_id))
-                .is_none()
-            {
+            if named.name().is_none() {
                 return Err(RlContractError("invalid public named printing".into()));
             }
+            let (named_card_id, named_back_face) = named_printing(named);
             out.needle_names.push(ChosenNameV1 {
                 source,
                 named_card_id,
+                named_back_face,
             });
         }
     }
@@ -655,7 +677,10 @@ mod tests {
             };
             assert_eq!(
                 entry_option_v1(&state, &action, None).unwrap(),
-                Some(EntryOptionV1::CardName { printing: named })
+                Some(EntryOptionV1::CardName {
+                    printing: named,
+                    back_face: false
+                })
             );
             assert!(
                 crate::eternal_lurrus_v1::answer_entry_choice(&mut state, selected as u16).unwrap()
@@ -685,6 +710,64 @@ mod tests {
         }
     }
 
+    /// The name of a back face is told apart from the name of its front, and
+    /// the rows of a front name stay as they were (#1828).
+    #[test]
+    fn issue1828_a_named_back_face_has_its_own_public_row() {
+        use crate::eternal_lurrus_v1::{answer_entry_choice, needle_menu};
+
+        let battle = crate::card_def::card_id_by_name("Bridgeworks Battle").unwrap();
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            put(&mut state, player, "Bridgeworks Battle", Zone::Battlefield);
+            let needle = put(&mut state, player, "Pithing Needle", Zone::Battlefield);
+            let count = needle_menu(&state, player).len();
+            let mut faces = Vec::new();
+            for index in 0..count {
+                let action = crate::rl::ActionSemanticV1::ChooseEffectOption {
+                    actor: player.into(),
+                    source: crate::rl::card_ref(&state, needle).unwrap(),
+                    option_index: index as u16,
+                    option_count: count as u16,
+                };
+                let option = entry_option_v1(&state, &action, None).unwrap().unwrap();
+                let EntryOptionV1::CardName {
+                    printing,
+                    back_face,
+                } = option
+                else {
+                    panic!("expected a card name, got {option:?}");
+                };
+                if printing != battle {
+                    assert!(!back_face);
+                    continue;
+                }
+                faces.push(back_face);
+                let mut named = state.clone();
+                assert!(answer_entry_choice(&mut named, index as u16).unwrap());
+                let public = capture_v1(&named).unwrap();
+                let [row] = public.needle_names.as_slice() else {
+                    panic!("expected one name, got {:?}", public.needle_names);
+                };
+                assert_eq!(
+                    (row.named_card_id, row.named_back_face),
+                    (battle, back_face)
+                );
+                let option = serde_json::to_value(&option).unwrap();
+                let row = serde_json::to_value(row).unwrap();
+                if back_face {
+                    assert_eq!(option["CardName"]["back_face"], true);
+                    assert_eq!(row["named_back_face"], true);
+                } else {
+                    let old = serde_json::json!({"CardName": {"printing": battle}});
+                    assert_eq!(option, old);
+                    assert!(row.get("named_back_face").is_none());
+                }
+            }
+            assert_eq!(faces, [false, true]);
+        }
+    }
+
     #[test]
     fn issue454_public_choices_distinguish_names_and_types_without_hidden_definitions() {
         for player in [PlayerId::P0, PlayerId::P1] {
@@ -703,7 +786,11 @@ mod tests {
                 .get_or_insert_with(Default::default)
                 .cavern_types
                 .push((link(cavern), Subtype::Goblin));
-            eternal.lurrus.needle_names.push((link(needle), named));
+            let front = crate::eternal_lurrus_v1::ChosenCardNameV1::Front;
+            eternal
+                .lurrus
+                .needle_names
+                .push((link(needle), front(named)));
             let baseline = capture_v1(&state).unwrap();
             assert_eq!(baseline.cavern_types[0].source.arena_id, cavern.0);
             assert_eq!(baseline.needle_names[0].named_card_id, named);
@@ -713,7 +800,7 @@ mod tests {
             // A public named printing does not assert that a hidden copy exists.
             let mut changed = state.clone();
             changed.eternal_v1.as_mut().unwrap().lurrus.needle_names[0].1 =
-                crate::card_def::card_id_by_name("Island").unwrap();
+                front(crate::card_def::card_id_by_name("Island").unwrap());
             assert_ne!(capture_v1(&changed).unwrap(), baseline);
             changed = state.clone();
             changed
