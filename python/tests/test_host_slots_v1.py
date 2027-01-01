@@ -4493,6 +4493,92 @@ class DrainingDeadlineTests(unittest.TestCase):
                 self.assertTrue(samples[2.0]["kill_failed"])
                 self.assertEqual(slots.held(samples[2.0]), [7])
 
+    def test_windows_failed_kill_never_resumes_a_descendant_during_a_timed_handoff(self):
+        tree_type = slots.Tree
+
+        def suspend(pid, stop):
+            (stopped.add if stop else stopped.discard)(pid)
+            return True
+
+        def observe(now, record, tree):
+            if now == 0.5:
+                lock(self.host, cores=[7])
+                tree.set_suspended.side_effect = lambda stop: tree_type.set_suspended(tree, stop)
+
+                def kill():
+                    with patch.object(slots, "time") as timer, \
+                            patch.multiple(slots, create=True, _OpenProcess=lambda access, inherit, pid: pid,
+                                           _CloseHandle=MagicMock(), _IsProcessInJob=MagicMock(return_value=True),
+                                           _NtResumeProcess=resume, _TerminateProcess=terminate,
+                                           PROCESS_QUERY_LIMITED_INFORMATION=1, PROCESS_SUSPEND_RESUME=2,
+                                           wintypes=MagicMock(), ctypes=MagicMock()):
+                        timer.monotonic.side_effect = [0.0, 0.0, 1.0]
+                        return tree_type.kill_members(tree, timeout=0.5)
+
+                tree.kill_members.side_effect = kill
+            if now >= 1.0:
+                self.assertEqual(record["state"], "suspended")
+                self.assertEqual(tree.suspended, {120})
+                self.assertEqual(stopped, {120})
+
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                stopped = set()
+                resume = MagicMock(side_effect=stopped.discard)
+                terminate = MagicMock(return_value=False)
+                with patch.object(slots, "_suspend_pid", suspend, create=True):
+                    try:
+                        samples, events, _ = self.drain("kill", shared=shared, system="nt", observe=observe)
+                    finally:
+                        (self.host / "TESTHOST.lock").unlink(missing_ok=True)
+                terminate.assert_called_once_with(120, 1)
+                resume.assert_not_called()
+                self.assertTrue(samples[2.0]["kill_failed"])
+                self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+
+    def test_posix_denied_kill_retains_the_claim_until_the_group_disappears(self):
+        tree_type = slots.Tree
+
+        def signal_group(group, sig):
+            self.assertEqual(group, 120)
+            if slots.time.monotonic() >= 2.5:
+                raise ProcessLookupError
+            if sig:
+                sent.append(sig)
+            if signals.SIGKILL in sent:
+                # The group is still present but no signal, even a probe, is permitted.
+                raise PermissionError("simulated denial")
+
+        def observe(now, record, tree):
+            if now == hold_at:
+                lock(self.host, cores=[7])
+            if now == 0.5:
+                tree.child = tree.start.return_value
+                tree.child.pid = 120
+                slots.os.killpg = signal_group
+                tree.members.side_effect = lambda: tree_type.members(tree)
+                tree.set_suspended.side_effect = lambda stop: tree_type.set_suspended(tree, stop)
+                tree.kill_members.side_effect = lambda: tree_type.kill_members(tree)
+
+        for shared in (False, True):
+            for hold_at in (None, 0.5, 1.5):
+                with self.subTest(shared=shared, hold_at=hold_at), \
+                        patch.object(slots, "signal", wraps=slots.signal) as signals:
+                    signals.SIGKILL, signals.SIGSTOP, signals.SIGCONT = 9, 19, 18
+                    sent = []
+                    try:
+                        samples, events, _ = self.drain("kill", shared=shared, system="posix", observe=observe)
+                    finally:
+                        (self.host / "TESTHOST.lock").unlink(missing_ok=True)
+                    self.assertEqual(sent.count(signals.SIGKILL), 1)
+                    self.assertNotIn(signals.SIGCONT, sent)
+                    self.assertEqual(signals.SIGSTOP in sent, hold_at is not None)
+                    self.assertTrue(samples[2.0]["kill_failed"])
+                    # Only a stop before the denial succeeded. A later handoff must keep waiting.
+                    self.assertEqual(samples[2.0]["state"], "suspended" if hold_at == 0.5 else "running")
+                    self.assertEqual(slots.held(samples[2.0]), [7])
+                    self.assertEqual(events, [(1.5, {"action": "kill", "ended": False})])
+
     def test_a_shared_drainer_already_on_its_guarantee_can_demote_without_resetting_affinity(self):
         def refuse_further_changes(now, record, tree):
             if now == 1.0:
@@ -4611,7 +4697,7 @@ class KillOutsideMutexTests(unittest.TestCase):
             api.getpid.return_value = runner
             clock.monotonic.return_value = 0.0
             self.assertTrue(tree.kill_members())
-        resume.assert_called_once_with(helper)
+        resume.assert_not_called()
         terminate.assert_called_once_with(helper, 1)
 
     def test_posix_kill_targets_only_the_exited_commands_process_group(self):
@@ -4620,8 +4706,22 @@ class KillOutsideMutexTests(unittest.TestCase):
         with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
             api.name = "posix"
             self.assertTrue(tree.kill_members())
+        api.killpg.assert_called_once_with(110, signals.SIGKILL)
+
+    def test_posix_only_retries_resume_until_the_suspended_group_accepts_it(self):
+        tree = slots.Tree.__new__(slots.Tree)
+        tree.child, tree.suspended = MagicMock(pid=110), set()
+        with patch.object(slots, "os") as api, patch.object(slots, "signal") as signals:
+            api.name = "posix"
+            api.killpg.side_effect = [None, PermissionError("simulated denial"), None]
+            self.assertTrue(tree.set_suspended(True))
+            self.assertFalse(tree.set_suspended(False))
+            self.assertEqual(tree.suspended, {110})
+            self.assertTrue(tree.set_suspended(False))
+            self.assertFalse(tree.suspended)
+            self.assertTrue(tree.set_suspended(False))
         self.assertEqual([call.args for call in api.killpg.call_args_list],
-                         [(110, signals.SIGKILL), (110, signals.SIGCONT)])
+                         [(110, signals.SIGSTOP), (110, signals.SIGCONT), (110, signals.SIGCONT)])
 
     def test_the_kill_runs_with_the_mutex_released_and_a_survivor_is_recorded(self):
         locked = [False]

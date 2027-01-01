@@ -1709,10 +1709,16 @@ class Tree:
                 self.suspended.intersection_update(self.members())
                 return not self.suspended
         elif self.child is not None:
+            if not suspend and not self.suspended:
+                return True  # never continue a group this runner did not stop
             try:
                 os.killpg(self.child.pid, signal.SIGSTOP if suspend else signal.SIGCONT)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # A group that refused SIGKILL may also refuse a handoff. Keep
+                # the claim and retry without acknowledging a change that failed.
+                return False
             self.suspended = {self.child.pid} if suspend else set()
         return True
 
@@ -1743,27 +1749,28 @@ class Tree:
         """End every process of this claim's tree except this runner, so the runner survives to release the claim.
         Windows: each member listed by the job is opened by PID and ended only if that handle is still a process
         in this job (a reused PID is never touched); repeated until the job holds only the runner. Linux: the
-        command's own process group (the runner is outside it). True when the tree is empty."""
+        command's own process group (the runner is outside it). Neither platform needs to resume a stopped
+        member to terminate it. A survivor must stay stopped while another claim holds its cores."""
         if os.name != "nt":
             if self.child is not None:
-                for sig in (signal.SIGKILL, signal.SIGCONT):
-                    try:
-                        os.killpg(self.child.pid, sig)
-                    except ProcessLookupError:
-                        pass
+                try:
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    return False  # the runner records the failure and waits for the group to empty
             return True
         deadline = time.monotonic() + timeout
         while self.members():
             if time.monotonic() > deadline:
                 return False
             for pid in self.members():
-                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME, False, pid)
+                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
                 if not handle:
                     continue
                 try:
                     inside = wintypes.BOOL(False)
                     if _IsProcessInJob(handle, self.job, ctypes.byref(inside)) and inside.value:
-                        _NtResumeProcess(handle)      # a suspended process still ends, but resume it first
                         _TerminateProcess(handle, 1)
                 finally:
                     _CloseHandle(handle)
