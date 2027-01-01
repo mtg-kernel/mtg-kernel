@@ -4482,3 +4482,110 @@ fn issue1823_ajani_asks_for_an_ordinary_cat_and_not_for_another_creature() {
         }
     }
 }
+
+/// Lion Sash is a Cat creature card, but no creature while it is attached. So
+/// Ajani doesn't ask when the attached Sash dies, and asks for one that isn't
+/// attached.
+#[test]
+fn issue1823_ajani_does_not_ask_when_an_attached_lion_sash_dies() {
+    for player in [P0, P1] {
+        for attached in [true, false] {
+            for saved in [false, true] {
+                let context = format!("{player:?}, attached {attached}, saved {saved}");
+                let mut state = islands_for(player);
+                let sash = put(&mut state, player, "Lion Sash", Zone::Battlefield);
+                let host = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+                let ajani = put(
+                    &mut state,
+                    player,
+                    "Ajani, Nacatl Pariah",
+                    Zone::Battlefield,
+                );
+                if attached {
+                    pool(&mut state, player, &[], 2);
+                    activate(&mut state, sash, 1, &[Target::Object(host)]);
+                    settled(&mut state);
+                }
+                assert_eq!(
+                    engine::object_has_type(&state, sash, CardType::Creature),
+                    !attached,
+                    "{context}"
+                );
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(sash, Zone::Graveyard),
+                );
+                if saved {
+                    state = reload(&state);
+                }
+                let mut asked = 0;
+                settle_with(&mut state, |_, decision| match decision {
+                    Decision::ChooseEffectOption { source, .. } => {
+                        assert_eq!(source, ajani);
+                        asked += 1;
+                        Action::ChooseEffectOption(1)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                });
+                assert_eq!(asked, usize::from(!attached), "{context}");
+                assert_eq!(zone(&state, sash), Zone::Graveyard, "{context}");
+            }
+        }
+    }
+}
+
+/// A Cat with Swift Reconfiguration that is crewed is a creature, but if it
+/// leaves alone the game doesn't record that (#1848). So Ajani asks for it, as
+/// before.
+#[test]
+fn issue1823_ajani_still_asks_for_a_crewed_cat_under_swift_reconfiguration() {
+    for player in [P0, P1] {
+        for saved in [false, true] {
+            let mut state = islands_for(player);
+            let pride = put(&mut state, player, "Ocelot Pride", Zone::Battlefield);
+            let angler = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+            let ajani = put(
+                &mut state,
+                player,
+                "Ajani, Nacatl Pariah",
+                Zone::Battlefield,
+            );
+            let swift = put(&mut state, player, "Swift Reconfiguration", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::W], 0);
+            cast(&mut state, swift, &[Target::Object(pride)]);
+            settled(&mut state);
+            assert!(!engine::object_has_type(&state, pride, CardType::Creature));
+            // Crew 5, the ability Swift Reconfiguration grants.
+            activate(&mut state, pride, 253, &[]);
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(angler)) =>
+                {
+                    Action::ChooseEffectTarget(Target::Object(angler))
+                }
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                other => panic!("unexpected {other:?}"),
+            });
+            assert!(engine::object_has_type(&state, pride, CardType::Creature));
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(pride, Zone::Graveyard),
+            );
+            if saved {
+                state = reload(&state);
+            }
+            let mut asked = 0;
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseEffectOption { source, .. } => {
+                    assert_eq!(source, ajani);
+                    asked += 1;
+                    Action::ChooseEffectOption(1)
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(asked, 1, "{player:?}, saved {saved}");
+        }
+    }
+}
