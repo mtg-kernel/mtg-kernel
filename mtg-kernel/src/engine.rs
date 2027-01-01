@@ -12816,23 +12816,36 @@ pub(crate) fn lacks_lands_to_cast_v1(state: &GameState, player: PlayerId, card: 
     count_controlled_lands(player, state) < lands_to_sacrifice_v1(state, card)
 }
 
+/// Whether the permanent `id` is a land only because the back of its
+/// double-faced card is up. Nobody can see that of a face-down card.
+fn has_its_land_side_up_v1(state: &GameState, id: ObjectId) -> bool {
+    state.objects.try_get(id).is_some_and(|object| {
+        let def = &card_def::CARD_DEFS[object.card_def as usize];
+        let is_land = |face| def.types_for_face(face).contains(&CardType::Land);
+        object.v4.face_down_v1.is_none() && is_land(object.v4.face_index) && !is_land(0)
+    })
+}
+
 /// A limit of #1738: Etali and Mad Wizard's Lair don't offer a card whose cost
 /// takes a land that only the land side of a double-faced card could pay. They
 /// make their list before the resolving ability is back on the stack and check
 /// it afterwards. A card like Stifle is castable only then, so a list that is
 /// no longer empty would stop the game where the trigger used to finish. The
 /// repair in #1801 takes this function out.
+///
+/// It counts what can pay as a land now, and not what a card prints. Otherwise
+/// the question would show what a face-down card is.
 pub(crate) fn needs_a_land_side_to_cast_v1(
     state: &GameState,
     player: PlayerId,
     card: ObjectId,
 ) -> bool {
-    let fronts = state.players[player.index()]
+    let others = state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land)
+        .filter(|&&id| pays_as_land_v1(state, id) && !has_its_land_side_up_v1(state, id))
         .count() as u32;
-    fronts < lands_to_sacrifice_v1(state, card)
+    others < lands_to_sacrifice_v1(state, card)
 }
 
 /// Samples one reusable board-dependent value from current state. Effects
