@@ -12816,6 +12816,25 @@ pub(crate) fn lacks_lands_to_cast_v1(state: &GameState, player: PlayerId, card: 
     count_controlled_lands(player, state) < lands_to_sacrifice_v1(state, card)
 }
 
+/// A limit of #1738: Etali and Mad Wizard's Lair don't offer a card whose cost
+/// takes a land that only the land side of a double-faced card could pay. They
+/// make their list before the resolving ability is back on the stack and check
+/// it afterwards. A card like Stifle is castable only then, so a list that is
+/// no longer empty would stop the game where the trigger used to finish. The
+/// repair in #1801 takes this function out.
+pub(crate) fn needs_a_land_side_to_cast_v1(
+    state: &GameState,
+    player: PlayerId,
+    card: ObjectId,
+) -> bool {
+    let fronts = state.players[player.index()]
+        .battlefield
+        .iter()
+        .filter(|&&id| card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land)
+        .count() as u32;
+    fronts < lands_to_sacrifice_v1(state, card)
+}
+
 /// Samples one reusable board-dependent value from current state. Effects
 /// and mana abilities call this at resolution/activation time so intervening
 /// battlefield changes are reflected exactly once.

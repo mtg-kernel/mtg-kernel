@@ -850,3 +850,98 @@ fn issue1738_a_sacrificed_land_side_can_stop_volraths_shapeshifter() {
         }
     }
 }
+
+const LAIR: &str = "Mad Wizard's Lair";
+const CONQUEROR: &str = "Etali, Primal Conqueror";
+
+/// Lets the trigger of `name` resolve for `me`, who controls `land`, with Crop
+/// Rotation and `other` among its cards. Returns the game at the question which
+/// card to cast, or after the trigger if nobody is asked, with the two cards,
+/// the land and the cards on offer. With `saved` the game is loaded from a save
+/// at every decision.
+fn free_cast(
+    name: &str,
+    me: PlayerId,
+    land: &str,
+    other: &str,
+    saved: bool,
+) -> (GameState, [ObjectId; 3], Option<Vec<ObjectId>>) {
+    let label = format!("{name}, {me:?}, {land}, {other}, saved: {saved}");
+    let mut state = main_phase(me);
+    let land = permanent(&mut state, me, land);
+    let crop = put(&mut state, me, CROP, Zone::Library);
+    let (owner, source) = if name == LAIR {
+        // The last room but one of the Dungeon of the Mad Mage.
+        let marker = &mut state.players[me.index()].dungeon;
+        marker.dungeon_id = Some(3);
+        marker.room_id = Some(8);
+        (me, "Acererak the Archlich")
+    } else {
+        (me.opponent(), name)
+    };
+    let other = put(&mut state, owner, other, Zone::Library);
+    put(&mut state, me, "Island", Zone::Library);
+    let source = put(&mut state, me, source, Zone::Hand);
+    let entry = ProposedEvent::zone_change(source, Zone::Battlefield);
+    event::propose_and_commit(&mut state, entry);
+    let cards = [crop, other, land];
+    for _ in 0..50 {
+        let decision = advance_until_decision(&mut state);
+        if saved {
+            state = reload(&state);
+            assert_eq!(advance_until_decision(&mut state), decision, "{label}");
+        }
+        match decision {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                return (state, cards, None);
+            }
+            Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass).unwrap(),
+            Decision::ChooseEffectTargets {
+                player,
+                legal_targets,
+                ..
+            } => {
+                assert_eq!(player, me, "{label}");
+                return (state, cards, Some(cards_of(&legal_targets)));
+            }
+            other => panic!("{label}: unexpected choice: {other:?}"),
+        }
+    }
+    panic!("{label}: the trigger never finished");
+}
+
+/// With only the land side of Shatterskull Smashing in play, `name` doesn't
+/// offer Crop Rotation (a limit, see `needs_a_land_side_to_cast_v1`). Nobody is
+/// asked, the trigger finishes, and the cards stay in `zone`. With a Forest Crop
+/// Rotation is offered, and the game goes on after either answer.
+fn finishes_with_only_a_land_side(name: &str, zone: Zone) {
+    for (me, saved) in SEATS
+        .into_iter()
+        .flat_map(|me| [false, true].map(|saved| (me, saved)))
+    {
+        for other in ["Stifle", "Island"] {
+            let label = format!("{name}, {me:?}, {other}, saved: {saved}");
+            let (state, cards, asked) = free_cast(name, me, LAND_SIDE, other, saved);
+            assert_eq!(asked, None, "{label}");
+            let zones = cards.map(|card| state.objects.get(card).zone);
+            assert_eq!(zones, [zone, zone, Zone::Battlefield], "{label}");
+            let completed = &state.players[me.index()].dungeon.completed_dungeons;
+            assert_eq!(completed.len(), usize::from(name == LAIR), "{label}");
+        }
+
+        let label = format!("{name}, {me:?}, Forest, saved: {saved}");
+        let (state, [crop, ..], asked) = free_cast(name, me, "Forest", "Island", saved);
+        assert_eq!(asked, Some(vec![crop]), "{label}");
+        goes_on(&state, &[crop], &label);
+    }
+}
+
+#[test]
+fn issue1738_etali_finishes_with_only_a_land_side() {
+    finishes_with_only_a_land_side(CONQUEROR, Zone::Exile);
+}
+
+#[test]
+fn issue1738_mad_wizards_lair_finishes_with_only_a_land_side() {
+    finishes_with_only_a_land_side(LAIR, Zone::Hand);
+}
