@@ -945,3 +945,42 @@ fn issue1556_an_old_save_with_an_unpayable_craft_stops_unpaid() {
         });
     }
 }
+
+#[test]
+fn issue1556_a_saved_net_answer_is_refused_before_anything_is_exiled() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let mine = land_on_its_last_counter(&mut state, actor, "Gemstone Mine");
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        let net = put(&mut state, actor, "Braided Net", Zone::Battlefield);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Mycosynth Lattice",
+            Zone::Battlefield,
+        );
+        act(&mut state, Action::ActivateManaAbility(island));
+        assert!(offered(&mut state, net, 1));
+        act(&mut state, Action::ActivateAbility(net, 1));
+        // The old driver offered both lands before paying for craft.
+        assert!(state
+            .engine
+            .pending_activation
+            .as_ref()
+            .unwrap()
+            .object_cost_chosen
+            .is_empty());
+        let mut loaded = reload_mana_game(&state);
+        let error = engine::step(&mut loaded, Action::ChooseCostTarget(island)).unwrap_err();
+        assert!(error.contains("advance the driver first"), "{error}");
+        assert_eq!(loaded, state, "refusal must not pay any part of the cost");
+        assert!(matches!(
+            next(&mut loaded),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(loaded.objects.get(mine).zone, Zone::Graveyard);
+        for card in [island, net] {
+            assert_eq!(loaded.objects.get(card).zone, Zone::Exile);
+        }
+    }
+}
