@@ -219,9 +219,9 @@ def check(db, key, digest, claims, *, claimed=False, running=False):
         allowance = limits.declaration(other)
         if allowance is None or not allowance.matches(peer):
             raise Busy(f"no resource declaration for CPU claim {other}")
+        # A legacy declaration gives a ceiling. It never enrolls a pinned
+        # job in the operator's compiler measurement policy.
         active.append(allowance.demand)
-        if allowance.demand.build_jobs:
-            build_claim = peer
     limits.check(job, active, build_claim=build_claim, owners=owners)
     if claimed:
         # Whole-host locks can be published without the CPU admission mutex.

@@ -302,6 +302,10 @@ class CompilerMemoryTests(QueueCase):
 
     def test_exit_staleness_shrink_regrowth_and_overrun(self):
         ram, commit, faults = self.usage
+        sibling = {**self.table, 31: (20, "rustc.exe")}
+        with patch.object(self.native, "process_table", side_effect=[self.table, self.table, sibling]):
+            self.assertEqual(self.probe(), self.free)
+        self.assertEqual(self.sample.call_count, 3)
         for change in ((ram - 1, commit, faults), (ram, commit - 1, faults), (ram, commit, faults + 1)):
             self.sample.side_effect = [self.usage, change, self.usage]
             self.assertEqual(self.probe(), self.free)
@@ -550,7 +554,7 @@ class AdmissionTests(QueueCase):
             with self.assertRaisesRegex(Busy, "no resource"):
                 queue.check(db, key, queue.policy()[1], queue.cpu_claims())
 
-    def test_only_matched_active_or_declared_build_passes_its_own_claim(self):
+    def test_only_enrolled_active_build_can_reduce_its_own_charge(self):
         job, peer = uuid.uuid4().hex, uuid.uuid4().hex
         build = replace(self.job, build_jobs=1)
         self.settings["windows_rustc_memory"] = True
@@ -580,8 +584,13 @@ class AdmissionTests(QueueCase):
             self.save_policy()
             digest = queue.policy()[1]
             db.execute("UPDATE requests SET policy=?", (digest,))
-            queue.check(db, job, digest, queue.cpu_claims())
-            adjust.assert_called_once_with(claim, (claim["pid"],), build, (255, 255))
+            # The same known build on a pinned launcher keeps its full
+            # reservation even when the operator enabled measurement.
+            with self.assertRaisesRegex(Busy, "RAM"):
+                queue.check(db, job, digest, queue.cpu_claims())
+            adjust.assert_not_called()
+            with patch.object(resources, "available_memory", return_value=(256, 256)):
+                queue.check(db, job, digest, queue.cpu_claims())
 
     def test_legacy_is_charged_by_exact_claim_only(self):
         legacy, key = uuid.uuid4().hex, uuid.uuid4().hex

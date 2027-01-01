@@ -383,6 +383,8 @@ def _sample_compiler(slots, claim, owners, build, free):
         if (before != middle or before != after or not 0 < resident <= private
                 or resident > build.ram_mib * MIB
                 or private > build.commit_mib * MIB
+                # Cargo may have started another compiler during sampling.
+                or path != _rustc_path(slots.process_table(), root, owners)
                 or any(slots._WaitForSingleObject(h, 0) != slots.WAIT_TIMEOUT for h in handles)):
             return free
         end = time.monotonic()

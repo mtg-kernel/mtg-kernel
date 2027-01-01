@@ -170,7 +170,8 @@ page fault. Free space, compiler capacity, locks and the new request are
 always charged in full.
 
 This second check runs only on a memory shortfall with one active foreground
-build. It needs one `rustc.exe` in the verified tree, a live claim, ordered
+build launched through this queue. Legacy and pinned builds always keep their
+full reservations. It needs one `rustc.exe` in the verified tree, a live claim, ordered
 process births, unchanged ancestry and matching affinity. It holds the
 process handles across fresh system readings and requires stable private
 working set, private commit and page fault counters. It never sums workers
