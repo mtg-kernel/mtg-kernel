@@ -1169,6 +1169,110 @@ fn manifested_state_v1(actor: PlayerId, card: &str) -> (GameState, ObjectId) {
     (state, manifested)
 }
 
+/// FlatV9 exports the non-looker's observation. Infoset v2 and v3 refuse
+/// the active face-down permanent in exactly the same words in both games.
+fn ornament_view_v1(run: &RunV1, card: ObjectId) -> (Vec<ActionSemanticV1>, serde_json::Value) {
+    use crate::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
+
+    let state = run.state();
+    assert!(state.objects.get(card).v4.face_down_v1.is_some());
+    let decision = decision_v1(&run.session);
+    assert_eq!(player_of_v1(decision.acting_player), run.actor);
+    let mut lists = [Vec::new(), Vec::new()];
+    for (_, object) in state.objects.iter() {
+        if !object.v4.is_token {
+            lists[object.owner.index()].push(object.card_def);
+        }
+    }
+    for list in &mut lists {
+        list.sort_unstable();
+    }
+    let input = ExportInputV1 {
+        state,
+        journal: state.observation_journal.notes(),
+        viewer: run.actor,
+        decklists: [&lists[0], &lists[1]],
+        marks: None,
+    };
+    for result in [export_v2(&input), export_v3(&input)] {
+        assert_eq!(
+            result.unwrap_err(),
+            ExportErrorV1::refuse(
+                RefusalCodeV1::R2,
+                "active face-down object is not representable in infoset v2",
+            )
+        );
+    }
+    let export = run.session.flat_v9_observation_json_v1(decision).unwrap();
+    (run.session.actor_visible_semantics_v9().unwrap(), export)
+}
+
+/// The activating player sees the same menu and exported observation whether
+/// Oculus manifested an Ornament or a Forest. The other card is still hidden
+/// in the library, so the public decklists are the same too.
+fn check_manifested_ornament_v1(phased: bool) {
+    const ORNAMENT: &str = "Bonder's Ornament";
+    for actor in SEATS {
+        let other = actor.opponent();
+        let games = [(ORNAMENT, "Forest"), ("Forest", ORNAMENT)].map(|(hidden, bottom)| {
+            let (mut state, manifest) = manifested_state_v1(actor, hidden);
+            put(&mut state, other, bottom, Zone::Library);
+            let source = put(&mut state, actor, ORNAMENT, Zone::Battlefield);
+            add_mana_v1(&mut state, actor, &[(ManaColor::C, 4)]);
+            let charm = phased.then(|| {
+                add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+                put(&mut state, actor, "Vision Charm", Zone::Hand)
+            });
+            let mut run = RunV1::cube(label_v1("manifest-ornament", actor), actor, state);
+            run.take("activate Ornament", activate_v1(source, Some(0)));
+            if let Some(charm) = charm {
+                run.take("cast Vision Charm", cast_v1(charm));
+                run.take("phase out an artifact", |row| {
+                    matches!(row, ActionSemanticV1::ChooseSpellMode { mode_index: 2, .. })
+                });
+                run.take("phase out the Ornament", object_target_v1(source));
+                run.take("pass", is_pass_v1);
+                run.take("pass", is_pass_v1);
+            }
+            let phased_out = crate::state::object_is_phased_out(run.state(), source);
+            assert_eq!(phased_out, phased);
+            assert_eq!(run.state().stack.len(), 1);
+            assert_eq!(run.state().stack[0].source, source);
+
+            let bytes = serde_json::to_vec(run.state()).unwrap();
+            let state = serde_json::from_slice(&bytes).unwrap();
+            let loaded = RunV1::cube(label_v1("loaded-ornament", actor), actor, state);
+            [run, loaded].map(|mut run| {
+                let waiting = ornament_view_v1(&run, manifest);
+                let hands = |run: &RunV1| {
+                    [actor, other].map(|seat| run.state().players[seat.index()].hand.len())
+                };
+                let [mine, theirs] = hands(&run);
+                run.settle(|_, _| None);
+                assert_eq!(hands(&run), [mine + usize::from(!phased), theirs]);
+                let menus: Vec<_> = run
+                    .visits
+                    .iter()
+                    .filter(|visit| visit.seat == "actor")
+                    .map(|visit| visit.menu_sha256.clone())
+                    .collect();
+                (waiting, menus, ornament_view_v1(&run, manifest))
+            })
+        });
+        assert_eq!(games[0], games[1], "{actor:?}, phased {phased}");
+    }
+}
+
+#[test]
+fn issue1872_a_manifested_ornament_does_not_draw_when_the_source_phases_out() {
+    check_manifested_ornament_v1(true);
+}
+
+#[test]
+fn issue1872_only_the_face_up_ornament_draws() {
+    check_manifested_ornament_v1(false);
+}
+
 /// A run's label for the manifested `card`: the base label for the keys'
 /// Forest, a suffixed one for a substituted card.
 fn manifest_label_v1(name: &str, card: &str, actor: PlayerId) -> String {
