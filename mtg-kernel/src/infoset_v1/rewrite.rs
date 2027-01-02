@@ -155,6 +155,8 @@ pub(crate) const TIMESTAMP_FIELDS_V1: &[(&str, &str, StampsV1)] = &[
     ("s1e", "hasty_permanents", StampsV1::Rows(3)),
     ("s1g", "spirits", StampsV1::Rows(2)),
     ("c9b", "crewed_after_reconfig", StampsV1::Rows(2)),
+    ("c9b", "karn_after_reconfig", StampsV1::Rows(3)),
+    ("c9b", "robots_after_reconfig", StampsV1::Rows(2)),
     ("c9c", "nissa_emblems", StampsV1::Slots),
     ("c9c", "breach_haste", StampsV1::Rows(2)),
     ("popular_w07", "suppressed", StampsV1::Rows(3)),
