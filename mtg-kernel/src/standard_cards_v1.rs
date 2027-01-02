@@ -3164,8 +3164,8 @@ fn is_face_down_permanent(state: &GameState, object: ObjectId) -> bool {
 
 /// The definition and face of a token copy of `original`. A face-down permanent copies as a
 /// creature without a name, never as the hidden card (CR 707.2, 708.2a). Without a token of its
-/// own for that, the catalog's face-down form serves, face up. `None` if neither fits: a
-/// disguised permanent also has ward {2}.
+/// own for that, the catalog's face-down form serves, face up. A disguised permanent also has
+/// ward {2}, which `create_staged_token_copy` adds in Standard. `None` if neither fits.
 fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
     if !is_face_down_permanent(state, original) {
         let live = state.objects.get(original);
@@ -3177,7 +3177,15 @@ fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
             crate::copy_entry_v1::face_down_copy_values(state, original)
                 .map(|values| values.card_def)
         })
+        .or_else(|| crate::copy_entry_v1::disguised_copy_form(state.objects.get(original)))
         .map(|nameless| (nameless, 0))
+}
+
+/// A copy of a disguised creature, or of such a copy, has its ward {2} (CR 702.168a).
+fn give_disguise_ward(state: &mut GameState, token: Option<ObjectId>, warded: bool) {
+    if let Some(token) = token.filter(|_| warded) {
+        state.objects.get_mut(token).v4.ward_generic = 2;
+    }
 }
 
 /// The token is created with the face it copies (CR 707.8a). It never turns over.
@@ -3197,6 +3205,7 @@ fn create_staged_token_copy(
         ));
         return Ok(None);
     };
+    let warded = crate::copy_entry_v1::has_disguise_ward(state.objects.get(original));
     let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
         return Ok(None);
     };
@@ -3235,7 +3244,7 @@ fn create_staged_token_copy(
         event::try_propose_and_commit_batch(state, vec![proposal])?;
         #[cfg(test)]
         step_bound_v1::late_writes_v1::note_if_crossed(state, "token copy batch receipt lookup");
-        return Ok(state
+        let created = state
             .engine
             .event_history
             .range_v2(start..)
@@ -3243,7 +3252,9 @@ fn create_staged_token_copy(
             .find_map(|event| match event {
                 CommittedEvent::CreateToken { object, .. } => Some(*object),
                 _ => None,
-            }));
+            });
+        give_disguise_ward(state, created, warded);
+        return Ok(created);
     }
     let start = state.engine.event_log.len();
     event::try_propose_and_commit(state, ProposedEvent::create_token(card_def, controller))?;
@@ -3258,6 +3269,7 @@ fn create_staged_token_copy(
     if let Some(token) = created {
         state.objects.get_mut(token).v4.is_token = true;
     }
+    give_disguise_ward(state, created, warded);
     Ok(created)
 }
 

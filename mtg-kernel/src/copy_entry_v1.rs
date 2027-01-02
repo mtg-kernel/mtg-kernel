@@ -1320,6 +1320,23 @@ pub(crate) fn is_face_up_form(state: &GameState, object: ObjectId) -> bool {
         .is_some_and(|live| live.v4.face_down_v1.is_none() && is_face_down_form(live.card_def))
 }
 
+/// Whether `live` has the ward {2} of disguise, which a copy of it has too (CR
+/// 702.168a): a disguised permanent, or the form as a copy of one. The form
+/// has no ward, so a copy has it only in the number saved with the permanent.
+/// The Eternal catalogs have more ways to copy and refuse a disguised one.
+pub(crate) fn has_disguise_ward(live: &crate::state::GameObject) -> bool {
+    !cfg!(feature = "eternal-fixtures")
+        && live.zone == Zone::Battlefield
+        && live.v4.ward_generic == 2
+        && (live.v4.face_down_v1.is_some() || is_face_down_form(live.card_def))
+}
+
+/// The form for a copy of the disguised permanent `live`. The copier also
+/// gives it the ward.
+pub(crate) fn disguised_copy_form(live: &crate::state::GameObject) -> Option<u16> {
+    has_disguise_ward(live).then(face_down_form).flatten()
+}
+
 /// What a copy of the manifested or morphed permanent `object` is. `None` if
 /// `object` is face up. Nothing in it depends on the hidden card.
 ///
