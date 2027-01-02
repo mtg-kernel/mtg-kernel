@@ -118,10 +118,11 @@ fn emblem_targets(state: &mut GameState, target: ObjectId) {
 }
 
 /// `me` casts Karn, whose +1 animates `target`.
-fn karn_animates(state: &mut GameState, me: PlayerId, target: ObjectId) {
+fn karn_animates(state: &mut GameState, me: PlayerId, target: ObjectId) -> ObjectId {
     let karn = enter(state, me, "Karn, the Great Creator", (&[], 4), &[]);
     activate(state, karn, 0, &[Target::Object(target)]);
     settled(state);
+    karn
 }
 
 /// The green mana that `source` makes, if it can be tapped.
@@ -346,7 +347,7 @@ fn issue1821_an_older_save_keeps_the_aura_in_front() {
         let mut state = start(me);
         let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
         reconfigure(&mut state, me, angler);
-        karn_animates(&mut state, me, angler);
+        let karn = karn_animates(&mut state, me, angler);
         let mut older = older_save(&state, "karn_after_reconfig");
         assert_vehicle(&older, angler);
         pass_until(&mut older, |state| state.active_player != me);
@@ -354,7 +355,9 @@ fn issue1821_an_older_save_keeps_the_aura_in_front() {
             state.active_player == me && state.step == Step::Main1
         });
         assert_vehicle(&older, angler);
-        karn_animates(&mut older, me, angler);
+        // The same Karn again: a second one would meet the legend rule.
+        activate(&mut older, karn, 0, &[Target::Object(angler)]);
+        settled(&mut older);
         assert_animated(&older, angler, &[Subtype::Vehicle], 7);
 
         // Figure of Destiny's own record was there before, and stays.
@@ -440,72 +443,66 @@ fn issue1821_the_opponents_karn_animates_until_their_next_turn() {
 }
 
 /// The Robot has a record and the Aura is gone. Karn's later +1 still sets the size:
-/// Gurmag Angler has mana value 7 and three counters. To be a target for Karn, it is
-/// Imprisoned in the Moon and an artifact through Mycosynth Lattice for a while.
+/// Smuggler's Copter has mana value 2 and three counters. Karn needs a noncreature
+/// artifact, and no card here stops a Robot from being a creature without the Aura. So
+/// the Robot effect is set aside while Karn's ability is used. Its record stays.
 #[test]
 fn issue1821_karn_after_the_aura_has_left_is_newer_than_the_robot() {
     for me in [P0, P1] {
         let mut state = start(me);
         emblem(&mut state, me);
-        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
-        let swift = reconfigure(&mut state, me, angler);
-        emblem_targets(&mut state, angler);
+        let copter = put(&mut state, me, "Smuggler's Copter", Zone::Battlefield);
+        let swift = reconfigure(&mut state, me, copter);
+        emblem_targets(&mut state, copter);
         disenchant(&mut state, me, swift);
-        assert_animated(&state, angler, &[Subtype::Robot], 3);
+        assert_animated(&state, copter, ROBOT, 3);
         pass_until(&mut state, |state| state.step == Step::Main2);
-        let target = [Target::Object(angler)];
-        let moon = enter(
-            &mut state,
-            me,
-            "Imprisoned in the Moon",
-            (&[ManaColor::U], 2),
-            &target,
-        );
-        enter(&mut state, me, "Mycosynth Lattice", (&[], 6), &[]);
+        let vintage = &mut state.eternal_v1.as_mut().unwrap().vintage;
+        let robots = std::mem::take(&mut vintage.robots);
+        assert_eq!(robots.len(), 1);
         for mut state in both(&state) {
-            karn_animates(&mut state, me, angler);
-            disenchant(&mut state, me, moon);
+            assert!(!is(&state, copter, CardType::Creature));
+            karn_animates(&mut state, me, copter);
+            let vintage = &mut state.eternal_v1.as_mut().unwrap().vintage;
+            vintage.robots = robots.clone();
             for mut state in both(&state) {
-                assert_animated(&state, angler, &[Subtype::Robot], 10);
+                assert_animated(&state, copter, ROBOT, 5);
                 pass_until(&mut state, |state| state.active_player != me);
                 pass_until(&mut state, |state| state.active_player == me);
-                assert_animated(&state, angler, &[Subtype::Robot], 3);
+                assert_animated(&state, copter, ROBOT, 3);
             }
         }
     }
 }
 
 /// The other way round: Karn has a record, the Aura is gone, and the emblem comes later.
-/// The Robot is a 0/0 with three counters, also while Karn's effect lasts. Imprisoned in
-/// the Moon and Mycosynth Lattice make Gurmag Angler a noncreature artifact for a while,
-/// or the emblem would only add counters.
+/// The Robot is a 0/0 with three counters, also while Karn's effect lasts. That effect is
+/// set aside while the emblem's ability resolves, or it would only add counters.
 #[test]
 fn issue1821_a_robot_after_the_aura_has_left_is_newer_than_karn() {
     for me in [P0, P1] {
         let mut state = start(me);
         emblem(&mut state, me);
-        let angler = put(&mut state, me, "Gurmag Angler", Zone::Battlefield);
-        let swift = reconfigure(&mut state, me, angler);
-        karn_animates(&mut state, me, angler);
+        let copter = put(&mut state, me, "Smuggler's Copter", Zone::Battlefield);
+        let swift = reconfigure(&mut state, me, copter);
+        karn_animates(&mut state, me, copter);
         disenchant(&mut state, me, swift);
-        let target = [Target::Object(angler)];
-        let moon = enter(
-            &mut state,
-            me,
-            "Imprisoned in the Moon",
-            (&[ManaColor::U], 2),
-            &target,
-        );
-        enter(&mut state, me, "Mycosynth Lattice", (&[], 6), &[]);
+        assert_animated(&state, copter, &[Subtype::Vehicle], 2);
+        let vintage = &mut state.eternal_v1.as_mut().unwrap().vintage;
+        let karn_animated = std::mem::take(&mut vintage.karn_animated);
+        assert_eq!(karn_animated.len(), 1);
         for mut state in both(&state) {
-            emblem_targets(&mut state, angler);
-            disenchant(&mut state, me, moon);
+            assert_vehicle(&state, copter);
+            emblem_targets(&mut state, copter);
+            assert_eq!(state.active_player, me);
+            let vintage = &mut state.eternal_v1.as_mut().unwrap().vintage;
+            vintage.karn_animated = karn_animated.clone();
             for mut state in both(&state) {
-                assert_eq!(power_toughness(&state, angler), (3, 3));
-                assert_animated(&state, angler, &[Subtype::Robot], 3);
+                assert_animated(&state, copter, ROBOT, 3);
                 pass_until(&mut state, |state| state.active_player != me);
+                assert_animated(&state, copter, ROBOT, 3);
                 pass_until(&mut state, |state| state.active_player == me);
-                assert_animated(&state, angler, &[Subtype::Robot], 3);
+                assert_animated(&state, copter, ROBOT, 3);
             }
         }
     }
