@@ -820,6 +820,7 @@ fn issue1734_a_shuffled_raptor_still_exiles_for_its_hand_cast() {
         assert_eq!(rows_at(&state, "/eternal_v1/e5b/hand_casts"), 1);
         let label = format!("Amped Raptor, {me:?}");
         for (at, mut game, _) in with_loaded_games(&state, &lists, &label, []) {
+            assert_eq!(game.stack.len(), 1, "{at}");
             assert!(game.exile.is_empty(), "{at}");
             settle(&mut game, &[]);
             assert_eq!(crate::eternal_cards_v1::energy(&game, me), 2, "{at}");
@@ -910,25 +911,36 @@ fn issue1750_a_waiting_spell_does_not_identify_the_copy_that_had_a_name() {
             cast(&mut state, me, first, mana, &[]);
             put(&mut state, first, Zone::Graveyard);
             settle(&mut state, &[]);
-            let mut games = paired_draws(&state, me, first);
             let label = format!("{name} on the stack, {me:?}");
-            for game in &mut games {
-                let card = in_hand(game, me, name);
-                float(game, me, mana);
-                act(game, Action::CastSpell(card)).unwrap();
-                pass_with_spell(game, me, card);
-                assert_eq!(rows_at(game, path), 1, "{label}");
-            }
+            let games = paired_draws(&state, me, first).map(|mut game| {
+                // The caster has priority after Timetwister, before casting
+                // the card they drew. Only the caster tracks their hand.
+                let card = in_hand(&game, me, name);
+                float(&mut game, me, mana);
+                let marks = cast_mark(&mut game, me, card);
+                act(&mut game, Action::CastSpell(card)).unwrap();
+                pass_with_spell(&mut game, me, card);
+                assert_eq!(rows_at(&game, path), 1, "{label}");
+                (game, marks)
+            });
             for viewer in [me.opponent(), me] {
                 for (mode, export) in EXPORT_MODES {
                     let at = format!("{label}, {viewer:?}, {mode}");
-                    let [a, b] = games.each_ref().map(|game| {
-                        export(&token_input(game, viewer, &lists)).map(|out| {
+                    let [a, b] = games.each_ref().map(|(game, marks)| {
+                        let mut input = token_input(game, viewer, &lists);
+                        if viewer == me && mode != "v1" {
+                            assert_export_refused(
+                                export(&input),
+                                RefusalCodeV1::R1,
+                                crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL,
+                                &at,
+                            );
+                            input.marks = Some(marks);
+                        }
+                        export(&input).map(|out| {
                             assert_eq!(rows_at(&out.state, path), 0, "{at}");
-                            let payload =
-                                PayloadV1::new(&out, &import_template(), viewer, 0).unwrap();
-                            let loaded = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
-                            let mut played = loaded.game_state().clone();
+                            let mut played = super::super::timestamps::imported(&out, viewer, &at);
+                            assert_eq!(played.stack.len(), 1, "{at}");
                             settle(&mut played, &[]);
                             assert_eq!(rows_at(&played, path), 1, "{at}");
                             out.bytes
@@ -964,6 +976,7 @@ fn issue1734_waiting_explosives_still_destroy_the_one_mana_creature() {
         assert_eq!(state.objects.get(card).zone, Zone::Graveyard);
         let label = format!("Explosives waiting, {me:?}");
         for (at, mut game, [target]) in with_loaded_games(&state, &lists, &label, [elves]) {
+            assert_eq!(game.stack.len(), 1, "{at}");
             assert_eq!(game.objects.get(target).zone, Zone::Battlefield, "{at}");
             settle(&mut game, &[]);
             assert_eq!(game.objects.get(target).zone, Zone::Graveyard, "{at}");

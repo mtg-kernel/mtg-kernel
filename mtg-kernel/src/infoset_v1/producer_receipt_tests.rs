@@ -206,13 +206,32 @@ fn check_games(games: &[Game], lists: &[Vec<u16>; 2], label: &str, picks: &[Obje
 }
 
 /// The games look the same to `viewer`, so versions 2 to 4 give the same
-/// bytes for all of them.
-fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+/// bytes for all of them. If `between` separates two departures from
+/// hand, also check the exact refusal without that decision.
+fn check_alike(
+    games: &[&GameState],
+    lists: &[Vec<u16>; 2],
+    viewer: PlayerId,
+    label: &str,
+    between: Option<&[(usize, usize)]>,
+) {
     for (mode, export) in &EXPORT_MODES[1..] {
         let at = format!("{label}, {mode}, {viewer:?}");
         let bytes: Vec<_> = games
             .iter()
-            .map(|game| export(&token_input(game, viewer, lists)))
+            .map(|game| {
+                let mut input = token_input(game, viewer, lists);
+                if let Some(marks) = between {
+                    assert_export_refused(
+                        export(&input),
+                        RefusalCodeV1::R1,
+                        crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL,
+                        &at,
+                    );
+                    input.marks = Some(marks);
+                }
+                export(&input)
+            })
             .map(|out| out.unwrap_or_else(|error| panic!("{at}: {error:?}")).bytes)
             .collect();
         for (index, other) in bytes.iter().enumerate() {
@@ -248,7 +267,7 @@ fn check_hidden_land(
         }
         let mut other = deal(me, &mine, &theirs).0;
         reach(&mut other);
-        check_alike(&[&state, &other], &lists, viewer, label);
+        check_alike(&[&state, &other], &lists, viewer, label, None);
     }
 }
 
@@ -438,7 +457,7 @@ fn issue1728_show_and_tell_resolves_in_every_export() {
                 act(&mut state, Action::Pass).unwrap();
             };
             if let Some(other) = &declined {
-                check_alike(&[&state, other], &lists, me.opponent(), &label);
+                check_alike(&[&state, other], &lists, me.opponent(), &label, None);
             }
             for (mode, export) in &EXPORT_MODES[1..] {
                 for viewer in BOTH {
@@ -720,8 +739,13 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                 put(&mut state, card, Zone::Graveyard);
                 let mut seen = Vec::new();
                 if producer == ANIMATE {
+                    // The owner sees two departures from hand, to the library
+                    // and to the stack. Their choice to cast separates them.
+                    float(&mut state, me, &BLACK);
+                    let marks = cast_mark(&mut state, me, source);
                     let [spell, trigger] = animate(&mut state, me, source, card);
-                    seen.extend([("the spell waits", spell), ("the trigger waits", trigger)]);
+                    seen.push(("the spell waits", spell, Some(marks)));
+                    seen.push(("the trigger waits", trigger, None));
                     cast_free(&mut state, me, PETAL);
                     put(&mut state, source, Zone::Hand);
                     settle(&mut state, &[]);
@@ -730,13 +754,13 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                     put(&mut state, elves, Zone::Battlefield);
                     let ability = Action::ActivateAbility(source, 0);
                     announce(&mut state, me, ability, &[], &[card, elves]);
-                    seen.push(("the ability waits", state.clone()));
+                    seen.push(("the ability waits", state.clone(), None));
                     settle(&mut state, &[]);
                 }
                 assert_eq!(state.objects.get(source).zone, Zone::Hand);
-                seen.push(("back in hand", state.clone()));
+                seen.push(("back in hand", state.clone(), None));
                 pass_turns(&mut state, 2, &[]);
-                seen.push(("two turns later", state));
+                seen.push(("two turns later", state, None));
                 seen
             };
             let same_to_opponent = vec![
@@ -744,14 +768,23 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                 world(&both, &theirs, true),
                 world(&one, &theirs, true),
             ];
-            // Only one copy leaves the owner's hand. After two, no export could
-            // name the one that is being cast.
+            // The owner sees the same hand and makes the same decisions.
+            // Only the opponent's hidden cards differ.
             let same_to_me = vec![world(&one, &theirs, true), world(&one, &others, true)];
             for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
-                for (position, (when, _)) in worlds[0].iter().enumerate() {
+                for (position, (when, _, marks)) in worlds[0].iter().enumerate() {
                     let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
                     let label = format!("{producer}, {when}, owner {me:?}");
-                    check_alike(&games, &lists, viewer, &label);
+                    let between = if viewer == me {
+                        assert!(
+                            worlds.iter().all(|world| world[position].2 == *marks),
+                            "{label}"
+                        );
+                        marks.as_ref().map(|m| &m[..])
+                    } else {
+                        None
+                    };
+                    check_alike(&games, &lists, viewer, &label, between);
                 }
             }
         }

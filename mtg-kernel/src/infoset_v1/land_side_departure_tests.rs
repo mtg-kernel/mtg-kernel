@@ -118,9 +118,8 @@ fn issue1823_an_export_with_titanias_trigger_makes_the_elemental() {
 
 /// The note names a card that can go back to a hidden zone. Each version then
 /// exports or refuses the game as it does if only the opponent has a Titania,
-/// which leaves no note. Once the card is shuffled into the library, or in a hand
-/// that the viewer doesn't see, the exported note names a placeholder and not the
-/// card there.
+/// which leaves no note. Once Titania's trigger has resolved, the note is
+/// history. Even in a public graveyard the card has a new identity.
 #[test]
 fn issue1823_the_note_of_a_land_side_refuses_no_export() {
     for me in SEATS {
@@ -143,17 +142,19 @@ fn issue1823_the_note_of_a_land_side_refuses_no_export() {
                         let Ok(out) = export(&token_input(&state, viewer, &lists)) else {
                             return false;
                         };
+                        if to == Zone::Graveyard {
+                            let current = super::copied_permanent::number(&out, witch).unwrap();
+                            assert_eq!(out.state.objects.get(current).zone, to, "{at}");
+                        }
                         let notes = noted(&out.state);
                         assert_eq!(notes.len(), expected, "{at}");
                         for (object, zone_change_count) in notes {
                             let zone = out.state.objects.get(object).zone;
-                            // The opponent doesn't follow a card in `me`'s hand.
-                            let hidden = to == Zone::Library || (to == Zone::Hand && viewer != me);
-                            if hidden {
-                                assert_eq!((zone, zone_change_count), (Zone::Command, 0), "{at}");
-                            } else if to == Zone::Graveyard {
-                                assert_eq!(zone, Zone::Graveyard, "{at}");
-                            }
+                            assert!(
+                                matches!(out.handles[object.0 as usize], HandleV1::H { .. }),
+                                "{at}"
+                            );
+                            assert_eq!((zone, zone_change_count), (Zone::Command, 0), "{at}");
                         }
                         true
                     })

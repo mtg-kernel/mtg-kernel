@@ -141,7 +141,7 @@ fn each_export(
 /// The exported game after a payload round trip. The payload has to import. The
 /// game is read from its bytes, because a session passes by itself wherever a
 /// player can do nothing else.
-fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
+pub(super) fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
     let payload = PayloadV1::new(out, &import_template(), viewer, 0).expect("fresh surface");
     let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
     if let Err(e) = payload.import() {
