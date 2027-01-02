@@ -134,6 +134,7 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
 #[test]
 fn issue1728_exhume_returns_a_metamorph_killed_in_response() {
     use super::copied_permanent::{play_copy, reply_until};
+    use super::life_payment::decks;
 
     const BOLT: &str = "Lightning Bolt";
     let template = import_template();
@@ -143,11 +144,8 @@ fn issue1728_exhume_returns_a_metamorph_killed_in_response() {
             let donor = in_hand(game, them, ELVES);
             let card = in_hand(game, me, COPY);
             let spell = in_hand(game, me, EXHUME);
-            let bolt = in_hand(game, them, BOLT);
             put(game, donor, Zone::Battlefield);
             play_copy(game, me, card, donor);
-            // Both projections must keep the response in hand.
-            game.reveal_hand_card(me, them, bolt).unwrap();
             float(game, me, BLACK);
             float(game, them, &[(ManaColor::R, 1)]);
             act(game, Action::CastSpell(spell)).unwrap();
@@ -168,9 +166,13 @@ fn issue1728_exhume_returns_a_metamorph_killed_in_response() {
             assert_eq!(resolve_exhume(&mut game, me, false, true), card);
             answer(&game, me, EXHUME, false, true)
         };
-        let mine = [COPY, EXHUME];
-        let theirs = [ELVES, BOLT];
-        let (mut game, lists) = deal(me, &mine, &theirs);
+        // Legacy projections can refill the hidden hand. With one library
+        // slot and two Bolts, every projection still has a legal response.
+        let mine = [COPY, EXHUME, "Swamp", "Island", "Forest", "Forest"];
+        let theirs = [ELVES, BOLT, BOLT, "Mountain", "Plains", "Swamp"];
+        let lists = decks(me, &mine, &theirs);
+        let draws = [&ALTERNATE_THREE[..], &ALTERNATE_THREE[..4]].concat();
+        let mut game = copy_game_starting(&lists, &draws, me);
         wait(&mut game);
         let expected = play(game.clone());
         for viewer in BOTH {
@@ -184,7 +186,7 @@ fn issue1728_exhume_returns_a_metamorph_killed_in_response() {
                 assert_same_outcome(Next::Turns(1), &result, &expected, &at);
             }
         }
-        check_hidden_land_swap(me, &mine, &theirs, wait);
+        check_hidden_land_swap(me, &mine[..2], &theirs[..2], wait);
     }
 }
 
