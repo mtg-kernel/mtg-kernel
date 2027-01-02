@@ -652,39 +652,117 @@ fn issue1729_a_copy_of_an_uncast_metamorph_never_stops_an_export() {
     }
 }
 
-/// While the owner still chooses what the Metamorph copies, every
-/// export refuses, as before.
+fn open_copy(game: &mut GameState, me: PlayerId, route: Route, joint: bool) {
+    let card = in_hand(game, me, METAMORPH);
+    let spell = in_hand(game, me, route.card());
+    let donor = in_hand(game, me.opponent(), ELVES);
+    put(game, donor, Zone::Battlefield);
+    if route == Route::Reanimate {
+        put(game, card, Zone::Graveyard);
+        float(game, me, &[(ManaColor::B, 1)]);
+    } else {
+        float(game, me, &THREE);
+    }
+    let mut picks = vec![card];
+    if joint {
+        picks.push(in_hand(game, me.opponent(), "Sol Ring"));
+    }
+    act(game, Action::CastSpell(spell)).unwrap();
+    for _ in 0..20 {
+        let decision = advance_until_decision(game);
+        if matches!(&decision, Decision::ChooseEffectTargets { source, .. } if *source == card) {
+            return;
+        }
+        act(game, reply(&decision, &picks)).unwrap();
+    }
+    panic!("no Metamorph choice");
+}
+
+/// Both players see the entrants at the copy choice. Neither sees
+/// the other player's earlier hand menu or the remaining cards.
 #[test]
-fn issue1729_the_open_copy_choice_is_still_refused() {
+fn issue1729_the_open_copy_choice_plays_on_for_both_viewers() {
     for me in BOTH {
-        for route in [Route::ShowAndTell, Route::Reanimate] {
+        for (route, joint) in [
+            (Route::ShowAndTell, false),
+            (Route::ShowAndTell, true),
+            (Route::Reanimate, false),
+        ] {
             let mine = [METAMORPH, route.card()];
-            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", ELVES]);
-            let [card, spell] = mine.map(|name| in_hand(&state, me, name));
-            let donor = in_hand(&state, me.opponent(), ELVES);
-            put(&mut state, donor, Zone::Battlefield);
-            let mana: &[(ManaColor, u8)] = if route == Route::Reanimate {
-                put(&mut state, card, Zone::Graveyard);
-                &[(ManaColor::B, 1)]
-            } else {
-                &THREE
-            };
-            float(&mut state, me, mana);
-            act(&mut state, Action::CastSpell(spell)).unwrap();
-            loop {
-                let decision = advance_until_decision(&mut state);
-                let source = match &decision {
-                    Decision::ChooseEffectTargets { source, .. } => Some(*source),
-                    _ => None,
+            let theirs = ["Lightning Bolt", ELVES, "Sol Ring"];
+            let (mut state, lists) = deal(me, &mine, &theirs);
+            open_copy(&mut state, me, route, joint);
+            let play = |mut game: GameState, at: &str| {
+                assert!(crate::flat_policy_v6::copy_entry_admitted_v1(&game), "{at}");
+                let choice = advance_until_decision(&mut game);
+                let Decision::ChooseEffectTargets {
+                    player,
+                    source,
+                    legal_targets,
+                    ..
+                } = choice
+                else {
+                    panic!("{at}: {choice:?}");
                 };
-                if source == Some(card) {
-                    break;
+                assert_eq!(player, me, "{at}");
+                assert_eq!(shown(&game, source), METAMORPH, "{at}");
+                let [Target::Object(donor)] = legal_targets[..] else {
+                    panic!("{at}: {legal_targets:?}");
+                };
+                assert_eq!(shown(&game, donor), ELVES, "{at}");
+                act(&mut game, Action::ChooseEffectTarget(Target::Object(donor))).unwrap();
+                settle(&mut game, &[]);
+                assert_eq!(game.objects.get(source).zone, Zone::Battlefield, "{at}");
+                assert_eq!(shown(&game, source), ELVES, "{at}");
+                let mut other = game.players[me.opponent().index()].battlefield.iter();
+                assert_eq!(other.any(|&id| shown(&game, id) == "Sol Ring"), joint);
+            };
+            play(state.clone(), "original");
+            for viewer in BOTH {
+                for (mode, export) in EXPORT_MODES {
+                    let at = format!("{route:?}, {joint}, {me:?}, {viewer:?}, {mode}");
+                    let out = export(&token_input(&state, viewer, &lists));
+                    if mode == "v1" {
+                        assert_export_refused(out, RefusalCodeV1::R3, NAMED, &at);
+                        continue;
+                    }
+                    let out = out.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let loaded = super::super::timestamps::imported(&out, viewer, &at);
+                    if mode == "reveal_v4" && route == Route::ShowAndTell {
+                        check_public_entrants(&loaded, viewer, me, joint);
+                    }
+                    play(loaded, &at);
                 }
-                act(&mut state, reply(&decision, &[card])).unwrap();
             }
-            assert_no_export(&state, &lists, &format!("{route:?}, {me:?}"));
+            super::copied_permanent::check_hidden_land_swap(me, &mine, &theirs, |game| {
+                open_copy(game, me, route, joint);
+            });
         }
     }
+}
+
+/// The public selection gives exactly one name per entrant. Even a
+/// genuine card in the remaining hand is no part of that reveal.
+fn check_public_entrants(game: &GameState, viewer: PlayerId, me: PlayerId, joint: bool) {
+    use crate::infoset_v1::payload::validate_reveal_knowledge_v4;
+    for owner in BOTH {
+        let rows = game.known_hand_cards(owner.opponent(), owner);
+        let names: Vec<_> = rows.iter().map(|row| shown(game, row.object)).collect();
+        if owner == me {
+            assert_eq!(names, [METAMORPH]);
+        } else if joint {
+            assert_eq!(names, ["Sol Ring"]);
+        } else {
+            assert!(names.is_empty());
+        }
+    }
+    let mut altered = game.clone();
+    let land = if viewer == me { "Forest" } else { "Island" };
+    let card = in_hand(game, viewer, land);
+    altered
+        .reveal_hand_card(viewer.opponent(), viewer, card)
+        .unwrap();
+    assert!(validate_reveal_knowledge_v4(&altered, viewer).is_err());
 }
 
 /// A name chosen for a Meddling Mage has no place in an export yet.
