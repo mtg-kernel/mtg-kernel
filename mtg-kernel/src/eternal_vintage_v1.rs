@@ -1121,7 +1121,8 @@ pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
 
 /// What Metamorph copies of a face-down permanent (CR 707.2, 708.2a): the
 /// form without a name, never the hidden card. Without that form in the
-/// catalog, the game stops for the returned reason.
+/// catalog, the game stops for the returned reason, unless the caller has
+/// another form.
 pub(crate) fn anonymous_metamorph_def() -> Result<u16, crate::engine::UnsupportedMechanic> {
     use crate::engine::UnsupportedMechanic;
     let def = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH)
@@ -1191,9 +1192,17 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
 }
 
 /// CR 707.2 and 708.2. Stage just the public copiable values so that entry
-/// observers never see the hidden printing. The original stays face down.
-fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
-    let def = match anonymous_metamorph_def() {
+/// observers never see the hidden printing. The face-down `original` stays as
+/// it is. A catalog without Metamorph's own form gives the face-down form, which
+/// a Metamorph that isn't cast gets too. It is an artifact as every copy of
+/// Metamorph is.
+fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx, original: ObjectId) {
+    let form = anonymous_metamorph_def().or_else(|mechanic| {
+        crate::copy_entry_v1::face_down_copy_values(state, original)
+            .map(|values| values.card_def)
+            .ok_or(mechanic)
+    });
+    let def = match form {
         Ok(def) => def,
         Err(mechanic) => {
             state.engine.halted = Some((mechanic, ctx.source));
@@ -1298,7 +1307,7 @@ pub(crate) fn enter_as_copy(
         return;
     }
     if original.v4.face_down_v1.is_some() {
-        enter_anonymous_metamorph(state, ctx);
+        enter_anonymous_metamorph(state, ctx, copied.object);
         return;
     }
     let Some(values) = metamorph_copied_values(state, copied.object) else {

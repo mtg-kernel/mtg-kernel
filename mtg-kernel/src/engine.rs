@@ -1007,9 +1007,10 @@ pub enum UnsupportedMechanic {
     /// item being processed (`step_bound_v1`). Appended to preserve prior
     /// unsupported-state discriminants.
     StepBoundExceeded,
-    /// A Metamorph that was cast, or that Metamorphosis Fanatic returned,
-    /// chose a face-down permanent in a catalog without the face-up, nameless
-    /// copy definition. The source is the Metamorph.
+    /// A Metamorph that Metamorphosis Fanatic returned chose a face-down
+    /// permanent, or one that was cast chose a disguised permanent, in a
+    /// catalog without Metamorph's own nameless form. The source is the
+    /// Metamorph.
     AnonymousMetamorphOutsideCatalogV1,
     /// A game saved by an older program waits at "pay echo or sacrifice" where
     /// this one asks which damaging mana to use
