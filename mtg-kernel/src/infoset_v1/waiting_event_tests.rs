@@ -321,6 +321,120 @@ fn issue1731_erode_keeps_the_trigger_of_a_destroyed_copy() {
     check_erode(true, false, 1);
 }
 
+/// Escape Phlage, then put an Image of it and a second Ragavan into play
+/// together. The two legends are chosen separately but leave together.
+#[test]
+fn issue1731_the_image_keeps_both_entry_triggers_behind_two_legend_choices() {
+    use super::copied_permanent::{with_loaded_games, THREE};
+    const PHLAGE: &str = "Phlage, Titan of Fire's Fury";
+    const IMAGE: &str = "Phantasmal Image";
+    const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
+    const SHOW: &str = "Show and Tell";
+
+    // The original and the copy both aim at the opponent. For the original
+    // this also chooses the five cards exiled for escape.
+    fn resolve_phlage(game: &mut GameState, opponent: PlayerId) {
+        for _ in 0..40 {
+            let decision = advance_until_decision(game);
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } if game.stack.is_empty() => return,
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    Action::ChooseCostTarget(candidates[0])
+                }
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(opponent)),
+                _ => reply(&decision, &[], 0),
+            };
+            act(game, action).unwrap();
+        }
+        panic!("Phlage never resolved");
+    }
+
+    for me in BOTH {
+        let opponent = me.opponent();
+        let mine = [
+            PHLAGE, IMAGE, SHOW, "Forest", "Island", "Plains", "Swamp", "Mountain",
+        ];
+        let (mut state, lists) = deal(me, &mine, &[RAGAVAN, RAGAVAN]);
+        for _ in 0..3 {
+            propose_and_commit(&mut state, ProposedEvent::draw(me));
+        }
+        let phlage = in_hand(&state, me, PHLAGE);
+        let image = in_hand(&state, me, IMAGE);
+        let first = in_hand(&state, opponent, RAGAVAN);
+        put(&mut state, first, Zone::Battlefield);
+        let second = in_hand(&state, opponent, RAGAVAN);
+        for name in [PHLAGE, "Forest", "Island", "Plains", "Swamp", "Mountain"] {
+            let cost = in_hand(&state, me, name);
+            put(&mut state, cost, Zone::Graveyard);
+        }
+        finish(&mut state, &[], 0);
+        float(&mut state, me, &[(ManaColor::R, 2), (ManaColor::W, 2)]);
+        act(&mut state, Action::CastSpell(phlage)).unwrap();
+        resolve_phlage(&mut state, opponent);
+        assert_eq!(state.objects.get(phlage).zone, Zone::Battlefield);
+        assert_eq!(state.players[me.index()].life, 23);
+
+        cast_to_question(&mut state, me, SHOW, &THREE, &[image, second], entered);
+        let (is_image, candidates) =
+            crate::eternal_cube_c8b_v1::entry_copy_choice_v1(&state).unwrap();
+        assert!(is_image);
+        assert!(state
+            .engine
+            .event_log
+            .iter()
+            .any(|event| crate::trigger::battlefield_entry_object(event) == Some(image)));
+        let option = candidates.iter().position(|&id| id == phlage).unwrap() + 1;
+        act(&mut state, Action::ChooseEffectOption(option as u16)).unwrap();
+        let choice = advance_until_decision(&mut state);
+        assert!(
+            matches!(choice, Decision::ChooseLegendPermanent { player, .. } if player == me),
+            "{choice:?}"
+        );
+        let pending = state.pending_legend_rule_v1.as_ref().unwrap();
+        assert_eq!(pending.waiting_triggers().len(), 2);
+        assert!(!state.engine.event_log.iter().any(entered));
+        act(&mut state, Action::ChooseLegendPermanent(phlage)).unwrap();
+        let choice = advance_until_decision(&mut state);
+        assert!(
+            matches!(choice, Decision::ChooseLegendPermanent { player, .. } if player == opponent),
+            "{choice:?}"
+        );
+
+        let label = format!("second legend choice, {me:?}");
+        let ids = [phlage, image, first, second];
+        for (at, mut game, [original, copy, keep, lose]) in
+            with_loaded_games(&state, &lists, &label, ids)
+        {
+            // The first answer hasn't moved the Image. Its entry is already
+            // captured, so neither an unread entry nor a departure is pending.
+            assert_eq!(game.objects.get(copy).zone, Zone::Battlefield, "{at}");
+            assert_eq!(shown(&game, copy), PHLAGE, "{at}");
+            assert!(
+                !game.engine.event_log.iter().any(|e| entered(e) || left(e)),
+                "{at}"
+            );
+            let pending = game.pending_legend_rule_v1.as_ref().unwrap();
+            let waiting = pending.waiting_triggers();
+            assert_eq!(waiting.len(), 2, "{at}");
+            assert!(waiting.iter().all(|trigger| trigger.source == copy), "{at}");
+            let choice = advance_until_decision(&mut game);
+            assert!(
+                matches!(&choice, Decision::ChooseLegendPermanent { player, candidates }
+                if *player == opponent && candidates.contains(&keep) && candidates.contains(&lose)),
+                "{at}: {choice:?}"
+            );
+            act(&mut game, Action::ChooseLegendPermanent(keep)).unwrap();
+            resolve_phlage(&mut game, opponent);
+            assert_eq!(game.objects.get(original).zone, Zone::Battlefield, "{at}");
+            assert_eq!(game.objects.get(keep).zone, Zone::Battlefield, "{at}");
+            assert_eq!(game.objects.get(copy).zone, Zone::Graveyard, "{at}");
+            assert_eq!(game.objects.get(lose).zone, Zone::Graveyard, "{at}");
+            assert_eq!(game.players[me.index()].life, 26, "{at}");
+            assert_eq!(game.players[opponent.index()].life, 14, "{at}");
+        }
+    }
+}
+
 /// `own` has entered as the first copy of the game, and `me` has to choose what
 /// it copies. The first choice is `donor`: their own card in `from`, or a
 /// creature that the opponent puts in with it by Show and Tell. Their `others`
