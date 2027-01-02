@@ -1347,11 +1347,13 @@ pub(crate) fn capture_battlefield_copiable_values(
 /// What the copy effects on battlefield permanent `object` add to it. A copy of
 /// it has that too (CR 707.2, 707.9). A face-down permanent passes on nothing.
 pub(crate) fn copiable_exceptions(state: &GameState, object: ObjectId) -> C8bCopyModsV1 {
-    if !cfg!(feature = "eternal-fixtures")
-        || state
-            .objects
-            .try_get(object)
-            .is_none_or(|live| live.zone != crate::state::Zone::Battlefield)
+    // Standard has Reflection and Blue Sun's Twilight too. Only a token
+    // can carry Reflection's copiable haste without the Eternal cards.
+    if !cfg!(feature = "standard-magezero-fixtures")
+        || state.objects.try_get(object).is_none_or(|live| {
+            live.zone != crate::state::Zone::Battlefield
+                || (!cfg!(feature = "eternal-fixtures") && !live.v4.is_token)
+        })
     {
         return C8bCopyModsV1::default();
     }

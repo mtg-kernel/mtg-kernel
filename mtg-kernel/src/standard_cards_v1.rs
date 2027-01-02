@@ -2964,7 +2964,16 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 }
                 return created;
             }
-            if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
+            // In Standard the only copy modifier is haste, which Reflection
+            // already records with its delayed sacrifice below.
+            let created = if !cfg!(feature = "eternal-fixtures")
+                && crate::copy_entry_v1::copiable_haste(state, object)
+            {
+                create_staged_token_copy(state, object, ctx.controller, false)?
+            } else {
+                try_create_token_copy(state, object, ctx.controller)?
+            };
+            if let Some(token) = created {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
