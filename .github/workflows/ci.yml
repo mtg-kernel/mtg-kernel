@@ -1221,27 +1221,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Use the runner's persistent target directory
-        run: |
-          if [ -n "${MTG_CI_TARGET_ROOT:-}" ]; then
-            # Every Limited group builds the same feature set, so a runner
-            # keeps one target directory for all of them instead of one per
-            # group (sixteen full builds per runner).
-            target_dir="$MTG_CI_TARGET_ROOT/limited"
-            if [ "$RUNNER_OS" = Windows ]; then
-              target_dir="$(cygpath -w "$(cygpath -u "$MTG_CI_TARGET_ROOT")/limited")"
-            fi
-            printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
-            # With a persistent target directory, incremental compilation
-            # rebuilds only the changed parts of the mtg-kernel crate. It
-            # does not change program semantics. It holds more memory, so a
-            # runner with little of it sets MTG_CI_INCREMENTAL=false, as in
-            # rust-test-groups.
-            if [ "${MTG_CI_INCREMENTAL:-true}" != false ]; then
-              echo 'CARGO_PROFILE_RELEASE_INCREMENTAL=true' >> "$GITHUB_ENV"
-            fi
-          fi
-
       - name: Cache cargo registry
         if: runner.environment == 'github-hosted'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1293,6 +1272,31 @@ jobs:
           stamp=$(date +%s)
           find target -exec touch -d "@$stamp" {} +
 
+      # Keep this last setup step on both kinds of runner. Its default
+      # success check covers the hosted download and unpack, while
+      # self-hosted runners prepare their own target directory.
+      - name: Use the runner's persistent target directory
+        id: limited_setup
+        run: |
+          if [ -n "${MTG_CI_TARGET_ROOT:-}" ]; then
+            # Every Limited group builds the same feature set, so a runner
+            # keeps one target directory for all of them instead of one per
+            # group (sixteen full builds per runner).
+            target_dir="$MTG_CI_TARGET_ROOT/limited"
+            if [ "$RUNNER_OS" = Windows ]; then
+              target_dir="$(cygpath -w "$(cygpath -u "$MTG_CI_TARGET_ROOT")/limited")"
+            fi
+            printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
+            # With a persistent target directory, incremental compilation
+            # rebuilds only the changed parts of the mtg-kernel crate. It
+            # does not change program semantics. It holds more memory, so a
+            # runner with little of it sets MTG_CI_INCREMENTAL=false, as in
+            # rust-test-groups.
+            if [ "${MTG_CI_INCREMENTAL:-true}" != false ]; then
+              echo 'CARGO_PROFILE_RELEASE_INCREMENTAL=true' >> "$GITHUB_ENV"
+            fi
+          fi
+
       # Cargo compiles these suites here, with the 60 programs of the crate
       # that the shared build leaves out: 8 of 16 minutes when the library
       # tests below ran in the same job (2026-12-22).
@@ -1301,7 +1305,7 @@ jobs:
         run: cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --test london_mulligans_v1 --test limited_session_v1 --test limited_priority_v1 --test limited_combat_v1 -- --nocapture
 
       - name: Validate FDN Limited gameplay
-        if: ${{ !cancelled() && matrix.group == 'limited-integration' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-integration' }}
         run: python python/tools/run_rust_integration_tests.py fdn_integration --features limited-fdn-fixtures
 
       # First, because a self-hosted machine builds the library here and the
@@ -1346,12 +1350,12 @@ jobs:
       # The bridge lockstep copy over every catalog deck, in the build where
       # Black Mage's Rod ends some Affinity games with an observation halt.
       - name: Check the bridge lockstep copy in the Limited build
-        if: ${{ !cancelled() && matrix.group == 'limited' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited' }}
         run: |
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures agent_bridge_flat_v4::
 
       - name: Validate new FDN family cores and owned consumers
-        if: ${{ !cancelled() && matrix.group == 'limited' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited' }}
         run: |
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures krenko_v1:: krenko_public_v1:: krenko_observation_v1:: rules_meaning_krenko_v1:: rl_session::krenko_v34:: zul_ashur_v1:: heraldic_banner_v1:: banner_observation_v1:: rules_meaning_heraldic_banner_v1:: rl_session::banner_v36:: effect::inspiration_resolution_v1:: inspiration_observation_v1:: rules_meaning_inspiration_v1:: rl_session::inspiration_v37:: controlled_creature_grants_v1:: twinflame_tyrant_v1:: twinflame_observation_v1:: rl_session::twinflame_v38:: fishing_pole_v39:: fishing_pole_public_v39:: fishing_pole_observation_v39:: rules_meaning_fishing_pole_v39:: rl_session::fishing_pole_v39:: game_outcome_protection_v1:: game_outcome_protection_public_v1:: game_outcome_observation_v41:: rules_meaning_game_outcome_protection_v1:: rl_session::game_outcome_v41:: ajani_full_v42:: ajani_public_v42:: rules_meaning_ajani_v42:: rl_session::ajani_v42:: faebloom_trick_v43:: faebloom_public_v43:: rules_meaning_faebloom_v43:: rl_session::faebloom_v43:: fake_your_own_death_v50::
 
@@ -1383,7 +1387,7 @@ jobs:
       # stalled check cannot use up the job's 120 (seven steps, at most 105).
       # V5 keeps its own job.
       - name: Validate Limited common server and Python client
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures limited_common_session_v1::
@@ -1396,7 +1400,7 @@ jobs:
           MTG_LIMITED_COMMON_TIMING_V1=1 python -m cProfile -s cumulative python/tools/check_limited_common_client_v1.py --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_common_env$binary_suffix"
 
       - name: Validate current Limited V2 server and complete Fake consumers
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures fake_full_engine_admission_v1_tests:: rl_session::fake_v50:: human_bo3_v1::fake_v50:: limited_common_session_v2::
@@ -1408,7 +1412,7 @@ jobs:
           MTG_LIMITED_COMMON_TIMING_V2=1 python python/tools/check_limited_common_client_v2.py --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_common_env_v2$binary_suffix"
 
       - name: Validate Ravenous V51 consumers and Limited V3 process
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures ravenous_full_engine_admission_v1_tests:: elenda_public_v52:: rl_session::elenda_v52:: human_bo3_v1::elenda_v52:: limited_elenda_session_v4:: rules_meaning_elenda_v52:: state::soul_counter_storage_v1_tests:: event::soul_placement_primitive_v1_tests:: event::ravenous_amulet_paid_future_tests:: soul_transfer_preserves_value_restore_and_overflow_refusal soul_counters_v1:: ravenous_observation_v51:: rl_session::ravenous_v51:: limited_common_session_v3::
@@ -1420,7 +1424,7 @@ jobs:
           MTG_LIMITED_COMMON_TIMING_V3=1 python python/tools/check_limited_common_client_v3.py --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_common_env_v3$binary_suffix"
 
       - name: Validate Limited V4 Elenda process
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           binary_suffix=""
@@ -1431,7 +1435,7 @@ jobs:
           MTG_LIMITED_ELENDA_TIMING_V4=1 python python/tools/check_limited_elenda_client_v4.py --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_elenda_env_v4$binary_suffix"
 
       - name: Validate Prepared V57 consumers and Limited V5 process
-        if: ${{ !cancelled() && matrix.group == 'limited-v5' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-v5' }}
         run: |
           binary_suffix=""
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1447,7 +1451,7 @@ jobs:
 
       # Six minutes of whole matches, so not in the job above.
       - name: Validate the Limited match process
-        if: ${{ !cancelled() && matrix.group == 'limited-match' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-match' }}
         run: |
           binary_suffix=""
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1458,7 +1462,7 @@ jobs:
           python python/tools/limited_match_v1.py draftzero --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_match_v1$binary_suffix"
 
       - name: Validate successor Limited V6 process plumbing
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           binary_suffix=""
@@ -1472,7 +1476,7 @@ jobs:
           python "python/tools/$client" --binary "${CARGO_TARGET_DIR:-target}/release/$binary$binary_suffix"
 
       - name: Validate successor Limited V7 process plumbing
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           binary_suffix=""
@@ -1486,7 +1490,7 @@ jobs:
           python "python/tools/$client" --binary "${CARGO_TARGET_DIR:-target}/release/$binary$binary_suffix"
 
       - name: Validate successor Limited V8 process plumbing
-        if: ${{ !cancelled() && matrix.group == 'limited-protocols' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-protocols' }}
         timeout-minutes: 15
         run: |
           binary_suffix=""
@@ -1507,7 +1511,7 @@ jobs:
       # Ten shards: with eight, the longest shard ran 37 and 43 minutes in the
       # two runs of 2026-11-18 and ended near minute 60 and 65.
       - name: Validate complete current mixed model and Human subtrees
-        if: ${{ !cancelled() && startsWith(matrix.group, 'limited-model') }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && startsWith(matrix.group, 'limited-model') }}
         run: |
           shard=0
           if [ '${{ matrix.group }}' != limited-model ]; then
@@ -1524,7 +1528,7 @@ jobs:
       # retaining a sample with an unambiguous native producer. The inventory
       # scanner excludes this exact covered name from the following step.
       - name: Validate Drakuseth attack and retain its actual event sample
-        if: ${{ !cancelled() && matrix.group == 'limited-only' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && matrix.group == 'limited-only' }}
         env:
           MTG_EVENT_SAMPLES_V1: ${{ github.workspace }}/fdn-event-samples
         run: |
@@ -1545,7 +1549,8 @@ jobs:
       # Four shards use median case times from three hosted Linux runs
       # on 2026-12-22 (50977059305, 50982052135 and 50982354261).
       - name: Download the default-feature library case list
-        if: ${{ !cancelled() && (startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') }}
+        id: limited_list
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && (startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           # A partial retry keeps the list of the prior attempt; the step
@@ -1555,7 +1560,7 @@ jobs:
           path: limited-default-list
 
       - name: Validate every other Limited-only library case
-        if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && steps.limited_list.outcome == 'success' && startsWith(matrix.group, 'limited-only') }}
         run: |
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             export CARGO_BUILD_JOBS=2
@@ -1579,7 +1584,7 @@ jobs:
       # failures (#1168) and the families bound to the default (Pauper)
       # catalog left out by name prefix, each with its reason.
       - name: Validate the shared library cases under Limited
-        if: ${{ !cancelled() && matrix.group == 'limited-shared' }}
+        if: ${{ !cancelled() && steps.limited_setup.outcome == 'success' && steps.limited_list.outcome == 'success' && matrix.group == 'limited-shared' }}
         run: |
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             export CARGO_BUILD_JOBS=2
