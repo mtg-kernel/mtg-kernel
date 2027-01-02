@@ -1363,6 +1363,80 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
     }
 }
 
+/// Remove the mana between announcement and payment so the engine
+/// takes back the cast and publishes a stack return without a move.
+fn withdraw(game: &mut GameState, me: PlayerId, first: ObjectId, mana: &[(ManaColor, u8)]) {
+    float(game, me, mana);
+    let before = game.objects.get(first).zone_change_count;
+    act(game, Action::CastSpell(first)).unwrap();
+    assert_eq!(game.objects.get(first).zone, Zone::Stack);
+    assert!(game.engine.pending_cast.is_some());
+    game.players[me.index()].mana_pool.fill(0);
+    settle(game, &[]);
+    assert_eq!(game.objects.get(first).zone, Zone::Hand);
+    assert_eq!(game.objects.get(first).zone_change_count, before + 2);
+}
+
+#[test]
+fn issue1750_duress_does_not_identify_the_needle_cast_again() {
+    let needle = "Pithing Needle";
+    let chain = "Chain of Vapor";
+    for me in BOTH {
+        let viewer = me.opponent();
+        let hand = [needle, needle, chain, "Lotus Petal", BOLT];
+        let (mut game, lists) = deal(viewer, &["Duress"], &hand);
+        let duress = in_hand(&game, viewer, "Duress");
+        let bolt = in_hand(&game, me, BOLT);
+        float(&mut game, viewer, &[(ManaColor::B, 1)]);
+        act(&mut game, Action::CastSpell(duress)).unwrap();
+        let target = advance_until_decision(&mut game);
+        assert!(
+            matches!(target, Decision::ChooseTargets { .. }),
+            "{target:?}"
+        );
+        act(&mut game, Action::ChooseTarget(Target::Player(me))).unwrap();
+        resolve(&mut game, &[bolt]);
+        assert_eq!(game.objects.get(bolt).zone, Zone::Graveyard);
+        pass_turns(&mut game, 1, &[]);
+        assert!(discard_rows(&game).is_empty());
+
+        let cards = all_in_hand(&game, me, needle);
+        assert_eq!(cards.len(), 2);
+        for withdrawn in [false, true] {
+            let mut game = game.clone();
+            if withdrawn {
+                withdraw(&mut game, me, cards[0], &ONE);
+            }
+            cast(&mut game, me, cards[0], &ONE, &[]);
+            let bounce = in_hand(&game, me, chain);
+            cast(&mut game, me, bounce, &[(ManaColor::U, 1)], &[cards[0]]);
+            assert_eq!(game.objects.get(cards[0]).zone, Zone::Hand);
+            let games = [0, 1].map(|index| {
+                let mut game = game.clone();
+                cast(&mut game, me, cards[index], &ONE, &[]);
+                assert_eq!(rows_at(&game, "/eternal_v1/lurrus/needle_names"), index + 1);
+                cast_free(&mut game, me, "Lotus Petal");
+                game
+            });
+            let label = format!("Duress, {me:?}, withdrawn {withdrawn}");
+            if withdrawn {
+                for game in &games {
+                    for (_, export) in EXPORT_MODES {
+                        assert_export_refused(
+                            export(&token_input(game, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &label,
+                        );
+                    }
+                }
+            } else {
+                check_alike(&games.each_ref(), &lists, viewer, &label);
+            }
+        }
+    }
+}
+
 /// A failed payment returns the first copy without a committed move. Cast
 /// it, bounce it, then discard it or the other copy at cleanup.
 fn withdrawn_cleanup(
@@ -1379,17 +1453,9 @@ fn withdrawn_cleanup(
     theirs[if other_hand { 4 } else { 11 }] = "Mountain";
     let (mut game, lists) = deal(me, &mine, &theirs);
     let first = in_hand(&game, me, name);
-    // Remove the mana between announcement and payment so that the
-    // engine takes back the cast and publishes the hand reveal itself.
     let blue = [(ManaColor::U, 1)];
     let mana = if name == TALENT { &blue } else { &ONE };
-    float(&mut game, me, mana);
-    let before = game.objects.get(first).zone_change_count;
-    act(&mut game, Action::CastSpell(first)).unwrap();
-    game.players[me.index()].mana_pool.fill(0);
-    settle(&mut game, &[]);
-    assert_eq!(game.objects.get(first).zone, Zone::Hand);
-    assert_eq!(game.objects.get(first).zone_change_count, before + 2);
+    withdraw(&mut game, me, first, mana);
     cast(&mut game, me, first, mana, &[]);
     let path = if name == TALENT {
         let bolt = in_hand(&game, me, BOLT);
