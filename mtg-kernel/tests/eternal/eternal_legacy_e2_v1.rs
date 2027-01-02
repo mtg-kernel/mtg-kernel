@@ -1624,14 +1624,16 @@ fn tamiyo_minus_seven_draws_half_the_library_and_lifts_the_hand_size() {
 
 // ---- Pithing Needle opposite a double-faced card (#1828) ------------------------
 
+#[path = "eternal_legacy_e2_v1/other_name_cards.rs"]
+mod other_name_cards;
+
 fn restored(state: &GameState) -> GameState {
     serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
 }
 
-/// `me` casts Pithing Needle while the opponent controls `card`, turned to its
-/// back face by three draws if `third_draw`. Returns the game at the choice of
-/// a name, the opponent's card and the number of names offered.
-fn needle_opposite(me: PlayerId, card: &str, third_draw: bool) -> (GameState, ObjectId, u16) {
+/// `me`'s main phase while the opponent controls `card`, turned to its back
+/// face by three draws if `third_draw`.
+fn facing(me: PlayerId, card: &str, third_draw: bool) -> (GameState, ObjectId) {
     let mut state = islands();
     state.active_player = me;
     state.priority_player = me;
@@ -1644,6 +1646,13 @@ fn needle_opposite(me: PlayerId, card: &str, third_draw: bool) -> (GameState, Ob
     }
     let face = state.objects.get(card).v4.face_index;
     assert_eq!(face, u8::from(third_draw));
+    (state, card)
+}
+
+/// `me` casts Pithing Needle in the game of [`facing`]. Returns the game at the
+/// choice of a name, the opponent's card and the number of names offered.
+fn needle_opposite(me: PlayerId, card: &str, third_draw: bool) -> (GameState, ObjectId, u16) {
+    let (mut state, card) = facing(me, card, third_draw);
     let count = cast_needle(&mut state, me);
     (state, card, count)
 }

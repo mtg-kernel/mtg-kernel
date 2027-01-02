@@ -7662,6 +7662,78 @@ mod copied_permanent {
         }
     }
 
+    /// Disruptor Flute and Phyrexian Revoker name either face of the opponent's
+    /// Tamiyo, whose front face is up. Both players know the name, so it holds
+    /// in every export, and it stops her in the front case only (#1828).
+    #[test]
+    fn issue1828_flute_and_revoker_keep_either_name_in_every_export() {
+        use crate::eternal_sideboard_s1a_v1::statics::activation_allowed;
+        use crate::eternal_vintage_e7b_v1::statics::activations_prohibited;
+
+        let student = "Tamiyo, Inquisitive Student";
+        let id = def(student);
+        for me in BOTH {
+            for (namer, rows) in [
+                ("Disruptor Flute", "/eternal_v1/s1a/flute_names"),
+                ("Phyrexian Revoker", "/eternal_v1/e7b/revoker_names"),
+            ] {
+                let chosen = |state: &GameState| {
+                    let saved = serde_json::to_value(state).unwrap();
+                    saved.pointer(rows).unwrap()[0][1].clone()
+                };
+                let (mut state, lists) = deal(me, &[namer], &[student]);
+                let tamiyo = in_hand(&state, me.opponent(), student);
+                put(&mut state, tamiyo, Zone::Battlefield);
+                let card = in_hand(&state, me, namer);
+                cast_to_copy_choice(&mut state, me, card, &TWO, &[]);
+                if namer == "Disruptor Flute" {
+                    let mut letters = crate::eternal_vintage_v1::nameable_definitions().iter();
+                    let letter = letters.position(|ids| ids.contains(&id)).unwrap();
+                    act(&mut state, Action::ChooseEffectOption(letter as u16)).unwrap();
+                }
+                let decision = advance_until_decision(&mut state);
+                let Decision::ChooseEffectOption { option_count, .. } = decision else {
+                    panic!("{namer}, {me:?}: {decision:?}");
+                };
+                let games: Vec<_> = (0..option_count)
+                    .map(|option| {
+                        let mut state = state.clone();
+                        act(&mut state, Action::ChooseEffectOption(option)).unwrap();
+                        settle(&mut state, &[]);
+                        state
+                    })
+                    .collect();
+                for (name, stopped) in [
+                    (serde_json::json!(id), true),
+                    (serde_json::json!({ "back": id }), false),
+                ] {
+                    let label = format!("{namer}, {name} named, {me:?}");
+                    let check = |state: &GameState, at: &str| {
+                        assert_eq!(chosen(state), name, "{at}");
+                        let battlefield = &state.players[me.opponent().index()].battlefield;
+                        let [tamiyo] = battlefield.as_slice() else {
+                            panic!("{at}: {battlefield:?}");
+                        };
+                        let prohibited = !activation_allowed(state, *tamiyo)
+                            || activations_prohibited(state, *tamiyo);
+                        assert_eq!(prohibited, stopped, "{at}");
+                    };
+                    let game = games.iter().find(|&state| chosen(state) == name);
+                    let game = game.unwrap_or_else(|| panic!("{label}: not offered"));
+                    check(game, &label);
+                    for (mode, export) in &EXPORT_MODES[1..] {
+                        for viewer in BOTH {
+                            let at = format!("{label}, {mode}, {viewer:?}");
+                            let out = export(&token_input(game, viewer, &lists))
+                                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                            check(&out.state, &at);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The opponent's Tamiyo is a planeswalker. Pithing Needle names that face
     /// and stops her abilities, or names her front face and doesn't. Both
     /// players know the name, so it holds in every export: as it is, loaded
