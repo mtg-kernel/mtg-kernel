@@ -9039,6 +9039,12 @@ fn core_surface_action_candidates_fake_scoped_v50(
     accept_conqueror: bool,
     accept_fake: bool,
 ) -> Result<Vec<CoreSurfaceActionCandidateV1>> {
+    // No rows for an echo question from an older save that the engine refuses.
+    if crate::eternal_premodern_p2d_v1::waiting_question_source(state).is_some() {
+        return Err(RlContractError(
+            crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1.into(),
+        ));
+    }
     if accept_fake {
         crate::fake_your_own_death_v50::public_v50::capture(state)?;
     } else {

@@ -612,7 +612,20 @@ pub(crate) fn drive(
                 return Ok(false);
             };
             if !crate::engine::can_pay_effect_mana(controller, colors, generic, state) {
-                sacrifice(state, source, controller);
+                // Mana that deals damage to its controller is theirs to
+                // choose. After each such tap this leaf asks again.
+                match crate::eternal_premodern_p2d_v1::echo_mana_menu(
+                    controller,
+                    (colors, generic),
+                    &p2b(P2bOpV1::EchoUpkeepV1),
+                    p2b(P2bOpV1::SacrificeSourceV1),
+                    state,
+                ) {
+                    Some(menu) => push_frame(continuation, menu, &path),
+                    None => {
+                        sacrifice(state, source, controller);
+                    }
+                }
                 return Ok(false);
             }
             // "unless you pay its echo cost": paying is the first option.

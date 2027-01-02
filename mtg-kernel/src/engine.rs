@@ -1011,6 +1011,13 @@ pub enum UnsupportedMechanic {
     /// chose a face-down permanent in a catalog without the face-up, nameless
     /// copy definition. The source is the Metamorph.
     AnonymousMetamorphOutsideCatalogV1,
+    /// A game saved by an older program waits at "pay echo or sacrifice" where
+    /// this one asks which damaging mana to use
+    /// (`eternal_premodern_p2d_v1::waiting_question_source`). Only reported:
+    /// the game is read and not changed, so an older program can go on with
+    /// it. The source is the creature with echo. Appended to preserve prior
+    /// unsupported-state discriminants.
+    EchoQuestionNeedsDamagingTapV1,
 }
 
 /// Applies a session's optional `max_stack_objects` cap to a decision leaving
@@ -9102,11 +9109,36 @@ pub(crate) fn guarded_restore_check_v1<T>(
 /// printings or object references fall outside their tables before any other
 /// check reads them. A native game, or one whose restore checks already
 /// passed, skips it.
+///
+/// It then refuses a game that waits at an echo question this program no
+/// longer asks, by name (`ECHO_QUESTION_NEEDS_TAP_V1`), before the question is
+/// shown or answered. A native game never waits at one.
 pub(crate) fn restore_preflight_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    restore_ranges_v1(state)?;
+    match waiting_echo_question_v1(state)? {
+        Some(source) => Err((
+            source,
+            crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1.into(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The range half of [`restore_preflight_v1`], also for a world nested in a
+/// saved checkpoint, whose old question is never asked again.
+fn restore_ranges_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
     guarded_restore_check_v1(|| restore_value_ranges::validate(state))
+}
+
+fn waiting_echo_question_v1(state: &GameState) -> Result<Option<ObjectId>, (ObjectId, String)> {
+    guarded_restore_check_v1(|| {
+        Ok(crate::eternal_premodern_p2d_v1::waiting_question_source(
+            state,
+        ))
+    })
 }
 
 /// Time Stop's journal check replays the saved worlds its records decode
@@ -9118,12 +9150,13 @@ fn guarded_time_stop_validate_v1(state: &GameState) -> Result<(), String> {
 
 /// [`restore_preflight_v1`] for the decision entries: the refusal is a halt.
 pub(crate) fn restore_preflight_halt_v1(state: &GameState) -> Option<Decision> {
-    restore_preflight_v1(state)
-        .err()
-        .map(|(source, _)| Decision::Halted {
-            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-            source,
-        })
+    let (mechanic, source) =
+        match restore_ranges_v1(state).and_then(|()| waiting_echo_question_v1(state)) {
+            Ok(None) => return None,
+            Ok(Some(source)) => (UnsupportedMechanic::EchoQuestionNeedsDamagingTapV1, source),
+            Err((source, _)) => (UnsupportedMechanic::InvalidEffectContinuation, source),
+        };
+    Some(Decision::Halted { mechanic, source })
 }
 
 /// Check deserialized spells before the first decision or state mutation.
@@ -9143,7 +9176,7 @@ pub(crate) fn check_restored_world_v1(state: &GameState) -> Result<(), (ObjectId
     if !state.restored_cast_receipts_v1.0 {
         return Ok(());
     }
-    restore_preflight_v1(state)?;
+    restore_ranges_v1(state)?;
     guarded_restore_check_v1(|| check_restored_cast_receipts_v1(state))
 }
 
@@ -12725,12 +12758,57 @@ fn effect_mana_plan(
     state: &GameState,
     nonartifact_cast: bool,
 ) -> Option<EffectManaPlan> {
+    effect_mana_plan_with(player, colored, generic, state, nonartifact_cast, &[])
+}
+
+/// `effect_mana_plan` if the player also used some of `damaging`, taps the
+/// plan never makes by itself. Only for asking whether a cost is payable.
+fn effect_mana_plan_with(
+    player: PlayerId,
+    colored: &[mana::ManaColor],
+    generic: u8,
+    state: &GameState,
+    nonartifact_cast: bool,
+    damaging: &[DamagingTap],
+) -> Option<EffectManaPlan> {
     let pips = colored
         .iter()
         .copied()
         .map(mana::Pip::Colored)
         .collect::<Vec<_>>();
     let mut sources = mana::gather_sources(player, state);
+    for &DamagingTap {
+        source: id,
+        color,
+        amount,
+    } in damaging
+    {
+        match sources.iter_mut().find(|source| source.id == id) {
+            // What such a land (Ancient Tomb) can already be tapped for comes
+            // from another card and stays at one mana (`granted_colors`).
+            // Generic mana takes the first choice.
+            Some(source) if amount > 1 => {
+                source.choices.retain(|&choice| choice != color);
+                source.choices.insert(0, color);
+                source.yield_per_tap = amount;
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    source.granted_colors &= !(1 << color.pool_index());
+                }
+            }
+            Some(source) if source.choices.contains(&color) => {}
+            Some(source) => source.choices.push(color),
+            None => sources.push(mana::ManaSource {
+                id,
+                choices: vec![color],
+                yield_per_tap: amount,
+                #[cfg(feature = "eternal-fixtures")]
+                granted_colors: 0,
+                #[cfg(feature = "popular-202612-fixtures")]
+                tablet_double: false,
+            }),
+        }
+    }
     // Preserve every predecessor plan when floating mana/repeatable taps suffice.
     if let Some(ordinary) =
         mana::can_pay_owned_from_sources(&pips, generic, player, state, &sources, nonartifact_cast)
@@ -12812,6 +12890,140 @@ pub(crate) fn can_pay_effect_mana(
     state: &GameState,
 ) -> bool {
     effect_mana_plan(player, colored, generic, state, false).is_some()
+}
+
+/// A mana ability that taps its source and deals damage to the player who
+/// activates it.
+#[derive(Clone, Copy)]
+struct DamagingTap {
+    source: ObjectId,
+    color: mana::ManaColor,
+    /// How much mana it adds now.
+    amount: u8,
+}
+
+/// The damaging taps `player` can make now: a painland's or a Talisman's
+/// colors, and the first ability of a land such as Barbarian Ring or Ancient
+/// Tomb. A plan never uses them: the player has to choose the damage.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+fn damaging_taps(player: PlayerId, state: &GameState) -> Vec<DamagingTap> {
+    let amount_of = |ability: ManaAbilityDef| match ability.amount {
+        ManaAbilityAmountDef::Fixed(amount)
+            if ability.cost == ManaAbilityCostDef::TapSelf && ability.controller_damage > 0 =>
+        {
+            Some(amount)
+        }
+        _ => None,
+    };
+    let mut taps = Vec::new();
+    for &source in &state.players[player.index()].battlefield {
+        let Some(definition) = crate::full_text_v1::mana_definition(state, source) else {
+            continue;
+        };
+        let mut printed = Vec::new();
+        if let Some(amount) = definition.mana_ability_def.and_then(amount_of) {
+            let chosen = state.objects.get(source).mana_choice_color();
+            let colors = definition.primary_mana_ability_choices(chosen);
+            printed.extend(colors.into_iter().map(|color| (color, amount)));
+        }
+        for additional in definition.additional_mana_abilities {
+            let cost = additional.mana_cost;
+            if cost.generic != 0 || cost.x_count != 0 || !cost.pips.is_empty() {
+                continue;
+            }
+            if let Some(amount) = amount_of(additional.ability) {
+                printed.extend(additional.colors.iter().map(|&color| (color, amount)));
+            }
+        }
+        if printed.is_empty()
+            || !crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+        {
+            continue;
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(effect) = replaced_mana_v1::replacement(state, source) {
+            // Under Contamination the tap would not add the color it names.
+            if effect.applies(false) {
+                continue;
+            }
+            // Damping Sphere: two or more mana become one {C}, the color of
+            // the only ability here that adds more than one (Ancient Tomb).
+            printed.retain(|&(color, amount)| amount < 2 || color == mana::ManaColor::C);
+            for (_, amount) in &mut printed {
+                *amount = (*amount).min(1);
+            }
+        }
+        let choices = available_mana_ability_choices(player, source, state);
+        // If the action of a color uses an ability that another card gives the
+        // permanent, it is not this one and deals no damage.
+        let granted = payable_granted_mana_colors(state, source);
+        taps.extend(
+            printed
+                .into_iter()
+                .filter(|(color, _)| choices.contains(color) && !granted.contains(color))
+                .map(|(color, amount)| DamagingTap {
+                    source,
+                    color,
+                    amount,
+                }),
+        );
+    }
+    taps
+}
+
+/// The damaging taps that help `player` pay a cost `can_pay_effect_mana`
+/// refuses: after each of them the cost is payable, or is with more of them.
+/// Empty if the cost is payable without them, or not even with them. Reads
+/// only permanents and floating mana, never a hand.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn damaging_taps_for_effect_mana(
+    player: PlayerId,
+    colored: &[mana::ManaColor],
+    generic: u8,
+    state: &GameState,
+) -> Vec<(ObjectId, mana::ManaColor)> {
+    if can_pay_effect_mana(player, colored, generic, state) {
+        return Vec::new();
+    }
+    damaging_taps(player, state)
+        .into_iter()
+        .map(|tap| (tap.source, tap.color))
+        .filter(|&(source, color)| {
+            // Try the activation on a copy, so that what it adds besides its
+            // own mana (Wild Growth) counts too.
+            let mut trial = state.clone();
+            activate_damaging_tap(&mut trial, player, source, color).is_ok()
+                && !step_bound_v1::work_exceeded_v1(&trial)
+                && effect_mana_plan_with(
+                    player,
+                    colored,
+                    generic,
+                    &trial,
+                    false,
+                    &damaging_taps(player, &trial),
+                )
+                .is_some()
+        })
+        .collect()
+}
+
+/// Activates a damaging tap the player chose while an effect asks for mana
+/// (CR 605.3a, 608.2g). Triggers and state-based actions wait for the end of
+/// the resolution, as with a Treasure in `pay_effect_mana`.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn activate_damaging_tap(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: mana::ManaColor,
+) -> Result<(), String> {
+    if !damaging_taps(player, state)
+        .iter()
+        .any(|tap| tap.source == source && tap.color == color)
+    {
+        return Err(format!("{source} has no damaging tap for {color:?} now"));
+    }
+    activate_mana_ability_for_with_checkpoint(state, player, source, color, &[], false)
 }
 
 /// `can_pay_effect_mana` for the mana cost of casting a spell from a

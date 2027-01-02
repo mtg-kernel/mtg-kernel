@@ -1804,7 +1804,12 @@ P2a takes 209 upward). New primitives:
 - Echo (Avalanche Riders): entering records that the creature owes echo; the controller's next
   upkeep queues one trigger (a hook, so there is no trigger on later upkeeps) that offers
   paying {3}{R} (taken from the automatic mana planner, or the creature is sacrificed if it
-  cannot be paid) or sacrificing.
+  cannot be paid) or sacrificing. The planner never uses an ability that deals damage to the
+  player, such as a painland's colors, Barbarian Ring's {R} or Ancient Tomb's {C}{C}. If only
+  such a tap makes an echo cost payable, the player is asked at once which one to use, one option
+  per tap and sacrificing last, and after each tap again whether to pay. This holds for every card
+  with echo. A game that an older version saved at "pay or sacrifice" on such a board is refused
+  by name (`EchoQuestionNeedsDamagingTapV1`), unchanged.
 - Veteran Brawlers' restrictions read untapped lands when attackers and blockers are declared.
 - Pillage and Devoted Caretaker use new `StandardTargetV1` filters (an artifact or land; a
   permanent you control). Earthquake damages in one batch; Nova Cleric destroys in one batch.

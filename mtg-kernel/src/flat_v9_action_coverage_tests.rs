@@ -8635,5 +8635,8 @@ mod brainstorm_draw_count;
 #[path = "flat_v9_untap_choice_tests.rs"]
 mod untap_choice;
 
+#[path = "flat_v9_echo_tap_tests.rs"]
+mod echo_tap;
+
 #[path = "flat_v9_rules_99_tests.rs"]
 mod rules_99;

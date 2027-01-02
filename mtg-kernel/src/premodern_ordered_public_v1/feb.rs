@@ -36,7 +36,12 @@ pub use human::{
     FebHumanActionV1, FebHumanOrderV1, FebHumanOrderedV1, FebHumanSceneV1, FebHumanViewV1,
 };
 
+/// The frozen mirror's profile until #1793. Recordings of that time name it,
+/// and reset refuses it: their answers are bare ordinals, and where Karmic
+/// Guide's echo needs damaging mana the first ordinal meant "pay", not a tap.
 pub const PROFILE_V1: &str = "mtg-kernel-premodern-feb-ordered/v1";
+/// The frozen mirror's profile.
+pub const PROFILE_V2: &str = "mtg-kernel-premodern-feb-ordered/v2";
 pub const REGISTERED_PROFILE_V1: &str = "mtg-kernel-premodern-ordered-registered/v1";
 const ARCHETYPE: &str = "premodern-full-english-breakfast";
 const SNAPSHOT: &[u8] = include_bytes!(concat!(
@@ -372,7 +377,7 @@ fn visible_numeric_input(
 impl FebSessionV1 {
     pub fn profile(&self) -> &'static str {
         match self.profile {
-            OrderedProfileV1::Frozen => PROFILE_V1,
+            OrderedProfileV1::Frozen => PROFILE_V2,
             OrderedProfileV1::Registered => REGISTERED_PROFILE_V1,
         }
     }
