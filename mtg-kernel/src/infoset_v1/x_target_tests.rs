@@ -248,7 +248,11 @@ fn issue1780_only_the_targeted_incarnation_changes_sides() {
                             _ => None,
                         })
                         .collect();
-                    assert_eq!(linked, [row.v4.stack_item_id], "{label}, {mode}, {viewer:?}");
+                    assert_eq!(
+                        linked,
+                        [row.v4.stack_item_id],
+                        "{label}, {mode}, {viewer:?}"
+                    );
                 }
             }
         }

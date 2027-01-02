@@ -2272,7 +2272,9 @@ fn uncast_metamorphs_v1(
             // too. The current span already includes its own first move.
             let current = export.projection.current_span(copied);
             if let Some(now) = current.filter(|_| export.x_targets.contains(&(left, copied))) {
-                original.rows.extend((left + 1..now.start_event).filter(|&i| {
+                original
+                    .rows
+                    .extend((left + 1..now.start_event).filter(|&i| {
                     export.projection.event_observed[i].contains(&copied)
                         && matches!(&history[i], E::ZoneChange { object, .. } if *object == copied)
                 }));
