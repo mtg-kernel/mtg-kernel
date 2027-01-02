@@ -31,9 +31,14 @@ pub(crate) fn anonymous_blueprint_is_exact(card_def: u16) -> bool {
 /// CR 708.2. Each catalog admits its own blueprint by name. Sharing this
 /// check must not enable Self-Reflection or other FDN copy paths in Eternal.
 pub(crate) fn has_anonymous_creature_values(card_def: u16, types: &[CardType]) -> bool {
+    CARD_DEFS[card_def as usize].object_name.is_empty()
+        && has_plain_creature_values(card_def, types)
+}
+
+/// The same 2/2 without abilities, whatever the catalog calls it.
+pub(crate) fn has_plain_creature_values(card_def: u16, types: &[CardType]) -> bool {
     let def = &CARD_DEFS[card_def as usize];
-    def.object_name.is_empty()
-        && def.has_full_support()
+    def.has_full_support()
         && def.is_token
         && def.types == types
         && def.subtypes.is_empty()

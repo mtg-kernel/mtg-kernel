@@ -10,6 +10,10 @@ use crate::mana::ManaColor;
 use crate::rl::{ActionSemanticV1 as Semantic, TargetRefV1};
 use crate::state::{GameState, Target, Zone};
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "x_target_tests.rs"]
+mod x_targets;
+
 // Give the opponent a genuine response. Otherwise HarnessV2 can force
 // both passes and skip the exact decision being checked.
 fn response_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> GameState {
@@ -1772,6 +1776,10 @@ mod land_side_sacrifice_tests;
 mod uncast_metamorph;
 
 #[cfg(feature = "eternal-fixtures")]
+#[path = "copy_question_tests.rs"]
+mod copy_question;
+
+#[cfg(feature = "eternal-fixtures")]
 #[path = "land_side_departure_tests.rs"]
 mod land_side_departure_tests;
 
@@ -2190,6 +2198,114 @@ mod departed {
                 assert_eq!(state.players[me.index()].life, life, "{label}");
                 check(&state, &lists, &label, Next::Priority);
             }
+        }
+    }
+
+    /// `actor` aims `changer` at `spell` and turns it to the other player.
+    fn turn(state: &mut GameState, actor: PlayerId, changer: &str, spell: ObjectId) {
+        let generic = if changer == "Commandeer" { 5 } else { 3 };
+        let mana = [(ManaColor::U, 2), (ManaColor::C, generic)];
+        cast(state, actor, changer, &mana, Target::Object(spell));
+        pass(state, 2);
+        let face = Target::Player(actor.opponent());
+        act(state, Action::ChooseEffectTarget(face)).unwrap();
+        advance_until_decision(state);
+        let row = state.stack.iter().find(|row| row.source == spell);
+        assert_eq!(row.unwrap().targets, [face]);
+    }
+
+    /// `payer` is asked for {2} next. Every export plays on to that question
+    /// and past it, for both viewers, as the game itself does. Lightning Bolt
+    /// hits `face` if they pay.
+    fn check_two_mana(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        payer: PlayerId,
+        face: PlayerId,
+        label: &str,
+    ) {
+        for pay in [true, false] {
+            let label = format!("{label}, pay {pay}");
+            check(state, lists, &label, Next::Ward { pay });
+            let mut state = state.clone();
+            pass(&mut state, 2);
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::ChooseEffectBoolean { player, .. } if player == payer),
+                "{label}: {decision:?}"
+            );
+            act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+            pass_until_stack_empty(&mut state);
+            let life = state.players[face.index()].life;
+            assert_eq!(life, if pay { 17 } else { 20 }, "{label}");
+        }
+    }
+
+    /// The ward of Patchwork Automaton waits above `me`'s Lightning Bolt, which
+    /// Misdirection or Commandeer then turns to a player. `me` is asked to pay.
+    #[test]
+    fn issue1346_a_ward_whose_spell_was_changed_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for changer in ["Misdirection", "Commandeer"] {
+                let opponent = me.opponent();
+                let (mut state, lists) = game(
+                    me,
+                    &["Lightning Bolt", "Misdirection", "Island"],
+                    &["Patchwork Automaton", "Commandeer", "Counterspell"],
+                );
+                let automaton = card_id_by_name("Patchwork Automaton").unwrap();
+                let automaton = hand_card(&state, opponent, automaton);
+                put(&mut state, automaton, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                // The opponent keeps a response, so that no pass is forced.
+                let response = [(ManaColor::U, 2)];
+                float(&mut state, opponent, &response);
+                let red = [(ManaColor::R, 1)];
+                let aim = Target::Object(automaton);
+                let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+                let actor = if changer == "Commandeer" {
+                    pass(&mut state, 1);
+                    opponent
+                } else {
+                    me
+                };
+                turn(&mut state, actor, changer, bolt);
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+                assert_eq!(waiting, [bolt, automaton]);
+                float(&mut state, opponent, &response);
+                float(&mut state, me, &[(ManaColor::C, 2)]);
+                let label = format!("ward, {changer}, {me:?}");
+                check_two_mana(&state, &lists, me, actor.opponent(), &label);
+            }
+        }
+    }
+
+    /// The opponent aims Spell Pierce at `me`'s Lightning Bolt and then takes
+    /// the Bolt with Commandeer, so they are asked to pay for it.
+    #[test]
+    fn issue1346_a_commandeered_spell_that_must_be_paid_for_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Mountain", "Island"],
+                &["Spell Pierce", "Commandeer", "Counterspell"],
+            );
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Player(opponent);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            pass(&mut state, 1);
+            let blue = [(ManaColor::U, 1)];
+            let aim = Target::Object(bolt);
+            let pierce = cast(&mut state, opponent, "Spell Pierce", &blue, aim);
+            turn(&mut state, opponent, "Commandeer", bolt);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, pierce]);
+            // {2} for Spell Pierce and a response.
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+            float(&mut state, opponent, &mana);
+            let label = format!("Spell Pierce, {me:?}");
+            check_two_mana(&state, &lists, opponent, me, &label);
         }
     }
 
@@ -5319,7 +5435,18 @@ mod row_hashes {
                 settle(&mut state);
                 (state, lists)
             });
-            check_same_refusal(games, me, &format!("{me:?}"), after_a_reveal);
+            // A save without the reveal transcript still reaches the due trigger.
+            for (state, lists) in &games {
+                let mut legacy = state.clone();
+                legacy.reveal_meaning_v3 = Default::default();
+                for &(mode, export) in &EXPORT_MODES[..3] {
+                    let (code, detail) = after_a_reveal(mode);
+                    let out = export(&token_input(&legacy, me, lists));
+                    assert_export_refused(out, code, detail, &format!("{me:?}, {mode}"));
+                }
+            }
+            let withdrawn = |_: &str| (RefusalCodeV1::R2, super::past_rows::WITHDRAWN_DETAIL);
+            check_same_refusal(games, me, &format!("{me:?}"), withdrawn);
         }
     }
 
@@ -6644,6 +6771,52 @@ mod copied_permanent {
         (copy_game_starting(&lists, &draws, starting), lists)
     }
 
+    /// Exchange the fifth card in one hand with the top of its library.
+    /// The other player sees the same play and the same public decklists.
+    pub(super) fn check_hidden_land_swap(
+        me: PlayerId,
+        mine: &[&'static str],
+        theirs: &[&'static str],
+        play: impl Fn(&mut GameState),
+    ) {
+        let world = |swap: Option<PlayerId>| {
+            let cards = |player, hand: &[&'static str]| {
+                assert!(hand.len() <= 4);
+                let mut names = hand.to_vec();
+                names.resize(4, "Forest");
+                names.extend(["Plains", "Swamp"]);
+                if swap == Some(player) {
+                    names.swap(4, 5);
+                }
+                names
+            };
+            let (mut state, lists) = deal(me, &cards(me, mine), &cards(me.opponent(), theirs));
+            play(&mut state);
+            (state, lists)
+        };
+        let (state, lists) = world(None);
+        for viewer in BOTH {
+            let hidden = viewer.opponent();
+            let (other, _) = world(Some(hidden));
+            let has_plains = |game: &GameState| {
+                game.players[hidden.index()]
+                    .hand
+                    .iter()
+                    .any(|&id| shown(game, id) == "Plains")
+            };
+            assert!(has_plains(&state) && !has_plains(&other));
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let read = |game| {
+                    export(&token_input(game, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                        .bytes
+                };
+                assert!(read(&state) == read(&other), "{at}: revealed a hidden land");
+            }
+        }
+    }
+
     pub(super) fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
         propose_and_commit(state, ProposedEvent::zone_change(object, zone));
         assert_eq!(state.objects.get(object).zone, zone);
@@ -7239,6 +7412,99 @@ mod copied_permanent {
         check_copy(By::Metamorph, 1);
     }
 
+    /// Absorbing Man copied a Thespian's Stage that is a copy of Great Furnace, so
+    /// he has the ability that Stage keeps, and his saved copy says so. Every
+    /// export has that mark, and the loaded game can use the ability. The mark
+    /// is the only new thing in it, and a game without it has nothing new. It
+    /// tells a player nothing about the hidden cards of the other one.
+    #[test]
+    fn issue1557_absorbing_man_keeps_his_copied_ability_in_every_export() {
+        const MARK: &str = "copied_stage_ability";
+        fn saved_copy(state: &GameState) -> serde_json::Value {
+            let saved = serde_json::to_value(state).unwrap();
+            let copies = &saved["eternal_v1"]["c8c"]["absorbing_copies"];
+            assert_eq!(copies.as_array().unwrap().len(), 1);
+            copies[0].clone()
+        }
+        let man = By::AbsorbingMan.cards()[0];
+        let [stage, furnace] = By::Stage.cards();
+        let mine = [man, stage, "Swamp", "Mountain", "Plains"];
+        let my_others = [man, stage, "Plains", "Forest", "Swamp", "Mountain"];
+        let theirs = ["Lightning Bolt", furnace, "Swamp", "Mountain", "Plains"];
+        let their_others = [
+            "Island",
+            furnace,
+            "Swamp",
+            "Island",
+            "Mountain",
+            "Lightning Bolt",
+            "Plains",
+        ];
+        for me in BOTH {
+            let opponent = me.opponent();
+            let world = |mine: &[&str], theirs: &[&str]| {
+                let (mut state, lists) = deal(me, mine, theirs);
+                let [man, stage] = [man, stage].map(|name| in_hand(&state, me, name));
+                let [donor, swamp] = [furnace, "Swamp"].map(|name| in_hand(&state, opponent, name));
+                for card in [donor, swamp, stage, man] {
+                    put(&mut state, card, Zone::Battlefield);
+                }
+                reply_until(&mut state, &[], |state| state.priority_player == me);
+                activate(&mut state, me, stage, &TWO, &[donor]);
+                assert_eq!(shown(&state, stage), furnace);
+                pass_turns(&mut state, 1, &[stage]);
+                assert_eq!(state.active_player, me);
+                assert_eq!(shown(&state, man), furnace);
+                assert_eq!(saved_copy(&state)[MARK], true);
+                // The opponent keeps a response, so that no pass is forced.
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                (state, lists, [man, swamp])
+            };
+            let (state, lists, objects) = world(&mine, &theirs);
+            let label = format!("owner {me:?}");
+            check(&state, &lists, &label, Next::Turns(2));
+            let (other, ..) = world(&mine, &their_others);
+            check_alike(&[&state, &other], &lists, me, &label);
+            let (other, ..) = world(&my_others, &theirs);
+            check_alike(&[&state, &other], &lists, opponent, &label);
+
+            let mut unmarked = state.clone();
+            let eternal = unmarked.eternal_v1.as_mut().unwrap();
+            eternal.c8c.absorbing_copies[0].copied_stage_ability = false;
+            for &(mode, export) in modes(&state, &lists, &label) {
+                for viewer in BOTH {
+                    let at = format!("{label}, {mode}, {viewer:?}");
+                    let [with, without] = [&state, &unmarked]
+                        .map(|state| export(&token_input(state, viewer, &lists)).unwrap());
+                    let copy = saved_copy(&with.state);
+                    let host = number(&with, objects[0]).unwrap();
+                    assert_eq!(copy["host"]["object"], host.0, "{at}");
+                    assert_eq!(copy[MARK], true, "{at}");
+                    let named = [&with, &without]
+                        .map(|out| String::from_utf8_lossy(&out.bytes).matches(MARK).count());
+                    assert_eq!(named, [1, 0], "{at}");
+                    let mut cleared = with.state.clone();
+                    let eternal = cleared.eternal_v1.as_mut().unwrap();
+                    eternal.c8c.absorbing_copies[0].copied_stage_ability = false;
+                    assert_eq!(
+                        serde_json::to_value(&cleared).unwrap(),
+                        serde_json::to_value(&without.state).unwrap(),
+                        "{at}"
+                    );
+                }
+            }
+
+            let own = &CARD_DEFS[usize::from(def(furnace))].activated_abilities;
+            let kept = u8::try_from(own.len()).unwrap();
+            for (at, mut game, [man, swamp]) in with_loaded_games(&state, &lists, &label, objects) {
+                float(&mut game, me, &TWO);
+                act(&mut game, Action::ActivateAbility(man, kept)).unwrap();
+                settle(&mut game, &[swamp]);
+                assert_eq!(shown(&game, man), "Swamp", "{at}");
+            }
+        }
+    }
+
     /// `source` triggers when the next main phase of its controller begins. An
     /// export shows its earlier casts with placeholders of the same name in the
     /// command zone. They have no ability there, so every loaded game has that
@@ -7612,6 +7878,78 @@ mod copied_permanent {
                 check_exports(&both_stay, &lists, &label, Next::Turns(2), |mode, _| {
                     mode != "v1"
                 });
+            }
+        }
+    }
+
+    /// Disruptor Flute and Phyrexian Revoker name either face of the opponent's
+    /// Tamiyo, whose front face is up. Both players know the name, so it holds
+    /// in every export, and it stops her in the front case only (#1828).
+    #[test]
+    fn issue1828_flute_and_revoker_keep_either_name_in_every_export() {
+        use crate::eternal_sideboard_s1a_v1::statics::activation_allowed;
+        use crate::eternal_vintage_e7b_v1::statics::activations_prohibited;
+
+        let student = "Tamiyo, Inquisitive Student";
+        let id = def(student);
+        for me in BOTH {
+            for (namer, rows) in [
+                ("Disruptor Flute", "/eternal_v1/s1a/flute_names"),
+                ("Phyrexian Revoker", "/eternal_v1/e7b/revoker_names"),
+            ] {
+                let chosen = |state: &GameState| {
+                    let saved = serde_json::to_value(state).unwrap();
+                    saved.pointer(rows).unwrap()[0][1].clone()
+                };
+                let (mut state, lists) = deal(me, &[namer], &[student]);
+                let tamiyo = in_hand(&state, me.opponent(), student);
+                put(&mut state, tamiyo, Zone::Battlefield);
+                let card = in_hand(&state, me, namer);
+                cast_to_copy_choice(&mut state, me, card, &TWO, &[]);
+                if namer == "Disruptor Flute" {
+                    let mut letters = crate::eternal_vintage_v1::nameable_definitions().iter();
+                    let letter = letters.position(|ids| ids.contains(&id)).unwrap();
+                    act(&mut state, Action::ChooseEffectOption(letter as u16)).unwrap();
+                }
+                let decision = advance_until_decision(&mut state);
+                let Decision::ChooseEffectOption { option_count, .. } = decision else {
+                    panic!("{namer}, {me:?}: {decision:?}");
+                };
+                let games: Vec<_> = (0..option_count)
+                    .map(|option| {
+                        let mut state = state.clone();
+                        act(&mut state, Action::ChooseEffectOption(option)).unwrap();
+                        settle(&mut state, &[]);
+                        state
+                    })
+                    .collect();
+                for (name, stopped) in [
+                    (serde_json::json!(id), true),
+                    (serde_json::json!({ "back": id }), false),
+                ] {
+                    let label = format!("{namer}, {name} named, {me:?}");
+                    let check = |state: &GameState, at: &str| {
+                        assert_eq!(chosen(state), name, "{at}");
+                        let battlefield = &state.players[me.opponent().index()].battlefield;
+                        let [tamiyo] = battlefield.as_slice() else {
+                            panic!("{at}: {battlefield:?}");
+                        };
+                        let prohibited = !activation_allowed(state, *tamiyo)
+                            || activations_prohibited(state, *tamiyo);
+                        assert_eq!(prohibited, stopped, "{at}");
+                    };
+                    let game = games.iter().find(|&state| chosen(state) == name);
+                    let game = game.unwrap_or_else(|| panic!("{label}: not offered"));
+                    check(game, &label);
+                    for (mode, export) in &EXPORT_MODES[1..] {
+                        for viewer in BOTH {
+                            let at = format!("{label}, {mode}, {viewer:?}");
+                            let out = export(&token_input(game, viewer, &lists))
+                                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                            check(&out.state, &at);
+                        }
+                    }
+                }
             }
         }
     }
@@ -7996,11 +8334,13 @@ mod copied_permanent {
     /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
     /// its controller has to choose what it copies. The engine finds this
     /// choice, and what triggers on an entry, in the events it hasn't read
-    /// yet. Show and Tell puts the opponent's Inspector in at the same time.
+    /// yet. Show and Tell puts the opponent's Elves in at the same time, while
+    /// Inspector is already on the battlefield so Image can copy it (614.12a).
     #[test]
     fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
         let [stage, furnace] = By::Stage.cards();
         let inspector = "Thraben Inspector";
+        let elves = "Llanowar Elves";
         let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
         let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
         for me in BOTH {
@@ -8009,19 +8349,21 @@ mod copied_permanent {
                 (image, show, &THREE[..], Zone::Hand),
                 (man, man, four, Zone::Graveyard),
             ] {
-                let theirs = ["Lightning Bolt", furnace, inspector];
+                let theirs = ["Lightning Bolt", furnace, inspector, elves];
                 let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
                 let [first, copy, spell] =
                     [stage, own, spell].map(|name| in_hand(&state, me, name));
-                let [furnace, donor] =
-                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                let [furnace, donor, entrant] =
+                    [furnace, inspector, elves].map(|name| in_hand(&state, me.opponent(), name));
                 put(&mut state, furnace, Zone::Battlefield);
                 play_copy(&mut state, me, first, furnace);
-                if from != Zone::Hand {
-                    put(&mut state, donor, from);
-                    settle(&mut state, &[]);
-                }
-                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                let (place, pick) = match from {
+                    Zone::Hand => (Zone::Battlefield, entrant),
+                    other => (other, donor),
+                };
+                put(&mut state, donor, place);
+                settle(&mut state, &[]);
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, pick]);
                 assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
                 let label = format!("{own} waits for its choice, Inspector from {from:?}");
                 check(&state, &lists, &label, Next::Turns(2));

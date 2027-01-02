@@ -5,7 +5,7 @@ use super::chandra_copy::{checkpoint, compare_replay};
 use super::*;
 use mtg_kernel::state::{StackItem, StackTargetContractV4};
 
-fn row(state: &GameState, source: ObjectId) -> &StackItem {
+pub(super) fn row(state: &GameState, source: ObjectId) -> &StackItem {
     state
         .stack
         .iter()
@@ -13,11 +13,11 @@ fn row(state: &GameState, source: ObjectId) -> &StackItem {
         .expect("the spell is on the stack")
 }
 
-fn zone(state: &GameState, object: ObjectId) -> Zone {
+pub(super) fn zone(state: &GameState, object: ObjectId) -> Zone {
     state.objects.get(object).zone
 }
 
-fn lives(state: &GameState) -> [i32; 2] {
+pub(super) fn lives(state: &GameState) -> [i32; 2] {
     state.players.each_ref().map(|player| player.life)
 }
 
@@ -60,7 +60,7 @@ pub(super) fn menu(
 }
 
 /// Both players can be shown the game as it is.
-fn shown(state: &GameState) {
+pub(super) fn shown(state: &GameState) {
     let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
     for player in [P0, P1] {
         let shown = mtg_kernel::rl::observe_v2(state, &surface, player, 0);

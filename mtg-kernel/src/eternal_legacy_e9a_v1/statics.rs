@@ -261,9 +261,10 @@ pub(crate) fn moon_timestamp(state: &GameState, object: ObjectId) -> Option<u64>
     e9a.moons
         .iter()
         .filter(|(link, _)| {
-            link_live_in(state, *link, Zone::Battlefield)
-                && (active_named(state, link.object, BLOOD_MOON)
-                    || active_named(state, link.object, MAGUS_OF_THE_MOON))
+            matches!(
+                crate::eternal_legacy_e8a_v1::statics::land_type_source_name(state, *link),
+                Some(BLOOD_MOON | MAGUS_OF_THE_MOON)
+            )
         })
         .map(|(_, timestamp)| *timestamp)
         .max()

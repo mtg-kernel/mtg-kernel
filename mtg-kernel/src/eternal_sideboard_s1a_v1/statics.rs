@@ -11,6 +11,7 @@ use super::{
     LEYLINE_OF_THE_VOID, REST_IN_PEACE,
 };
 use crate::card_def::{CardType, Subtype, CARD_DEFS};
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::CastMethodV4;
@@ -72,8 +73,8 @@ pub(crate) fn spell_tax(state: &GameState, caster: PlayerId) -> u32 {
     u32::try_from(grids).unwrap_or(u32::MAX).saturating_mul(3)
 }
 
-/// The definitions whose names live Disruptor Flutes chose.
-fn flute_names(state: &GameState) -> Vec<u16> {
+/// The names that live Disruptor Flutes chose.
+fn flute_names(state: &GameState) -> Vec<ChosenCardNameV1> {
     let Some(s1a) = read_state(state) else {
         return Vec::new();
     };
@@ -92,7 +93,7 @@ fn flute_names(state: &GameState) -> Vec<u16> {
 pub(crate) fn flute_spell_tax(state: &GameState, name: &str) -> u32 {
     let count = flute_names(state)
         .into_iter()
-        .filter(|&named| CARD_DEFS[usize::from(named)].object_name == name)
+        .filter(|named| named.name() == Some(name))
         .count();
     u32::try_from(count).unwrap_or(u32::MAX).saturating_mul(3)
 }
@@ -108,7 +109,7 @@ pub(crate) fn activation_allowed(state: &GameState, source: ObjectId) -> bool {
     let source_name = crate::engine::effective_name(state, source);
     !names
         .into_iter()
-        .any(|named| CARD_DEFS[usize::from(named)].object_name == source_name)
+        .any(|named| named.name() == Some(source_name))
 }
 
 // ---- Dread of Night ----------------------------------------------------------------

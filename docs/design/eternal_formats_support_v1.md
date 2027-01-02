@@ -156,9 +156,9 @@ New, each built once in the first wave that needs it:
   exile (empty in best-of-one mainboard sessions); Urza's Saga gains its
   chapter abilities; Phyrexian Metamorph enters as a copy the way Assimilation Aegis
   copies; Witch Enchanter's land face reuses E3's modal land back (Sink into Stupor);
-  Anointed Peacekeeper names any registry card by letter, then name; Chancellor of the
-  Annex's opening-hand reveal is offered as the game's first upkeep begins. Companions
-  (reveal, pay 3, put into hand) and Lurrus's graveyard casting move to E4b.
+  Anointed Peacekeeper names either face of any registry card by letter, then name;
+  Chancellor of the Annex's opening-hand reveal is offered as the game's first upkeep begins.
+  Companions (reveal, pay 3, put into hand) and Lurrus's graveyard casting move to E4b.
 - E4b, built in `src/eternal_lurrus_v1.rs` and `build_eternal_lurrus_v1.rs`: a custom
   deck may name a companion (`CustomDeckV1::companion`, absent from the wire and every
   hash when unset), checked against its deck condition at reset and placed face up in
@@ -3199,7 +3199,9 @@ C2a:
   as the shocklands and Multiversal Passage skip their choice. The effects of other permanents
   (Archon of Emeria, Root Maze, Spider-Woman) are checked after placement on the current types and
   the controller it entered under, so a Mycosynth Lattice or an Opalescence counts; a tap from
-  another source is never undone by the Moon check.
+  another source is never undone by the Moon check. If several permanents enter together, only an
+  Archon, Maze or Spider-Woman that was on the battlefield before all of them counts, also if it
+  leaves in the same event (614.4, `event::EntryTapSourcesV1`).
 
 C2b:
 
@@ -3813,10 +3815,6 @@ tracked in #365.
   the engine drains the choice handlers in module order; it does not order the choices by active
   player and then nonactive player. Veteran Explorer has a separate two-search order in
   `explorer_dies` that still asks its controller first.
-- **Simultaneous entry replacements.** External static tap requirements
-  (Archon of Emeria, Root Maze, Spider-Woman) read the live battlefield for a later batch
-  member. A static source that entered earlier can tap a later creature, land or artifact in
-  the same entry batch. The effective-type fix in #756 does not take a pre-entry snapshot.
 - **Printed entry hooks and controller.** The shared printed "enters tapped unless" test
   receives the permanent's owner rather than the player it is entering under. Outside the
   existing Moon suppression, the printed tapped flag and several earlier entry-counter hooks

@@ -369,9 +369,12 @@ fn disruptor_flute_entry_crossing_stops_before_recording_the_name() {
     issue_and_step_for_test(&mut state, Action::CastSpell(flute)).unwrap();
 
     let named = card_def::card_id_by_name("Strip Mine").unwrap();
-    let groups = crate::eternal_vintage_v1::nameable_definitions();
-    let group = groups.iter().position(|ids| ids.contains(&named)).unwrap();
-    let index = groups[group].iter().position(|&id| id == named).unwrap();
+    let named = crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named);
+    let groups = crate::eternal_vintage_v1::nameable_cards();
+    let group = groups.iter().position(|names| names.contains(&named));
+    let group = group.unwrap();
+    let index = groups[group].iter().position(|&name| name == named);
+    let index = index.unwrap();
     let expect_choice = |state: &mut GameState, count: usize| {
         let prompt = pass_until(state, |_, decision| {
             matches!(decision, Decision::ChooseEffectOption { .. })

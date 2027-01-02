@@ -10,6 +10,7 @@
 
 use crate::card_def::{CardType, Supertype, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, PlayerRef};
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
@@ -68,9 +69,9 @@ pub struct VintageStateV1 {
     /// own definition and name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyV1>,
-    /// Anointed Peacekeepers and the definition whose name each chose.
+    /// Anointed Peacekeepers and the name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chosen_names: Vec<(ObjectLinkV4, u16)>,
+    pub chosen_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
     /// Chancellors of the Annex revealed from an opening hand, waiting for
     /// the revealing player's opponent to cast their first spell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -249,9 +250,8 @@ pub enum VintageOpV1 {
     EnterIfStillOnStackV1,
     /// Anointed Peacekeeper: the controller looks at the opponent's hand.
     LookAtOpponentHandV1,
-    /// Anointed Peacekeeper enters with the name of definition `named`
-    /// chosen.
-    EnterNamingV1 { named: u16 },
+    /// Anointed Peacekeeper enters with the name `named` chosen.
+    EnterNamingV1 { named: ChosenCardNameV1 },
     /// Chancellor of the Annex is revealed from its owner's opening hand.
     RevealFromOpeningHandV1,
     /// Trigger template: "counter it unless that player pays {1}" for the
@@ -1121,7 +1121,8 @@ pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
 
 /// What Metamorph copies of a face-down permanent (CR 707.2, 708.2a): the
 /// form without a name, never the hidden card. Without that form in the
-/// catalog, the game stops for the returned reason.
+/// catalog, the game stops for the returned reason, unless the caller has
+/// another form.
 pub(crate) fn anonymous_metamorph_def() -> Result<u16, crate::engine::UnsupportedMechanic> {
     use crate::engine::UnsupportedMechanic;
     let def = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH)
@@ -1191,9 +1192,17 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
 }
 
 /// CR 707.2 and 708.2. Stage just the public copiable values so that entry
-/// observers never see the hidden printing. The original stays face down.
-fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
-    let def = match anonymous_metamorph_def() {
+/// observers never see the hidden printing. The face-down `original` stays as
+/// it is. A catalog without Metamorph's own form gives the face-down form, which
+/// a Metamorph that isn't cast gets too. It is an artifact as every copy of
+/// Metamorph is.
+fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx, original: ObjectId) {
+    let form = anonymous_metamorph_def().or_else(|mechanic| {
+        crate::copy_entry_v1::face_down_copy_values(state, original)
+            .map(|values| values.card_def)
+            .ok_or(mechanic)
+    });
+    let def = match form {
         Ok(def) => def,
         Err(mechanic) => {
             state.engine.halted = Some((mechanic, ctx.source));
@@ -1298,7 +1307,7 @@ pub(crate) fn enter_as_copy(
         return;
     }
     if original.v4.face_down_v1.is_some() {
-        enter_anonymous_metamorph(state, ctx);
+        enter_anonymous_metamorph(state, ctx, copied.object);
         return;
     }
     let Some(values) = metamorph_copied_values(state, copied.object) else {
@@ -1811,9 +1820,9 @@ pub(crate) fn activation_allowed(
         && crate::eternal_cube_c9a_v1::activation_allowed(state, source, name, ability_index)
 }
 
-/// Anointed Peacekeeper: definitions named by a Peacekeeper whose printed
-/// abilities apply, with that Peacekeeper's controller.
-fn chosen_names(state: &GameState) -> Vec<(u16, PlayerId)> {
+/// Anointed Peacekeeper: the names chosen by Peacekeepers whose printed
+/// abilities apply, with each Peacekeeper's controller.
+fn chosen_names(state: &GameState) -> Vec<(ChosenCardNameV1, PlayerId)> {
     let Some(eternal) = state.eternal_v1.as_ref() else {
         return Vec::new();
     };
@@ -1836,9 +1845,7 @@ fn chosen_names(state: &GameState) -> Vec<(u16, PlayerId)> {
 pub(crate) fn spell_tax(state: &GameState, name: &str, player: PlayerId) -> u32 {
     chosen_names(state)
         .into_iter()
-        .filter(|(named, controller)| {
-            *controller != player && CARD_DEFS[usize::from(*named)].object_name == name
-        })
+        .filter(|(named, controller)| *controller != player && named.name() == Some(name))
         .map(|_| 2)
         .sum()
 }
@@ -1853,12 +1860,12 @@ pub(crate) fn activation_tax(state: &GameState, source: ObjectId) -> u8 {
     let source_name = crate::engine::effective_name(state, source);
     let count = names
         .into_iter()
-        .filter(|(named, _)| CARD_DEFS[usize::from(*named)].object_name == source_name)
+        .filter(|(named, _)| named.name() == Some(source_name))
         .count();
     u8::try_from(count.saturating_mul(2)).unwrap_or(u8::MAX)
 }
 
-/// Every name a player may choose: each executable nontoken definition's
+/// Every front name a player may choose: each executable nontoken definition's
 /// name once, grouped by first letter for a two-step choice.
 pub fn nameable_definitions() -> &'static [Vec<u16>] {
     static TABLE: std::sync::OnceLock<Vec<Vec<u16>>> = std::sync::OnceLock::new();
@@ -1888,6 +1895,41 @@ pub fn nameable_definitions() -> &'static [Vec<u16>] {
     })
 }
 
+/// Every name a player may choose for a Disruptor Flute or an Anointed
+/// Peacekeeper: the groups of [`nameable_definitions`], each followed by the
+/// back names with that first letter (201.4). The front names keep their
+/// places. The registry alone decides, so the menu tells nothing about a hidden
+/// card.
+pub fn nameable_cards() -> &'static [Vec<ChosenCardNameV1>] {
+    static TABLE: std::sync::OnceLock<Vec<Vec<ChosenCardNameV1>>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let letter = |name: &str| name.chars().next().map(|first| first.to_ascii_uppercase());
+        let mut groups: Vec<Vec<ChosenCardNameV1>> = nameable_definitions()
+            .iter()
+            .map(|ids| ids.iter().copied().map(ChosenCardNameV1::Front).collect())
+            .collect();
+        for (back, def) in (0u16..).zip(CARD_DEFS.iter()) {
+            let option = ChosenCardNameV1::Back { back };
+            let Some(name) = option.name().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if def.is_token || !def.is_executable() {
+                continue;
+            }
+            let group = groups.iter_mut().find(|group| {
+                let first = group.first().and_then(|option| option.name());
+                first.is_some_and(|first| letter(first) == letter(name))
+            });
+            match group {
+                Some(group) if group.iter().any(|option| option.name() == Some(name)) => {}
+                Some(group) => group.push(option),
+                None => groups.push(vec![option]),
+            }
+        }
+        groups
+    })
+}
+
 pub(crate) fn look_at_peacekeeper_hand(
     state: &mut GameState,
     viewer: PlayerId,
@@ -1908,11 +1950,11 @@ pub fn anointed_peacekeeper() -> EffectOp {
         vintage(VintageOpV1::LookAtOpponentHandV1),
         EffectOp::Choice {
             controller: PlayerRef::Controller,
-            options: nameable_definitions()
+            options: nameable_cards()
                 .iter()
-                .map(|ids| EffectOp::Choice {
+                .map(|names| EffectOp::Choice {
                     controller: PlayerRef::Controller,
-                    options: ids
+                    options: names
                         .iter()
                         .map(|&named| vintage(VintageOpV1::EnterNamingV1 { named }))
                         .collect(),
@@ -2426,10 +2468,16 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
 
 /// Archon of Emeria: "Nonbasic lands your opponents control enter tapped."
 /// Called once `object` is on the battlefield under `controller`: its
-/// current types and supertypes decide (614.12).
-pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, controller: PlayerId) -> bool {
+/// current types and supertypes decide (614.12). `before` has who applied before
+/// a batch, if `object` enters in one.
+pub(crate) fn enters_tapped(
+    state: &GameState,
+    object: ObjectId,
+    controller: PlayerId,
+    before: Option<&crate::event::EntryTapSourcesV1>,
+) -> bool {
     // Root Maze (Premodern wave P2a).
-    if crate::eternal_premodern_p2a_v1::statics::enters_tapped(state, object, controller) {
+    if crate::eternal_premodern_p2a_v1::statics::enters_tapped(state, object, before) {
         return true;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -2439,9 +2487,17 @@ pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, controller: Pla
     let supertypes = crate::engine::effective_supertypes(state, object);
     crate::engine::object_has_type(state, object, CardType::Land)
         && !(face == 0 && supertypes.contains(&Supertype::Basic))
-        && active_permanents(state, ARCHON_OF_EMERIA, Some(controller.opponent()))
-            .next()
-            .is_some()
+        && before.map_or_else(
+            || archon_taps_lands_of(state, controller),
+            |before| before.nonbasic_lands_of[controller.index()],
+        )
+}
+
+/// Whether an opponent of `player` controls an Archon of Emeria now.
+pub(crate) fn archon_taps_lands_of(state: &GameState, player: PlayerId) -> bool {
+    active_permanents(state, ARCHON_OF_EMERIA, Some(player.opponent()))
+        .next()
+        .is_some()
 }
 
 /// Clarion Conqueror: "Activated abilities of artifacts, creatures, and

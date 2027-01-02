@@ -2,8 +2,8 @@
 //! Metamorph becomes the 2/2 without a name, never the hidden card (CR 707.2, 708.2a).
 
 use super::{
-    act, cast, first_answer, id, keyword, next, pool, power_toughness, put, run_until,
-    settle_first, settle_with, zone, P0, P1,
+    act, cast, cast_mode, first_answer, id, keyword, named, next, pool, power_toughness, put,
+    run_until, settle_first, settle_with, zone, P0, P1,
 };
 use mtg_kernel::card_def::{CardType, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
@@ -18,6 +18,9 @@ use mtg_kernel::rl::{
 };
 use mtg_kernel::state::{GameState, Step, Target, Zone};
 use serde_json::{json, Value};
+
+#[path = "face_down_copies.rs"]
+mod face_down_copies;
 
 const METAMORPH: &str = "Phyrexian Metamorph";
 /// The cards that change places between the two games of a test.
@@ -205,6 +208,11 @@ fn at_choice(build: Build, actor: PlayerId, holder: PlayerId, cards: [&str; 2]) 
     let (mut state, original) = build(actor, holder, cards);
     let metamorph = put(&mut state, actor, METAMORPH, Zone::Graveyard);
     return_metamorph(&mut state, actor, metamorph, original);
+    stopped(state, metamorph, original)
+}
+
+/// The game at the question what `metamorph`, or another card that copies, becomes.
+fn stopped(state: GameState, metamorph: ObjectId, original: ObjectId) -> AtChoice {
     let mut decks = [Vec::new(), Vec::new()];
     for (_, object) in state.objects.iter() {
         decks[object.owner.index()].push(object.card_def);
@@ -582,7 +590,7 @@ fn assert_stopped(state: &mut GameState, asked: &GameState, metamorph: ObjectId)
     assert_eq!(changed, ["/engine/halted", "/engine/pending_effect"]);
 }
 
-/// The game stops before the entry, as it does for a Metamorph that is cast.
+/// The game stops before the entry.
 #[test]
 #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
 fn a_catalog_without_the_nameless_form_stops_before_the_entry() {

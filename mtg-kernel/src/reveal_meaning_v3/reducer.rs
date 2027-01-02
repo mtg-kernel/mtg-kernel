@@ -68,6 +68,7 @@ pub struct RevealReducerV3 {
     seen: BTreeMap<u64, Value>,
     knowledge: RevealKnowledgeV3,
     possible_eventless_moves: [BTreeSet<u16>; 2],
+    stack_returns: [BTreeMap<u16, usize>; 2],
     next: u64,
 }
 
@@ -117,6 +118,11 @@ impl RevealReducerV3 {
             .iter()
             .copied()
             .collect()
+    }
+
+    /// Public stack-to-hand arrivals by name, including withdrawn spells.
+    pub(crate) fn stack_returns(&self, owner: PlayerId) -> &BTreeMap<u16, usize> {
+        &self.stack_returns[owner.index()]
     }
 
     /// Validate and absorb one prefix or delta, atomically. Exact re-delivery
@@ -174,6 +180,7 @@ impl RevealReducerV3 {
                             // a committed movement in the engine replay.
                             if evidence["from_zone"] == "stack" {
                                 self.possible_eventless_moves[seat.index()].insert(name);
+                                *self.stack_returns[seat.index()].entry(name).or_default() += 1;
                             }
                             Some(name)
                         }
@@ -343,6 +350,7 @@ mod tests {
                 reveal("Forest", Some("arrival:0:0")),
                 stack,
                 reveal("Island", Some("arrival:0:2")),
+                reveal("Island", None), // Seeing the name again adds no stack return.
                 reveal("Swamp", None),
             ],
         )]);
@@ -360,6 +368,12 @@ mod tests {
             ])
         );
         assert!(reducer.possible_eventless_moves(PlayerId::P0).is_empty());
+        reducer.absorb(&transcript).unwrap();
+        assert_eq!(
+            reducer.stack_returns(PlayerId::P1),
+            &BTreeMap::from([(card_id_by_name("Island").unwrap(), 1)])
+        );
+        assert!(reducer.stack_returns(PlayerId::P0).is_empty());
     }
 
     #[test]

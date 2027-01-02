@@ -576,11 +576,10 @@ fn stronghold_gambit_asks_but_a_copy_of_it_stops() {
     }
 }
 
-/// A copy of a face-down creature is a creature without a name (CR 707.2, 708.2a), and this
-/// catalog has no card for it. So that choice stops the game before anything enters. The stop
-/// doesn't name the hidden card.
+/// A copy of a face-down creature is a face-up 2/2 creature without a name (CR 707.2, 708.2a),
+/// whatever the hidden card is.
 #[test]
-fn stronghold_gambit_stops_for_a_copy_of_a_face_down_creature() {
+fn stronghold_gambit_metamorph_copies_a_face_down_creature() {
     for (caster, owner) in SEATS {
         for hidden in ["Exalted Angel", "Bane of the Living"] {
             let mut state = game(caster);
@@ -604,9 +603,21 @@ fn stronghold_gambit_stops_for_a_copy_of_a_face_down_creature() {
                 (Zone::Battlefield, "Mind Stone", owner)
             );
 
-            assert_eq!(stopped_by(&mut state, copy(Some(face_down))), GAMBIT);
-            assert_eq!(zone(&state, metamorph), Zone::Hand);
-            assert_eq!(zone(&state, baloth), Zone::Hand);
+            answer(&mut state, copy(Some(face_down)));
+            finish(&mut state);
+            assert_eq!(
+                outcome(&state, metamorph),
+                (Zone::Battlefield, "Face-down creature", owner)
+            );
+            assert!(state.objects.get(metamorph).v4.face_down_v1.is_none());
+            assert_eq!(engine::effective_name(&state, metamorph), "");
+            assert_eq!(engine::effective_power(&state, metamorph), 2);
+            assert_eq!(engine::effective_toughness(&state, metamorph), 2);
+            for card_type in [CardType::Artifact, CardType::Creature] {
+                assert!(engine::object_has_type(&state, metamorph, card_type));
+            }
+            assert!(state.objects.get(face_down).v4.face_down_v1.is_some());
+            assert_eq!(zone(&state, baloth), Zone::Battlefield);
         }
     }
 }

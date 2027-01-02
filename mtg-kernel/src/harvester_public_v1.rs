@@ -173,14 +173,6 @@ fn original(source: AbilitySourceContractV4) -> IncarnationV72 {
     }
 }
 
-fn public_identity(printing: u16) -> IdentityV1 {
-    match card_def::CARD_DEFS[usize::from(printing)].name {
-        "Face-down creature" => IdentityV1::FaceDown { disguised: true },
-        "Face-down card" => IdentityV1::FaceDown { disguised: false },
-        _ => IdentityV1::Known { card_id: printing },
-    }
-}
-
 fn activations(state: &GameState, viewer: PlayerId) -> Result<Vec<ActivationV1>, String> {
     receipts::operations(state)?
         .into_iter()
@@ -213,7 +205,10 @@ fn activations(state: &GameState, viewer: PlayerId) -> Result<Vec<ActivationV1>,
             for movement in row.moves {
                 let fact = MovementV1 {
                     original: original(movement.original),
-                    identity: public_identity(movement.public_printing),
+                    identity: public::shown_identity(
+                        movement.public_printing,
+                        movement.original_face_down,
+                    ),
                     actual_destination: movement.destination,
                 };
                 if movement.original.zone == Zone::Graveyard {

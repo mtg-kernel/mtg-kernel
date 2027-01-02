@@ -7,9 +7,9 @@ const PRIEST: &str = "Containment Priest";
 const METAMORPH: &str = "Phyrexian Metamorph";
 
 /// Who acts, and who has the Priest that enters. The active player chooses first.
-const SEATS: [(PlayerId, PlayerId); 4] = [(P0, P0), (P0, P1), (P1, P0), (P1, P1)];
+pub(super) const SEATS: [(PlayerId, PlayerId); 4] = [(P0, P0), (P0, P1), (P1, P0), (P1, P1)];
 
-fn turn_of(player: PlayerId) -> GameState {
+pub(super) fn turn_of(player: PlayerId) -> GameState {
     let mut state = islands();
     state.active_player = player;
     state.priority_player = player;
@@ -17,7 +17,7 @@ fn turn_of(player: PlayerId) -> GameState {
 }
 
 /// Plays on in the game and in a saved and loaded copy of it. Both must stay equal.
-fn both(state: &mut GameState, play: impl Fn(&mut GameState)) {
+pub(super) fn both(state: &mut GameState, play: impl Fn(&mut GameState)) {
     let mut loaded = roundtrip_snapshot(state);
     play(&mut loaded);
     play(state);
@@ -29,7 +29,7 @@ fn both(state: &mut GameState, play: impl Fn(&mut GameState)) {
 }
 
 /// Both players choose a card, the active player first. `owner` chooses `own`.
-fn choose(state: &mut GameState, owner: PlayerId, own: ObjectId, other: ObjectId) {
+pub(super) fn choose(state: &mut GameState, owner: PlayerId, own: ObjectId, other: ObjectId) {
     for player in [state.active_player, state.active_player.opponent()] {
         let card = Target::Object(if player == owner { own } else { other });
         assert!(matches!(
@@ -43,7 +43,7 @@ fn choose(state: &mut GameState, owner: PlayerId, own: ObjectId, other: ObjectId
 
 /// `caster` casts Exhume. `owner` returns the card named `own`, the other player the one named
 /// `other`. Both have a second creature card to choose from.
-fn exhume(
+pub(super) fn exhume(
     state: &mut GameState,
     caster: PlayerId,
     owner: PlayerId,

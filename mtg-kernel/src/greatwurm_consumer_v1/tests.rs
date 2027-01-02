@@ -544,3 +544,39 @@ fn granted_and_printed_routes_keep_the_native_two_option_order_both_seats() {
         assert!(facts.paid.is_empty());
     }
 }
+
+/// A face-up copy of a face-down creature has the same public definition as a
+/// face-down one. The payment reads the actual face.
+#[test]
+fn issue1676_counters_from_a_face_up_copy_do_not_come_from_a_face_down_creature() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = native::ready_hidden(actor, "Forest");
+        state.greatwurm_commit_receipts_v1 = true;
+        let wurm = native::paid(&mut state, actor);
+        native::graveyard(&mut state, wurm);
+        let copy = put(&mut state, actor, "Face-down creature", Zone::Battlefield);
+        state.objects.get_mut(copy).counters.plus1_plus1 = 6;
+        native::begin_graveyard(&mut state, actor, wurm);
+        for _ in 0..6 {
+            let unit = engine::advance_until_decision(&mut state);
+            assert!(
+                matches!(unit, engine::Decision::ChooseEffectOption { .. }),
+                "{unit:?}"
+            );
+            engine::issue_and_step_for_test(&mut state, engine::Action::ChooseEffectOption(0))
+                .unwrap();
+        }
+        engine::advance_until_decision(&mut state);
+        let facts = direct_facts(&state, actor.opponent());
+        let [removed] = facts.paid[0].removals.as_slice() else {
+            panic!("{:?}", facts.paid)
+        };
+        assert_eq!(removed.original.object, copy.0);
+        assert_eq!(
+            removed.identity,
+            IdentityV1::Known {
+                card_id: id("Face-down creature")
+            }
+        );
+    }
+}

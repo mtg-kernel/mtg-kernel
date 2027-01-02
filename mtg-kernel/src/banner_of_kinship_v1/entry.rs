@@ -336,7 +336,11 @@ pub(crate) fn validate_entered(
         return Err("Kinship original operation absent".into());
     };
     match operation.as_ref() {
-        OperationV1::Event(event) | OperationV1::Commit(event) if *event != choice.proposal => {
+        OperationV1::Event(event)
+        | OperationV1::Commit(event)
+        | OperationV1::CommitLookingBackV1 { event, .. }
+            if *event != choice.proposal =>
+        {
             return Err("Kinship entry differs from original direct proposal".into());
         }
         OperationV1::Batch(events) if !events.contains(&choice.proposal) => {

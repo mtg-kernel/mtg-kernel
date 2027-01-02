@@ -19,7 +19,7 @@ use crate::flat_policy_v2::{
     FlatRelationRoleV2,
 };
 use crate::flat_policy_v4::{FlatDecisionV4, HistoricalSourceContextV7};
-use crate::policy_observation_v6::ObservationV6;
+use crate::policy_observation_v6::{ward_payer_fits_v6, ward_target_fits_v6, ObservationV6};
 use crate::policy_observation_v8::{QueuedWardLifePaymentV8, WardLifePaymentV8};
 use crate::rl::{
     BooleanChoicePurposeV4, CardStableRefV1, PendingEffectChoiceSemanticV4, PlayerSeatV1,
@@ -167,12 +167,8 @@ pub(super) fn ward_life_edges_v1(
             .get(ward.targeting_stack_index as usize)
             .ok_or(FlatDecisionErrorV2::InvalidReference)?;
         if ward.life == 0
-            || targeting.controller != ward.payer
-            || !targeting.targets.iter().any(|target| {
-                matches!(target,
-                    TargetRefV1::Object { object } if object.arena_id == source.arena_id
-                        && object.zone_change_count == source.zone_change_count)
-            })
+            || !ward_payer_fits_v6(targeting.controller, ward.payer)
+            || !ward_target_fits_v6(&targeting.targets, source)
         {
             return Err(FlatDecisionErrorV2::InconsistentReference);
         }

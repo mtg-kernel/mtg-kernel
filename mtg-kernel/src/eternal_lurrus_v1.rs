@@ -115,6 +115,14 @@ impl ChosenCardNameV1 {
             }
         }
     }
+
+    /// The definition, if this is the name of its front face.
+    pub(crate) fn front(self) -> Option<u16> {
+        match self {
+            Self::Front(id) => Some(id),
+            Self::Back { .. } => None,
+        }
+    }
 }
 
 /// A player's companion card.
@@ -1564,7 +1572,9 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
     let mut names: Vec<&str> = Vec::new();
     for object in visible_objects(state, player) {
         let name = CARD_DEFS[usize::from(object.card_def)].object_name;
-        if name.is_empty() || names.contains(&name) {
+        // A face-up copy of a face-down creature has no name either.
+        let nameless = name.is_empty() || crate::copy_entry_v1::is_face_down_form(object.card_def);
+        if nameless || names.contains(&name) {
             continue;
         }
         names.push(name);
@@ -1693,10 +1703,7 @@ pub fn needle_name(state: &GameState, needle: ObjectId) -> Option<u16> {
         .needle_names
         .iter()
         .find(|(host, _)| *host == link)
-        .and_then(|(_, named)| match named {
-            ChosenCardNameV1::Front(id) => Some(*id),
-            ChosenCardNameV1::Back { .. } => None,
-        })
+        .and_then(|(_, named)| named.front())
 }
 
 // ---- Execution ----------------------------------------------------------------------

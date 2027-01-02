@@ -367,20 +367,15 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         return;
     };
     let live = |host: &ObjectLinkV4| link_live_in(state, *host, Zone::Battlefield);
+    // Phasing doesn't make the Processor enter again (702.26d).
+    let paid = |host: &ObjectLinkV4| crate::state::battlefield_incarnation_holds(state, *host);
     let stale = p3f.minus_two_minus_one.iter().any(|(host, _)| !live(host))
         || p3f.skirges.iter().any(|(host, _)| !live(host))
-        || p3f.payments.iter().any(|(host, _)| !live(host))
+        || p3f.payments.iter().any(|(host, _)| !paid(host))
         || p3f.minions.iter().any(|(host, _)| !live(host));
     if !stale {
         return;
     }
-    let keep = |entries: &[(ObjectLinkV4, i32)]| {
-        entries
-            .iter()
-            .copied()
-            .filter(|(host, _)| live(host))
-            .collect::<Vec<_>>()
-    };
     let counters = p3f
         .minus_two_minus_one
         .iter()
@@ -393,8 +388,18 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .copied()
         .filter(|(host, _)| live(host))
         .collect::<Vec<_>>();
-    let payments = keep(&p3f.payments);
-    let minions = keep(&p3f.minions);
+    let payments = p3f
+        .payments
+        .iter()
+        .copied()
+        .filter(|(host, _)| paid(host))
+        .collect::<Vec<_>>();
+    let minions = p3f
+        .minions
+        .iter()
+        .copied()
+        .filter(|(host, _)| live(host))
+        .collect::<Vec<_>>();
     let p3f = p3f_state(state);
     p3f.minus_two_minus_one = counters;
     p3f.skirges = skirges;

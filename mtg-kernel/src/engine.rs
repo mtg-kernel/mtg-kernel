@@ -1007,9 +1007,10 @@ pub enum UnsupportedMechanic {
     /// item being processed (`step_bound_v1`). Appended to preserve prior
     /// unsupported-state discriminants.
     StepBoundExceeded,
-    /// A Metamorph that was cast, or that Metamorphosis Fanatic returned,
-    /// chose a face-down permanent in a catalog without the face-up, nameless
-    /// copy definition. The source is the Metamorph.
+    /// A Metamorph that Metamorphosis Fanatic returned chose a face-down
+    /// permanent, or one that was cast chose a disguised permanent, in a
+    /// catalog without Metamorph's own nameless form. The source is the
+    /// Metamorph.
     AnonymousMetamorphOutsideCatalogV1,
 }
 
@@ -12028,11 +12029,9 @@ fn has_its_land_side_up_v1(state: &GameState, id: ObjectId) -> bool {
 }
 
 /// Etali and Mad Wizard's Lair still omit a spell whose land cost only the
-/// land side of a double-faced card could pay (#1738). Etali now builds its
-/// list with the resolving ability on the stack (#1801 in part). Mad Wizard's
-/// Lair still builds the list before restoring that ability and checks it
-/// afterwards. A spell like Stifle can become castable between those steps.
-/// The Etali change left both callers using this land filter.
+/// land side of a double-faced card could pay (#1738). Both build and check
+/// their lists with the resolving ability on the stack (#1801), which left
+/// this land filter as it was.
 ///
 /// Count lands that can pay now. Reading the printed face could reveal a
 /// face-down card through the offer.
@@ -14711,7 +14710,9 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH {
+        let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+            || crate::copy_entry_v1::is_face_down_form(object.card_def)
+        {
             crate::eternal_vintage_v1::anonymous_copy_is_token(state, object_id)
         } else {
             // A token copy shows the card it copies (#1646).
@@ -36168,7 +36169,11 @@ pub fn effective_name(state: &GameState, id: ObjectId) -> &str {
     if let Some(definition) = crate::full_text_v1::active_definition(state, id) {
         return definition.object_name;
     }
-    state.objects.get(id).name.as_str()
+    match state.objects.get(id).name.as_str() {
+        // A copy of a face-down creature has no name (CR 707.2, 708.2a).
+        crate::copy_entry_v1::FACE_DOWN_FORM => "",
+        name => name,
+    }
 }
 
 /// Exact definition-owned CDA selector, shared by native rules and extraction.
@@ -46934,7 +46939,7 @@ fn spell_mana_needs_wide_commit_v59(
 /// Stop at the first observer to cross the step bound, before another
 /// observer, tap or surplus credit can run.
 #[cfg(feature = "eternal-fixtures")]
-fn observe_payment_tap(
+pub(crate) fn observe_payment_tap(
     state: &mut GameState,
     player: PlayerId,
     id: ObjectId,

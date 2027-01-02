@@ -40,6 +40,41 @@ pub(crate) fn potentially_enters(state: &GameState) -> bool {
             .any(|(_, object)| owns_definition(object.card_def))
 }
 
+/// Whether a Meddling Mage is in exile until a permanent leaves, and returns to the
+/// battlefield then, without a trigger. That can happen while the stack is empty,
+/// as when creatures die in combat, and the Mage then asks for a name (#1945). So
+/// the whole step needs an owner, not only the entry.
+///
+/// A card that stays in exile, goes to a hand or comes back by a trigger of its own
+/// doesn't count, nor does one whose holder has left.
+pub(crate) fn held_in_exile(state: &GameState) -> bool {
+    let holds = |source: ObjectLinkV4, card: ObjectLinkV4| {
+        state.objects.try_get(card.object).is_some_and(|live| {
+            live.zone == Zone::Exile
+                && live.zone_change_count == card.zone_change_count
+                && owns_definition(live.card_def)
+        }) && crate::state::battlefield_incarnation_holds(state, source)
+    };
+    let link = |object: ObjectId, zone_change_count: u32| ObjectLinkV4 {
+        object,
+        zone_change_count,
+    };
+    cfg!(feature = "eternal-fixtures")
+        && (state.engine.linked_exile_records.iter().any(|record| {
+            let source = record.source;
+            (crate::effect::battlefield_exile_until_source_leaves(source.card_def)
+                || crate::standard_legends_v1::is_lagrella(source.card_def))
+                && holds(
+                    link(source.source, source.zone_change_count),
+                    link(record.exiled, record.exiled_zone_change_count),
+                )
+        }) || crate::eternal_legacy_e8a_v1::read_state(state).is_some_and(|e8a| {
+            e8a.cloak_exiles
+                .iter()
+                .any(|record| record.to_battlefield && holds(record.source, record.card))
+        }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceV1 {
@@ -625,6 +660,15 @@ impl MetamorphCopyV1 {
                     self.copied.source,
                     self.copied.zone_change_count,
                     self.copied.card_def,
+                )
+                || crate::copy_entry_v1::copied_face_down(
+                    state,
+                    ObjectLinkV4 {
+                        object: self.copied.source,
+                        zone_change_count: self.copied.zone_change_count,
+                    },
+                    self.copied.card_def,
+                    entry,
                 ))
     }
 

@@ -559,6 +559,9 @@ fn c8b_cards_are_full() {
 
 // ---- Phantasmal Image ----------------------------------------------------------
 
+#[path = "eternal_cube_c8b_v1/image_entry.rs"]
+mod image_entry;
+
 #[test]
 fn phantasmal_image_blocking_enduring_innocence_restores_both_death_triggers() {
     use mtg_kernel::state::{AbilitySourceContractV4, StackItemKind};
@@ -5355,6 +5358,9 @@ fn cube_copies_load_accepts_a_covered_copy_of_an_uncopied_metamorph() {
         });
     }
 }
+
+#[path = "eternal_cube_c8b_v1/plain_metamorph.rs"]
+mod plain_metamorph;
 
 /// Superior Spider-Man entered as Myr Enforcer and was Llanowar Elves through
 /// Saheeli until last turn. A returned Metamorph copies him. A save changed to
