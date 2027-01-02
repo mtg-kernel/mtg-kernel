@@ -9,6 +9,7 @@ use mtg_kernel::engine::UnsupportedMechanic;
 use mtg_kernel::state::AbilitySourceContractV4;
 
 const IMAGE: &str = "Phantasmal Image";
+const SAHEELI: &str = "Saheeli, Sublime Artificer";
 /// The public form of a face-down creature. Every catalog with face-down cards has it.
 const FORM: &str = "Face-down creature";
 /// The form that a Metamorph that is cast becomes in the one catalog that has it.
@@ -154,6 +155,9 @@ fn assert_nameless_permanent(state: &GameState, object: ObjectId) {
             .all(|known| known.object.arena_id != object.0));
     }
 }
+
+/// The seats where `actor` also controls the face-down creature.
+const OWN: [PlayerId; 2] = [P0, P1];
 
 const BUILDS: [(Build, [&str; 2]); 2] = [(manifested, MANIFESTED), (morphed, MORPHS)];
 
@@ -367,7 +371,7 @@ fn issue1677_original_may_become_a_copy_of_its_copy() {
         Reanimate.copy(&mut state, metamorph, original);
         pool(&mut state, player, &[ManaColor::U, ManaColor::B], 0);
         answer(&mut state, Action::ActivateAbility(original, 255));
-        let saheeli = put(&mut state, player, "Saheeli, Sublime Artificer", Zone::Hand);
+        let saheeli = put(&mut state, player, SAHEELI, Zone::Hand);
         pool(&mut state, player, &[ManaColor::U, ManaColor::R], 1);
         cast(&mut state, saheeli, &[]);
         assert_eq!(resolve(&mut state), None);
@@ -449,6 +453,110 @@ fn issue1676_fractured_identity_makes_a_nameless_token() {
                 (token, saved)
             });
             assert_eq!(tokens[0], tokens[1]);
+        }
+    }
+}
+
+/// Saheeli makes an artifact a copy of the face-down creature until the end of the turn. A
+/// Metamorph that copies the artifact meanwhile stays what it is, also after the original left:
+/// every save has to prove what was copied.
+#[test]
+fn issue1676_saheeli_makes_an_artifact_a_nameless_creature() {
+    for (build, [first, second]) in BUILDS {
+        for actor in OWN {
+            let mut games = [[first, second], [second, first]].map(|cards| {
+                let (mut state, original) = build(actor, actor, cards);
+                let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+                // With a second artifact Saheeli asks which one.
+                put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+                let saheeli = put(&mut state, actor, SAHEELI, Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+                cast(&mut state, saheeli, &[]);
+                assert_eq!(resolve(&mut state), None);
+                answer(&mut state, Action::ActivateAbility(saheeli, 0));
+                for target in [stone, original] {
+                    answer(&mut state, Action::ChooseTarget(Target::Object(target)));
+                }
+                stopped(state, stone, original)
+            });
+            let known = differences(&games);
+            assert_same_views(&games);
+            for game in &mut games {
+                assert_eq!(resolve(&mut game.state), None);
+                assert_nameless_copy(&game.state, game.metamorph);
+                assert!(engine::object_has_type(
+                    &game.state,
+                    game.metamorph,
+                    CardType::Artifact
+                ));
+                let original = game.state.objects.get(game.original);
+                assert!(original.v4.face_down_v1.is_some());
+            }
+            assert_same_saves(&games, &known);
+            assert_same_views(&games);
+
+            for game in games {
+                let (mut state, stone, original) = (game.state, game.metamorph, game.original);
+                let metamorph = Reanimate.begin(&mut state, actor, stone);
+                Reanimate.copy(&mut state, metamorph, stone);
+                Reanimate.assert_copy(&state, metamorph);
+                exile(&mut state, original);
+                assert_nameless_copy(&state, stone);
+                play_a_round(&mut state, actor);
+                assert_eq!(engine::effective_name(&state, stone), "Mind Stone");
+                Reanimate.assert_copy(&state, metamorph);
+            }
+        }
+    }
+}
+
+/// Springheart Nantuko enchants the face-down creature, and its controller pays for a copy as a
+/// land enters. They get a nameless token and no Insect. The token and its later copy stay after
+/// the original left.
+#[test]
+fn issue1676_springheart_nantuko_makes_a_nameless_token() {
+    for (build, [first, second]) in BUILDS {
+        for actor in OWN {
+            let mut games = [[first, second], [second, first]].map(|cards| {
+                let (mut state, original) = build(actor, actor, cards);
+                let nantuko = put(&mut state, actor, "Springheart Nantuko", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::G], 1);
+                cast_mode(&mut state, nantuko, 1, &[Target::Object(original)]);
+                assert_eq!(resolve(&mut state), None);
+                let land = put(&mut state, actor, "Forest", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::G], 1);
+                answer(&mut state, Action::PlayLand(land));
+                let pays = resolve(&mut state);
+                assert!(
+                    matches!(&pays, Some(Decision::ChooseEffectOption { player, .. })
+                        if *player == actor),
+                    "{pays:?}"
+                );
+                stopped(state, nantuko, original)
+            });
+            let known = differences(&games);
+            assert_same_views(&games);
+            let tokens = games.each_mut().map(|game| {
+                answer(&mut game.state, Action::ChooseEffectOption(0));
+                assert_eq!(resolve(&mut game.state), None);
+                assert!(named(&game.state, actor, "Green Insect Token").is_empty());
+                let original = game.state.objects.get(game.original);
+                assert!(original.v4.face_down_v1.is_some());
+                nameless_token(&game.state, actor)
+            });
+            assert_eq!(tokens[0], tokens[1]);
+            assert_same_saves(&games, &known);
+            assert_same_views(&games);
+
+            for game in games {
+                let (mut state, original, token) = (game.state, game.original, tokens[0]);
+                let metamorph = Reanimate.begin(&mut state, actor, token);
+                Reanimate.copy(&mut state, metamorph, token);
+                exile(&mut state, original);
+                play_a_round(&mut state, actor);
+                assert_eq!(nameless_token(&state, actor), token);
+                Reanimate.assert_copy(&state, metamorph);
+            }
         }
     }
 }
