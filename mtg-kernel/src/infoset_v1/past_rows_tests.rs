@@ -1377,6 +1377,21 @@ fn withdraw(game: &mut GameState, me: PlayerId, first: ObjectId, mana: &[(ManaCo
     assert_eq!(game.objects.get(first).zone_change_count, before + 2);
 }
 
+fn cast_at_opponent(game: &mut GameState, spell: ObjectId, mana: &[(ManaColor, u8)], pay: bool) {
+    let me = game.objects.get(spell).owner;
+    float(game, me, mana);
+    act(game, Action::CastSpell(spell)).unwrap();
+    let choice = advance_until_decision(game);
+    assert!(matches!(choice, Decision::ChooseTargets { .. }));
+    if !pay {
+        game.players[me.index()].mana_pool.fill(0);
+    }
+    act(game, Action::ChooseTarget(Target::Player(me.opponent()))).unwrap();
+    settle(game, &[]);
+    let zone = if pay { Zone::Graveyard } else { Zone::Hand };
+    assert_eq!(game.objects.get(spell).zone, zone);
+}
+
 #[test]
 fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
     let incinerate = "Incinerate";
@@ -1386,25 +1401,12 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
         let (mut state, lists) = deal(me, &[BOLT, BOLT, incinerate], &[]);
         let bolts = all_in_hand(&state, me, BOLT);
         let burn = in_hand(&state, me, incinerate);
-        let cast_at_viewer = |game: &mut GameState, spell, mana: &[(ManaColor, u8)], pay: bool| {
-            float(game, me, mana);
-            act(game, Action::CastSpell(spell)).unwrap();
-            let choice = advance_until_decision(game);
-            assert!(matches!(choice, Decision::ChooseTargets { .. }));
-            if !pay {
-                game.players[me.index()].mana_pool.fill(0);
-            }
-            act(game, Action::ChooseTarget(Target::Player(viewer))).unwrap();
-            settle(game, &[]);
-            let zone = if pay { Zone::Graveyard } else { Zone::Hand };
-            assert_eq!(game.objects.get(spell).zone, zone);
-        };
-        cast_at_viewer(&mut state, bolts[0], &RED, false);
-        cast_at_viewer(&mut state, burn, &two, false);
-        cast_at_viewer(&mut state, burn, &two, true);
+        cast_at_opponent(&mut state, bolts[0], &RED, false);
+        cast_at_opponent(&mut state, burn, &two, false);
+        cast_at_opponent(&mut state, burn, &two, true);
         let games = [bolts[0], bolts[1]].map(|bolt| {
             let mut game = state.clone();
-            cast_at_viewer(&mut game, bolt, &RED, true);
+            cast_at_opponent(&mut game, bolt, &RED, true);
             assert_eq!(game.players[viewer.index()].life, 14);
             game
         });
@@ -1440,6 +1442,54 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn issue1750_withdrawing_only_bolts_does_not_identify_the_copies_cast_later() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut start, lists) = deal(me, &[BOLT, BOLT, "Lotus Petal"], &[]);
+        let bolts = all_in_hand(&start, me, BOLT);
+        cast_at_opponent(&mut start, bolts[0], &RED, false);
+        let check = |games: [GameState; 2], detail: &str| {
+            let journal = |game: &GameState| game.reveal_meaning_v3.transcript(viewer).unwrap();
+            assert_eq!(journal(&games[0]), journal(&games[1]));
+            for (mode, export) in EXPORT_MODES {
+                for game in &games {
+                    let at = format!("{me:?}, {mode}");
+                    let out = export(&token_input(game, viewer, &lists));
+                    assert_export_refused(out, RefusalCodeV1::R2, detail, &at);
+                }
+            }
+        };
+        // After one or two attempts with the first Bolt, pay for either.
+        // Lotus Petal replaces the last payment. Only the history remains.
+        for twice in [false, true] {
+            let games = [0, 1].map(|which| {
+                let mut game = start.clone();
+                if twice {
+                    cast_at_opponent(&mut game, bolts[0], &RED, false);
+                }
+                cast_at_opponent(&mut game, bolts[which], &RED, true);
+                cast_free(&mut game, me, "Lotus Petal");
+                assert_eq!(game.players[viewer.index()].life, 17);
+                game
+            });
+            let detail = "a withdrawn cast makes the history of equal cards ambiguous";
+            check(games, detail);
+        }
+        // Take back the same Bolt twice or each Bolt once, then pay for both.
+        let games = [0, 1].map(|which| {
+            let mut game = start.clone();
+            cast_at_opponent(&mut game, bolts[which], &RED, false);
+            for &bolt in &bolts {
+                cast_at_opponent(&mut game, bolt, &RED, true);
+            }
+            assert_eq!(game.players[viewer.index()].life, 14);
+            game
+        });
+        check(games, crate::infoset_v1::export::R2_ORDER_DETAIL_V1);
     }
 }
 
