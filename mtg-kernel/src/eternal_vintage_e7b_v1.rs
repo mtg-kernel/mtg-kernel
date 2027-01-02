@@ -47,6 +47,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
@@ -93,9 +94,9 @@ pub struct E7bStateV1 {
     /// step (Prized Amalgam, dash).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_step_returns: Vec<EndStepReturnV1>,
-    /// Phyrexian Revokers and the definition each one's name chose.
+    /// Phyrexian Revokers and the name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoker_names: Vec<(ObjectLinkV4, u16)>,
+    pub revoker_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
     /// Regeneration shields: the creature incarnation and the turn the
     /// shield lasts through.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2217,24 +2218,82 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
     }
 }
 
+/// The last of the targets `chosen` is the one that its slot had in `own`. An
+/// earlier slot that was given the same target gets its own back, and so on.
+fn give_back(own: &[Target], chosen: &mut [Target]) {
+    let mut kept = chosen.len() - 1;
+    while let Some(earlier) = (0..chosen.len())
+        .find(|&slot| slot != kept && chosen[slot] == own[kept] && chosen[slot] != own[slot])
+    {
+        chosen[earlier] = own[earlier];
+        kept = earlier;
+    }
+}
+
 /// Commandeer: offers a new target for slot `slot` of the spell
-/// `spell`, after `chosen` for the earlier slots. The current target stays
-/// a candidate while it is still legal, so keeping it is a choice too.
+/// `spell`, after `chosen` for the earlier slots. A slot without a legal target
+/// keeps its own and is not offered: that target may be in no zone, and then no
+/// player could be shown it (#1353). Otherwise the current target stays a
+/// candidate while it is still legal, so keeping it is a choice too.
+///
+/// Commandeer itself is a candidate beside others (#1346): it is still on the
+/// stack. If no other target is legal, it isn't offered and the slot keeps its
+/// own target, except in the case below. This is a limit: if the kept target
+/// becomes legal again before the spell resolves, the spell hits it. Commandeer
+/// as the target would have left by then.
+///
+/// A slot can't keep a target that an earlier slot was given if the spell has
+/// to have different ones, such as Force of Vigor (CR 115.3). Then Commandeer is
+/// offered alone. If it isn't legal either, the earlier slot keeps its own
+/// target after all (CR 115.7d). In the two cases that
+/// `kept_target_is_taken_v1` misses, the spell gets the same target twice.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     spell: StackItemId,
-    slot: u8,
-    chosen: Vec<Target>,
+    mut slot: u8,
+    mut chosen: Vec<Target>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
-    let Some(candidates) = crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen)
-    else {
-        // The spell left the stack or has no more slots.
-        if !chosen.is_empty() {
-            crate::engine::retarget_spell_targets_v1(state, spell, &chosen)?;
+    let candidates = loop {
+        match crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen) {
+            Some(legal) => {
+                let taken = legal.is_empty()
+                    && crate::engine::kept_target_is_taken_v1(state, spell, &chosen);
+                if taken || !legal.is_empty() {
+                    let with_itself = crate::engine::with_resolving_row_v1(
+                        state,
+                        &continuation.resolving_item,
+                        |state| {
+                            crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen)
+                        },
+                    );
+                    let candidates = with_itself.unwrap_or(legal);
+                    if !candidates.is_empty() {
+                        break candidates;
+                    }
+                }
+                let item = state
+                    .stack
+                    .iter()
+                    .find(|item| item.v4.stack_item_id == spell);
+                let own = &item.ok_or("the retargeted spell left the stack")?.targets;
+                let current = own.get(chosen.len());
+                chosen.push(*current.ok_or("the retargeted spell lost a target")?);
+                if taken {
+                    give_back(own, &mut chosen);
+                }
+                slot = slot.saturating_add(1);
+            }
+            None => {
+                // The spell left the stack or has no more slots.
+                if !chosen.is_empty() {
+                    let resolving = Some(&continuation.resolving_item);
+                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen, resolving)?;
+                }
+                return Ok(false);
+            }
         }
-        return Ok(false);
     };
     let bindings = candidates
         .iter()

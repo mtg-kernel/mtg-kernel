@@ -13,8 +13,12 @@ use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step
 
 #[path = "eternal_sideboard_s1b_v1/entering_priest.rs"]
 mod entering_priest;
+#[path = "eternal_sideboard_s1b_v1/entering_tapped.rs"]
+mod entering_tapped;
 #[path = "eternal_sideboard_s1b_v1/mox_copy.rs"]
 mod mox_copy;
+#[path = "eternal_sideboard_s1b_v1/mox_without_discard.rs"]
+mod mox_without_discard;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -2582,7 +2586,7 @@ fn shroud_copy_menu(state: &GameState, viewer: PlayerId) -> serde_json::Value {
 }
 
 #[test]
-fn noncast_metamorph_face_down_and_peacekeeper_halt_only_on_selection() {
+fn noncast_metamorph_peacekeeper_halts_only_on_selection_and_face_down_copies() {
     use mtg_kernel::engine::UnsupportedMechanic;
     for actor in [P0, P1] {
         let mut state = islands();
@@ -2626,21 +2630,36 @@ fn noncast_metamorph_face_down_and_peacekeeper_halt_only_on_selection() {
             .unwrap();
         face["card_def"] = id("Show and Tell").into();
         assert_copy_restore_refused(forged, Action::FinishEffectSelection);
-        for unsupported in [keeper, hidden] {
-            let mut selected = state.clone();
-            act(
-                &mut selected,
-                Action::ChooseEffectTarget(Target::Object(unsupported)),
-            );
-            assert!(matches!(
-                engine::advance_until_decision(&mut selected),
-                Decision::Halted {
-                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                    ..
-                }
-            ));
-            assert_eq!(zone(&selected, metamorph), Zone::Graveyard);
+        let mut selected = state.clone();
+        act(
+            &mut selected,
+            Action::ChooseEffectTarget(Target::Object(keeper)),
+        );
+        assert!(matches!(
+            engine::advance_until_decision(&mut selected),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ));
+        assert_eq!(zone(&selected, metamorph), Zone::Graveyard);
+
+        let mut nameless = state.clone();
+        act(
+            &mut nameless,
+            Action::ChooseEffectTarget(Target::Object(hidden)),
+        );
+        settled(&mut nameless);
+        assert_eq!(zone(&nameless, metamorph), Zone::Battlefield);
+        assert_eq!(power_toughness(&nameless, metamorph), (2, 2));
+        assert!(engine::effective_names(&nameless, metamorph).is_empty());
+        assert!(nameless.objects.get(metamorph).v4.face_down_v1.is_none());
+        for card_type in [CardType::Artifact, CardType::Creature] {
+            assert!(engine::object_has_type(&nameless, metamorph, card_type));
         }
+        // Reanimate costs the mana value of the card, not of the copy.
+        assert_eq!(life(&nameless, actor), 16);
+
         let mut declined = state.clone();
         act(&mut declined, Action::FinishEffectSelection);
         settled(&mut declined);
@@ -4236,39 +4255,17 @@ mod anonymous_metamorph {
         assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
     }
 
-    #[test]
-    #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
-    fn frozen_catalog_refuses_before_copying_any_hidden_printing() {
-        for actor in [P0, P1] {
-            let mut previous = None;
-            for hidden in ["Suplex", "Meddling Mage"] {
-                let (mut state, copy, donor) = paid_choice(actor, hidden);
-                let observation = observe(&state, actor);
-                assert!(observation.known_face_down_cards.is_empty());
-                if let Some(other) = previous.replace(observation.clone()) {
-                    assert_eq!(other, observation);
-                }
-                act(
-                    &mut state,
-                    Action::ChooseEffectTarget(Target::Object(donor)),
-                );
-                assert!(matches!(engine::advance_until_decision(&mut state),
-                    Decision::Halted {
-                        mechanic: engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
-                        source,
-                    } if source == copy));
-                assert_eq!(zone(&state, copy), Zone::Stack);
-                assert_eq!(state.objects.get(copy).card_def, id("Phyrexian Metamorph"));
-                assert!(state.eternal_v1.as_ref().unwrap().vintage.copies.is_empty());
-            }
-        }
-    }
+    /// What Metamorph becomes: a form without a name that both players can see.
+    const NAMELESS: &str = if cfg!(feature = "eternal-anonymous-copy-fixtures") {
+        "Nameless Metamorph Copy"
+    } else {
+        "Face-down creature"
+    };
 
-    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn assert_anonymous(state: &GameState, object: ObjectId) {
         let live = state.objects.get(object);
         assert_eq!(live.zone, Zone::Battlefield);
-        assert_eq!(live.card_def, id("Nameless Metamorph Copy"));
+        assert_eq!(live.card_def, id(NAMELESS));
         assert!(!live.v4.is_token);
         assert!(live.v4.face_down_v1.is_none());
         assert!(engine::effective_names(state, object).is_empty());
@@ -4289,7 +4286,6 @@ mod anonymous_metamorph {
     }
 
     #[test]
-    #[cfg(feature = "eternal-anonymous-copy-fixtures")]
     fn paid_copy_is_face_up_nameless_and_independent_of_the_hidden_printing() {
         for actor in [P0, P1] {
             let mut previous = None;

@@ -7,6 +7,21 @@ use super::{
     ObjectId, PlayerId, Target,
 };
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    /// How often this thread looked for the mana of a spell with a certain
+    /// choice of objects for its other cost.
+    static OBJECT_COST_QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What `menu` returns, and how many such quotes it made.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(super) fn count_object_cost_quotes<T>(menu: impl FnOnce() -> T) -> (T, u32) {
+    let before = OBJECT_COST_QUOTES.get();
+    let found = menu();
+    (found, OBJECT_COST_QUOTES.get() - before)
+}
+
 pub(super) struct SpellManaPaymentV1 {
     pub(super) mana: mana::PaymentPlan,
     pub(super) delve_exiled: Vec<ObjectId>,
@@ -607,6 +622,28 @@ impl SelectedSpellManaCostsV1 {
             self.mana_payment_plan(x, player, state, increase, reduction, &excluded)?;
         payment.convoke_tapped = chosen.to_vec();
         Some(payment)
+    }
+
+    /// The permanents that this spell's payment could tap for mana.
+    fn mana_payers(&self, player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+        mana::gather_sources_for_spell_restrictions_v1(
+            player,
+            state,
+            self.types.contains(&CardType::Creature),
+            self.legendary_spell,
+            &self.spell_subtypes,
+            self.all_creature_types_v60,
+            self.types.contains(&CardType::Artifact),
+            self.colorless_eldrazi,
+            #[cfg(feature = "popular-202612-fixtures")]
+            self.types
+                .iter()
+                .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
+        )
+        .0
+        .into_iter()
+        .map(|source| source.id)
+        .collect()
     }
 
     /// The total before choosing which resources pay it (CR 601.2f).
@@ -2009,6 +2046,7 @@ fn selected_spell_quote_branch_grant_v1(
     let mut needs_creature = false;
     let mut reveals_hand = false;
     let mut graveyard_family = false;
+    let mut taps_family = false;
     for component in selected
         .component_groups
         .iter()
@@ -2052,10 +2090,13 @@ fn selected_spell_quote_branch_grant_v1(
                     .map(|binding| binding.object)
                     .collect(),
             )),
-            CostComponent::TapUntappedControlledPermanentsV1 { count, filter } => Some((
-                usize::from(*count),
-                super::tap_permanent_cost_candidates(player, state, *filter, &[]),
-            )),
+            CostComponent::TapUntappedControlledPermanentsV1 { count, filter } => {
+                taps_family = true;
+                Some((
+                    usize::from(*count),
+                    super::tap_permanent_cost_candidates(player, state, *filter, &[]),
+                ))
+            }
             CostComponent::ExileCardFromHandWithColorV1(color) => Some((
                 1,
                 super::hand_exile_cost_candidates(player, source, *color, state),
@@ -2160,6 +2201,8 @@ fn selected_spell_quote_branch_grant_v1(
         }
     }
     let quote = |chosen: &[ObjectId]| {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        OBJECT_COST_QUOTES.set(OBJECT_COST_QUOTES.get() + 1);
         let choices = selected.component_choices_v1(definition, method, player, state, chosen)?;
         let groups = choices
             .chosen_by_group
@@ -2257,6 +2300,28 @@ fn selected_spell_quote_branch_grant_v1(
             chosen.pop();
         }
         None
+    }
+    // Which creatures are tapped only matters to the mana if they could make
+    // some. So take as many of the others as there are, and only try each set
+    // of the few that are still missing (#1555).
+    if taps_family {
+        let payers = selected.mana_payers(player, state);
+        let (payers, others): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|object| payers.contains(object));
+        let prefix = chosen.len();
+        let missing = needed - prefix;
+        for taken in missing.saturating_sub(others.len())..=missing {
+            chosen.extend(&others[..missing - taken]);
+            let payment = complete(&payers, needed, &mut chosen, &quote);
+            // Taking more of them leaves less mana. That can only help if
+            // there may be too much for the pool.
+            if payment.is_some() || !mana::pool_may_fill(player, state) {
+                return payment;
+            }
+            chosen.truncate(prefix);
+        }
+        return None;
     }
     complete(&candidates, needed, &mut chosen, &quote)
 }

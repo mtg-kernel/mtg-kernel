@@ -860,17 +860,16 @@ fn prune_influence(state: &mut GameState) {
 // ---- Fractured Identity -------------------------------------------------------------
 
 /// The copiable values of `object` (a permanent on the battlefield), as
-/// Extravagant Replication reads them. A face-down permanent copies as the
-/// anonymous creature blueprint.
+/// Extravagant Replication reads them. A face-down permanent gives the form
+/// without a name, never its card (CR 707.2, 708.2a). A disguised one also has
+/// ward {2}, which that form lacks, so the spell refuses it.
 fn copy_template(state: &GameState, object: ObjectId) -> Result<CopyTemplateV1, String> {
     let live = state.objects.get(object);
     if live.v4.face_down_v1.is_some() {
-        let anonymous =
-            crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
-                .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
-                .ok_or("anonymous copy blueprint absent")?;
+        let form = crate::copy_entry_v1::face_down_copy_values(state, object)
+            .ok_or("a copied face-down permanent has ward")?;
         return Ok(CopyTemplateV1 {
-            card_def: anonymous,
+            card_def: form.card_def,
             face_index: 0,
             copied_end_step_sacrifices_v1: 0,
             copied_nightmare_v1: false,

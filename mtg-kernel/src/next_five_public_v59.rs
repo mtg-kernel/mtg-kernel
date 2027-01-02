@@ -202,14 +202,12 @@ pub(crate) fn require_legacy_visible(
 fn family(id: u16, ids: &[(FamilyV59, u16)]) -> Option<FamilyV59> {
     ids.iter().find_map(|(f, i)| (*i == id).then_some(*f))
 }
-fn identity(id: u16) -> public::IdentityV1 {
-    if card_def::card_id_by_name("Face-down creature") == Some(id) {
-        public::IdentityV1::FaceDown { disguised: true }
-    } else if card_def::card_id_by_name("Face-down card") == Some(id) {
-        public::IdentityV1::FaceDown { disguised: false }
-    } else {
-        public::IdentityV1::Known { card_id: id }
-    }
+/// The identity of a target with the public definition `id` and its own
+/// definition `card_def`. They differ exactly if the target is face down.
+pub(crate) fn identity(id: u16, card_def: u16) -> public::IdentityV1 {
+    let face_down =
+        (id != card_def).then(|| card_def::card_id_by_name("Face-down creature") == Some(id));
+    public::shown_identity(id, face_down)
 }
 fn target(state: &GameState, value: StackTargetContractV4) -> Result<TargetV59, String> {
     match value {
@@ -236,7 +234,7 @@ fn target(state: &GameState, value: StackTargetContractV4) -> Result<TargetV59, 
                 owner: owner.into(),
                 controller: controller.into(),
                 zone,
-                identity: identity(id),
+                identity: identity(id, card_def),
             }))
         }
         StackTargetContractV4::StackItem { .. } => {

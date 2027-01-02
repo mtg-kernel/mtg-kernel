@@ -10,6 +10,14 @@ use crate::state::SplitMix64;
 
 #[cfg(feature = "eternal-fixtures")]
 mod chandra_copy;
+#[cfg(feature = "eternal-fixtures")]
+mod painter_color;
+#[cfg(feature = "eternal-fixtures")]
+mod phased_spirits;
+#[cfg(feature = "eternal-fixtures")]
+mod returning_aura;
+#[cfg(feature = "standard-magezero-fixtures")]
+mod standard_rows;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
@@ -264,6 +272,261 @@ const EXPORT_MODES: [(&str, ExportModeV1); 4] = [
     ("v3", export_v3),
     ("reveal_v4", export_reveal_v4),
 ];
+
+#[cfg(feature = "eternal-fixtures")]
+fn check_mox_export_refusal(game: &crate::state::GameState, lists: &[Vec<u16>; 2]) {
+    let expected = ExportErrorV1::refuse(
+        RefusalCodeV1::R3,
+        "Pending entry discard is unavailable in this infoset export",
+    );
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        let input = token_input(game, viewer, lists);
+        for (mode, export) in EXPORT_MODES {
+            assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+        }
+        // The bridge can supply its own journal. Refuse before reading it.
+        assert_eq!(
+            export_reveal_v4_from_journal(&input, &Default::default()).unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_mox_export_refusal_follows_the_question_across_entry_checkpoints() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+
+    let mox = card_id_by_name("Mox Diamond").unwrap();
+    let lists = [(); 2].map(|_| vec![mox, card_id_by_name("Island").unwrap()]);
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut game = copy_game_starting(&lists, &[actor], actor);
+        let card = hand_card(&game, actor, mox);
+        issue_and_step_for_test(&mut game, Action::CastSpell(card)).unwrap();
+        for _ in 0..2 {
+            issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut game),
+            Decision::ChooseEffectOption { player, source, option_count: 1 }
+                if player == actor && source == card
+        ));
+        check_mox_export_refusal(&game, &lists);
+
+        // Banner of Kinship's entry rule is Limited-only. Move the actual
+        // question to the two other slots for the export check alone.
+        let owner = &mut game.engine.linked_aura_operation_v1;
+        let pending = owner.pending_meddling_mage_v1.take().unwrap();
+        owner.pending_kinship_v1 =
+            Some(Box::new(crate::banner_of_kinship_v1::entry::CheckpointV1 {
+                original: pending.original,
+                operation: pending.operation,
+                answers: pending.answers,
+                choice: pending.choice,
+                operation_history_index: 0,
+                used_banner: pending.used_banner,
+            }));
+        check_mox_export_refusal(&game, &lists);
+
+        let owner = &mut game.engine.linked_aura_operation_v1;
+        let pending = owner.pending_kinship_v1.take().unwrap();
+        owner.pending_token_attachment_v48 = Some(Box::new(
+            crate::season_token_attachment_v48::CheckpointV48 {
+                original: pending.original,
+                operation: pending.operation,
+                answers: pending.answers,
+                choice: pending.choice,
+                input: 0,
+                used_banner: pending.used_banner,
+            },
+        ));
+        check_mox_export_refusal(&game, &lists);
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn check_mox_discard_exports(
+    game: &mut crate::state::GameState,
+    lists: &[Vec<u16>; 2],
+    actor: PlayerId,
+    mox: crate::ids::ObjectId,
+    source_zone: crate::state::Zone,
+    options: u16,
+) {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::state::Zone;
+
+    assert!(matches!(
+        advance_until_decision(game),
+        Decision::ChooseEffectOption { player, source, option_count }
+            if player == actor && source == mox && option_count == options
+    ));
+    assert_eq!(game.objects.get(mox).zone, source_zone);
+    if source_zone == Zone::Battlefield {
+        // Tinker has finished. This is the ordinary public entry question,
+        // with no pending discard in any of the three replay checkpoints.
+        assert!(game.engine.pending_effect.is_none());
+        assert!(crate::copy_entry_v1::printed_mox_menu(game).is_none());
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(game, viewer, lists);
+            for (mode, export) in EXPORT_MODES {
+                export(&input).unwrap_or_else(|e| panic!("{mode} {actor:?} {viewer:?}: {e:?}"));
+            }
+            export_reveal_v4_from_journal(&input, &game.reveal_meaning_v3).unwrap();
+        }
+    } else {
+        check_mox_export_refusal(game, lists);
+    }
+    for index in 0..options {
+        let mut answered = game.clone();
+        issue_and_step_for_test(&mut answered, Action::ChooseEffectOption(index)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut answered),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(answered.stack.is_empty());
+        assert_eq!(
+            answered.objects.get(mox).zone,
+            if index == 0 {
+                Zone::Graveyard
+            } else {
+                Zone::Battlefield
+            }
+        );
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(&answered, viewer, lists);
+            for (mode, export) in EXPORT_MODES {
+                // The entry refusal is gone. As with other effect discards,
+                // v1 cannot export the paid land's row until the next turn.
+                if mode == "v1" && index != 0 {
+                    assert_eq!(
+                        export(&input).unwrap_err(),
+                        ExportErrorV1::refuse(
+                            RefusalCodeV1::R2,
+                            "an unregistered tuple holds an object and numbers under `resolution_effect_discards`",
+                        ),
+                        "{mode} {actor:?} {viewer:?} answer {index}"
+                    );
+                    continue;
+                }
+                export(&input).unwrap_or_else(|e| {
+                    panic!("{mode} {actor:?} {viewer:?} answer {index}: {e:?}")
+                });
+            }
+            export_reveal_v4_from_journal(&input, &answered.reveal_meaning_v3).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_printed_mox_refuses_export_only_while_the_discard_is_pending() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{issue_and_step_for_test, Action};
+    use crate::state::Zone;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        // Same public lists, with one or two lands in the chooser's hand.
+        let lists = [PlayerId::P0, PlayerId::P1].map(|seat| {
+            if seat == actor {
+                vec![id("Mox Diamond"), id("Forest"), id("Island"), id("Snap")]
+            } else {
+                vec![id("Mountain"), id("Swamp")]
+            }
+        });
+        for options in [3, 2] {
+            let mut dealt = lists.clone();
+            if options == 2 {
+                dealt[actor.index()].swap(2, 3);
+            }
+            let mut game =
+                copy_game_starting(&dealt, &[actor, actor, actor, actor.opponent()], actor);
+            let mox = hand_card(&game, actor, id("Mox Diamond"));
+            issue_and_step_for_test(&mut game, Action::CastSpell(mox)).unwrap();
+            for _ in 0..2 {
+                issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+            }
+            check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Stack, options);
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_tinker_exports_follow_the_search_and_the_mox_discard() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let lists = [PlayerId::P0, PlayerId::P1].map(|seat| {
+            if seat == actor {
+                vec![
+                    id("Sol Ring"),
+                    id("Tinker"),
+                    id("Forest"),
+                    id("Mox Diamond"),
+                    id("Island"),
+                ]
+            } else {
+                vec![id("Mountain"), id("Swamp")]
+            }
+        });
+        let mut game = copy_game_starting(&lists, &[actor, actor, actor, actor.opponent()], actor);
+        let ring = hand_card(&game, actor, id("Sol Ring"));
+        let tinker = hand_card(&game, actor, id("Tinker"));
+        let mox = game.players[actor.index()].library[0];
+        assert_eq!(game.objects.get(mox).card_def, id("Mox Diamond"));
+
+        game.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+        issue_and_step_for_test(&mut game, Action::CastSpell(ring)).unwrap();
+        pass_until_stack_empty(&mut game);
+        let pool = &mut game.players[actor.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        issue_and_step_for_test(&mut game, Action::CastSpell(tinker)).unwrap();
+        loop {
+            match advance_until_decision(&mut game) {
+                Decision::ChooseCostTargets { .. } => {
+                    issue_and_step_for_test(&mut game, Action::ChooseCostTarget(ring)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } if !game.stack.is_empty() => {
+                    issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+                }
+                Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    ..
+                } if player == actor && legal_targets.contains(&Target::Object(mox)) => break,
+                other => panic!("unexpected Tinker decision {other:?}"),
+            }
+        }
+
+        // Before the pick, each viewer still gets the usual search refusal.
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(&game, viewer, &lists);
+            let expected = if viewer == actor {
+                ExportErrorV1::refuse(RefusalCodeV1::R3b, super::export::R3B_OWN_DETAIL)
+            } else {
+                ExportErrorV1::refuse(RefusalCodeV1::R3, super::export::R3_OPPONENT_DETAIL)
+            };
+            for (mode, export) in EXPORT_MODES {
+                assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+            }
+            assert_eq!(
+                export_reveal_v4_from_journal(&input, &game.reveal_meaning_v3).unwrap_err(),
+                expected
+            );
+        }
+        issue_and_step_for_test(&mut game, Action::ChooseEffectTarget(Target::Object(mox)))
+            .unwrap();
+        check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Battlefield, 2);
+    }
+}
 
 #[cfg(all(
     feature = "limited-fdn-fixtures",
@@ -2576,7 +2839,7 @@ mod redirected_storm {
     #[test]
     fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
         use crate::eternal_cards_v1::e3::storm_cast_records_v1;
-        use crate::infoset_v1::{export::R1_SAME_NAME_HAND_REVEAL_DETAIL, HandleV1, RefusalCodeV1};
+        use crate::infoset_v1::HandleV1;
 
         let id = |name: &str| card_id_by_name(name).unwrap();
         let template = super::import_template();
@@ -2611,8 +2874,8 @@ mod redirected_storm {
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
                 assert!(storm_cast_records_v1(&state).is_empty());
-                // Vintage retains the earlier stack payment until the next
-                // cast. That independent reference still trips the hand rule.
+                // The game keeps the payment for the last spell until the next
+                // cast. That is history too, and no export needs the card.
                 let has_payment = |game: &GameState| {
                     game.eternal_v1
                         .as_ref()
@@ -2622,38 +2885,35 @@ mod redirected_storm {
                         .iter()
                         .any(|paid| paid.spell.object == freeze)
                 };
+                let check = |state: &GameState| {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                        let exported = export(&token_input(state, P1, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        for slot in &exported.state.players[0].hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[slot.0 as usize],
+                                    HandleV1::U {
+                                        owner: 0,
+                                        pinned: false,
+                                        ..
+                                    }
+                                ),
+                                "{at}"
+                            );
+                        }
+                        super::import_and_resume(&template, state, &exported, P1, &at);
+                    }
+                };
                 assert!(has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    super::assert_export_refused(
-                        export(&token_input(&state, P1, &lists)),
-                        RefusalCodeV1::R1,
-                        R1_SAME_NAME_HAND_REVEAL_DETAIL,
-                        &format!("{response}, before trigger {before_trigger}, {mode}"),
-                    );
-                }
+                check(&state);
                 issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
                 assert_eq!(state.players[0].hand, [freeze]);
                 assert!(!has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
-                    let exported = export(&token_input(&state, P1, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                    let slot = exported.state.players[0].hand[0];
-                    assert!(
-                        matches!(
-                            exported.handles[slot.0 as usize],
-                            HandleV1::U {
-                                owner: 0,
-                                pinned: false,
-                                ..
-                            }
-                        ),
-                        "{at}"
-                    );
-                    super::import_and_resume(&template, &state, &exported, P1, &at);
-                }
+                check(&state);
             }
         }
     }
@@ -2948,6 +3208,7 @@ mod redirected_storm {
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
     use super::continuation_tests::{check_exports, Next};
+    use super::timestamps::{each_export, imported, link, FIRST};
     use super::{assert_export_refused, copy_game, copy_game_starting, hand_card};
     use super::{token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
@@ -3273,11 +3534,12 @@ mod phased_out_tidebinder {
         }
     }
 
-    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
-    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
-    /// after version 1 keeps it, and an exported game that lacks it is refused.
+    /// On their own turn, P1's Bloodletter would double what P0 loses, but the
+    /// Tidebinder had bound it when P0 paid 1 life. Every export after version 1
+    /// keeps the record of the Tidebinder. An exported game that lacks it plays
+    /// on as well: no payment needs the record any more (#1533).
     #[test]
-    fn an_export_keeps_the_record_that_explains_the_payment() {
+    fn an_export_keeps_the_record_of_the_tidebinder() {
         let (lists, drawn) = covenant_decks(P1);
         let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
         assert_eq!(records(&state), 1);
@@ -3292,12 +3554,9 @@ mod phased_out_tidebinder {
                 without.restored_cast_receipts_v1.0 = true;
                 let eternal = without.eternal_v1.as_mut().unwrap();
                 eternal.e5a.ended_suppressions = Default::default();
-                let (_, error) =
-                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
-                assert!(
-                    error.contains("live active Bloodletter omitted from payment"),
-                    "{at}: {error}"
-                );
+                crate::engine::validate_restored_cast_receipts_v1(&mut without)
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                plays_on(without);
                 plays_on(out.state);
             }
         }
@@ -3325,6 +3584,12 @@ mod phased_out_tidebinder {
         pool(state, player, &[color], 0);
         act(state, Action::CastSpell(spell));
         choose(state, Target::Object(target));
+        pay_wards(state, player)
+    }
+
+    /// Plays on until the stack is empty while `player` pays for each ward.
+    /// Returns how many asked.
+    fn pay_wards(state: &mut GameState, player: PlayerId) -> usize {
         let mut asked = 0;
         loop {
             match advance_until_decision(state) {
@@ -3446,6 +3711,205 @@ mod phased_out_tidebinder {
                     assert_eq!(asked, expected, "{at}");
                 }
             }
+        }
+    }
+
+    const TIDEBINDER: &str = "Tishana's Tidebinder";
+    const WASP: &str = "The Wondrous Wasp";
+    const OKO: &str = "Oko, Thief of Crowns";
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_tishanas_tidebinder_and_a_ward() {
+        check_record_after_an_export(TIDEBINDER);
+    }
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_the_wondrous_wasp_and_a_ward() {
+        check_record_after_an_export(WASP);
+    }
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_okos_elk_and_a_ward() {
+        check_record_after_an_export(OKO);
+    }
+
+    /// Every record that takes the abilities of a creature: the card that did
+    /// it, that permanent, and the creature. The record of an Elk has no source.
+    fn removals(
+        state: &GameState,
+        host: ObjectId,
+    ) -> Vec<(&'static str, Option<ObjectLinkV4>, ObjectLinkV4)> {
+        let mut all = Vec::new();
+        if let Some(upgrade) = &state.objects.get(host).v4.creature_upgrade {
+            let bound = upgrade.suppressed_by.iter();
+            all.extend(bound.map(|by| (TIDEBINDER, Some(by.source), link(state, host))));
+        }
+        if let Some(eternal) = &state.eternal_v1 {
+            let stings = eternal.c7c.wasp_stings.iter();
+            all.extend(stings.map(|sting| (WASP, Some(sting.wasp), sting.target)));
+            all.extend(eternal.e5a.elks.iter().map(|(elk, _)| (OKO, None, *elk)));
+        }
+        all
+    }
+
+    /// Recruitment Officer loses its abilities to `remover`. A Hexing Squelcher
+    /// is older than that, or newer, or there is one of each. In the game, in
+    /// its save, and in the game rebuilt from every export of both, a Lightning
+    /// Bolt meets only the ward of the newer one (#1600).
+    fn check_record_after_an_export(remover: &str) {
+        for owner in [P0, P1] {
+            for (older, newer) in [(1, 0), (1, 1), (0, 1)] {
+                let at = format!("{owner:?}, {remover}, {older} older, {newer} newer");
+                let (state, lists) = game_with_record(owner, remover, older, newer);
+                let meets = |state: GameState, at: &str| {
+                    let officer = in_play(&state, owner, "Recruitment Officer");
+                    let source = (remover != OKO)
+                        .then(|| link(&state, in_play(&state, owner.opponent(), remover)));
+                    let removal = (remover, source, link(&state, officer));
+                    assert_eq!(removals(&state, officer), [removal], "{at}");
+                    let asked = wards_of_a_bolted(state, owner.opponent(), officer);
+                    assert_eq!(asked, newer, "{at}");
+                };
+                let mut saved: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                assert_eq!(saved.state_hash(), state.state_hash(), "{at}");
+                // The observer keeps these outside the saved game.
+                saved.observation_journal = state.observation_journal.clone();
+                saved.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+                for (game, from) in [(state, "live"), (saved, "saved")] {
+                    let at = format!("{at}, {from}");
+                    meets(game.clone(), &at);
+                    each_export(&game, &lists, |out, viewer, mode| {
+                        let at = format!("{at}, {mode}");
+                        meets(imported(out, viewer, &at), &at);
+                    });
+                }
+            }
+        }
+    }
+
+    /// The game of that check, at the priority of the Officer's opponent.
+    fn game_with_record(
+        owner: PlayerId,
+        remover: &str,
+        older: usize,
+        newer: usize,
+    ) -> (GameState, [Vec<u16>; 2]) {
+        let rival = owner.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[owner.index()] = vec![id("Recruitment Officer")];
+        lists[owner.index()].extend(vec![id("Hexing Squelcher"); older + newer]);
+        let holder = if remover == OKO { owner } else { rival };
+        lists[holder.index()].push(id(remover));
+        lists[rival.index()].push(id("Lightning Bolt"));
+        let drawn = lists.each_ref().map(Vec::len);
+        let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+        lists[owner.index()].extend([id("Island"); 4]);
+        // Whatever an export puts in the rival's hidden hand, it is a Bolt.
+        lists[rival.index()].extend([id("Lightning Bolt"); 4]);
+        let mut state = copy_game_starting(&lists, &draws, owner);
+        // A removal that kept its old time would look newer in an export.
+        state.engine.next_effect_timestamp = FIRST;
+
+        let officer = enters(&mut state, owner, "Recruitment Officer");
+        for _ in 0..older {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        match remover {
+            TIDEBINDER => {
+                pool(&mut state, owner, &[ManaColor::W], 3);
+                act(&mut state, Action::ActivateAbility(officer, 0));
+                counter_with_tidebinder(&mut state, rival);
+            }
+            WASP => {
+                wait_for(&mut state, rival, 0);
+                let wasp = hand_card(&state, rival, id(WASP));
+                pool(&mut state, rival, &[ManaColor::U], 1);
+                act(&mut state, Action::CastSpell(wasp));
+                for _ in 0..2 {
+                    act(&mut state, Action::Pass);
+                }
+                choose(&mut state, Target::Object(officer));
+                assert_eq!(pay_wards(&mut state, rival), older);
+            }
+            _ => {
+                let oko = enters(&mut state, owner, OKO);
+                act(&mut state, Action::ActivateAbility(oko, 1));
+                choose(&mut state, Target::Object(officer));
+                wait_for(&mut state, owner, 0);
+            }
+        }
+        for _ in 0..newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        wait_for(&mut state, rival, 0);
+        (state, lists)
+    }
+
+    /// `player` casts Dominate ({X}{1}{U}{U}, X = 4) on the Bloodletter, which
+    /// waits above `waiting` spells. `player` has priority afterwards.
+    fn dominates(state: &mut GameState, player: PlayerId, letter: ObjectId) {
+        let waiting = state.stack.len();
+        wait_for(state, player, waiting);
+        let card = hand_card(state, player, id("Dominate"));
+        pool(state, player, &[ManaColor::U, ManaColor::U], 5);
+        act(state, Action::CastSpell(card));
+        choose(state, Target::Object(letter));
+        wait_for(state, player, waiting + 1);
+        assert_eq!(state.stack.last().unwrap().source, card);
+    }
+
+    /// #1533, comment of December 22. `caster` stole the Bloodletter of
+    /// Aclazotz with Dominate and then paid 1 life for Fire Covenant on
+    /// `active`'s turn, so nothing doubled it. `active` takes the Bloodletter
+    /// back with their own Dominate while Fire Covenant waits. An export shows
+    /// both Dominates under other names once they have left the stack. The game
+    /// exports while the second one waits and after it has resolved, and goes on
+    /// from each export like the original.
+    #[test]
+    fn issue1533_exports_go_on_when_a_bloodletter_is_taken_back() {
+        for active in [P0, P1] {
+            let caster = active.opponent();
+            let mut lists = [vec![id("Mountain")], vec![id("Mountain")]];
+            lists[caster.index()].extend([id("Fire Covenant"), id("Dominate")]);
+            lists[active.index()].extend([
+                id("Bloodletter of Aclazotz"),
+                id("Sacred Cat"),
+                id("Dominate"),
+            ]);
+            let drawn = lists.each_ref().map(Vec::len);
+            for list in &mut lists {
+                list.extend([id("Island"), id("Island"), id("Island"), id("Forest")]);
+            }
+            let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+            let mut state = copy_game_starting(&lists, &draws, active);
+            // A mana creature would give the second Dominate an extra X choice.
+            let victim = enters(&mut state, active, "Sacred Cat");
+            let letter = enters(&mut state, active, "Bloodletter of Aclazotz");
+
+            dominates(&mut state, caster, letter);
+            wait_for(&mut state, active, 0);
+            assert_eq!(state.objects.get(letter).controller, caster);
+
+            wait_for(&mut state, caster, 0);
+            let covenant = hand_card(&state, caster, id("Fire Covenant"));
+            pool(&mut state, caster, &[ManaColor::B, ManaColor::R], 1);
+            act(&mut state, Action::CastSpell(covenant));
+            choose(&mut state, Target::Object(victim));
+            wait_for(&mut state, active, 1);
+            assert_eq!(state.players[caster.index()].life, 19);
+
+            dominates(&mut state, active, letter);
+            for resolved in [false, true] {
+                if resolved {
+                    wait_for(&mut state, active, 1);
+                    assert_eq!(state.objects.get(letter).controller, active);
+                }
+                assert_eq!(state.stack[0].source, covenant);
+                let at = format!("{active:?}'s turn, resolved: {resolved}");
+                check_exports(&state, &lists, &at, Next::Settle, |mode, _| mode != "v1");
+            }
+            plays_on(state);
         }
     }
 }

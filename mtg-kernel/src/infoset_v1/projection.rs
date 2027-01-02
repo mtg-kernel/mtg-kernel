@@ -169,10 +169,12 @@ pub(crate) struct ProjectionV1 {
     /// provably not one: revision b; the export's moves-without-events
     /// rule).
     pub revealed: Vec<u16>,
+    /// First visible hand-reveal note for each opposing card definition,
+    /// in stream order. Reveal-v4 may replace the list of suspect names.
+    pub first_hand_reveals: Vec<(usize, u16)>,
     /// Amendment 43.8: the stream items at which turns began (upkeeps).
     pub turn_starts: Vec<usize>,
-    /// Harness only (the realizability proof): the departures from the
-    /// opponent's hand V saw, (stream item, card definition).
+    /// Named departures from the opponent's hand, (stream item, card definition).
     pub departures: Vec<(usize, u16)>,
     /// Harness only (the realizability proof): the cards V saw enter the
     /// opponent's hand, each once, (stream item, card definition). Seam
@@ -318,6 +320,30 @@ impl ProjectionV1 {
             && (path.len() > 1 || o.zone == Some(Zone::Stack));
         (followed && still_there).then_some(path)
     }
+    /// Whether V followed `id` from generation `from` to generation `to`, with
+    /// every move in between from a public zone.
+    pub(crate) fn followed_in_public(&self, id: ObjectId, from: u32, to: u32) -> bool {
+        let Some(o) = self.objects.get(id.0 as usize).filter(|o| o.tracked) else {
+            return false;
+        };
+        let at = |g: u32| {
+            let span = self.tracked_at(id, g)?;
+            o.spans.iter().position(|other| std::ptr::eq(other, span))
+        };
+        let (Some(first), Some(last)) = (at(from), at(to)) else {
+            return false;
+        };
+        o.spans.get(first..=last).is_some_and(|path| {
+            path.windows(2).all(|pair| {
+                pair[0].end.is_some_and(|end| {
+                    end.split
+                        && is_public(end.from)
+                        && pair[1].start_item == end.item
+                        && pair[1].start_gen == end.last_gen + 1
+                })
+            })
+        })
+    }
     pub(crate) fn last_span(&self, id: ObjectId) -> Option<&SpanV1> {
         self.objects.get(id.0 as usize)?.spans.last()
     }
@@ -408,7 +434,7 @@ struct WalkV1<'a> {
     seams: Vec<(usize, u16)>,
     departures: Vec<(usize, u16)>,
     entries: Vec<(usize, u16)>,
-    revealed: Vec<u16>,
+    first_hand_reveals: Vec<(usize, u16)>,
     turn_starts: Vec<usize>,
     departure_known: Vec<(usize, Vec<u16>)>,
     removed: Vec<(PlayerId, Option<ObjectId>)>,
@@ -514,6 +540,12 @@ pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     !listed
 }
 
+/// Whether `row` is a waiting ward. Its source is the permanent it belongs to.
+pub(crate) fn waiting_ward_v1(row: &crate::state::StackItem) -> bool {
+    let effect = row.inline_effect.as_ref();
+    effect.is_some_and(crate::rl::is_ward_payment_v1)
+}
+
 fn project_versioned(
     state: &GameState,
     journal: &[ObservationNoteV1],
@@ -565,7 +597,7 @@ fn project_versioned(
         seams: Vec::new(),
         departures: Vec::new(),
         entries: Vec::new(),
-        revealed: Vec::new(),
+        first_hand_reveals: Vec::new(),
         turn_starts: Vec::new(),
         departure_known: Vec::new(),
         removed: Vec::new(),
@@ -777,7 +809,8 @@ fn project_versioned(
         seams: w.seams,
         departures: w.departures,
         entries: w.entries,
-        revealed: w.revealed,
+        revealed: w.first_hand_reveals.iter().map(|&(_, def)| def).collect(),
+        first_hand_reveals: w.first_hand_reveals,
         turn_starts: w.turn_starts,
         survivors: w.survivors,
         transfers: w.transfers,
@@ -1702,8 +1735,8 @@ impl WalkV1<'_> {
                 // Amendment 43.8 revision b (lead ruling 15): reveals are read
                 // by name only. No reveal is provably not an aborted cast's,
                 // so every one triggers the moves-without-events rule.
-                if !self.revealed.contains(&card_def) {
-                    self.revealed.push(card_def);
+                if !self.first_hand_reveals.iter().any(|&(_, d)| d == card_def) {
+                    self.first_hand_reveals.push((self.item, card_def));
                 }
                 if self.search_mark == Some(*owner) {
                     // In a search run the reveal may be a search outcome: it

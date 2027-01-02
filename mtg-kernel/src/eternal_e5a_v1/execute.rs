@@ -181,6 +181,7 @@ pub(crate) fn execute(op: &E5aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 if !animated.iter().any(|(host, _)| *host == link) {
                     animated.push((link, effect));
                 }
+                crate::eternal_cube_c9b_v1::note_crewed(state, source);
             }
         }
         E5aOpV1::SacrificeSourceForConstructsV1 => {

@@ -851,14 +851,21 @@ pub(crate) fn mad_wizard_choice(
     drawn: Vec<EffectObjectBinding>,
     path: Vec<u16>,
 ) -> Option<E3ChoiceV1> {
+    if drawn.is_empty() {
+        return None;
+    }
     let player = continuation.ctx.controller;
+    // The offer and the check of the open choice must see the same stack.
+    let scene = crate::engine::with_resolving_parent(state, &continuation.resolving_item);
+    let state: &GameState = &scene;
     let castable = drawn
         .iter()
         .copied()
         .filter(|&card| {
-            crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
-                state, player, card, None,
-            )
+            !crate::engine::needs_a_land_side_to_cast_v1(state, player, card.object)
+                && crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
+                    state, player, card, None,
+                )
         })
         .collect::<Vec<_>>();
     (!castable.is_empty()).then(|| E3ChoiceV1 {

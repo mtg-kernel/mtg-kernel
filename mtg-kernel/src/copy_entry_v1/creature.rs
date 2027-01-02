@@ -136,7 +136,8 @@ pub(crate) fn creature_grant(state: &GameState, object: ObjectId) -> CreatureGra
     if read_state(state).is_none_or(|copies| copies.copy_mods.is_empty())
         || state.objects.get(object).v4.face_down_v1.is_some()
         || crate::standard_cards_v1::active_aegis_copy(state, object)
-        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || (crate::eternal_legacy_e7a_v1::active_copy(state, object)
+            && crate::copy_order_v1::covers_entry_copy(state, object))
     {
         return CreatureGrantV1::default();
     }
@@ -489,7 +490,10 @@ impl CreatureEntryPlanV1 {
                     .get_or_insert_with(Default::default)
                     .vintage
                     .chosen_names
-                    .push((host, named));
+                    .push((
+                        host,
+                        crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named),
+                    ));
             }
         }
         Ok(())

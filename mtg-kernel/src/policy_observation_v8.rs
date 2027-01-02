@@ -255,7 +255,7 @@ pub(crate) fn life_ward_payments_v8(
                     targeting_stack_index: u32::try_from(index).map_err(|_| {
                         RlContractError("life Ward targeter index exceeds u32".into())
                     })?,
-                    payer: targeter.controller.into(),
+                    payer: trigger.controller.opponent().into(),
                     life,
                 })
             })

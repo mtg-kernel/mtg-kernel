@@ -1299,6 +1299,14 @@ pub struct UpdateReceipt {
     pub workers: usize,
 }
 
+/// The state pins of an `update.json`, read without its other fields, so an
+/// earlier receipt is held to nothing else (#1890).
+#[derive(Deserialize)]
+struct ReceiptStatePins {
+    before_state_sha256: String,
+    after_state_sha256: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GameStatistics {
@@ -3681,6 +3689,28 @@ impl PlannedStore {
         Ok(indices)
     }
 
+    /// #1890: the published batches after recovery describe one history: each
+    /// update after the first starts from the state the update before it ended
+    /// in. Batches of two histories of one plan are each valid by themselves.
+    ///
+    /// Receipts stay when checkpoints are pruned. The first receipt is not
+    /// compared, because no update of this run precedes it.
+    fn check_one_history(&self) -> Result<(), TrainingDriverError> {
+        let mut previous: Option<(u64, String)> = None;
+        for (update, directory) in &self.published {
+            let pins: ReceiptStatePins = self.read_json(&directory.join("update.json"))?;
+            if let Some((earlier, after)) = previous {
+                if pins.before_state_sha256 != after {
+                    return Err(damaged(format!(
+                        "published updates {earlier} and {update} belong to different histories"
+                    )));
+                }
+            }
+            previous = Some((*update, pins.after_state_sha256));
+        }
+        Ok(())
+    }
+
     /// `name` in the published batch `update`, by its `updates/` path.
     fn batch_file(&self, update: u64, name: &str) -> Result<PathBuf, TrainingDriverError> {
         self.published
@@ -5035,6 +5065,8 @@ impl TrainingDriver {
                 )));
             }
         }
+        // #1890: the plan's last check, so every other refusal still comes first.
+        store.check_one_history()?;
         // The plan has passed: the first write. The receipt and marker, then
         // recovery, then open's own writes, all as planned. (A stopped run
         // was refused before the comparisons, by `refuse_stops`; the ledger

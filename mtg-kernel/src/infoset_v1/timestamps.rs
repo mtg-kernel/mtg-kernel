@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 /// The first timestamp of every game here. No other number in a saved game
 /// comes near it, so one that was not replaced can be found by its value.
-const FIRST: u64 = 1 << 40;
+pub(super) const FIRST: u64 = 1 << 40;
 
 const G: (ManaColor, u8) = (ManaColor::G, 1);
 const U: (ManaColor, u8) = (ManaColor::U, 1);
@@ -43,6 +43,8 @@ const LISTS: &[(&str, &str, Between)] = &[
     ("p3f", "skirges", Between::Nothing),
     ("s1g", "spirits", Between::Nothing),
     ("c9b", "crewed_after_reconfig", Between::Nothing),
+    ("c9b", "karn_after_reconfig", Between::Player),
+    ("c9b", "robots_after_reconfig", Between::Nothing),
     ("c9c", "breach_haste", Between::Nothing),
     ("p2c", "life_lands", Between::Turn),
     ("s1e", "hasty_spells", Between::Player),
@@ -94,7 +96,7 @@ fn cast(
     spell
 }
 
-fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
+pub(super) fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
     ObjectLinkV4 {
         object,
         zone_change_count: state.objects.get(object).zone_change_count,
@@ -118,7 +120,7 @@ fn largest_number(value: &Value, below: u64) -> u64 {
 
 /// Exports the game for both players in every mode, and hands over each
 /// exported game. None may hold a number that was a timestamp before.
-fn each_export(
+pub(super) fn each_export(
     state: &GameState,
     lists: &[Vec<u16>; 2],
     mut check: impl FnMut(&InfosetV1, PlayerId, &str),
@@ -139,7 +141,7 @@ fn each_export(
 /// The exported game after a payload round trip. The payload has to import. The
 /// game is read from its bytes, because a session passes by itself wherever a
 /// player can do nothing else.
-fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
+pub(super) fn imported(out: &InfosetV1, viewer: PlayerId, at: &str) -> GameState {
     let payload = PayloadV1::new(out, &import_template(), viewer, 0).expect("fresh surface");
     let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
     if let Err(e) = payload.import() {
@@ -508,6 +510,8 @@ fn issue1711_elks_and_rancor_keep_their_order_in_exports() {
 /// `added_subtype_v1`.
 const TIMESTAMPS: &[&str] = &[
     "C9bStateV1.crewed_after_reconfig",
+    "C9bStateV1.karn_after_reconfig",
+    "C9bStateV1.robots_after_reconfig",
     "C9cStateV1.breach_haste",
     "C9cStateV1.nissa_emblems",
     "CreatureUpgradeV1.base_stats",
@@ -533,7 +537,10 @@ const TIMESTAMPS: &[&str] = &[
 ];
 
 /// Lists under a "timestamp" name. Exports refuse a game with one (#1732).
-const REFUSED: &[&str] = &["RainGrantTimestampsV1", "SagaGrantTimestampsV1"];
+const REFUSED: &[&str] = &["RainGrantTimestampsV1"];
+
+/// Such a list whose rows get names for the export. Only version 1 refuses it.
+const NAMED: &[&str] = &["SagaGrantTimestampsV1"];
 
 /// Numbers that are no timestamps: identifiers, history positions and random
 /// seeds.
@@ -604,7 +611,7 @@ fn issue1711_a_new_saved_number_is_sorted_into_a_list() {
             }
         }
     }
-    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, OTHER]
+    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, NAMED, OTHER]
         .concat()
         .into_iter()
         .map(String::from)

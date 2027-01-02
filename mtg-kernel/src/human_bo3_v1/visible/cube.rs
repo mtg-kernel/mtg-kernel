@@ -37,7 +37,9 @@ pub(in crate::human_bo3_v1) fn project(
             session.game_state(),
             action.clone(),
         );
-        let mut text = renderer.label(&display, index);
+        let mut text =
+            labels::named_boolean(session.game_state(), action, observation, &handles, true)?
+                .unwrap_or_else(|| renderer.label(&display, index));
         if let Some(extra) = renderer.facts.mana_bonus.get(&index) {
             text.push_str(extra);
         }

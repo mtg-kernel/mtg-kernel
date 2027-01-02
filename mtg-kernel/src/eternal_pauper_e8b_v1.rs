@@ -1485,6 +1485,7 @@ pub(crate) fn begin_end_of_combat(state: &mut GameState) -> bool {
 pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
+    face_down: &[usize],
 ) -> Vec<PendingTrigger> {
     if !cfg!(feature = "eternal-fixtures") {
         return Vec::new();
@@ -1492,7 +1493,7 @@ pub(crate) fn delayed_triggers(
     reveal_splices(state, events);
     first_day_triggers(state, events);
     glimpse_triggers(state, events);
-    sacrifice_triggers(state, events);
+    sacrifice_triggers(state, events, face_down);
     ring_triggers(state, events);
     prune(state);
     let Some(eternal) = state.eternal_v1.as_mut() else {
@@ -1626,9 +1627,9 @@ fn glimpse_triggers(state: &mut GameState, events: &[CommittedEvent]) {
     }
 }
 
-/// Heaped Harvest: "when you sacrifice it".
-fn sacrifice_triggers(state: &mut GameState, events: &[CommittedEvent]) {
-    for event in events {
+/// Heaped Harvest: "when you sacrifice it". Face down it had no abilities.
+fn sacrifice_triggers(state: &mut GameState, events: &[CommittedEvent], face_down: &[usize]) {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::Sacrificed {
             object,
             controller_before,
@@ -1638,6 +1639,7 @@ fn sacrifice_triggers(state: &mut GameState, events: &[CommittedEvent]) {
             continue;
         };
         if definition_name(state, object) != Some(HEAPED_HARVEST)
+            || face_down.contains(&index)
             || state
                 .objects
                 .try_get(object)

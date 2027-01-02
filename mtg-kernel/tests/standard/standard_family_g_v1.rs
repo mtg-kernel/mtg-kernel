@@ -14,6 +14,8 @@ use mtg_kernel::trigger;
 
 #[path = "../common/color_targets_v1.rs"]
 mod color_targets_v1;
+#[path = "standard_family_g_v1/shared_deaths.rs"]
+mod shared_deaths;
 
 /// Name, subtypes, power/toughness, keywords and trigger count.
 #[allow(clippy::type_complexity)]
@@ -658,10 +660,11 @@ fn razorkin_needlehead_pings_the_opponent_for_each_card_they_draw() {
     assert_eq!((state.players[0].life, state.players[1].life), (20, 18));
 }
 
-/// Puts `name` in P0's hand with exactly its printed mana in the pool and
-/// casts it with no targets.
+/// The active player casts `name` with exactly its printed mana in the pool
+/// and no targets.
 fn cast_creature(state: &mut GameState, name: &str) -> ObjectId {
-    let id = put(state, PlayerId::P0, name, Zone::Hand);
+    let player = state.active_player;
+    let id = put(state, player, name, Zone::Hand);
     let def = &CARD_DEFS[card_id_by_name(name).unwrap() as usize];
     let mut mana = [0; 6];
     for pip in def.cost.pips {
@@ -671,7 +674,7 @@ fn cast_creature(state: &mut GameState, name: &str) -> ObjectId {
         mana[color.pool_index()] += 1;
     }
     mana[5] += def.cost.generic;
-    state.players[0].mana_pool = mana;
+    state.players[player.index()].mana_pool = mana;
     cast(state, id, &[]);
     id
 }
@@ -1060,24 +1063,18 @@ fn coppercoat_vanguard_boosts_only_other_humans_you_control() {
     assert_eq!(power(&state, theirs), (1, 2));
 }
 
-/// P1 casts Lightning Bolt at `target` with `extra` colorless mana spare,
-/// answering any ward payment with `pay`. Returns the Bolt and how many
-/// ward payment choices P1 was offered.
+/// The opponent casts Lightning Bolt at `target` with `extra` colorless mana
+/// spare. Returns the Bolt and how many ward payment choices were offered.
 fn opponent_bolts(
     state: &mut GameState,
     target: ObjectId,
     extra: u8,
     pay: bool,
 ) -> (ObjectId, usize) {
-    let bolt = put(state, PlayerId::P1, "Lightning Bolt", Zone::Hand);
-    state.players[1].mana_pool = pool(&[(ManaColor::R, 1)], extra);
-    if matches!(
-        next(state),
-        Decision::CastSpellOrPass {
-            player: PlayerId::P0,
-            ..
-        }
-    ) {
+    let opponent = state.objects.get(target).controller.opponent();
+    let bolt = put(state, opponent, "Lightning Bolt", Zone::Hand);
+    state.players[opponent.index()].mana_pool = pool(&[(ManaColor::R, 1)], extra);
+    if matches!(next(state), Decision::CastSpellOrPass { player, .. } if player != opponent) {
         crate::issue_v1::step(state, Action::Pass).unwrap();
     }
     cast(state, bolt, &[Target::Object(target)]);
@@ -1085,10 +1082,10 @@ fn opponent_bolts(
     while let Some(decision) = settle(state) {
         match decision {
             Decision::ChooseEffectBoolean {
-                player: PlayerId::P1,
+                player,
                 purpose: EffectBooleanChoicePurpose::CounterUnlessPaysGeneric { generic: 1, .. },
                 ..
-            } => {
+            } if player == opponent => {
                 offers += 1;
                 crate::issue_v1::step(state, Action::ChooseEffectBoolean(pay)).unwrap();
             }
@@ -1170,41 +1167,42 @@ fn coppercoat_vanguard_gives_other_humans_ward_one() {
     assert_eq!(state.objects.get(vanguard).zone, Zone::Graveyard);
 }
 
-/// Tishana's Tidebinder countered an ability of Recruitment Officer, which so
-/// lost all abilities. That takes no ward yet (#1600), neither of an older
-/// Vanguard nor of a newer one.
 #[test]
-fn issue1600_tidebinder_leaves_the_wards_of_two_vanguards() {
-    let mut state = ready(Step::Main1);
-    cast_creature(&mut state, "Coppercoat Vanguard");
-    settled(&mut state);
-    let officer = put(
-        &mut state,
-        PlayerId::P0,
-        "Recruitment Officer",
-        Zone::Battlefield,
-    );
-    state.players[0].mana_pool = pool(&[(ManaColor::W, 1)], 3);
-    assert!(activatable(&mut state).contains(&(officer, 0)));
-    crate::issue_v1::step(&mut state, Action::ActivateAbility(officer, 0)).unwrap();
-    next(&mut state);
-    let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
-    cast_creature(&mut state, "Tishana's Tidebinder");
-    assert!(
-        matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. }) if legal_targets.contains(&ability))
-    );
-    crate::issue_v1::step(&mut state, Action::ChooseTarget(ability)).unwrap();
-    settled(&mut state);
-    let (_, offers) = opponent_bolts(&mut state.clone(), officer, 1, false);
-    assert_eq!(offers, 1, "the ward of the older Vanguard");
+fn issue1600_tidebinder_takes_only_the_older_vanguards_ward() {
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready(Step::Main1);
+        state.active_player = me;
+        state.priority_player = me;
+        cast_creature(&mut state, "Coppercoat Vanguard");
+        settled(&mut state);
+        let officer = put(&mut state, me, "Recruitment Officer", Zone::Battlefield);
+        state.players[me.index()].mana_pool = pool(&[(ManaColor::W, 1)], 3);
+        assert!(activatable(&mut state).contains(&(officer, 0)));
+        crate::issue_v1::step(&mut state, Action::ActivateAbility(officer, 0)).unwrap();
+        next(&mut state);
+        let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
+        cast_creature(&mut state, "Tishana's Tidebinder");
+        assert!(
+            matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. }) if legal_targets.contains(&ability))
+        );
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(ability)).unwrap();
+        settled(&mut state);
 
-    cast_creature(&mut state, "Coppercoat Vanguard");
-    settled(&mut state);
-    assert_eq!(engine::effective_power(&state, officer), 4, "2, 1 and 1");
-    // Paying lets every ward ask.
-    let (_, offers) = opponent_bolts(&mut state, officer, 2, true);
-    assert_eq!(offers, 2);
-    assert_eq!(state.objects.get(officer).zone, Zone::Graveyard);
+        for newer in [false, true] {
+            if newer {
+                cast_creature(&mut state, "Coppercoat Vanguard");
+                settled(&mut state);
+            }
+            let reload = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut branch in [state.clone(), reload] {
+                let power = engine::effective_power(&branch, officer);
+                assert_eq!(power, if newer { 4 } else { 3 });
+                let (_, offers) = opponent_bolts(&mut branch, officer, 2, true);
+                assert_eq!(offers, usize::from(newer));
+                assert_eq!(branch.objects.get(officer).zone, Zone::Graveyard);
+            }
+        }
+    }
 }
 
 /// From the declare-attackers decision, attacks with `attackers`, lets the

@@ -5061,12 +5061,14 @@ fn unattach_illegal_non_aura_attachments(state: &mut GameState) -> bool {
 
 /// 704.5m moves an unattached or illegally attached Aura to its owner's
 /// graveyard. Both directions of the attachment must name the same incarnation.
+/// A face-down permanent has no subtypes (708.2a), so it is no Aura, whatever
+/// is printed on the card (#1716).
 pub(crate) fn invalid_sba_aura(
     state: &GameState,
     id: ObjectId,
     aura: &crate::state::GameObject,
 ) -> bool {
-    if aura.zone != Zone::Battlefield {
+    if aura.zone != Zone::Battlefield || aura.v4.face_down_v1.is_some() {
         return false;
     }
     // Overencumbered enchants a player (eternal wave S1f).
@@ -5132,12 +5134,34 @@ pub(crate) fn invalid_sba_aura(
     !valid
 }
 
-// A replacement choice leaves the affected permanent on the battlefield.
+// A replacement choice leaves the affected permanent on the battlefield, and so
+// does a question from a card that an earlier departure of the sweep returns.
 // Stop before reporting a departure or starting another sweep. The linked
 // operation will replay this checkpoint once the player answers.
 fn sba_departure_suspended(state: &GameState) -> bool {
-    cfg!(feature = "popular-202612-fixtures")
+    cfg!(feature = "eternal-fixtures")
         && crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+}
+
+/// 704.5a: a player with 0 or less life loses. 704.5b: a player who attempted to
+/// draw from an empty library loses. 704.5c: a player with ten or more poison
+/// counters loses. Returns whether someone does, or nothing at the step limit.
+fn mark_losing_players(state: &mut GameState, protected_players: [bool; 2]) -> Option<bool> {
+    let mut lost = false;
+    for p in [PlayerId::P0, PlayerId::P1] {
+        let ps = &state.players[p.index()];
+        if !protected_players[p.index()]
+            && !ps.has_lost
+            && (ps.life <= 0 || ps.drew_from_empty || ps.poison_counters.0 >= 10)
+        {
+            if !crate::step_bound_v1::allow_natural_terminal_v1(state) {
+                return None;
+            }
+            state.players[p.index()].has_lost = true;
+            lost = true;
+        }
+    }
+    Some(lost)
 }
 
 fn sba_fixed_point_with_protected_triggers(
@@ -5253,6 +5277,14 @@ fn sba_fixed_point_with_protected_triggers(
             );
             dying.sort_unstable();
             dying.dedup();
+        }
+        // A loss and the deaths of one pass are one event (704.3). A Meddling Mage
+        // that a death returns must know of the loss: it then asks for no name.
+        if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::held_in_exile(state) {
+            let Some(lost) = mark_losing_players(state, protected_players) else {
+                return any_changed || changed;
+            };
+            changed |= lost;
         }
         if !dying.is_empty() {
             crate::equipment_damage_source_v4::before_protected_departures(
@@ -5474,22 +5506,10 @@ fn sba_fixed_point_with_protected_triggers(
             }
         }
 
-        // 704.5a: a player with 0 or less life loses. 704.5b: a player who
-        // attempted to draw from an empty library loses. 704.5c: a player
-        // with ten or more poison counters loses.
-        for p in [PlayerId::P0, PlayerId::P1] {
-            let ps = &state.players[p.index()];
-            if !protected_players[p.index()]
-                && !ps.has_lost
-                && (ps.life <= 0 || ps.drew_from_empty || ps.poison_counters.0 >= 10)
-            {
-                if !crate::step_bound_v1::allow_natural_terminal_v1(state) {
-                    return any_changed || changed;
-                }
-                state.players[p.index()].has_lost = true;
-                changed = true;
-            }
-        }
+        let Some(lost) = mark_losing_players(state, protected_players) else {
+            return any_changed || changed;
+        };
+        changed |= lost;
 
         // 111.8/704.5d: a token in any zone other than the battlefield
         // ceases to exist -- most commonly a sacrificed/died Blood Token
@@ -6198,6 +6218,7 @@ fn triggers_from_events(
             // definition with no triggered ability) can never match; skip them
             // without touching their large `CardDef` entry.
             if !may_trigger[obj.card_def as usize]
+                && !crate::copy_entry_v1::has_disguise_ward(obj)
                 && (obj.attachments.is_empty()
                     || crate::standard_cards_v1::granted_wards(state, id).is_empty())
             {
@@ -6667,18 +6688,27 @@ fn triggers_from_events(
             }
             if definition == live_obj.card_def
                 && obj.zone == Zone::Battlefield
-                && (crate::continuous_characteristics_v1::printed_abilities_active(state, id)
-                    || obj.v4.face_down_v1.is_some_and(|face| face.disguised)
-                        && crate::continuous_characteristics_v1::removal_timestamp(state, id)
-                            .is_none())
+                && obj.v4.face_down_v1.is_none_or(|face| face.disguised)
             {
-                let ward_cost = if obj.v4.face_down_v1.is_some_and(|face| face.disguised) {
+                use crate::continuous_characteristics_v1::{
+                    keeps_wards_after_dress_down, removal_timestamp,
+                };
+                let removed_at = removal_timestamp(state, id);
+                if removed_at.is_some() && !keeps_wards_after_dress_down(state, id) {
+                    continue;
+                }
+                let ward_cost = if removed_at.is_some() {
+                    None
+                } else if obj.v4.face_down_v1.is_some_and(|face| face.disguised) {
                     // Only disguise gives a face-down creature ward. Manifest
                     // dread and morph don't.
                     let unwarded = cfg!(feature = "eternal-fixtures")
                         && (crate::eternal_legacy_e7a_v1::manifested(state, id)
                             || has_morph(state, id));
                     (!unwarded).then_some(crate::card_def::WardCostDef::Generic(2))
+                } else if crate::copy_entry_v1::has_disguise_ward(obj) {
+                    // A face-up copy of a disguised creature.
+                    Some(crate::card_def::WardCostDef::Generic(2))
                 } else {
                     card.ward_cost.filter(|cost| match cost {
                         crate::card_def::WardCostDef::BackFacePayLife(_) => obj.v4.face_index == 1,
@@ -6687,7 +6717,7 @@ fn triggers_from_events(
                     })
                 };
                 for ward_cost in ward_cost.into_iter().chain(
-                    crate::standard_cards_v1::granted_wards(state, id)
+                    crate::standard_cards_v1::granted_wards_after(state, id, removed_at)
                         .into_iter()
                         .map(crate::card_def::WardCostDef::Generic),
                 ) {

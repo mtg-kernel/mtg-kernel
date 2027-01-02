@@ -274,7 +274,8 @@ pub(crate) fn elk_timestamp(state: &GameState, object: ObjectId) -> Option<u64> 
         .map(|(_, timestamp)| *timestamp)
 }
 
-fn animated_until_end_of_turn(state: &GameState, object: ObjectId) -> bool {
+/// Whether `object` is a Fantasticar that became an artifact creature this turn.
+pub(crate) fn animated_until_end_of_turn(state: &GameState, object: ObjectId) -> bool {
     let Some(e5a) = read_state(state) else {
         return false;
     };

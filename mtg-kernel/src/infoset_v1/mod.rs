@@ -20,6 +20,7 @@
 pub(crate) mod export;
 pub(crate) mod ledger;
 pub(crate) mod order;
+mod past_rows;
 pub(crate) mod payload;
 pub(crate) mod pins;
 pub(crate) mod projection;

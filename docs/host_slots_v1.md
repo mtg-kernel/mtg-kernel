@@ -1,5 +1,9 @@
 # Core slots on reserved hosts
 
+For ordinary builds and tests that also need memory, disk and compiler
+admission, see the [optional development queue](dev_queue.md). It uses the
+same CPU registry from different repositories and requires operator setup.
+
 `python/tools/host_slots_v1.py` lets untimed work use the cores that timed work leaves idle. It works alongside the whole-host reservation (`python/tools/host_reservation_v1.py`) and does not replace it. Coordinate changes to the store format and access rules with Spellbench's `python/tools/host_slots_v1.py`. The implementations can differ in details such as file retry backoff.
 
 ## Choose the process namespace

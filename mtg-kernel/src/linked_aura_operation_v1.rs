@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 mod hallow_replay;
+mod printed_mox;
 pub(crate) use hallow_replay::{
     legacy_damage_order_v1, legacy_hallow_only_v1, legacy_sphere_order_v1,
     soul_scar_damage_order_v1,
 };
+pub(crate) use printed_mox::paid as printed_mox_paid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationV1 {
@@ -30,6 +32,13 @@ pub enum OperationV1 {
     Event(ProposedEvent),
     Batch(Vec<ProposedEvent>),
     Commit(ProposedEvent),
+    /// [`Self::Commit`] of a permanent that leaves in a simultaneous group, when
+    /// an earlier member has changed whether it has its printed abilities. The
+    /// answer from before the group moved counts (603.10a).
+    CommitLookingBackV1 {
+        event: ProposedEvent,
+        abilities_removed_before: bool,
+    },
     Effect {
         op: crate::effect::EffectOp,
         ctx: Box<crate::effect::ExecCtx>,
@@ -305,6 +314,10 @@ struct RunnerV1 {
         skip_serializing_if = "is_printed_mage_names_v2"
     )]
     mage_names_v2: bool,
+    /// [`owned_only_for_a_held_mage`]: Mox Diamond asks after entry, as it does
+    /// without an owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mox_after_entry: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metamorph_mage_copies: Vec<mage_entry::MetamorphCopyV1>,
     #[cfg(feature = "popular-202612-fixtures")]
@@ -753,6 +766,7 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         metamorph_mage_copies: Vec::new(),
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
@@ -1129,7 +1143,18 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::Commit(event) => {
-            crate::event::commit_without_linked_aura_v1(state, event.clone());
+            crate::event::commit_without_linked_aura_v1(state, event.clone(), None);
+            Ok(None)
+        }
+        OperationV1::CommitLookingBackV1 {
+            event,
+            abilities_removed_before,
+        } => {
+            crate::event::commit_without_linked_aura_v1(
+                state,
+                event.clone(),
+                Some(*abilities_removed_before),
+            );
             Ok(None)
         }
     }
@@ -1332,6 +1357,18 @@ pub(crate) fn prepare_hallow_batch(
 }
 
 fn potential_operation(state: &GameState) -> bool {
+    potential_operation_without_a_held_mage(state) || mage_entry::held_in_exile(state)
+}
+
+/// Whether `operation` has an owner only because a permanent holds a Meddling Mage
+/// (#1945). That owner is there for the Mage's question and changes no other one.
+fn owned_only_for_a_held_mage(original: &GameState, operation: &OperationV1) -> bool {
+    mage_entry::held_in_exile(original)
+        && !potential_operation_without_a_held_mage(original)
+        && !operation_has_color_entry(original, operation)
+}
+
+fn potential_operation_without_a_held_mage(state: &GameState) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w08_v1::starcage_links(state)
         || crate::copy_entry_v1::creature_observer_waiting(state)
@@ -1371,6 +1408,7 @@ fn potential_operation(state: &GameState) -> bool {
         })
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
+        || printed_mox::waiting(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)
@@ -1395,7 +1433,9 @@ fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool
             || mage_entry::choice(state, event, 0, true).is_some()
     };
     match operation {
-        OperationV1::Event(event) | OperationV1::Commit(event) => selected(event),
+        OperationV1::Event(event)
+        | OperationV1::Commit(event)
+        | OperationV1::CommitLookingBackV1 { event, .. } => selected(event),
         OperationV1::Batch(events) => events.iter().any(selected),
         _ => false,
     }
@@ -2014,6 +2054,7 @@ fn replay_general_input_v1(
         copy_resolution: None,
         held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
+        mox_after_entry: owned_only_for_a_held_mage(original, operation),
         mage_names_v2: mage_names_v2
             .or_else(|| {
                 answers.iter().find_map(|answer| match answer {
@@ -4245,6 +4286,14 @@ pub(crate) fn resolve_show_and_tell(
             return Ok(true);
         }
     }
+    // Ask the printed cards too, before a copy can discard a land.
+    for &physical in &entrants {
+        if printed_mox::definition(physical.card_def)
+            && !printed_mox::ask(state, physical, physical.owner)?
+        {
+            return Ok(true);
+        }
+    }
     let mut proposals = Vec::new();
     for physical in entrants {
         // A payment or replacement before may be the crossing: no copy clone,
@@ -4264,9 +4313,7 @@ pub(crate) fn resolve_show_and_tell(
             if let Some(copy) = copy.as_mut() {
                 pay_copy_entry_cost(state, copy)?;
                 copy.refresh_show_origin(state);
-                if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                {
+                if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
                     return Err("chosen copy source changed before its entry batch".into());
                 }
                 update_staged_metamorph_mage_copy(state, copy.clone())?;
@@ -4473,7 +4520,9 @@ pub(crate) fn paid_return_authorized(
 /// Prepare the whole roster before replacement effects inspect any member (CR 614.12).
 /// Returning false suspends the enclosing replay without committing the proposal.
 pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
-    ask_copy_batch(state, events) && pay_copy_batch(state, events)
+    ask_copy_batch(state, events)
+        && printed_mox::prepare(state, events)
+        && pay_copy_batch(state, events)
 }
 
 /// The questions of `prepare_copy_batch`: what each entrant copies, and that permanent's own
@@ -4566,7 +4615,7 @@ pub(crate) fn pay_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]
         let copied = copy.copied;
         // Round 22: a crossing string arrives latched (the guard).
         if crate::step_bound_v1::is_err_latched_v1(pay_copy_entry_cost(state, &mut copy), state)
-            || crate::state::AbilitySourceContractV4::capture(state, copied.source) != copied
+            || crate::copy_entry_v1::donor_contract(state, copied.source) != copied
             || crate::step_bound_v1::is_err_latched_v1(
                 update_staged_metamorph_mage_copy(state, copy),
                 state,
@@ -4830,8 +4879,7 @@ fn prepare_copy_entry(
             hook_crossed(state)?;
         }
         // Validate against the unmodified battlefield before any simultaneous move.
-        if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source) != copy.copied
-        {
+        if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
             return Err("chosen copy source changed before its entry batch".into());
         }
         stage_metamorph_mage_copy(state, copy)?;
@@ -5070,12 +5118,13 @@ fn pay_copy_entry_cost(
 }
 
 pub(crate) fn copy_declined_discard(state: &GameState, entrant: crate::ids::ObjectId) -> bool {
-    metamorph_mage_copy(state, entrant).is_some_and(|copy| {
-        matches!(
-            copy.entry_answer,
-            Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
-        )
-    })
+    printed_mox::declined(state, entrant)
+        || metamorph_mage_copy(state, entrant).is_some_and(|copy| {
+            matches!(
+                copy.entry_answer,
+                Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
+            )
+        })
 }
 
 fn mage_answer(
@@ -5181,6 +5230,15 @@ fn answer_mage_plan(state: &mut GameState, index: usize) -> Result<bool, String>
     Ok(true)
 }
 
+/// Whether a Meddling Mage would ask for a name although a player has lost. The
+/// game is over then (104.2a), so nobody is asked, and the Mage stays where it is.
+fn mage_asks_after_a_loss(state: &GameState, events: &[ProposedEvent]) -> bool {
+    state.players.iter().any(|player| player.has_lost)
+        && events.iter().any(|event| {
+            mage_entry::choice(state, event, 0, true).is_some_and(|choice| !choice.suppressed)
+        })
+}
+
 /// Capture the complete simultaneous roster before asking any owner.
 /// All choices share APNAP ordering and no entry commits mid-menu.
 pub(crate) fn prepare_entry_colors(
@@ -5210,6 +5268,9 @@ pub(crate) fn prepare_entry_colors(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if !prepare_creature_entries(state, events)? {
+        return Ok(false);
+    }
+    if mage_asks_after_a_loss(state, events) {
         return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
@@ -6332,6 +6393,7 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         original_stack: state.stack.clone(),
         original_history_len: state.engine.event_history.len(),
         batch_depth: 0,
@@ -6366,6 +6428,9 @@ pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
 
 #[cfg(all(test, feature = "popular-202612-fixtures"))]
 mod popular_held_face_down_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod held_mage_tests;
 
 #[cfg(test)]
 mod runner_serde_tests {
@@ -6502,6 +6567,7 @@ mod runner_serde_tests {
             mage_start: None,
             mage_plans: Vec::new(),
             mage_names_v2,
+            mox_after_entry: false,
             metamorph_mage_copies: Vec::new(),
             #[cfg(feature = "popular-202612-fixtures")]
             creature_entries: Vec::new(),

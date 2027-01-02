@@ -1420,7 +1420,7 @@ fn prune(state: &mut GameState) {
     let vises = p2a
         .vises
         .iter()
-        .filter(|(link, _)| link_live_in(state, *link, Zone::Battlefield))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .copied()
         .collect::<Vec<_>>();
     let bane_x = p2a

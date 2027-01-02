@@ -995,6 +995,31 @@ fn issue1519_a_multiversal_passage_has_no_mana_as_a_vehicle() {
     }
 }
 
+/// Passage sets its own type in layer 4. It stays an Island while Dress Down
+/// removes its intrinsic mana ability in layer 6 (305.6, 613.1d, 613.1f).
+#[test]
+fn issue1451_passage_under_dress_down() {
+    for actor in [P0, P1] {
+        let (mut state, passage) = animated_passage(actor);
+        let island = &[Subtype::Island];
+        let blue = &[ManaColor::U];
+        check_land(&mut state, passage, island, blue, "before Dress Down");
+        let dress = cast_dress_down(&mut state, actor);
+        for mut game in [state.clone(), reload_mana_game(&state)] {
+            assert!(engine::object_has_type(&game, passage, CardType::Creature));
+            assert!(!game.objects.get(passage).summoning_sick);
+            assert!(!game.objects.get(passage).tapped);
+            check_land(&mut game, passage, island, &[], "under Dress Down");
+            reject_tap(&game, Action::ActivateManaAbility(passage));
+            assert!(planned(&game, actor, passage).is_none());
+
+            to_next_own_main(&mut game, actor);
+            assert_eq!(game.objects.get(dress).zone, Zone::Graveyard);
+            check_land(&mut game, passage, island, blue, "after Dress Down");
+        }
+    }
+}
+
 /// Gush can return two Islands instead of its mana cost. That Passage is one
 /// of them only while it is a land.
 #[test]
@@ -1358,8 +1383,7 @@ fn image_of_the_only_arbor(state: &mut GameState, actor: PlayerId) -> ObjectId {
 /// and so has a Vehicle that Saheeli makes a copy of it (707.9a). Blood Moon still
 /// takes that trigger from the Vehicle, as before #1519, so Liquimetal Coating
 /// can target it. Karn's +1 comes after Swift Reconfiguration or before it. In the
-/// first order the Vehicle is a creature by the rules, and Dress Down takes the
-/// trigger. The engine misses that creature.
+/// first order the Vehicle is a creature (#1821), and Dress Down takes the trigger.
 #[test]
 fn issue1519_a_vehicle_that_copies_phantasmal_image_stays_as_it_was_under_blood_moon() {
     for actor in [P0, P1] {

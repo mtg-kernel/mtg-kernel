@@ -1,15 +1,28 @@
 //! What a player reads when a card asks about something optional: Delver of
-//! Secrets' reveal, Cleansing Wildfire's search and miracle (#1775).
+//! Secrets' reveal, Cleansing Wildfire's search and miracle (#1775), a free
+//! play, Liliana's piles and The Irencrag (#1790).
 
 use super::*;
+#[cfg(feature = "standard-magezero-fixtures")]
+use crate::card_def::CARD_DEFS;
 use crate::engine::{self, Action, Decision};
+#[cfg(feature = "standard-magezero-fixtures")]
+use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
+#[cfg(feature = "standard-magezero-fixtures")]
+use crate::planeswalker_v1::change_loyalty;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
 use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::observe_policy_v6;
 use crate::rl_session::FastActorResponseV1;
+#[cfg(feature = "standard-magezero-fixtures")]
+use crate::standard_cards_v1;
 use crate::state::{GameState, Step, Target, Zone};
+#[cfg(feature = "standard-magezero-fixtures")]
+use serde_json::Value;
+#[cfg(feature = "standard-magezero-fixtures")]
+use std::collections::BTreeSet;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
@@ -70,6 +83,11 @@ impl Table {
     /// of the menu. The opponent only learns that it isn't their turn.
     fn asks(&mut self, texts: [&str; 2]) {
         let prompt = self.prompt();
+        assert!(prompt.actions.windows(2).all(|w| w[0].label < w[1].label));
+        for row in &prompt.actions {
+            assert!(!row.label.contains(" [choice "));
+            assert!(!row.label.contains(": choice ") && !row.label.contains(": option "));
+        }
         let shown: Vec<String> = prompt.actions.iter().map(|a| plain(&a.label)).collect();
         assert_eq!(shown, texts);
         let decision = self.decision();
@@ -110,6 +128,30 @@ impl Table {
         let view =
             observe_policy_v6(self.state(), &surface, self.me.opponent(), 0, 0, 0, 1).unwrap();
         serde_json::to_string(&view).unwrap().contains(card)
+    }
+
+    /// The names that the opponent's own view of the game gives `card`. Every
+    /// reference counts, and most hold only the number of a printed card.
+    #[cfg(feature = "standard-magezero-fixtures")]
+    fn opponent_calls(&self, card: ObjectId) -> BTreeSet<&'static str> {
+        let surface = PolicySurfaceV5::new();
+        let view =
+            observe_policy_v6(self.state(), &surface, self.me.opponent(), 0, 0, 0, 1).unwrap();
+        let mut names = BTreeSet::new();
+        let mut rest = vec![serde_json::to_value(&view).unwrap()];
+        while let Some(value) = rest.pop() {
+            if value["arena_id"] == card.0 {
+                if let Some(printed) = value["card_db_id"].as_u64() {
+                    names.insert(CARD_DEFS[usize::try_from(printed).unwrap()].name);
+                }
+            }
+            match value {
+                Value::Array(values) => rest.extend(values),
+                Value::Object(fields) => rest.extend(fields.into_iter().map(|(_, value)| value)),
+                _ => {}
+            }
+        }
+        names
     }
 }
 
@@ -332,5 +374,395 @@ fn issue1775_a_revealed_miracle_asks_for_its_cost() {
                 table.goes_on();
             });
         }
+    }
+}
+
+/// Puts `name` onto `player`'s battlefield as a permanent that enters.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn enter(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let card = put(state, player, name, Zone::Hand);
+    event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Battlefield));
+    card
+}
+
+/// Plays on until the stack is empty or a card asks a question with two
+/// answers. `choose` makes the other choices.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn settle(state: &mut GameState, mut choose: impl FnMut(&Decision) -> Action) {
+    for _ in 0..64 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::ChooseEffectBoolean { .. } => return,
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => choose(&other),
+        };
+        engine::issue_and_step_for_test(state, action).unwrap();
+    }
+    panic!("not settled");
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+fn no_choice(decision: &Decision) -> Action {
+    panic!("unexpected decision: {decision:?}")
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+impl Table {
+    fn answer_boolean(&mut self, yes: bool, accept: &str, decline: &str) {
+        let original = self.decision();
+        let actions = self.session.diagnostic_current_action_semantics().unwrap();
+        let index = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    crate::rl::ActionSemanticV1::ChooseEffectBoolean { value, .. } if *value == yes
+                )
+            })
+            .unwrap();
+        let mut direct = self.session.clone();
+        direct
+            .step(original.episode_id, original.step, index as u32)
+            .unwrap();
+        self.choose(|label| label == if yes { accept } else { decline });
+        assert_eq!(
+            self.session.privileged_core_environment_hash(),
+            direct.privileged_core_environment_hash()
+        );
+    }
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+fn named_views(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
+    everywhere(state, me, &check);
+    #[cfg(feature = "eternal-fixtures")]
+    cube_views(state, me, check);
+}
+
+#[cfg(feature = "eternal-fixtures")]
+fn cube_views(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
+    let loaded = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for game in [state, &loaded] {
+        for yes in [false, true] {
+            let table = Table {
+                session: FastActorSessionV1::from_cube_v1_fixture_state(game.clone()),
+                me,
+                mine: HumanDecisionProjectorV1::new_v4(me.into()),
+                theirs: HumanDecisionProjectorV1::new_v4(me.opponent().into()),
+            };
+            check(table, yes);
+        }
+    }
+}
+
+/// Zoetic Glyph: "When this Aura is put into a graveyard from the
+/// battlefield, discover 3." The player may cast the card, and otherwise puts
+/// it into their hand (701.57a). Everyone sees it, because it is exiled face
+/// up.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1790_discover_asks_whether_to_cast_the_card() {
+    const CAST: &str = "Cast Novice Inspector without paying its mana cost";
+    const TAKE: &str = "Put Novice Inspector into your hand";
+    const CUBE_TAKE: &str = "Add Novice Inspector to your hand";
+    for me in SEATS {
+        let mut state = game(me, me, &["Mountain", "Novice Inspector", HIDDEN]);
+        let inspector = state.players[me.index()].library[1];
+        let clue = put(&mut state, me, "Clue Token", Zone::Battlefield);
+        let glyph = put(&mut state, me, "Zoetic Glyph", Zone::Hand);
+        let pool = &mut state.players[me.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(glyph)).unwrap();
+        settle(&mut state, |_| Action::ChooseTarget(Target::Object(clue)));
+        assert_eq!(state.objects.get(glyph).zone, Zone::Battlefield);
+        let leaves = ProposedEvent::zone_change(glyph, Zone::Graveyard);
+        event::propose_and_commit(&mut state, leaves);
+        settle(&mut state, no_choice);
+        named_views(&state, me, |mut table, yes| {
+            assert_eq!(table.zone(inspector), Zone::Exile);
+            let take = if table.session.is_cube_v1() {
+                table.asks([CUBE_TAKE, CAST]);
+                CUBE_TAKE
+            } else {
+                table.asks([CAST, TAKE]);
+                TAKE
+            };
+            assert!(table.opponent_sees("Novice Inspector"));
+            table.answer_boolean(yes, CAST, take);
+            let zone = if yes { Zone::Stack } else { Zone::Hand };
+            assert_eq!(table.zone(inspector), zone);
+            table.goes_on();
+        });
+    }
+}
+
+/// `me` hides `name` with `source` (702.75a) and can act in their main phase.
+/// The opponent can cast a spell, so they get priority too. Returns the game,
+/// the source and the hidden card.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn hidden_card(me: PlayerId, source: &str, name: &str) -> (GameState, ObjectId, ObjectId) {
+    let library = [name, "Island", "Swamp", "Plains", "Mountain", HIDDEN];
+    let mut state = game(me, me, &library);
+    let card = state.players[me.index()].library[0];
+    put(&mut state, me.opponent(), "Mountain", Zone::Battlefield);
+    put(&mut state, me.opponent(), "Lightning Bolt", Zone::Hand);
+    let source = enter(&mut state, me, source);
+    let hide = Action::ChooseEffectTarget(Target::Object(card));
+    settle(&mut state, |_| hide.clone());
+    assert_eq!(state.objects.get(card).zone, Zone::Exile);
+    assert!(state.objects.get(card).v4.face_down_v1.is_some());
+    state.objects.get_mut(source).tapped = false;
+    (state, source, card)
+}
+
+/// `state` asks `me` whether to play the hidden `card`. They may look at it,
+/// so the question names it. For the opponent it stays a face-down card, unless
+/// it is played.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn asks_about_the_hidden_card(state: &GameState, me: PlayerId, card: ObjectId, name: &str) {
+    let play = format!("Play {name} without paying its mana cost");
+    let leave = format!("Leave {name} in exile");
+    let played = if name == "Forest" {
+        Zone::Battlefield
+    } else {
+        Zone::Stack
+    };
+    named_views(state, me, |mut table, yes| {
+        let face_down = BTreeSet::from(["Face-down card"]);
+        table.asks([&leave, &play]);
+        assert!(!table.opponent_sees(name));
+        assert_eq!(table.opponent_calls(card), face_down);
+        table.answer_boolean(yes, &play, &leave);
+        assert_eq!(table.zone(card), if yes { played } else { Zone::Exile });
+        if yes {
+            assert!(table.opponent_calls(card).contains(name));
+        } else {
+            assert!(!table.opponent_sees(name));
+            assert_eq!(table.opponent_calls(card), face_down);
+            let saved = serde_json::to_vec(table.state()).unwrap();
+            let loaded = Table::new(serde_json::from_slice(&saved).unwrap(), me, VIEWERS[0]);
+            assert!(!loaded.opponent_sees(name));
+            assert_eq!(loaded.opponent_calls(card), face_down);
+        }
+        table.goes_on();
+        if !yes {
+            table.choose(|label| label == "Pass priority");
+            let decision = table.decision();
+            let prompt = table
+                .theirs
+                .project_current(&table.session, decision)
+                .unwrap();
+            assert!(!serde_json::to_string(&prompt).unwrap().contains(name));
+        }
+    });
+}
+
+/// Collector's Cage: "Then if you control three or more creatures with
+/// different powers, you may play the exiled card without paying its mana
+/// cost."
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1790_collectors_cage_names_the_hidden_card_only_to_its_controller() {
+    for me in SEATS {
+        for name in ["Llanowar Elves", "Forest"] {
+            let (mut state, cage, card) = hidden_card(me, "Collector's Cage", name);
+            // Their powers are 1, 1 and 4. The counter makes them 2, 1 and 4.
+            let inspector = put(&mut state, me, "Novice Inspector", Zone::Battlefield);
+            put(&mut state, me, "Monastery Swiftspear", Zone::Battlefield);
+            put(&mut state, me, "Nova Hellkite", Zone::Battlefield);
+            state.players[me.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(cage, 0)).unwrap();
+            let target = Action::ChooseTarget(Target::Object(inspector));
+            settle(&mut state, |_| target.clone());
+            asks_about_the_hidden_card(&state, me, card, name);
+        }
+    }
+}
+
+/// Shelldock Isle: "You may play the exiled card without paying its mana cost
+/// if a library has twenty or fewer cards in it."
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1790_shelldock_isle_names_the_hidden_card_only_to_its_controller() {
+    for me in SEATS {
+        for name in ["Llanowar Elves", "Forest"] {
+            let (mut state, isle, card) = hidden_card(me, "Shelldock Isle", name);
+            state.players[me.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+            engine::issue_and_step_for_test(&mut state, Action::ActivateAbility(isle, 0)).unwrap();
+            settle(&mut state, no_choice);
+            asks_about_the_hidden_card(&state, me, card, name);
+        }
+    }
+}
+
+/// Liliana of the Veil: "Separate all permanents target player controls into
+/// two piles. That player sacrifices all permanents in the pile of their
+/// choice." The answers list both piles, and a pile can be empty (700.3d).
+/// Every permanent has its own number, also the two Forests.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1790_liliana_shows_what_is_in_each_pile() {
+    check_piles(false);
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1803_cube_piles_identify_duplicates_and_hide_face_down_creatures() {
+    check_piles(true);
+}
+
+#[cfg(feature = "standard-magezero-fixtures")]
+fn check_piles(cube: bool) {
+    let last = if cube {
+        "Face-down creature"
+    } else {
+        "Tolarian Terror"
+    };
+    let all = if cube {
+        "Face-down creature, Forest, Forest, Llanowar Elves, Mountain"
+    } else {
+        "Forest, Forest, Llanowar Elves, Mountain, Tolarian Terror"
+    };
+    let rest = if cube {
+        "Face-down creature, Forest, Mountain"
+    } else {
+        "Forest, Mountain, Tolarian Terror"
+    };
+    let text = |which: &str, pile: &str| match pile {
+        "" => format!("Sacrifice the {which} pile, which is empty"),
+        _ => format!("Sacrifice the {which} pile: {pile}"),
+    };
+    for me in SEATS {
+        for (count, first, second) in [
+            (0, "", all),
+            (1, "Mountain", "Mountain"),
+            (2, "Forest, Llanowar Elves", rest),
+            (5, all, ""),
+        ] {
+            let equal_names = first == second;
+            let (first, second) = (text("first", first), text("second", second));
+            let (first, second) = if cube {
+                (
+                    format!("Keep the second pile. {first}"),
+                    format!("Keep the first pile. {second}"),
+                )
+            } else {
+                (first, second)
+            };
+            let them = me.opponent();
+            let mut state = game(them, me, &[HIDDEN]);
+            let extra: &[&str] = if equal_names {
+                &["Mountain"]
+            } else {
+                &["Llanowar Elves", "Forest", "Tolarian Terror", "Forest"]
+            };
+            for &name in extra {
+                put(&mut state, me, name, Zone::Battlefield);
+            }
+            // The first pile gets the first `count` of them.
+            let mut cards = state.players[me.index()].battlefield.clone();
+            cards.rotate_left(1);
+            if cube && !equal_names {
+                state.objects.get_mut(cards[2]).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+                    disguised: true,
+                    lookers: 0,
+                    hidden_by: None,
+                    hidden_by_source: None,
+                });
+            }
+            let liliana = enter(&mut state, them, "Liliana of the Veil");
+            change_loyalty(&mut state, liliana, 3);
+            settle(&mut state, no_choice);
+            let ultimate = Action::ActivateAbility(liliana, 2);
+            engine::issue_and_step_for_test(&mut state, ultimate).unwrap();
+            settle(&mut state, |decision| match decision {
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(me)),
+                Decision::ChooseEffectTargets { legal_targets, .. } => cards[..count]
+                    .iter()
+                    .map(|&card| Target::Object(card))
+                    .find(|card| legal_targets.contains(card))
+                    .map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget),
+                other => no_choice(other),
+            });
+            let check = |mut table: Table, yes: bool| {
+                let before = serde_json::to_vec(table.state()).unwrap();
+                let actions = table.session.diagnostic_current_action_semantics().unwrap();
+                let binding = table.session.diagnostic_current_flat_action_binding_v1();
+                if cube {
+                    // The old Cube order was No, Yes.
+                    table.asks([&second, &first]);
+                } else {
+                    table.asks([&first, &second]);
+                }
+                let prompt = table.prompt();
+                let mut numbers: Vec<&str> = prompt
+                    .actions
+                    .iter()
+                    .flat_map(|action| action.label.split(" [").skip(1))
+                    .map(|rest| rest.split_once(']').unwrap().0)
+                    .collect();
+                numbers.sort_unstable();
+                numbers.dedup();
+                assert_eq!(numbers.len(), cards.len());
+                let shown = serde_json::to_string(&prompt.actions).unwrap();
+                if !equal_names {
+                    assert!(shown.contains(last));
+                }
+                if cube {
+                    assert!(!shown.contains("Tolarian Terror"));
+                }
+                assert_eq!(serde_json::to_vec(table.state()).unwrap(), before);
+                assert_eq!(
+                    table.session.diagnostic_current_action_semantics().unwrap(),
+                    actions
+                );
+                assert_eq!(
+                    table.session.diagnostic_current_flat_action_binding_v1(),
+                    binding
+                );
+                table.answer_boolean(yes, &first, &second);
+                for (index, &card) in cards.iter().enumerate() {
+                    let sacrificed = (index < count) == yes;
+                    let zone = if sacrificed {
+                        Zone::Graveyard
+                    } else {
+                        Zone::Battlefield
+                    };
+                    assert_eq!(table.zone(card), zone);
+                }
+                // The game went on.
+                table.decision();
+            };
+            if !cube {
+                everywhere(&state, me, check);
+                continue;
+            }
+            #[cfg(feature = "eternal-fixtures")]
+            cube_views(&state, me, check);
+        }
+    }
+}
+
+/// The Irencrag: "Whenever a legendary creature you control enters, you may
+/// have The Irencrag become a legendary Equipment artifact named Everflame,
+/// Heroes' Legacy."
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1790_the_irencrag_asks_whether_to_become_everflame() {
+    const KEEP: &str = "Leave The Irencrag as it is";
+    const CHANGE: &str = "Turn The Irencrag into Everflame, Heroes' Legacy";
+    for me in SEATS {
+        let mut state = game(me, me, &[HIDDEN]);
+        let irencrag = enter(&mut state, me, "The Irencrag");
+        enter(&mut state, me, "Cecil, Dark Knight");
+        settle(&mut state, no_choice);
+        named_views(&state, me, |mut table, yes| {
+            table.asks([KEEP, CHANGE]);
+            table.answer_boolean(yes, CHANGE, KEEP);
+            let everflame = standard_cards_v1::is_everflame(table.state(), irencrag);
+            assert_eq!(everflame, yes);
+            table.goes_on();
+        });
     }
 }

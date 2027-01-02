@@ -107,7 +107,8 @@ pub struct E7aStateV1 {
     /// Suspended cards, by exile incarnation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suspended: Vec<ObjectLinkV4>,
-    /// Face-down permanents put onto the battlefield by manifest dread.
+    /// Face-down permanents put onto the battlefield by manifest dread. Those
+    /// that were copied stay listed after they left.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifested: Vec<ObjectLinkV4>,
     /// Emry's "you may cast that card this turn" permissions.
@@ -392,7 +393,7 @@ const GRAFDIGGERS_CAGE: &str = "Grafdigger's Cage";
 const ICETILL_EXPLORER: &str = "Icetill Explorer";
 const KAPPA_CANNONEER: &str = "Kappa Cannoneer";
 const LEGION_EXTRUDER: &str = "Legion Extruder";
-const MOX_DIAMOND: &str = "Mox Diamond";
+pub(crate) const MOX_DIAMOND: &str = "Mox Diamond";
 const PATCHWORK_AUTOMATON: &str = "Patchwork Automaton";
 const PHYREXIAN_DRAGON_ENGINE: &str = "Phyrexian Dragon Engine";
 const PHYREXIAN_DREADNOUGHT: &str = "Phyrexian Dreadnought";
@@ -1340,7 +1341,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
+            let exceptions = crate::copy_entry_v1::copiable_exceptions(state, land);
             become_copy(state, stage, CopyKindV1::Stage, copied, face);
+            crate::eternal_cube_c8b_v1::install_stage_exceptions(state, stage, exceptions);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
@@ -2800,8 +2803,12 @@ fn prune(state: &mut GameState, events: &[CommittedEvent]) {
         .iter()
         .copied()
         .filter(|&link| {
-            crate::state::battlefield_incarnation_holds(state, link)
-                && state.objects.get(link.object).v4.face_down_v1.is_some()
+            if crate::state::battlefield_incarnation_holds(state, link) {
+                state.objects.get(link.object).v4.face_down_v1.is_some()
+            } else {
+                // A copy outlives its original and has to prove what that was.
+                crate::copy_entry_v1::form_was_copied_from(state, link)
+            }
         })
         .collect::<Vec<_>>();
     let emry = e7a
@@ -2868,6 +2875,7 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
             let counters = &mut state.objects.get_mut(object).counters.charge;
             *counters = counters.saturating_add(1);
         }
+        MOX_DIAMOND if crate::linked_aura_operation_v1::printed_mox_paid(state, link) => {}
         MOX_DIAMOND => {
             let entering = &mut e7a_state(state).mox_entering;
             if !entering.contains(&link) {
@@ -3027,7 +3035,7 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
                 def.types_for_face(live.v4.face_index)
                     .contains(&CardType::Creature)
-                    || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
+                    || crate::continuous_characteristics_v1::own_animation(live).is_some()
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
@@ -3251,6 +3259,12 @@ pub(crate) fn manifested(state: &GameState, id: ObjectId) -> bool {
     })
 }
 
+/// Whether manifest dread put `link` onto the battlefield face down. The
+/// record of one that left is kept only if it was copied.
+pub(crate) fn was_manifested(state: &GameState, link: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|e7a| e7a.manifested.contains(&link))
+}
+
 /// The cost of turning a manifested creature card face up: its mana cost.
 /// `None` when the card is not a creature card (it can't be turned face up
 /// this way).
@@ -3444,8 +3458,9 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield. No other copy has that
-/// exception, so while a newer one covers Stage's the ability is gone.
+/// `object` is a Stage copy on the battlefield. Of the other copies only
+/// Absorbing Man's takes that exception over, from a permanent that has it.
+/// While any other newer copy covers Stage's the ability is gone.
 /// The permanent need not be a Stage card: a Woodland that was a copy of
 /// Stage keeps the ability in the same way once it has used it. A Stage card
 /// that became a copy through Curie's ability does not have it.
@@ -3453,18 +3468,46 @@ pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let e7a = read_state(state)?;
-    let record = &e7a.copies[copy_index(state, object)?];
-    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
-        || crate::copy_order_v1::top(state, object).is_some()
-    {
-        return None;
-    }
-    if !e7a.stage_hosts.contains(&record.host) {
-        return None;
+    if !crate::eternal_cube_c8c_v1::absorbing_copy_has_stage_ability(state, object) {
+        let e7a = read_state(state)?;
+        let record = &e7a.copies[copy_index(state, object)?];
+        if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
+            || crate::copy_order_v1::top(state, object).is_some()
+            || !e7a.stage_hosts.contains(&record.host)
+        {
+            return None;
+        }
     }
     let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
     stage.activated_abilities.first().copied()
+}
+
+/// `host` has just copied the ability that a Stage copy keeps, with the land that
+/// the Stage showed. It never showed Stage itself, but it has that card's ability
+/// now. The entry lets the ability resolve after `host` has left or changed, and
+/// a load accept what it did to `host`.
+pub(crate) fn note_copied_stage_ability(state: &mut GameState, host: ObjectLinkV4) {
+    if let Some(stage) = card_id_by_name(THESPIANS_STAGE) {
+        let generation = host.zone_change_count;
+        crate::standard_cards_v1::note_copied_definitions(state, host.object, generation, &[stage]);
+    }
+}
+
+/// The load check for a saved copy on `host` that has Stage's ability: without the
+/// entry of `note_copied_stage_ability` the ability couldn't resolve. It says
+/// nothing about a copy from an earlier stay, which does nothing.
+pub(crate) fn check_copied_stage_ability(
+    state: &GameState,
+    host: ObjectLinkV4,
+) -> Result<(), String> {
+    let generation = host.zone_change_count;
+    let noted = card_id_by_name(THESPIANS_STAGE).is_some_and(|stage| {
+        crate::standard_cards_v1::had_card_def(state, host.object, generation, stage)
+    });
+    if noted || !crate::state::battlefield_incarnation_holds(state, host) {
+        return Ok(());
+    }
+    Err("saved copy has Thespian's Stage's ability without the entry it needs".into())
 }
 
 /// The host is no longer a Stage copy: another copy with no end replaced
@@ -3478,9 +3521,10 @@ pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
 /// copied definition's own. The source may have become another copy since.
-/// It then was both Stage and the copied card during this stay. If the copied
-/// card is a planeswalker, Avatar of Burgeoning Echoes can give it an ability
-/// at the same index.
+/// It then was both Stage and the copied card during this stay, or it copied
+/// that ability (`note_copied_stage_ability`). If the copied card is a
+/// planeswalker, Avatar of Burgeoning Echoes can give it an ability at the
+/// same index.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,
@@ -3514,10 +3558,16 @@ pub(crate) fn retained_stage_ability_on_stack(
 
 /// Mox Diamond: "If this artifact would enter, you may discard a land card
 /// instead. If you do, put this artifact onto the battlefield. If you
-/// don't, put it into its owner's graveyard." The choice is made just after
-/// it enters: option 0 puts it into the graveyard, option N discards its
-/// controller's Nth land card in hand.
+/// don't, put it into its owner's graveyard." Library entries, older saves
+/// and some copies still use the battlefield choice.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
+    if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
+        return Some(crate::engine::Decision::ChooseEffectOption {
+            player: menu.player,
+            source: menu.physical.source,
+            option_count: u16::try_from(menu.options.len()).ok()?,
+        });
+    }
     let mox = live_mox_entry(state)?;
     let controller = state.objects.get(mox.object).controller;
     let lands = hand_land_cards(state, controller);

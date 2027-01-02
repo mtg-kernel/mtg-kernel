@@ -15,7 +15,7 @@ use crate::card_def::{
 };
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, EffectTargetCandidate,
-    EffectTargetSelectionPurpose, ExecCtx, PendingEffectChoice, PlayerRef,
+    EffectTargetSelectionPurpose, ExecCtx, ObjectSelectionActionV1, PendingEffectChoice, PlayerRef,
 };
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
@@ -879,6 +879,79 @@ pub(crate) fn validate_selection(
             return Err("eternal choice candidate left its zone".to_string());
         }
     }
+    // An older save may offer a spell without a land to sacrifice for it, or
+    // leave out a spell that has one now. Both stop before an answer counts.
+    let lacks_land = choice.candidates.iter().any(|&candidate| {
+        dungeons::resolution_cast_card(choice, &[candidate]).is_some_and(|card| {
+            crate::engine::lacks_lands_to_cast_v1(state, choice.player, card.object)
+        })
+    });
+    if lacks_land {
+        return Err("eternal choice offers a spell without a land to sacrifice".to_string());
+    }
+    if crate::eternal_cube_c9a_v1::leaves_out_a_land_spell(state, choice) {
+        return Err("eternal choice leaves out a spell that can be cast".to_string());
+    }
+    Ok(())
+}
+
+/// Checks that a cast which the last answer chose still has its land to
+/// sacrifice. The interpreter uses the answer up before it starts the cast, so
+/// an older save without the land has to stop here.
+pub(crate) fn validate_answered_cast(
+    state: &GameState,
+    pending: &EffectContinuation,
+) -> Result<(), String> {
+    if pending.choice.is_some() {
+        return Ok(());
+    }
+    let card = match pending.frames.last() {
+        Some(EffectFrame::Program { op, .. }) => return validate_offered_cast(state, pending, op),
+        Some(EffectFrame::EternalSelectionV1 { choice, selected }) => {
+            dungeons::resolution_cast_card(choice, selected)
+        }
+        Some(EffectFrame::ExilePlay { choice, play: true }) => choice.card,
+        Some(EffectFrame::ExileBatchSelect { selected, .. }) => selected.first().copied(),
+        Some(EffectFrame::ApplySelectedObjectsV1 { rule, selected, .. })
+            if rule.action == ObjectSelectionActionV1::CastFromGraveyardV1 =>
+        {
+            selected.first().copied()
+        }
+        _ => None,
+    };
+    let player = pending.ctx.controller;
+    let lacks_land = |card: EffectObjectBinding| {
+        crate::engine::lacks_lands_to_cast_v1(state, player, card.object)
+    };
+    if card.is_some_and(lacks_land) {
+        return Err("the chosen spell has no land to sacrifice".to_string());
+    }
+    Ok(())
+}
+
+/// Checks that a cast `op` offers with a yes or no still has its land to
+/// sacrifice. An older save may offer one without, and Amped Raptor takes the
+/// energy first.
+pub(crate) fn validate_offered_cast(
+    state: &GameState,
+    pending: &EffectContinuation,
+    op: &EffectOp,
+) -> Result<(), String> {
+    use crate::eternal_e9b_v1::E9bOpV1;
+    use crate::eternal_legacy_e5b_v1::E5bOpV1;
+    use crate::eternal_legacy_e7a_v1::E7aOpV1;
+    let EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op)) = op else {
+        return Ok(());
+    };
+    let card = match op {
+        EternalOpV1::E5bV1(E5bOpV1::RaptorCastV1 { card })
+        | EternalOpV1::E9bV1(E9bOpV1::CascadeCastV1 { card }) => card.object,
+        EternalOpV1::E7aV1(E7aOpV1::SuspendCastV1 { card }) => card.object,
+        _ => return Ok(()),
+    };
+    if crate::engine::lacks_lands_to_cast_v1(state, pending.ctx.controller, card) {
+        return Err("the offered spell has no land to sacrifice".to_string());
+    }
     Ok(())
 }
 
@@ -961,7 +1034,8 @@ fn try_finish_selection(
         }
         E3ChoiceKindV1::RetargetSpellV1 { spell } => {
             if let Some(&target) = selected.first() {
-                crate::engine::retarget_spell_v1(state, *spell, target)?;
+                let resolving = Some(&continuation.resolving_item);
+                crate::engine::retarget_spell_v1(state, *spell, target, resolving)?;
             }
             Ok(false)
         }
@@ -1383,7 +1457,12 @@ fn try_drive(
             else {
                 return Ok(false);
             };
-            let candidates = crate::engine::spell_retarget_candidates_v1(state, item);
+            // Misdirection itself can be the new target (#1346).
+            let candidates = crate::engine::with_resolving_row_v1(
+                state,
+                &continuation.resolving_item,
+                |state| crate::engine::spell_retarget_candidates_v1(state, item),
+            );
             if candidates.is_empty() {
                 // 115.7a: with no other legal target, the target is unchanged.
                 return Ok(false);
@@ -2280,7 +2359,10 @@ pub(crate) fn playable_land_back_face(state: &GameState, card: ObjectId) -> bool
 
 /// Plays the land face of a modal double-faced card. "As this land enters,
 /// you may pay 3 life. If you don't, it enters tapped." is asked right after
-/// it enters, before anything else happens.
+/// it enters, before anything else happens. Under Blood Moon the land has lost
+/// that ability as it enters, so nobody is asked and the land isn't tapped for it
+/// (614.12). Something else, such as Root Maze, can still tap it.
+/// `removal_timestamp` still misses some of these effects (#1451, #1497).
 pub(crate) fn play_land_back_face(
     state: &mut GameState,
     player: PlayerId,
@@ -2291,7 +2373,10 @@ pub(crate) fn play_land_back_face(
         ProposedEvent::transformed_battlefield_return(card, 1, player),
     )?;
     let live = state.objects.get(card);
-    if live.zone == Zone::Battlefield && live.v4.face_index == 1 {
+    if live.zone == Zone::Battlefield
+        && live.v4.face_index == 1
+        && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, card).is_none()
+    {
         let entering = link(state, card);
         e3_mut(state).springs_entering.push(entering);
         #[cfg(feature = "eternal-fixtures")]
@@ -2723,6 +2808,15 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
             })
             .unwrap_or_default();
         e3_mut(state).springs_entering = still_entering;
+        // A game saved before #1752 can still ask this about a land face that
+        // entered under Blood Moon. If `removal_timestamp` finds the effect,
+        // neither answer changes whether the land is tapped, and nobody pays.
+        if state.objects.get(entering.object).v4.face_index == 1
+            && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, entering.object)
+                .is_some()
+        {
+            return Ok(());
+        }
         if option == 0 {
             // "If you don't, it enters tapped."
             if !state.objects.get(entering.object).tapped {
@@ -3882,19 +3976,21 @@ pub(crate) fn set_free_quote(state: &mut GameState, card: Option<ObjectId>) {
 /// a player: Overencumbered enters enchanting its controller's opponent
 /// (wave S1f).
 pub(crate) fn show_and_tell_cards(state: &GameState, player: PlayerId) -> Vec<EffectObjectBinding> {
-    hand_bindings(state, player, |def| {
-        ([
-            CardType::Artifact,
-            CardType::Creature,
-            CardType::Enchantment,
-            CardType::Land,
-        ]
-        .into_iter()
-        .any(|card_type| def.has_type(card_type))
-            || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
-            && (!def.subtypes.contains(&Subtype::Aura)
-                || crate::eternal_sideboard_s1f_v1::enchants_player(def))
-    })
+    hand_bindings(state, player, show_and_tell_eligible)
+}
+
+pub(crate) fn show_and_tell_eligible(def: &crate::card_def::CardDef) -> bool {
+    ([
+        CardType::Artifact,
+        CardType::Creature,
+        CardType::Enchantment,
+        CardType::Land,
+    ]
+    .into_iter()
+    .any(|card_type| def.has_type(card_type))
+        || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
+        && (!def.subtypes.contains(&Subtype::Aura)
+            || crate::eternal_sideboard_s1f_v1::enchants_player(def))
 }
 
 /// Show and Tell: "Each player may put an artifact, creature, enchantment,

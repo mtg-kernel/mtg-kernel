@@ -324,16 +324,18 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 /// The triggers this collection sets off that no printed condition matches:
 /// Baloth Prime's (one for each land its controller sacrificed) and Ginger's
 /// (one for each Ginger whose controller is the monarch as an upkeep begins).
+/// `face_down` lists the sacrifices in `events` of a face-down permanent.
 pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
+    face_down: &[usize],
 ) -> Vec<PendingTrigger> {
     let mut triggers = Vec::new();
     if !cfg!(feature = "eternal-fixtures") {
         return triggers;
     }
     ginger_triggers(state, events, &mut triggers);
-    baloth_triggers(state, events, &mut triggers);
+    baloth_triggers(state, events, face_down, &mut triggers);
     triggers
 }
 
@@ -359,25 +361,26 @@ fn ginger_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<P
 }
 
 /// Baloth Prime: "Whenever you sacrifice a land, ..." One trigger per Baloth
-/// the sacrificing player controls for each land sacrificed. The land is a
-/// card (or token) that has just left the battlefield, so its printed types
-/// are read.
-fn baloth_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<PendingTrigger>) {
-    for event in events {
+/// the sacrificing player controls for each land sacrificed. A face-down
+/// permanent wasn't a land, whatever the card is.
+fn baloth_triggers(
+    state: &GameState,
+    events: &[CommittedEvent],
+    face_down: &[usize],
+    out: &mut Vec<PendingTrigger>,
+) {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::Sacrificed {
             object,
             controller_before,
-            ..
+            effective_subtype_ids_before,
         } = event
         else {
             continue;
         };
-        let is_land = state.objects.try_get(*object).is_some_and(|live| {
-            CARD_DEFS
-                .get(usize::from(live.card_def))
-                .is_some_and(|def| def.has_type(CardType::Land))
-        });
-        if !is_land {
+        if face_down.contains(&index)
+            || !was_land(state, events, index, *object, effective_subtype_ids_before)
+        {
             continue;
         }
         for baloth in
@@ -390,6 +393,47 @@ fn baloth_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<P
             ));
         }
     }
+}
+
+/// Whether the permanent that the sacrifice at `events[index]` names was a land.
+/// It has left the battlefield, so its card shows its front again. If that is a
+/// land, so was the permanent.
+///
+/// Otherwise it can have been the land on the back of a double-faced card. It
+/// had only the characteristics of the face that was up (712.6e), and the
+/// sacrifice looks back at them (603.10a). Its `subtypes` were noted on the
+/// battlefield. A front that is a creature would show a creature type there, or
+/// the type that replaced it, and an instant or sorcery can't be up. A token or
+/// a copy may have had other characteristics than its card, so it isn't judged.
+fn was_land(
+    state: &GameState,
+    events: &[CommittedEvent],
+    index: usize,
+    object: ObjectId,
+    subtypes: &[u16],
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return false;
+    };
+    if def.has_type(CardType::Land) {
+        return true;
+    }
+    let front_would_show = def.has_type(CardType::Instant)
+        || def.has_type(CardType::Sorcery)
+        || (def.has_type(CardType::Creature) && !def.subtypes.is_empty());
+    front_would_show
+        && def.types_for_face(1).contains(&CardType::Land)
+        && subtypes
+            .iter()
+            .all(|id| crate::continuous_characteristics_v1::is_land_subtype(*id))
+        && !live.v4.is_token
+        && !crate::eternal_cards_v1::until_departure(events, index, object).any(|event| {
+            matches!(event, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == object)
+        })
 }
 
 // ---- Execution ----------------------------------------------------------------------

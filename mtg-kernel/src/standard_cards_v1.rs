@@ -2964,7 +2964,16 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 }
                 return created;
             }
-            if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
+            // In Standard the only copy modifier is haste, which Reflection
+            // already records with its delayed sacrifice below.
+            let created = if !cfg!(feature = "eternal-fixtures")
+                && crate::copy_entry_v1::copiable_haste(state, object)
+            {
+                create_staged_token_copy(state, object, ctx.controller, false)?
+            } else {
+                try_create_token_copy(state, object, ctx.controller)?
+            };
+            if let Some(token) = created {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
@@ -3051,7 +3060,10 @@ pub(crate) fn try_gain_control(
     crate::full_text_v1::record_control_gained(state, object)?;
     // Echo is owed by whoever controls the creature since their last upkeep.
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    {
+        crate::eternal_premodern_p2b_v1::control_changed(state, object);
+        crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    }
     // A suspend cast's haste ends with its caster's control (wave S1e).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1e_v1::control_changed(state, object);
@@ -3151,8 +3163,9 @@ fn is_face_down_permanent(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// The definition and face of a token copy of `original`. A face-down permanent copies as a
-/// creature without a name, never as the hidden card (CR 707.2, 708.2a). `None` if the catalog
-/// doesn't have that token.
+/// creature without a name, never as the hidden card (CR 707.2, 708.2a). Without a token of its
+/// own for that, the catalog's face-down form serves, face up. A disguised permanent also has
+/// ward {2}, which `create_staged_token_copy` adds in Standard. `None` if neither fits.
 fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
     if !is_face_down_permanent(state, original) {
         let live = state.objects.get(original);
@@ -3160,7 +3173,19 @@ fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
     }
     crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
         .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
+        .or_else(|| {
+            crate::copy_entry_v1::face_down_copy_values(state, original)
+                .map(|values| values.card_def)
+        })
+        .or_else(|| crate::copy_entry_v1::disguised_copy_form(state.objects.get(original)))
         .map(|nameless| (nameless, 0))
+}
+
+/// A copy of a disguised creature, or of such a copy, has its ward {2} (CR 702.168a).
+fn give_disguise_ward(state: &mut GameState, token: Option<ObjectId>, warded: bool) {
+    if let Some(token) = token.filter(|_| warded) {
+        state.objects.get_mut(token).v4.ward_generic = 2;
+    }
 }
 
 /// The token is created with the face it copies (CR 707.8a). It never turns over.
@@ -3180,6 +3205,7 @@ fn create_staged_token_copy(
         ));
         return Ok(None);
     };
+    let warded = crate::copy_entry_v1::has_disguise_ward(state.objects.get(original));
     let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
         return Ok(None);
     };
@@ -3218,7 +3244,7 @@ fn create_staged_token_copy(
         event::try_propose_and_commit_batch(state, vec![proposal])?;
         #[cfg(test)]
         step_bound_v1::late_writes_v1::note_if_crossed(state, "token copy batch receipt lookup");
-        return Ok(state
+        let created = state
             .engine
             .event_history
             .range_v2(start..)
@@ -3226,7 +3252,9 @@ fn create_staged_token_copy(
             .find_map(|event| match event {
                 CommittedEvent::CreateToken { object, .. } => Some(*object),
                 _ => None,
-            }));
+            });
+        give_disguise_ward(state, created, warded);
+        return Ok(created);
     }
     let start = state.engine.event_log.len();
     event::try_propose_and_commit(state, ProposedEvent::create_token(card_def, controller))?;
@@ -3241,6 +3269,7 @@ fn create_staged_token_copy(
     if let Some(token) = created {
         state.objects.get_mut(token).v4.is_token = true;
     }
+    give_disguise_ward(state, created, warded);
     Ok(created)
 }
 
@@ -4537,6 +4566,18 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 /// Ward amounts `host` gains from this module's Auras attached to it
 /// ("Enchanted permanent has ward {N}").
 pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
+    granted_wards_after(state, host, None)
+}
+
+/// `granted_wards`, only those whose source is later than `after` (613.7).
+pub(crate) fn granted_wards_after(
+    state: &GameState,
+    host: ObjectId,
+    after: Option<u64>,
+) -> Vec<u8> {
+    let is_later = |source: ObjectId| {
+        after.is_none_or(|after| state.objects.get(source).v4.layer_timestamp > Some(after))
+    };
     let Some(host_live) = state.objects.try_get(host) else {
         return Vec::new();
     };
@@ -4552,14 +4593,14 @@ pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
             if aura.zone != Zone::Battlefield || aura.v4.attached_to != Some(link) {
                 return None;
             }
-            granted_ward_of(CARD_DEFS[aura.card_def as usize].name)
+            granted_ward_of(CARD_DEFS[aura.card_def as usize].name).filter(|_| is_later(attached))
         })
         .collect::<Vec<_>>();
     // Innkeeper's Talent level 2: "Permanents you control with counters on
     // them have ward {1}."
     if host_live.zone == Zone::Battlefield && has_counters(state, host) {
-        let classes = controlled_classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
-        wards.extend((0..classes).map(|_| 1));
+        let talents = classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
+        wards.extend(talents.filter(|&talent| is_later(talent)).map(|_| 1));
     }
     wards
 }
@@ -4956,16 +4997,25 @@ pub fn gain_level_three() -> EffectOp {
 /// Whether `player` controls a permanent showing a Class at `level` or
 /// higher with functioning abilities, counted once per such Class.
 fn controlled_classes_at(state: &GameState, player: PlayerId, name: &str, level: u8) -> u32 {
-    let count = state.players[player.index()]
+    u32::try_from(classes_at(state, player, name, level).count()).unwrap_or(u32::MAX)
+}
+
+/// The Classes that `controlled_classes_at` counts.
+fn classes_at<'a>(
+    state: &'a GameState,
+    player: PlayerId,
+    name: &'a str,
+    level: u8,
+) -> impl Iterator<Item = ObjectId> + 'a {
+    state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| {
+        .copied()
+        .filter(move |&id| {
             CARD_DEFS[state.objects.get(id).card_def as usize].name == name
                 && class_level(state, id) >= level
                 && crate::continuous_characteristics_v1::printed_abilities_active(state, id)
         })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Innkeeper's Talent level 3: "If you would put one or more counters on a
@@ -6974,6 +7024,9 @@ pub(crate) fn activate_cauldron_mana(
     crate::engine::pay_creature_tap(state, player, source, ability.cost, colors.first().copied())?;
     event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
     event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
+    // Badgermole Cub and the other triggers on this tap (106.12a, 605.4a).
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::observe_payment_tap(state, player, source, false)?;
     note_cauldron_activation(state, grant);
     state.engine.priority_passes = [false, false];
     state.engine.mana_ability_activations += 1;
@@ -7097,6 +7150,19 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
                     .crewed_creatures
                     .contains(&(object, live.zone_change_count))
             })
+    })
+}
+/// Whether `object` was crewed this turn in its stay `zone_change_count` on the
+/// battlefield, also if it has left since.
+pub(crate) fn was_crewed_this_turn(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(object, zone_change_count))
     })
 }
 /// Only a resolved Crew effect on this battlefield incarnation can

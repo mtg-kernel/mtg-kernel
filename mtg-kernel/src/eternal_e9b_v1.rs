@@ -428,10 +428,11 @@ fn spell_controller(state: &GameState, spell: ObjectId) -> Option<PlayerId> {
 }
 
 /// The printed name a permanent shows: its land face's name for a modal
-/// double-faced card showing it. Face-down permanents have none.
+/// double-faced card showing it. Face-down permanents and their face-up copies
+/// have none.
 fn shown_name(state: &GameState, object: ObjectId) -> Option<&'static str> {
     let live = state.objects.try_get(object)?;
-    if live.v4.face_down_v1.is_some() {
+    if live.v4.face_down_v1.is_some() || crate::copy_entry_v1::is_face_down_form(live.card_def) {
         return None;
     }
     let def = CARD_DEFS.get(live.card_def as usize)?;
@@ -1504,15 +1505,14 @@ fn try_drive(
             Ok(true)
         }
         E9bOpV1::OswaldSearchV1 => {
-            // The payment names the card, not what the permanent was. So only
-            // an artifact card counts, or a permanent that was face down. Still
-            // open in #1622: a copy of an artifact, and a permanent that
-            // another effect made one (Liquimetal Coating).
+            // The cost took an artifact. If its card is none, the payment says
+            // what the permanent was: a copy, or one that another effect made
+            // an artifact (Liquimetal Coating). A payment of an older save may
+            // name only the card. Then an artifact card counts, or a permanent
+            // that was face down.
             let paid = continuation.ctx.paid_cost_refs.iter().find(|paid| {
-                !paid.face_down_v1.is_empty()
-                    || CARD_DEFS
-                        .get(usize::from(paid.card_def))
-                        .is_some_and(|def| def.has_type(CardType::Artifact))
+                let last = paid.permanent_v1.0.or_else(|| paid.card_characteristics());
+                !paid.face_down_v1.is_empty() || last.is_some_and(|last| last.artifact)
             });
             let Some(mana_value) = paid.and_then(|paid| paid.mana_value()) else {
                 return Ok(false);

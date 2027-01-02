@@ -687,6 +687,213 @@ fn cube_thoughtseize_shows_the_revealed_land_without_offering_it() {
 }
 
 #[test]
+fn issue1764_tinker_finishes_before_the_battlefield_mox_menu() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
+    use crate::policy_observation_v6::tests::ready_state_for;
+    use crate::state::Target;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut game = ready_state_for(actor);
+        let tinker = put(&mut game, actor, "Tinker", Zone::Hand);
+        let ring = put(&mut game, actor, "Sol Ring", Zone::Battlefield);
+        let land = put(&mut game, actor, "Forest", Zone::Hand);
+        let mox = put(&mut game, actor, "Mox Diamond", Zone::Library);
+        put(&mut game, actor, "Island", Zone::Library);
+        let pool = &mut game.players[actor.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        issue_and_step_for_test(&mut game, Action::CastSpell(tinker)).unwrap();
+        for _ in 0..16 {
+            let action = match advance_until_decision(&mut game) {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(ring),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(mox)) =>
+                {
+                    step(&mut game, Action::ChooseEffectTarget(Target::Object(mox))).unwrap();
+                    break;
+                }
+                other => panic!("unexpected Tinker choice: {other:?}"),
+            };
+            step(&mut game, action).unwrap();
+        }
+        // The pick has finished, but the search has not moved the card yet.
+        let pending = game.engine.pending_effect.as_ref().unwrap();
+        assert!(pending.choice.is_none());
+        assert!(matches!(
+            pending.frames.last(),
+            Some(crate::effect::EffectFrame::SearchLibraryCardsToDestination { selected, .. })
+                if selected.len() == 1 && selected[0].object == mox
+        ));
+        let mut resumed = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        let question = advance_until_decision(&mut game);
+        assert_eq!(advance_until_decision(&mut resumed), question);
+        assert_eq!(resumed.state_hash(), game.state_hash());
+        assert!(matches!(
+            question,
+            Decision::ChooseEffectOption { player, source, option_count: 2 }
+                if player == actor && source == mox
+        ));
+        assert_eq!(game.objects.get(mox).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(tinker).zone, Zone::Graveyard);
+        let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+        for state in [game, resumed, loaded] {
+            assert!(state.engine.pending_effect.is_none());
+            assert!(crate::copy_entry_v1::printed_mox_menu(&state).is_none());
+            for viewer in [actor, actor.opponent()] {
+                let view = crate::rl::policy_observation_extensions_cube_v1(&state, viewer);
+                assert!(view.unwrap().decision_local_library.is_none());
+            }
+            check_mox_actions(state, mox, land);
+        }
+    }
+}
+
+fn check_mox_actions(
+    state: crate::state::GameState,
+    mox: crate::ids::ObjectId,
+    land: crate::ids::ObjectId,
+) {
+    let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+    let menu = prompt(&session);
+    assert_eq!(menu.actions.len(), 2);
+    for row in &menu.actions {
+        assert!(row.label.starts_with("Mox Diamond ["), "{}", row.label);
+        let paid = row.label.contains("Discard Forest [");
+        assert!(paid || row.label.ends_with("Put Mox Diamond into the graveyard"));
+        let chosen = choose(&session, &row.label);
+        let result = chosen.game_state();
+        assert_eq!(
+            result.objects.get(mox).zone,
+            if paid {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            }
+        );
+        assert_eq!(
+            result.objects.get(land).zone,
+            if paid { Zone::Graveyard } else { Zone::Hand }
+        );
+    }
+}
+
+#[test]
+fn issue1764_cube_cast_and_show_and_tell_offer_the_mox_before_entry() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
+    use crate::policy_observation_v6::tests::ready_state_for;
+    use crate::state::Target;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for show in [false, true] {
+            let mut game = ready_state_for(actor);
+            let land = put(&mut game, actor, "Forest", Zone::Hand);
+            let mox = put(&mut game, actor, "Mox Diamond", Zone::Hand);
+            let other = put(&mut game, actor.opponent(), "Island", Zone::Hand);
+            let spell = if show {
+                let pool = &mut game.players[actor.index()].mana_pool;
+                pool[ManaColor::U.pool_index()] = 1;
+                pool[ManaColor::C.pool_index()] = 2;
+                put(&mut game, actor, "Show and Tell", Zone::Hand)
+            } else {
+                mox
+            };
+            issue_and_step_for_test(&mut game, Action::CastSpell(spell)).unwrap();
+            for _ in 0..16 {
+                let action = match advance_until_decision(&mut game) {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseEffectTargets { player, .. } if show => {
+                        Action::ChooseEffectTarget(Target::Object(if player == actor {
+                            mox
+                        } else {
+                            other
+                        }))
+                    }
+                    Decision::ChooseEffectOption {
+                        source,
+                        option_count: 2,
+                        ..
+                    } if source == mox => break,
+                    other => panic!("unexpected Mox choice: {other:?}"),
+                };
+                step(&mut game, action).unwrap();
+            }
+            assert_eq!(
+                game.objects.get(mox).zone,
+                if show { Zone::Hand } else { Zone::Stack }
+            );
+            let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+            for state in [game, loaded] {
+                check_mox_actions(state, mox, land);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1764_cube_welder_offers_the_mox_in_its_owners_graveyard() {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
+    use crate::policy_observation_v6::tests::ready_state_for;
+    use crate::state::Target;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for owner in [actor, actor.opponent()] {
+            let mut game = ready_state_for(actor);
+            let welder = put(&mut game, actor, "Goblin Welder", Zone::Battlefield);
+            let stone = put(&mut game, owner, "Mind Stone", Zone::Battlefield);
+            let mox = put(&mut game, owner, "Mox Diamond", Zone::Graveyard);
+            let land = put(&mut game, owner, "Forest", Zone::Hand);
+            issue_and_step_for_test(&mut game, Action::ActivateAbility(welder, 0)).unwrap();
+            for target in [stone, mox].map(Target::Object) {
+                let action = match advance_until_decision(&mut game) {
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+                    Decision::ChooseEffectTargets { .. } => Action::ChooseEffectTarget(target),
+                    other => panic!("unexpected Welder target prompt: {other:?}"),
+                };
+                step(&mut game, action).unwrap();
+            }
+            for _ in 0..16 {
+                match advance_until_decision(&mut game) {
+                    Decision::CastSpellOrPass { .. } => step(&mut game, Action::Pass).unwrap(),
+                    Decision::ChooseEffectOption {
+                        player,
+                        source,
+                        option_count: 2,
+                    } if player == owner && source == mox => break,
+                    other => panic!("unexpected Welder choice: {other:?}"),
+                }
+            }
+            assert_eq!(game.objects.get(mox).zone, Zone::Graveyard);
+            let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+            for state in [game, loaded] {
+                check_mox_actions(state, mox, land);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1764_cube_reloads_the_legacy_battlefield_mox_question() {
+    use crate::policy_observation_v6::tests::ready_state_for;
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        let mut game = ready_state_for(owner);
+        let land = put(&mut game, owner, "Forest", Zone::Hand);
+        let mox = put(&mut game, owner, "Mox Diamond", Zone::Battlefield);
+        // Recreate the old mox_entering record without a linked checkpoint.
+        crate::eternal_legacy_e7a_v1::apply_entry_counters(&mut game, mox);
+        let saved = serde_json::to_vec(&game).unwrap();
+        let loaded = serde_json::from_slice(&saved).unwrap();
+        assert!(crate::copy_entry_v1::printed_mox_menu(&loaded).is_none());
+        assert_eq!(
+            crate::eternal_legacy_e7a_v1::live_mox_entry(&loaded)
+                .unwrap()
+                .object,
+            mox
+        );
+        for state in [game, loaded] {
+            check_mox_actions(state, mox, land);
+        }
+    }
+}
+
+#[test]
 fn cube_payments_follow_the_actual_card_after_hand_reordering() {
     for (name, cards, verb, kind) in [
         (

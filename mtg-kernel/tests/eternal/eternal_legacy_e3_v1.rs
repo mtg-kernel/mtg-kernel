@@ -422,6 +422,14 @@ fn chrome_mox_without_an_imprint_adds_nothing() {
 
 #[path = "eternal_legacy_e3_v1/chandra_copy.rs"]
 mod chandra_copy;
+#[path = "eternal_legacy_e3_v1/gone_targets.rs"]
+mod gone_targets;
+#[path = "eternal_legacy_e3_v1/lair_stifle.rs"]
+mod lair_stifle;
+#[path = "eternal_legacy_e3_v1/mutual_targets.rs"]
+mod mutual_targets;
+#[path = "eternal_legacy_e3_v1/unless_paid.rs"]
+mod unless_paid;
 
 #[test]
 fn misdirection_pitches_a_blue_card_and_redirects_a_single_target_spell() {

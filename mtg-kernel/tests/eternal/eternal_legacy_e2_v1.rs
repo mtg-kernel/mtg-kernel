@@ -1622,6 +1622,270 @@ fn tamiyo_minus_seven_draws_half_the_library_and_lifts_the_hand_size() {
     assert_eq!(state.players[0].hand.len(), kept, "no discard to seven");
 }
 
+// ---- Pithing Needle opposite a double-faced card (#1828) ------------------------
+
+#[path = "eternal_legacy_e2_v1/other_name_cards.rs"]
+mod other_name_cards;
+
+fn restored(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
+/// `me`'s main phase while the opponent controls `card`, turned to its back
+/// face by three draws if `third_draw`.
+fn facing(me: PlayerId, card: &str, third_draw: bool) -> (GameState, ObjectId) {
+    let mut state = islands();
+    state.active_player = me;
+    state.priority_player = me;
+    let card = put(&mut state, me.opponent(), card, Zone::Battlefield);
+    if third_draw {
+        for _ in 0..3 {
+            event::propose_and_commit(&mut state, ProposedEvent::draw(me.opponent()));
+        }
+        settled(&mut state);
+    }
+    let face = state.objects.get(card).v4.face_index;
+    assert_eq!(face, u8::from(third_draw));
+    (state, card)
+}
+
+/// `me` casts Pithing Needle in the game of [`facing`]. Returns the game at the
+/// choice of a name, the opponent's card and the number of names offered.
+fn needle_opposite(me: PlayerId, card: &str, third_draw: bool) -> (GameState, ObjectId, u16) {
+    let (mut state, card) = facing(me, card, third_draw);
+    let count = cast_needle(&mut state, me);
+    (state, card, count)
+}
+
+/// Casts a Pithing Needle up to the choice of its name.
+fn cast_needle(state: &mut GameState, me: PlayerId) -> u16 {
+    let needle = put(state, me, "Pithing Needle", Zone::Hand);
+    pool(state, me, &[], 1);
+    cast(state, needle, &[]);
+    names_offered(state, me)
+}
+
+fn names_offered(state: &mut GameState, me: PlayerId) -> u16 {
+    match settle(state) {
+        Some(Decision::ChooseEffectOption {
+            player,
+            source,
+            option_count,
+        }) => {
+            assert_eq!(player, me);
+            assert_eq!(state.objects.get(source).name, "Pithing Needle");
+            option_count
+        }
+        other => panic!("expected the choice of a name, got {other:?}"),
+    }
+}
+
+/// The name that the only Pithing Needle has saved.
+fn saved_name(state: &GameState) -> serde_json::Value {
+    let saved = serde_json::to_value(state).unwrap();
+    let rows = &saved["eternal_v1"]["lurrus"]["needle_names"];
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    rows[0][1].clone()
+}
+
+/// What each of the `count` names in the menu is saved as.
+fn menu_names(state: &GameState, count: u16) -> Vec<serde_json::Value> {
+    let name = |option| {
+        let mut state = state.clone();
+        act(&mut state, Action::ChooseEffectOption(option));
+        saved_name(&state)
+    };
+    (0..count).map(name).collect()
+}
+
+/// The saved form of a card's front name and of its back name.
+fn names_of(card: &str) -> [serde_json::Value; 2] {
+    let id = card_id_by_name(card).unwrap();
+    [serde_json::json!(id), serde_json::json!({ "back": id })]
+}
+
+/// The saved name after `option` is chosen, and whether the opponent can then
+/// activate ability `index` of `card` in their next main phase.
+fn after_naming(
+    state: &GameState,
+    option: u16,
+    card: ObjectId,
+    index: u8,
+    reload: bool,
+) -> (serde_json::Value, bool) {
+    let load = |state: GameState| if reload { restored(&state) } else { state };
+    let mut state = load(state.clone());
+    act(&mut state, Action::ChooseEffectOption(option));
+    settled(&mut state);
+    let state = load(state);
+    (saved_name(&state), usable_next_turn(state, card, index))
+}
+
+/// Whether the player who controls `card` can activate its ability `index` in
+/// their next main phase.
+fn usable_next_turn(mut state: GameState, card: ObjectId, index: u8) -> bool {
+    let controller = state.objects.get(card).controller;
+    pass_until(&mut state, |state| {
+        state.active_player == controller && state.step == Step::Main1
+    });
+    let offered = activatable(&mut state, card, index);
+    let taken = engine::step(&mut state, Action::ActivateAbility(card, index)).is_ok();
+    assert_eq!(offered, taken);
+    offered
+}
+
+/// The saved front names of a card and Pithing Needle in menu order.
+fn front_names(card: &str) -> [serde_json::Value; 2] {
+    let mut ids = [card, "Pithing Needle"].map(|name| card_id_by_name(name).unwrap());
+    ids.sort_unstable();
+    ids.map(|id| serde_json::json!(id))
+}
+
+#[test]
+fn issue1828_pithing_needle_can_name_tamiyo_seasoned_scholar() {
+    let student = "Tamiyo, Inquisitive Student";
+    let [first, second] = front_names(student);
+    let [_, back] = names_of(student);
+    // The front names keep their places and their saved form, and naming the
+    // student doesn't stop the planeswalker.
+    let expected = [(first, true), (second, true), (back, false)];
+    for me in [P0, P1] {
+        let (state, tamiyo, count) = needle_opposite(me, student, true);
+        assert_eq!(count, 3, "both names of Tamiyo and the Needle's own");
+        for reload in [false, true] {
+            let results: Vec<_> = (0..count)
+                .map(|option| after_naming(&state, option, tamiyo, 0, reload))
+                .collect();
+            assert_eq!(results, expected, "{me:?}, reloaded: {reload}");
+        }
+    }
+}
+
+#[test]
+fn issue1828_naming_a_back_face_does_not_stop_the_front_face() {
+    let jace = "Jace, Vryn's Prodigy";
+    let [first, second] = front_names(jace);
+    let [front, back] = names_of(jace);
+    let expected = [first, second, back].map(|name| (name.clone(), name != front));
+    for me in [P0, P1] {
+        let (state, card, count) = needle_opposite(me, jace, false);
+        for reload in [false, true] {
+            let results: Vec<_> = (0..count)
+                .map(|option| after_naming(&state, option, card, 0, reload))
+                .collect();
+            assert_eq!(results, expected, "{me:?}, reloaded: {reload}");
+        }
+    }
+}
+
+#[test]
+fn issue1828_pithing_needle_offers_no_hidden_back_face() {
+    let student = "Tamiyo, Inquisitive Student";
+    let own = vec![names_of("Pithing Needle")[0].clone()];
+    for me in [P0, P1] {
+        // The opponent's hand adds no name. The chooser's own hand adds a
+        // front name only, so the length of the menu doesn't tell whether that
+        // card is double-faced.
+        for (holder, card, names) in [
+            (me.opponent(), "Island", own.clone()),
+            (me.opponent(), student, own.clone()),
+            (me, "Island", front_names("Island").to_vec()),
+            (me, student, front_names(student).to_vec()),
+        ] {
+            let mut state = islands();
+            state.active_player = me;
+            state.priority_player = me;
+            put(&mut state, holder, card, Zone::Hand);
+            let count = cast_needle(&mut state, me);
+            let menu = menu_names(&state, count);
+            assert_eq!(menu, names, "{me:?}: {card} in the hand of {holder:?}");
+        }
+    }
+}
+
+#[test]
+fn issue1828_pithing_needle_offers_the_back_face_of_a_card_in_a_graveyard() {
+    let student = "Tamiyo, Inquisitive Student";
+    let [first, second] = front_names(student);
+    let names = [first, second, names_of(student)[1].clone()];
+    for me in [P0, P1] {
+        for owner in [P0, P1] {
+            let mut state = islands();
+            state.active_player = me;
+            state.priority_player = me;
+            put(&mut state, owner, student, Zone::Graveyard);
+            // An equal card in the hand adds nothing.
+            put(&mut state, me, student, Zone::Hand);
+            let count = cast_needle(&mut state, me);
+            let menu = menu_names(&state, count);
+            assert_eq!(menu, names, "{me:?}: the graveyard of {owner:?}");
+        }
+    }
+}
+
+/// The source of an ability on the stack is in its owner's hand or library when
+/// the Needle enters. Its front name is offered as before, its back name isn't.
+#[test]
+fn issue1828_a_source_that_went_to_a_hidden_zone_adds_no_back_name() {
+    let jace = "Jace, Vryn's Prodigy";
+    for me in [P0, P1] {
+        for (owner, hidden) in [
+            (P0, Zone::Hand),
+            (P0, Zone::Library),
+            (P1, Zone::Hand),
+            (P1, Zone::Library),
+        ] {
+            let mut state = islands();
+            state.active_player = owner;
+            state.priority_player = owner;
+            let source = put(&mut state, owner, jace, Zone::Battlefield);
+            let needle = put(&mut state, me, "Pithing Needle", Zone::Hand);
+            activate(&mut state, source, 0, &[]);
+            priority(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            for (card, zone) in [(source, hidden), (needle, Zone::Battlefield)] {
+                event::propose_and_commit(&mut state, ProposedEvent::zone_change(card, zone));
+                assert_eq!(state.objects.get(card).zone, zone);
+            }
+            let count = names_offered(&mut state, me);
+            assert_eq!(state.stack.len(), 1, "the ability still waits");
+            let menu = menu_names(&state, count);
+            assert_eq!(menu, front_names(jace), "{me:?}: {owner:?}'s {hidden:?}");
+        }
+    }
+}
+
+/// A damaged save can name the back of a card without one, or of no card.
+#[test]
+fn issue1828_a_saved_back_name_that_no_card_has_stops_nothing() {
+    for me in [P0, P1] {
+        let (mut state, tamiyo, _) = needle_opposite(me, "Tamiyo, Inquisitive Student", true);
+        act(&mut state, Action::ChooseEffectOption(0));
+        settled(&mut state);
+        for id in [card_id_by_name("Island").unwrap(), u16::MAX] {
+            let mut saved = serde_json::to_value(&state).unwrap();
+            saved["eternal_v1"]["lurrus"]["needle_names"][0][1] = serde_json::json!({ "back": id });
+            let state: GameState = serde_json::from_value(saved).unwrap();
+            assert!(usable_next_turn(state, tamiyo, 0), "{me:?}: {id}");
+        }
+    }
+}
+
+#[test]
+fn issue1828_pithing_needle_refuses_a_name_it_did_not_offer() {
+    for me in [P0, P1] {
+        let (state, tamiyo, count) = needle_opposite(me, "Tamiyo, Inquisitive Student", true);
+        for mut state in [restored(&state), state] {
+            for option in [count, u16::MAX] {
+                assert!(engine::step(&mut state, Action::ChooseEffectOption(option)).is_err());
+                assert_eq!(names_offered(&mut state, me), count);
+            }
+            let (_, usable) = after_naming(&state, count - 1, tamiyo, 0, false);
+            assert!(!usable);
+        }
+    }
+}
+
 // ---- Bilbo, Thief in the Night -----------------------------------------------------
 
 #[test]

@@ -4,7 +4,7 @@ use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, Keywords, TargetSpec};
 use ManaColor::{B, G, R, U, W};
 
-fn main_phase(player: PlayerId) -> GameState {
+pub(super) fn main_phase(player: PlayerId) -> GameState {
     let mut state = islands();
     if player == P1 {
         opponents_main_phase(&mut state);
@@ -12,7 +12,7 @@ fn main_phase(player: PlayerId) -> GameState {
     state
 }
 
-fn replay(state: &mut GameState, play: impl Fn(&mut GameState)) {
+pub(super) fn replay(state: &mut GameState, play: impl Fn(&mut GameState)) {
     let decision = next(state);
     let mut copy = restored(state);
     assert_eq!(next(&mut copy), decision);
@@ -40,7 +40,7 @@ fn assert_colors(state: &GameState, host: ObjectId, expected: &[ManaColor]) {
     }
 }
 
-fn painter(state: &mut GameState, chosen: ManaColor) -> ObjectId {
+pub(super) fn painter(state: &mut GameState, chosen: ManaColor) -> ObjectId {
     let player = state.active_player;
     let source = put(state, player, "Painter's Servant", Zone::Hand);
     pool(state, player, &[], 2);
@@ -84,7 +84,7 @@ fn lattice(state: &mut GameState) -> ObjectId {
     source
 }
 
-fn disenchant(state: &mut GameState, target: ObjectId) {
+pub(super) fn disenchant(state: &mut GameState, target: ObjectId) {
     let player = state.active_player;
     let remove = put(state, player, "Disenchant", Zone::Hand);
     pool(state, player, &[W], 1);
@@ -535,47 +535,31 @@ fn next_own_main(state: &mut GameState, player: PlayerId) {
     }
 }
 
-/// Restless Cottage was animated after Witness Protection. Then Saheeli makes it a
-/// Restless Reef. Nobody activated that Reef's ability, so it has no deathtouch
-/// (707.2, 707.4), and Gurmag Angler survives the block. The other direction gives no
-/// new creature type either. Creeping Tar Pit still can't be blocked, as before #1442.
+/// The second activation resolved after Witness Protection. Saheeli changes
+/// the card, but the land keeps its own animation until end of turn (611.2a,
+/// 707.2, 707.4). Its colors and 4/4 size stay. Copying Creeping Tar Pit
+/// gives no blocking restriction, so Gurmag Angler can block all three.
 ///
-/// By the rules the land would also keep what its own activation gave it (611.2a),
-/// for example the Horror and its colors. It doesn't, also as before #1442.
+/// The #1442 limit for copies under the Aura remains. Only Citizen shows
+/// where the activation should also give Horror or Shark. In the second row
+/// the Reef's deathtouch should kill the Angler, but it survives with 4 damage.
 #[test]
 fn issue1442_a_copy_after_the_activation_brings_no_animation() {
     for player in [P0, P1] {
-        for (own, colored, shown) in [
-            (
-                COTTAGE,
-                &[B, G],
-                Shown {
-                    artifact: true,
-                    ..COPIED_REEF
-                },
-            ),
-            (
-                REEF,
-                &[U, B],
-                Shown {
-                    card: COTTAGE,
-                    colors: &[B, G],
-                    artifact: true,
-                    ..COPIED_REEF
-                },
-            ),
-            (
-                COTTAGE,
-                &[B, G],
-                Shown {
-                    card: "Creeping Tar Pit",
-                    size: (3, 2),
-                    unblockable: true,
-                    artifact: true,
-                    ..COPIED_REEF
-                },
-            ),
+        for (own, colored, copied) in [
+            (COTTAGE, &[B, G], REEF),
+            (REEF, &[U, B], COTTAGE),
+            (COTTAGE, &[B, G], "Creeping Tar Pit"),
         ] {
+            let shown = Shown {
+                card: copied,
+                subtypes: &[Subtype::Citizen],
+                size: (4, 4),
+                colors: colored,
+                deathtouch: false,
+                unblockable: false,
+                artifact: true,
+            };
             let what = format!("{own} as {}", shown.card);
             let mut state = main_phase(player);
             let opponent = player.opponent();
