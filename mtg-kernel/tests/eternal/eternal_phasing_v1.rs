@@ -4464,13 +4464,17 @@ mod triggers_from_the_untap_step {
         decision
     }
 
-    fn on_the_stack(state: &GameState) -> Vec<ObjectId> {
+    pub(super) fn on_the_stack(state: &GameState) -> Vec<ObjectId> {
         state.stack.iter().map(|item| item.source).collect()
     }
 
     /// `player` is asked to order the triggers of exactly these `sources`.
     /// Returns them as they are listed.
-    fn orders(decision: Decision, player: PlayerId, sources: &[ObjectId]) -> Vec<ObjectId> {
+    pub(super) fn orders(
+        decision: Decision,
+        player: PlayerId,
+        sources: &[ObjectId],
+    ) -> Vec<ObjectId> {
         let Decision::OrderTriggers {
             player: asked,
             pending,
@@ -4563,7 +4567,7 @@ mod triggers_from_the_untap_step {
 
     // CR 603.3d, 601.2c. The controller chooses one mandatory target
     // when placing the ability. Check the whole offer before answering.
-    fn choose_in_upkeep(
+    pub(super) fn choose_in_upkeep(
         game: &mut GameState,
         active: PlayerId,
         source: ObjectId,
@@ -5421,16 +5425,18 @@ mod day_and_night_as_a_turn_begins {
         cathar_and_delver_wait_together(true);
     }
 
-    /// #1582. Dress Down kept Painter's Servant from choosing a color as it
-    /// entered. It phased out before Dress Down left, and now it phases in and
-    /// asks for the color in the untap step. Brutal Cathar has turned over by
-    /// then. Its trigger waits for the upkeep after the answer as well, and
-    /// `player` orders it with Delver's.
+    /// Dress Down suppressed Painter's Servant's choice as it entered.
+    /// Phasing in is no new entry (614.12a, 702.26d). Only Winter Orb asks
+    /// a question during untap. Cathar and Delver wait together (502.4, 503.1a).
     #[test]
-    fn brutal_cathar_waits_when_painters_servant_asks_for_its_color() {
+    fn painter_phases_in_without_a_color_and_cathar_waits_for_upkeep() {
+        use super::triggers_from_the_untap_step::{choose_in_upkeep, on_the_stack, orders};
+
         for player in SEATS {
             let other = player.opponent();
             let mut state = turn_of(player);
+            let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            let lands = two_tapped_lands(&mut state, player);
             let [cathar, delver] = ["Brutal Cathar", "Delver of Secrets"]
                 .map(|name| put(&mut state, player, name, Zone::Battlefield));
             let victims = two_victims(&mut state, player);
@@ -5448,6 +5454,7 @@ mod day_and_night_as_a_turn_begins {
             settle(&mut state);
             assert_eq!(state.objects.get(painter).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(painter).v4.chosen_color, None);
+            let incarnation = state.objects.get(painter).zone_change_count;
             phase_out_with_gates(&mut state, player, painter);
             to_end_step(&mut state, player);
             assert_eq!(state.objects.get(dress).zone, Zone::Graveyard);
@@ -5462,48 +5469,57 @@ mod day_and_night_as_a_turn_begins {
             to_end_step(&mut state, other);
             assert!(phased_out(&state, painter));
 
+            let orb_choice = Decision::ChooseEffectOption {
+                player,
+                source: orb,
+                option_count: 2,
+            };
             in_step(&mut state, |game| {
-                let decision = run_until(game, |_, decision| {
-                    matches!(decision, Decision::ChooseEffectOption { .. })
-                });
-                assert_eq!(
-                    decision,
-                    Decision::ChooseEffectOption {
-                        player,
-                        source: painter,
-                        option_count: 5,
-                    }
-                );
-                assert_eq!((game.active_player, game.step), (player, Step::Untap));
+                // Stop at the first decision, even a target or priority.
+                let decision = run_until(game, |s, _| s.active_player == player);
+                assert_eq!(game.step, Step::Untap, "{decision:?}");
+                assert_eq!(decision, orb_choice, "only Winter Orb may ask during untap");
+                assert!(game.stack.is_empty());
+                let waiting = &game.engine.pending_triggers;
+                assert!(waiting.iter().all(|t| t.targets.is_empty()));
+                assert!(!phased_out(game, painter));
+                let live = game.objects.get(painter);
+                assert_eq!(live.zone, Zone::Battlefield);
+                assert_eq!(live.zone_change_count, incarnation);
+                assert_eq!(live.v4.chosen_color, None);
                 shows(game, cathar, Day);
             });
             in_step(&mut state, |game| {
-                act(game, Action::ChooseEffectOption(2));
-                let decision = run_until(game, |state, decision| {
-                    matches!(
-                        decision,
-                        Decision::OrderTriggers { .. } | Decision::ChooseTargets { .. }
-                    ) || upkeep_of(player)(state, decision)
-                });
-                // Without the fix Brutal Cathar asks for its target in the
-                // untap step.
-                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
-                let Decision::OrderTriggers {
-                    player: asked,
-                    pending,
-                } = decision
-                else {
-                    panic!("expected both triggers, got {decision:?}");
-                };
-                assert_eq!(asked, player);
-                let sources = pending
-                    .iter()
-                    .map(|trigger| trigger.source)
-                    .collect::<Vec<_>>();
-                assert_eq!(sources.len(), 2, "{sources:?}");
-                assert!(sources.contains(&cathar) && sources.contains(&delver));
+                assert_eq!(next(game), orb_choice);
+                act(game, Action::ChooseEffectOption(1));
+                let decision = next(game);
+                assert_eq!(game.step, Step::Upkeep, "{decision:?}");
+                assert_eq!(lands.map(|id| game.objects.get(id).tapped), [true, false]);
+                assert_eq!(game.objects.get(painter).v4.chosen_color, None);
+                assert!(game.stack.is_empty());
+                let listed = orders(decision, player, &[cathar, delver]);
+                let waiting = &game.engine.pending_triggers;
+                assert!(waiting.iter().all(|t| t.targets.is_empty()));
                 act(game, Action::OrderTriggers(vec![1, 0]));
-                cathar_exiles_one(game, player, victims);
+                choose_in_upkeep(game, player, cathar, victims[0], victims[1]);
+                let first = next(game);
+                assert!(priority_for(player)(game, &first), "{first:?}");
+                assert_eq!(game.step, Step::Upkeep);
+                assert_eq!(on_the_stack(game), [listed[1], listed[0]]);
+
+                // Delver may offer a reveal. Never answer a late color choice.
+                run_until(game, |s, decision| {
+                    assert_eq!(s.objects.get(painter).v4.chosen_color, None);
+                    assert!(
+                        !matches!(decision, Decision::ChooseEffectOption { source, .. }
+                            if *source == painter),
+                        "Painter asked for a color after phasing in"
+                    );
+                    assert!(!matches!(decision, Decision::ChooseTargets { .. }));
+                    s.step == Step::Main1 && priority_for(player)(s, decision)
+                });
+                assert_eq!(game.objects.get(victims[0]).zone, Zone::Exile);
+                assert_eq!(game.objects.get(victims[1]).zone, Zone::Battlefield);
             });
         }
     }
