@@ -1500,8 +1500,8 @@ fn circle_links_v1(state: &GameState, projection: &ProjectionV1) -> Vec<(usize, 
     links
 }
 
-/// Show and Tell, Animate Dead and Reanimate targeting a Metamorph prove
-/// their own cast again during resolution or entry. The receipt comes just
+/// Show and Tell, Animate Dead and a Reanimate or Exhume that can return
+/// a Metamorph prove their cast again during entry. The receipt comes just
 /// before the spell's span, so the usual rule doesn't link it. The waiting
 /// spell already shows everything this link shows.
 fn live_cast_receipts_v1<'a>(
@@ -1514,7 +1514,7 @@ fn live_cast_receipts_v1<'a>(
         .filter(|row| {
             let name = card_name(state.objects.get(row.source).card_def);
             matches!(name, "Show and Tell" | "Animate Dead")
-                || (name == "Reanimate" && resolving_copy_waiting(state, row))
+                || (matches!(name, "Reanimate" | "Exhume") && resolving_copy_waiting(state, row))
         })
         .filter_map(|row| {
             let item = row.v4.stack_item_id;
