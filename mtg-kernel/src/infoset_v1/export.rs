@@ -838,12 +838,6 @@ fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut Projectio
     });
 }
 
-#[derive(Default)]
-struct UncertainReturnsV1 {
-    saved_rows: BTreeSet<&'static str>,
-    ambiguous_history: bool,
-}
-
 /// An aborted cast advances the native generation twice without a committed
 /// move. If a card of that name returns to hand and a copy leaves it again,
 /// the opponent cannot tell which copy's generations are ahead of the walk.
@@ -852,7 +846,7 @@ fn uncertain_returns_v1(
     input: &ExportInputV1<'_>,
     projection: &ProjectionV1,
     evidence: Option<&RevealEvidenceV4>,
-) -> Result<UncertainReturnsV1, ExportErrorV1> {
+) -> Result<BTreeSet<&'static str>, ExportErrorV1> {
     let deck = input.decklists[input.viewer.opponent().index()];
     let mut names = BTreeSet::new();
     let mut departures = BTreeMap::new();
@@ -869,9 +863,8 @@ fn uncertain_returns_v1(
         }
     }
     if names.is_empty() {
-        return Ok(UncertainReturnsV1::default());
+        return Ok(names);
     }
-    let mut ambiguous_history = false;
     if let Some(returns) = unmatched_returns_v1(input, projection, evidence) {
         let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
         // A departure before the first reveal cannot be a recast of a
@@ -885,10 +878,12 @@ fn uncertain_returns_v1(
         };
         departures.retain(|&name, left| withdrawn(name) && first_reveal(name) < *left);
         names.retain(|name| departures.contains_key(name));
+        if names.is_empty() {
+            return Ok(names);
+        }
         // Two withdrawn spells can start unordered spans together. Checking
         // the actual tie would reveal which copy left the opponent's hand.
         // Only the transcript distinguishes withdrawals from ordinary reveals.
-        ambiguous_history = !names.is_empty();
         let repeated = returns.iter().any(|(&def, &count)| {
             let name = card_name(def);
             let first = first_reveal(name);
@@ -898,10 +893,18 @@ fn uncertain_returns_v1(
                 .filter(|&&(at, d)| first < at && card_name(d) == name);
             count > 1 && names.contains(name) && left.nth(1).is_some()
         });
-        if ambiguous_history && (departures.len() > 1 || repeated) {
+        if departures.len() > 1 || repeated {
             return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
         }
+        // Even one withdrawal changes the history link of the copy used.
+        // Refuse before an unrelated failed cast can make just that copy
+        // tie in tracked_order and give the viewer a different reason.
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            "a withdrawn cast makes the history of equal cards ambiguous",
+        ));
     }
+    // Without a transcript keep the existing guard on saved rows.
     names.retain(|&name| {
         let left = departures[name];
         projection
@@ -909,10 +912,7 @@ fn uncertain_returns_v1(
             .iter()
             .any(|&(entered, d)| left > entered && card_name(d) == name)
     });
-    Ok(UncertainReturnsV1 {
-        saved_rows: names,
-        ambiguous_history,
-    })
+    Ok(names)
 }
 
 fn unmatched_returns_v1(
@@ -3535,9 +3535,9 @@ fn export_canonical(
     // its extra span would otherwise identify the copy in the history.
     let reveal_used = std::cell::Cell::new(false);
     past_rows::drop_lost_rows(state, &projection, copied, &mut tagged, |id| {
-        let rollback = !uncertain.saved_rows.is_empty()
+        let rollback = !uncertain.is_empty()
             && state.objects.get(id).owner == opp
-            && uncertain.saved_rows.contains(card_name(own_card_v1(state, id)));
+            && uncertain.contains(card_name(own_card_v1(state, id)));
         if rollback {
             reveal_used.set(true);
         }
@@ -4942,14 +4942,6 @@ fn export_canonical(
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL));
-    }
-    // Even after the last payment is replaced, the move off the stack
-    // would link to the current card only for a copy with no withdrawal.
-    if uncertain.ambiguous_history {
-        return Err(refuse(
-            RefusalCodeV1::R2,
-            "a withdrawn cast makes the history of equal cards ambiguous",
-        ));
     }
     // Only bytes this export delivers need the import's continuation check.
     // A reveal refusal's state carries placeholder references, which that
