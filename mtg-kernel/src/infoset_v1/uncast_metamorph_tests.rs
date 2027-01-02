@@ -8,7 +8,7 @@ use super::copied_permanent::{
 };
 use super::life_payment::in_hand;
 use super::*;
-use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::{self, JournalV1};
 use crate::infoset_v1::export::R1_UNREAD_DEPARTURE_DETAIL;
 use crate::state::Step;
 
@@ -884,20 +884,29 @@ fn issue1731_a_destroyed_uncast_metamorph_triggers_as_its_copy() {
 /// the opponent sees a Forest played and sacrificed, but cannot tell which.
 #[test]
 fn issue1729_an_animated_forest_and_its_twin_leave_together() {
-    let nissa = "Nissa, Who Shakes the World";
+    check_forest_twins("Nissa, Who Shakes the World");
+    check_forest_twins("Mycosynth Lattice");
+}
+
+fn check_forest_twins(source: &str) {
+    let animated = source == "Nissa, Who Shakes the World";
     for owner in BOTH {
         let viewer = owner.opponent();
-        let mine = [nissa, "Forest", "Forest"];
+        let mine = [source, "Forest", "Forest"];
         let (mut state, lists) = deal(owner, &mine, &[METAMORPH, "Reanimate", PETAL]);
         let hand = &state.players[owner.index()].hand;
         let [first, other] = [hand[1], hand[2]];
-        let walker = in_hand(&state, owner, nissa);
+        let spell = in_hand(&state, owner, source);
         act(&mut state, Action::PlayLand(first)).unwrap();
         settle(&mut state, &[]);
-        let mana = [(ManaColor::G, 2), (ManaColor::C, 3)];
-        cast(&mut state, owner, walker, &mana, &[]);
-        activate(&mut state, owner, walker, &[], &[first]);
-        assert_eq!(state.objects.get(first).counters.plus1_plus1, 3);
+        if animated {
+            let mana = [(ManaColor::G, 2), (ManaColor::C, 3)];
+            cast(&mut state, owner, spell, &mana, &[]);
+            activate(&mut state, owner, spell, &[], &[first]);
+            assert_eq!(state.objects.get(first).counters.plus1_plus1, 3);
+        } else {
+            cast(&mut state, owner, spell, &[(ManaColor::C, 6)], &[]);
+        }
         pass_turns(&mut state, 1, &[]);
         let card = in_hand(&state, viewer, METAMORPH);
         let spell = in_hand(&state, viewer, "Reanimate");
@@ -927,12 +936,20 @@ fn issue1729_an_animated_forest_and_its_twin_leave_together() {
             crate::event::log_sacrifice(&mut game, land);
             put(&mut game, land, Zone::Graveyard);
             settle(&mut game, &[]);
+            meddling_mage_entry::validate_retained(&game).unwrap();
             game
         });
-        for (mode, export) in &EXPORT_MODES[1..] {
-            let at = format!("{owner:?}, {mode}");
-            let [a, b] = games.each_ref().map(|game| {
+        for (mode, export) in EXPORT_MODES {
+            let at = format!("{source}, {owner:?}, {mode}");
+            let mut bytes = Vec::new();
+            for game in &games {
                 let mut input = token_input(game, viewer, &lists);
+                if mode == "v1" {
+                    assert_export_refused(export(&input), RefusalCodeV1::R3, NAMED, &at);
+                    input.marks = Some(&marks);
+                    assert_export_refused(export(&input), RefusalCodeV1::R3, NAMED, &at);
+                    continue;
+                }
                 assert_export_refused(
                     export(&input),
                     RefusalCodeV1::R1,
@@ -940,11 +957,22 @@ fn issue1729_an_animated_forest_and_its_twin_leave_together() {
                     &at,
                 );
                 input.marks = Some(&marks);
-                export(&input)
-                    .unwrap_or_else(|e| panic!("{at}: {e:?}"))
-                    .bytes
-            });
-            assert!(a == b, "{at}: unequal exports across decisions");
+                let out = export(&input);
+                if animated {
+                    // Nissa's target and the departed donor have separate
+                    // history handles. Lattice needs no such target link.
+                    let detail = concat!(
+                        "the record of an ability would not authenticate after the import: ",
+                        "Metamorph copy lost its actual producer or entry"
+                    );
+                    assert_export_refused(out, RefusalCodeV1::R2, detail, &at);
+                } else {
+                    bytes.push(out.unwrap_or_else(|e| panic!("{at}: {e:?}")).bytes);
+                }
+            }
+            if !animated && mode != "v1" {
+                assert!(bytes[0] == bytes[1], "{at}: unequal exports across decisions");
+            }
         }
     }
 }
