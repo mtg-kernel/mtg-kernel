@@ -2,6 +2,7 @@
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
+use super::projection::waiting_ward_v1;
 use super::projection::{
     ceased_copy_v1, is_public, known_own_card_v1, live_outside_pool_v1, own_card_v1,
     project_for_export, project_v1, ProjectionV1, SpanV1,
@@ -426,6 +427,21 @@ fn record_count_v1(tagged: &Value) -> usize {
 /// records: after the paid-cost tombstones, so no other tombstone moves.
 fn copy_record_v1(tagged: &Value) -> usize {
     record_count_v1(tagged) + 1
+}
+
+/// The number of the creatures' last stats among the history-like records, in
+/// the order in which `rewrite_state` counts them.
+fn stats_record_v1(tagged: &Value) -> Option<usize> {
+    let log = tagged["engine"]["event_log"].as_array().map_or(0, Vec::len);
+    let mut record = 0;
+    for key in tagged.as_object()?.keys().map(String::as_str) {
+        match key {
+            "creature_stats_lki_v1" => return Some(record),
+            "engine" => record += log,
+            _ => record += usize::from(HISTORY_RECORDS_V1.contains(&key)),
+        }
+    }
+    None
 }
 
 /// An unknown hidden slot (step 3).
@@ -1476,6 +1492,15 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             };
             links.insert((at, *copy));
             links.insert((entry.start_event, *copy));
+            // The same holds for every event in which the token became a
+            // target on the battlefield. After it left, its waiting ward or
+            // a spell that still names it can need that event (#1696).
+            let targeted = history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::Targeted]);
+            links.extend(targeted.filter_map(|(at, event)| {
+                matches!(event, E::Targeted { target, target_zone_change_count, .. }
+                    if target == copy && *target_zone_change_count == entry.start_gen)
+                .then_some((at, *copy))
+            }));
         }
         if origin.parent_was_copy {
             continue;
@@ -2879,6 +2904,33 @@ fn export_versioned(
         BTreeSet::new()
     };
     let mut continuation = continuation_links(state, &projection);
+    // What proves a payment for bargain, if V saw the whole way to it (#1664).
+    continuation.extend(
+        crate::engine::payment_proofs_v1(state)
+            .into_iter()
+            .filter(|proof| projection.followed_in_public(proof.object, proof.from, proof.paid))
+            .map(|proof| (proof.at, proof.object)),
+    );
+    // A card that isn't a creature can have been one as it paid for casualty or
+    // bargain. Then only its last stats show that, so they keep their link to the
+    // payment (#1621). Everyone saw that permanent and its sacrifice.
+    let stats_record = stats_record_v1(&tagged).map(ClassV1::Record);
+    let paid_stats = |r: &RefV1| -> bool {
+        let [left] = r.generations[..] else {
+            return false;
+        };
+        Some(r.class) == stats_record
+            && crate::engine::only_stats_explain_payment_v1(state, r.object)
+            && projection.followed_in_public(r.object, left, left + 1)
+            && refs.iter().any(|(paid, region)| {
+                *region == "live"
+                    && paid.paid_cost
+                    && paid.object == r.object
+                    && paid.generations == [left + 1]
+                    && detached_paid(paid).is_none()
+                    && !paid_tomb(paid)
+            })
+    };
     // The rows of a delayed trigger keep a spell only if V followed it from the
     // stack through public zones. The import would stop at any other row. A
     // spell that the reveal rule refused has no span to follow: its rows stay
@@ -2986,7 +3038,7 @@ fn export_versioned(
         let raw_l4 =
             is(MutantV1::L4) && r.class != ClassV1::Live && !pinned_untracked.contains(&r.object);
         let counts = (*region == "live" && !paid_tomb(r))
-            || (new_id.contains_key(&r.object) && (linkable(r) || raw_l4));
+            || (new_id.contains_key(&r.object) && (linkable(r) || raw_l4 || paid_stats(r)));
         if counts {
             for &g in r.generations.iter().filter(|&&g| !before_saved(r, g)) {
                 let e = p0.entry(r.object).or_insert(g);
@@ -3167,6 +3219,7 @@ fn export_versioned(
                     || linkable(&r)
                     || live_cast_origin(&r)
                     || live_copy(&r)
+                    || paid_stats(&r)
                     || matches!(r.class, ClassV1::Event(e) if waiting_markers.contains(&(e, o)))
                     || matches!(r.class, ClassV1::Event(e) if life_payments.contains(&(e, o)))
                     || (raw_history && !pin)
@@ -3611,7 +3664,8 @@ fn export_versioned(
 /// whose resolving row is gone). Play then authenticates a resolved permanent
 /// spell copy (Sage of the Skies' token) whenever it is a target or an
 /// ability source: refuse a state whose copy would fail there too, so every
-/// published payload resumes.
+/// published payload resumes. The ward of such a token reads the same records,
+/// also after the token left.
 fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
     let mut restored = out.clone();
     restored.restored_cast_receipts_v1.0 = true;
@@ -3629,6 +3683,13 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
             format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
         )
     })?;
+    for row in restored.stack.iter().filter(|row| waiting_ward_v1(row)) {
+        let source = restored.objects.try_get(row.source);
+        if source.is_some_and(|source| source.spell_copy_origin.is_some()) {
+            crate::engine::validated_stack_item_target_spec(row, &restored)
+                .map_err(stack_continuation_refusal_v1)?;
+        }
+    }
     if let Some(pending) = &restored.engine.pending_spell_copy {
         crate::engine::validate_pending_spell_copy(&restored, pending)
             .map_err(stack_continuation_refusal_v1)?;

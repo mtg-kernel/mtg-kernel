@@ -841,13 +841,10 @@ pub(crate) fn batch_candidates(
         .iter()
         .filter_map(|scan| scan.hit)
         .filter(|card| {
+            let player = pending.ctx.controller;
             !choice.cast.contains(card)
-                && crate::engine::can_cast_exiled_without_mana(
-                    state,
-                    pending.ctx.controller,
-                    *card,
-                    None,
-                )
+                && !crate::engine::needs_a_land_side_to_cast_v1(state, player, card.object)
+                && crate::engine::can_cast_exiled_without_mana(state, player, *card, None)
         })
         .collect()
 }
