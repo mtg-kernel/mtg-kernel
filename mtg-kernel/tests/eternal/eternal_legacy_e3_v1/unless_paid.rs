@@ -4,6 +4,7 @@
 use super::chandra_copy::{checkpoint, compare_replay};
 use super::mutual_targets::{lives, menu, row, shown, zone};
 use super::*;
+use mtg_kernel::state::StackTargetContractV4;
 
 /// `caster` casts Lightning Bolt at the other player, who aims `counter` at it.
 /// That player then turns the Bolt to `caster` with `changer`. `answer` is the
@@ -25,7 +26,10 @@ fn bolt_changes(caster: PlayerId, counter: &str, changer: &str, answer: Option<b
     let tax = put(&mut game, other, counter, Zone::Hand);
     pool(&mut game, other, &[ManaColor::U], 0);
     cast(&mut game, tax, &[Target::Object(bolt)]);
-    let aimed = row(&game, tax).v4.target_contracts.clone();
+    // The spell gets its targets once its cost is paid, before anyone has priority.
+    priority(&mut game);
+    let aimed = [StackTargetContractV4::of_object(&game, bolt)];
+    assert_eq!(row(&game, tax).v4.target_contracts, aimed, "{at}");
     compare_replay(game, |state, reload| {
         let (offered, _) = menu(state, other, changer, bolt).expect("a target menu");
         let turned = Target::Player(caster);
