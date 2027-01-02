@@ -257,7 +257,7 @@ fn issue1769_the_payment_shows_no_hidden_card() {
             for (position, (when, _)) in worlds[0].iter().enumerate() {
                 let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
                 let label = format!("Goblin Bombardment, {when}, used by {me:?}");
-                check_alike(&games, &lists, viewer, &label);
+                check_alike(&games, &lists, viewer, &label, None);
             }
         }
     }
