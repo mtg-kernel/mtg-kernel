@@ -2297,7 +2297,7 @@ mod tests {
 
         #[cfg(feature = "eternal-fixtures")]
         #[test]
-        fn issue1764_urzas_saga_keeps_only_the_selected_mox_visible_outside_cube() {
+        fn issue1764_urzas_saga_uses_the_battlefield_mox_outside_cube() {
             use crate::engine::{advance_until_decision, step, Decision};
             for actor in [PlayerId::P0, PlayerId::P1] {
                 let mut game = ready_state_for(actor);
@@ -2336,21 +2336,16 @@ mod tests {
                     assert_eq!(d.legal_action_count, 2);
                     assert!(objects
                         .iter()
-                        .any(|row| row.group == FlatActionObjectGroupV1::DecisionLocalLibrary));
+                        .any(|row| row.group == FlatActionObjectGroupV1::SelfBattlefield));
                     let state = session.game_state();
+                    assert_eq!(state.objects.get(mox).zone, Zone::Battlefield);
+                    assert!(state.engine.pending_effect.is_none());
                     let ext = crate::rl::policy_observation_extensions_v6(state, actor).unwrap();
                     assert_eq!(
                         session.flat_policy_observation_v4(d).unwrap().extensions,
                         ext
                     );
-                    let library = ext.decision_local_library.unwrap();
-                    assert_eq!(library.chooser, actor.into());
-                    assert_eq!(library.library_owner, actor.into());
-                    assert_eq!(library.cards.len(), 1);
-                    assert_eq!(
-                        library.cards[0].stable,
-                        crate::rl::card_ref(state, mox).unwrap()
-                    );
+                    assert!(ext.decision_local_library.is_none());
                     assert!(
                         crate::rl::policy_observation_extensions_v6(state, actor.opponent())
                             .unwrap()

@@ -3528,8 +3528,8 @@ pub(crate) fn retained_stage_ability_on_stack(
 
 /// Mox Diamond: "If this artifact would enter, you may discard a land card
 /// instead. If you do, put this artifact onto the battlefield. If you
-/// don't, put it into its owner's graveyard." A printed card asks before it
-/// enters. Older saves and copies may still have a battlefield choice.
+/// don't, put it into its owner's graveyard." Library entries, older saves
+/// and some copies still use the battlefield choice.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
     if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
         return Some(crate::engine::Decision::ChooseEffectOption {
