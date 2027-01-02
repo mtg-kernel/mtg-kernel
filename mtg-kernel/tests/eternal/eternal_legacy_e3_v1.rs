@@ -424,6 +424,8 @@ fn chrome_mox_without_an_imprint_adds_nothing() {
 mod chandra_copy;
 #[path = "eternal_legacy_e3_v1/gone_targets.rs"]
 mod gone_targets;
+#[path = "eternal_legacy_e3_v1/lair_stifle.rs"]
+mod lair_stifle;
 #[path = "eternal_legacy_e3_v1/mutual_targets.rs"]
 mod mutual_targets;
 
