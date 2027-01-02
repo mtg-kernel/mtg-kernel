@@ -194,6 +194,175 @@ const AURA: &str = "Animate Dead";
 const NIGHTMARE: &str = "Recurring Nightmare";
 const OATH: &str = "Oath of Druids";
 const MOX: &str = "Mox Emerald";
+const TINKER: &str = "Tinker";
+const FLASH: &str = "Flash";
+const BREACH: &str = "Through the Breach";
+const SHALLOW: &str = "Shallow Grave";
+const DANCE: &str = "Corpse Dance";
+
+fn wait_for_spell(game: &mut GameState, me: PlayerId, route: &str) {
+    use super::copied_permanent::{BLUE, THREE};
+
+    let spell = in_hand(game, me, route);
+    let donor = in_hand(game, me.opponent(), ELVES);
+    put(game, donor, Zone::Battlefield);
+    if matches!(route, SHALLOW | DANCE) {
+        let card = in_hand(game, me, COPY);
+        put(game, card, Zone::Graveyard);
+    }
+    let mana: &[(ManaColor, u8)] = match route {
+        SHALLOW => BLACK,
+        DANCE => &[(ManaColor::B, 1), (ManaColor::C, 2)],
+        FLASH => &BLUE,
+        BREACH => &[(ManaColor::R, 1), (ManaColor::C, 4)],
+        TINKER => {
+            let mox = in_hand(game, me, MOX);
+            put(game, mox, Zone::Battlefield);
+            &THREE
+        }
+        _ => unreachable!(),
+    };
+    float(game, me, mana);
+    float(game, me.opponent(), &[(ManaColor::R, 1)]);
+    act(game, Action::CastSpell(spell)).unwrap();
+    if route == TINKER {
+        let mox = game.players[me.index()].battlefield[0];
+        act(game, Action::ChooseCostTarget(mox)).unwrap();
+    }
+    if route == FLASH {
+        // Pay for the Elves after copying them.
+        float(game, me, &[(ManaColor::G, 1)]);
+    }
+    assert!(matches!(
+        advance_until_decision(game),
+        Decision::CastSpellOrPass { .. }
+    ));
+    assert_eq!(game.stack.last().unwrap().source, spell);
+}
+
+fn reach_copy(game: &mut GameState, route: &str) {
+    let spell = game.stack.last().unwrap();
+    assert_eq!(shown(game, spell.source), route);
+    if route == TINKER {
+        let paid = &spell.v4.paid_cost_refs;
+        assert_eq!(paid.len(), 1);
+        let mox = paid[0].object;
+        assert_eq!(shown(game, mox), MOX);
+        assert_eq!(game.objects.get(mox).zone, Zone::Graveyard);
+    }
+    for _ in 0..12 {
+        let action = match advance_until_decision(game) {
+            Decision::CastSpellOrPass { .. } if !game.stack.is_empty() => Action::Pass,
+            Decision::ChooseEffectTargets { source, .. } if shown(game, source) == COPY => return,
+            Decision::ChooseEffectTargets {
+                source,
+                legal_targets,
+                ..
+            } if shown(game, source) == route => {
+                let pick = legal_targets.into_iter().find(
+                    |target| matches!(target, Target::Object(id) if shown(game, *id) == COPY),
+                );
+                Action::ChooseEffectTarget(pick.unwrap())
+            }
+            other => panic!("expected a copy question from {route}: {other:?}"),
+        };
+        act(game, action).unwrap();
+    }
+    panic!("{route} did not offer a copy");
+}
+
+fn check_waiting_spell(route: &'static str) {
+    use super::life_payment::decks;
+
+    for me in BOTH {
+        let them = me.opponent();
+        // No hand slots after paying for Tinker. For Flash and Breach,
+        // two copies and only one library slot guarantee a legal pick
+        // even when the opponent's projection refills the hidden hand.
+        let mine = match route {
+            TINKER => [route, MOX, "Island", COPY, "Sol Ring", "Forest"],
+            FLASH | BREACH => [route, COPY, "Island", COPY, "Plains", "Forest"],
+            _ => [route, COPY, "Island", "Swamp", "Plains", "Forest"],
+        };
+        let theirs = [ELVES, "Lightning Bolt", "Mountain", "Island", "Swamp"];
+        let lists = decks(me, &mine, &theirs);
+        let draws = [me, them, me, them, them, me, me, me];
+        let count = if route == TINKER { 5 } else { 8 };
+        let mut game = copy_game_starting(&lists, &draws[..count], me);
+        wait_for_spell(&mut game, me, route);
+        let mut menu = game.clone();
+        reach_copy(&mut menu, route);
+        let expected = answer(&menu, me, route, false, true);
+        for viewer in BOTH {
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("{route} {me:?} {viewer:?} {mode}");
+                let out = export(&token_input(&game, viewer, &lists))
+                    .unwrap_or_else(|err| panic!("{at}: {err:?}"));
+                let mut loaded = super::super::timestamps::imported(&out, viewer, &at);
+                reach_copy(&mut loaded, route);
+                let result = answer(&loaded, me, route, false, true);
+                assert_same_outcome(Next::Turns(1), &result, &expected, &at);
+                if matches!(route, TINKER | FLASH | BREACH) {
+                    let read = export(&token_input(&menu, viewer, &lists));
+                    assert_export_refused(read, RefusalCodeV1::R3, NAMED, &at);
+                }
+            }
+        }
+        check_hidden_land_swap(me, &[route, MOX, COPY], &theirs[..2], |state| {
+            wait_for_spell(state, me, route);
+        });
+    }
+}
+
+/// Moving the only Metamorph between hand and library changes whether
+/// the spell can put it into play. Its opponent cannot see that yet.
+#[test]
+fn issue1728_waiting_spell_does_not_locate_a_hidden_metamorph() {
+    for me in BOTH {
+        for route in [TINKER, FLASH, BREACH] {
+            let world = |swap| {
+                let mut mine = [route, MOX, "Plains", "Island", COPY, "Swamp"];
+                if swap {
+                    mine.swap(4, 5);
+                }
+                let (mut game, lists) = deal(me, &mine, &[ELVES, "Lightning Bolt"]);
+                wait_for_spell(&mut game, me, route);
+                (game, lists)
+            };
+            let (hand, lists) = world(false);
+            let (library, _) = world(true);
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let read = |g| export(&token_input(g, me.opponent(), &lists)).unwrap();
+                assert!(read(&hand).bytes == read(&library).bytes, "{route} {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1728_waiting_tinker_keeps_its_sacrifice_and_finds_metamorph() {
+    check_waiting_spell(TINKER);
+}
+
+#[test]
+fn issue1728_waiting_flash_can_put_metamorph_from_hand() {
+    check_waiting_spell(FLASH);
+}
+
+#[test]
+fn issue1728_waiting_breach_can_put_metamorph_from_hand() {
+    check_waiting_spell(BREACH);
+}
+
+#[test]
+fn issue1728_waiting_shallow_grave_can_return_metamorph() {
+    check_waiting_spell(SHALLOW);
+}
+
+#[test]
+fn issue1728_waiting_corpse_dance_can_return_metamorph() {
+    check_waiting_spell(DANCE);
+}
 
 /// Oath reveals a land and then the creature. The fifth hand card can
 /// trade places with a land below that prefix without changing the play.
@@ -288,10 +457,10 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
     };
     assert_eq!(player, me);
     assert_eq!(shown(&game, source), COPY);
-    let from = if route == OATH {
-        Zone::Library
-    } else {
-        Zone::Graveyard
+    let from = match route {
+        OATH | TINKER => Zone::Library,
+        FLASH | BREACH => Zone::Hand,
+        _ => Zone::Graveyard,
     };
     assert_eq!(game.objects.get(source).zone, from);
     let mut menu: Vec<_> = legal_targets
@@ -325,6 +494,13 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
         Action::FinishEffectSelection
     };
     act(&mut game, action).unwrap();
+    if route == FLASH && copy {
+        assert!(matches!(
+            advance_until_decision(&mut game),
+            Decision::ChooseEffectOption { .. }
+        ));
+        act(&mut game, Action::ChooseEffectOption(0)).unwrap();
+    }
     settle(&mut game, &[]);
     let mine = &game.players[me.index()];
     let buried = |name| mine.graveyard.iter().any(|&id| shown(&game, id) == name);
@@ -335,6 +511,7 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
         assert!(mine.graveyard.contains(&source));
     }
     match route {
+        TINKER => assert!(buried(MOX)),
         AURA if copy => {
             let aura = mine
                 .battlefield
@@ -374,6 +551,13 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
         _ => {}
     }
     pass_turns(&mut game, 1, &[]);
+    if copy {
+        match route {
+            SHALLOW | DANCE => assert_eq!(game.objects.get(source).zone, Zone::Exile),
+            BREACH => assert_eq!(game.objects.get(source).zone, Zone::Graveyard),
+            _ => {}
+        }
+    }
     game
 }
 
