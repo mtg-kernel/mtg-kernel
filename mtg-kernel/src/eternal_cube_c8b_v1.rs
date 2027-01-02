@@ -1181,9 +1181,10 @@ pub(crate) fn adds_vigilance(state: &GameState, object: ObjectId) -> bool {
 /// Whether `object` has haste in Layer 1 by copying Reflection of Kiki-Jiki's
 /// token or a copy of it.
 pub(crate) fn adds_haste(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && (crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object)
-            || active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
+    (cfg!(feature = "eternal-fixtures")
+        && crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object))
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
 }
 
 /// Battlefield permanent `object` copied the haste of Reflection of
@@ -1351,7 +1352,9 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
 /// Absorbing Man copies unwind), so it arrives in its new zone as its physical
 /// card.
 pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") || read_state(state).is_none_or(C8bStateV1::is_empty) {
+    if !cfg!(feature = "standard-magezero-fixtures")
+        || read_state(state).is_none_or(C8bStateV1::is_empty)
+    {
         return;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -1473,7 +1476,7 @@ pub(crate) fn enters_as_a_copy(card_def: u16) -> bool {
 /// run, so Doubling Season extra tokens receive the same mods and entry
 /// triggers see the final types, subtypes, name, and base P/T.
 pub(crate) fn apply_pending_token_mods(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "standard-magezero-fixtures") {
         return;
     }
     let Some(mods) = read_state(state).and_then(|c8b| c8b.pending_token_mods.clone()) else {
