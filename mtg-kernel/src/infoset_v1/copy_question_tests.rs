@@ -105,14 +105,17 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
                     }
                 }
                 pass_turns(&mut state, 1, &[]);
+                state
             };
-            play(game.clone());
+            let expected = play(game.clone());
             for viewer in BOTH {
                 for (mode, export) in &EXPORT_MODES[1..] {
                     let at = format!("Exhume {me:?} {picks} {donor} {viewer:?} {mode}");
                     let out = export(&token_input(&game, viewer, &lists))
                         .unwrap_or_else(|err| panic!("{at}: {err:?}"));
-                    play(super::super::timestamps::imported(&out, viewer, &at));
+                    // Start before the session can force passes past the no-donor case.
+                    let loaded = super::super::timestamps::imported(&out, viewer, &at);
+                    assert_same_outcome(Next::Turns(1), &play(loaded), &expected, &at);
                 }
             }
             check_hidden_land_swap(me, &mine, &theirs, |game| {
@@ -205,7 +208,7 @@ fn question(
     panic!("no copy question for {route}");
 }
 
-fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) {
+fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) -> GameState {
     let mut game = game.clone();
     let decision = advance_until_decision(&mut game);
     let Decision::ChooseEffectTargets {
@@ -294,14 +297,14 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
         _ => {}
     }
     pass_turns(&mut game, 1, &[]);
+    game
 }
 
 fn check_question(route: &str, picks: bool) {
+    let template = import_template();
     for me in BOTH {
         let (game, lists) = question(me, route, picks, None);
-        for copy in [true, false] {
-            answer(&game, me, route, picks, copy);
-        }
+        let expected = [true, false].map(|copy| (copy, answer(&game, me, route, picks, copy)));
         for viewer in BOTH {
             let hidden = viewer.opponent();
             let (other, _) = question(me, route, picks, Some(hidden));
@@ -316,9 +319,12 @@ fn check_question(route: &str, picks: bool) {
                 }
                 let out = read(&game).unwrap_or_else(|err| panic!("{at}: {err:?}"));
                 assert!(out.bytes == read(&other).unwrap().bytes, "{at}");
-                let loaded = super::super::timestamps::imported(&out, viewer, &at);
-                for copy in [true, false] {
-                    answer(&loaded, me, route, picks, copy);
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let loaded = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let session = loaded.import().unwrap_or_else(|err| panic!("{at}: {err}"));
+                for (copy, original) in &expected {
+                    let result = answer(session.game_state(), me, route, picks, *copy);
+                    assert_same_outcome(Next::Turns(1), &result, original, &at);
                 }
             }
         }
