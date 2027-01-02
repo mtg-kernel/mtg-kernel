@@ -10,6 +10,11 @@ use mtg_kernel::mana::ManaColor;
 use mtg_kernel::planeswalker_v1::{change_loyalty, loyalty};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+// The Eternal catalogs still refuse to copy a disguised creature.
+#[cfg(not(feature = "eternal-fixtures"))]
+#[path = "standard_magezero_family_ef_v1/disguised_copies.rs"]
+mod disguised_copies;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
