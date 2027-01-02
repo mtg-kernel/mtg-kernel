@@ -925,9 +925,11 @@ fn unmatched_returns_v1(
     // Without a transcript we cannot rule out a withdrawal.
     let mut returns = match evidence {
         Some(proof) => proof.stack_returns.clone(),
-        None => reveal_evidence_v4(input, RevealSourceV4::State)
-            .ok()?
-            .stack_returns,
+        None => {
+            reveal_evidence_v4(input, RevealSourceV4::State)
+                .ok()?
+                .stack_returns
+        }
     };
     if returns.is_empty() {
         return Some(returns);
@@ -2604,8 +2606,11 @@ fn curie_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     use crate::standard_cards_v1::StandardOpV1;
     let mut links = Vec::new();
     let history = &state.engine.event_history;
-    let stack = waiting_rows_v1(state)
-        .filter_map(|row| row.inline_effect.as_ref().zip(row.v4.ability_source_contract));
+    let stack = waiting_rows_v1(state).filter_map(|row| {
+        row.inline_effect
+            .as_ref()
+            .zip(row.v4.ability_source_contract)
+    });
     let queued = crate::engine::queued_triggers_v1(state)
         .filter_map(|t| t.source_contract.map(|source| (&t.effect, source)));
     for (effect, source) in stack.chain(queued) {
@@ -2625,7 +2630,10 @@ fn curie_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
             let E::EternalOwnedDrawV1 { journal } = event else {
                 continue;
             };
-            let JournalV1::CurieDeparture { at, source: old, .. } = **journal else {
+            let JournalV1::CurieDeparture {
+                at, source: old, ..
+            } = **journal
+            else {
                 continue;
             };
             if at > *combat_at
@@ -3092,7 +3100,10 @@ fn replay_entry_choice(
     }
     advance_until_decision(state);
     for _ in 0..2 {
-        let current = &state.engine.linked_aura_operation_v1.pending_meddling_mage_v1;
+        let current = &state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1;
         let Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. }) =
             current.as_ref().map(|p| &p.choice)
         else {

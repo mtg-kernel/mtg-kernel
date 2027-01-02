@@ -1536,7 +1536,13 @@ fn issue1750_mystic_sanctuary_does_not_identify_the_withdrawn_fatal_push() {
         for &(mode, export) in &EXPORT_MODES[..3] {
             let out = export(&token_input(&legacy, viewer, &lists));
             assert!(
-                matches!(out, Err(ExportErrorV1::Refused { code: RefusalCodeV1::R5, .. })),
+                matches!(
+                    out,
+                    Err(ExportErrorV1::Refused {
+                        code: RefusalCodeV1::R5,
+                        ..
+                    })
+                ),
                 "{me:?}, {mode}"
             );
         }
