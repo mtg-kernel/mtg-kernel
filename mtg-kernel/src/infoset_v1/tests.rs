@@ -16,6 +16,8 @@ mod painter_color;
 mod phased_spirits;
 #[cfg(feature = "eternal-fixtures")]
 mod returning_aura;
+#[cfg(feature = "standard-magezero-fixtures")]
+mod standard_rows;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
