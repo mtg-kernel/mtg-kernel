@@ -1,7 +1,7 @@
 //! Actor-facing JSONL transport for the exact frozen FEB owner.
 use super::feb::{
     FebCurrentV1, FebDecisionV1, FebHumanActionV1, FebHumanViewV1, FebNumericViewV1, FebSessionV1,
-    FebSnapshotV1, PROFILE_V2,
+    FebSnapshotV1, PROFILE_V1,
 };
 use crate::{
     card_def::KERNEL_CARDDB_HASH, current_mixed_policy_v1::NumericTree,
@@ -321,7 +321,7 @@ impl FebJsonlServerV1 {
                 if *expected_card_db_hash != KERNEL_CARDDB_HASH {
                     return Err("catalog_mismatch");
                 }
-                if expected_profile.as_str() != PROFILE_V2 {
+                if expected_profile.as_str() != PROFILE_V1 {
                     return Err("profile_mismatch");
                 }
                 let generation = self
@@ -461,7 +461,7 @@ fn header(request_id: Option<&str>, response_type: &str) -> Value {
         "protocol": PROTOCOL,
         "schema_version": SCHEMA_VERSION,
         "request_id": request_id,
-        "profile": PROFILE_V2,
+        "profile": PROFILE_V1,
         "card_db_hash": KERNEL_CARDDB_HASH,
         "response_type": response_type,
     })
@@ -476,20 +476,6 @@ fn error(request_id: Option<&str>, code: &str) -> Value {
 #[cfg(test)]
 pub(super) fn fixture_wire_state(core: &FebSessionV1) -> Value {
     Projection::read(core, 1, 1).wire(1, 1)
-}
-
-/// A server at the live decision of `core`, as episode 1.
-#[cfg(test)]
-pub(super) fn fixture_server(core: FebSessionV1) -> FebJsonlServerV1 {
-    FebJsonlServerV1 {
-        active: Some(Active {
-            episode_id: 1,
-            projection: Projection::read(&core, 1, 1),
-            core,
-        }),
-        authority_generation: 1,
-        ..FebJsonlServerV1::default()
-    }
 }
 
 #[cfg(test)]

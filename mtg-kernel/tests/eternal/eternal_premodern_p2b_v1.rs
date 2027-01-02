@@ -2,8 +2,8 @@
 //! complete Survival, Madness Threshold and the Elves mainboard.
 #![cfg(feature = "eternal-fixtures")]
 
-#[path = "eternal_premodern_p2b_v1/echo_damaging_mana.rs"]
-mod echo_damaging_mana;
+#[path = "eternal_premodern_p2b_v1/echo_control_and_departure.rs"]
+mod echo_control_and_departure;
 
 use mtg_kernel::card_def::{
     card_id_by_name, AltCostCondition, CardCapability, CardDef, Keywords, Subtype, CARD_DEFS,

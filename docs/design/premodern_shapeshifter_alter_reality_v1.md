@@ -378,7 +378,7 @@ every frozen path in place. Pins and where each is checked:
 
 | Pin | Value | Defined | Checked |
 | --- | --- | --- | --- |
-| Owner profile | `mtg-kernel-premodern-feb-ordered/v2` (`/v1` until #1793, now refused at reset) | `feb.rs` `PROFILE_V2` | `tests/eternal/premodern_feb_jsonl_v1.rs` (`assert_eq!(reply["profile"], PROFILE_V2)`), `python/tools/premodern_feb_session_v1.py` `PROFILE`, `python/tests/test_premodern_feb_session_v1.py` |
+| Owner profile | `mtg-kernel-premodern-feb-ordered/v1` | `feb.rs` `PROFILE_V1` | `tests/eternal/premodern_feb_jsonl_v1.rs` (`assert_eq!(reply["profile"], PROFILE_V1)`), `python/tools/premodern_feb_session_v1.py` `PROFILE`, `python/tests/test_premodern_feb_session_v1.py` |
 | JSONL protocol and schema | `kernel_premodern_feb_jsonl`, `1` | `feb_jsonl.rs` `PROTOCOL`, `SCHEMA_VERSION` | the same JSONL test and Python client (`PROTOCOL`) |
 | Ordered schemas | `mtg-kernel-premodern-ordered-public/v1`, `mtg-kernel-numeric-premodern-ordered/v1`, `mtg-kernel-human-premodern-ordered-public/v1`, `mtg-kernel-human-premodern-graveyard-order/v1` | `premodern_ordered_public_v1.rs` `SCHEMA_V1` to `HUMAN_ORDER_SCHEMA_V1` | the owner's view tests in `feb_tests.rs` |
 | Snapshot bytes | SHA-256 `9e9db030...` | `feb.rs` `SNAPSHOT_SHA256` | `feb.rs::mainboard` at first use |
@@ -397,7 +397,7 @@ does with every registry wave; clients already pass the current hash.
 ### 3.2 Identity of the widened owner
 
 - Profile `mtg-kernel-premodern-ordered-registered/v1` (`feb::REGISTERED_PROFILE_V1`), reported
-  in every numeric and Human view of a registered game in place of `PROFILE_V2`.
+  in every numeric and Human view of a registered game in place of `PROFILE_V1`.
 - Numeric stable scene schema `mtg-kernel-numeric-premodern-ordered-registered/v1`. The
   ordered part (`ObservationV1`: graveyards bottom to top, `unplaced`, `order_choice`,
   `full_text`, `producers`) keeps `SCHEMA_V1` and its shape. The stable part is a new struct

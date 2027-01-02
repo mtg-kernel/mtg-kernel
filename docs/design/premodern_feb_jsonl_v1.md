@@ -1,6 +1,6 @@
 # Frozen Full English Breakfast JSONL v1
 
-`kernel_limited_env --premodern-feb-v1` is available with `eternal-fixtures`. It uses the existing UTF-8 JSONL request bound and flushes one reply per request. The response protocol is `kernel_premodern_feb_jsonl`, schema version `1`, and profile `mtg-kernel-premodern-feb-ordered/v2`.
+`kernel_limited_env --premodern-feb-v1` is available with `eternal-fixtures`. It uses the existing UTF-8 JSONL request bound and flushes one reply per request. The response protocol is `kernel_premodern_feb_jsonl`, schema version `1`, and profile `mtg-kernel-premodern-feb-ordered/v1`.
 
 Every request has `request_type`, `schema_version`, and a nonempty string `request_id` of at most 256 bytes. Each command accepts these additional fields.
 
@@ -13,8 +13,6 @@ Every request has `request_type`, `schema_version`, and a nonempty string `reque
 | `restore` | `snapshot_id` |
 
 Reset always creates the frozen 60-card mirror. The request schema rejects extra fields, including deck lists, raw game state, and variant rules. The current catalog hash and profile must match the reset request. `FebSessionV1` owns every game transition.
-
-The profile was `mtg-kernel-premodern-feb-ordered/v1` until #1793 changed a question: if only mana that deals damage can pay Karmic Guide's echo, the player is now asked for the tap at once, and no longer "pay or sacrifice" first. A reset that names the old profile fails with `profile_mismatch` and begins no game, and there is no alias for it. This stops a recorded game that is sent again from its reset. It can't recognize single answers taken out of a recording and sent under a new `v2` reset: a step carries a bare `native_ordinal`, and its prompt fields can repeat. Read the current menu before you answer, and don't send recorded ordinals to another program version.
 
 A successful reply has `response_type` `state` and a `state` object. Every state includes `episode_id` and `authority_generation`. A `decision` carries `prompt` (`episode_id`, `authority_generation`, `actor`, `prompt_seq`) and the same actor's `numeric` and `human` views. A numeric tree has 12 unsigned 16-bit integer limbs per row and two four-limb arrays per topology entry. Both action arrays follow the native ordinal order. Human selection refuses a row marked `unsupported`. A natural `terminal` reports the winner or `null` for a draw. `native_halt` and `unsupported` are separate states. Errors use `response_type` `error` and a stable `code`.
 

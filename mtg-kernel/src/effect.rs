@@ -11547,9 +11547,6 @@ pub fn validate_pending_effect_choice(state: &GameState) -> Result<(), String> {
     // before any of the checks below (Kaito's walks the event log), leaving
     // the crossing latched for its boundary.
     crate::step_bound_v1::refuse_crossed_unsettled_v1(state)?;
-    if crate::eternal_premodern_p2d_v1::waiting_question_source(state).is_some() {
-        return Err(crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1.into());
-    }
     crate::drake_hatcher_v1::custody::with_validation_replay_keys(
         state,
         validate_pending_effect_choice_inner,
@@ -17508,12 +17505,6 @@ fn drive_resumable_in_departure_scope_v1(
                     });
                 }
                 _ => {
-                    let (path, options) = crate::eternal_premodern_p2d_v1::reach_question(
-                        path,
-                        options,
-                        &continuation.ctx,
-                        state,
-                    );
                     let player = continuation.ctx.resolve_player(controller, state);
                     crate::eternal_cards_v1::owned_draws_v1::denial::begin_choice(
                         state,

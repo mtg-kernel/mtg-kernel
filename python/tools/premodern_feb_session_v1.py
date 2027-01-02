@@ -9,9 +9,7 @@ from limited_elenda_session_v4 import _same_json_value
 from limited_session_v1 import LimitedClientV1, LimitedSessionError, _uint
 
 PROTOCOL = "kernel_premodern_feb_jsonl"
-# Recordings from before #1793 name this profile. The server and this client refuse it.
-PROFILE_V1 = "mtg-kernel-premodern-feb-ordered/v1"
-PROFILE = "mtg-kernel-premodern-feb-ordered/v2"
+PROFILE = "mtg-kernel-premodern-feb-ordered/v1"
 SCHEMA_VERSION = 1
 SEATS = ("p0", "p1")
 
