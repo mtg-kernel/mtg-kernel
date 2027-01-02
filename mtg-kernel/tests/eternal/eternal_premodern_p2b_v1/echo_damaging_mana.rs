@@ -1475,6 +1475,123 @@ fn slinger_asks_for_the_tap_at_once_and_to_pay_only_where_no_tap_helps() {
     }
 }
 
+mod departed_echo {
+    use super::*;
+
+    // Elves and Survival both play Wirewood Symbiote with these three Elves.
+    // Return one to reuse its entry ability while echo is on the stack.
+    fn returned(seat: PlayerId, name: &'static str, lands: &[&str], reload: Reload) -> Echo {
+        let mut state = start(seat);
+        let symbiote = put(&mut state, seat, "Wirewood Symbiote", Zone::Battlefield);
+        let mut game = Echo::new(state, seat, name, lands, |_, _| {});
+        let elf = game.creature;
+        activate(&mut game.state, symbiote, 0, &[Target::Object(symbiote)]);
+        run_until(
+            &mut game.state,
+            |s| s.stack.len() == 1 && s.stack[0].source == elf && zone(s, elf) == Zone::Hand,
+            |_, choice| match choice {
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert_eq!(candidates.as_slice(), &[elf]);
+                    Some(Action::ChooseCostTarget(elf))
+                }
+                Decision::CastSpellOrPass { .. } => None,
+                other => panic!("unexpected choice during the untap: {other:?}"),
+            },
+        );
+        game.with_reload(reload)
+    }
+
+    fn question(game: &mut Echo, taps: Vec<(ObjectId, ManaColor)>) {
+        assert_eq!(game.question(), Some(taps));
+        let mut loaded = game.clone();
+        loaded.state = reloaded(&game.state);
+        for viewer in SEATS {
+            let seen = game.saw(viewer);
+            assert_eq!(seen, loaded.saw(viewer));
+            let context = seen.projection.surface.engine_context;
+            let pending = context.pending_effect.unwrap();
+            assert_eq!(pending.controller, game.seat.into());
+            let source = pending.source.unwrap();
+            assert_eq!(source.arena_id, game.creature.0);
+            assert_eq!(source.card_db_id, id(game.name));
+            assert_eq!(source.zone, Zone::Battlefield);
+            assert_eq!(
+                source.zone_change_count + 1,
+                game.state.objects.get(game.creature).zone_change_count
+            );
+            assert!(matches!(
+                pending.choice,
+                Some(PendingEffectChoiceSemanticV4::Options {
+                    player,
+                    option_count: 2,
+                    ..
+                }) if player == game.seat.into()
+            ));
+        }
+        assert_eq!(game.input().1, loaded.input().1);
+    }
+
+    #[test]
+    fn symbiote_returns_the_elf_but_its_echo_can_still_be_paid() {
+        for seat in SEATS {
+            for reload in RELOADS {
+                for (name, cost) in [
+                    ("Multani's Acolyte", 2),
+                    ("Yavimaya Granger", 3),
+                    ("Deranged Hermit", 5),
+                ] {
+                    let mut game = returned(seat, name, &["Forest"; 5][..cost], reload);
+                    question(&mut game, vec![]);
+                    let mut decline = game.clone();
+                    decline.answer(1);
+                    decline.assert_resolved(Zone::Hand);
+                    decline.assert_untouched();
+
+                    game.answer(0);
+                    game.assert_resolved(Zone::Hand);
+                    assert_eq!(game.tapped(), game.permanents);
+                    assert_eq!(game.pool(), [0; 6]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returned_acolyte_still_asks_before_a_damaging_tap() {
+        for seat in SEATS {
+            for reload in RELOADS {
+                let lands = ["Forest", "Karplusan Forest"];
+                let mut game = returned(seat, "Multani's Acolyte", &lands, reload);
+                let painland = game.permanents[1];
+                question(&mut game, vec![(painland, ManaColor::G)]);
+                game.assert_untouched();
+                game.answer(0);
+                question(&mut game, vec![]);
+                assert_eq!((game.life(), game.tapped()), (19, vec![painland]));
+                game.answer(0);
+                game.assert_resolved(Zone::Hand);
+                assert_eq!(game.tapped(), game.permanents);
+                assert_eq!((game.life(), game.pool()), (19, [0; 6]));
+            }
+        }
+    }
+
+    #[test]
+    fn declining_the_old_echo_cannot_sacrifice_a_new_incarnation() {
+        for seat in SEATS {
+            for reload in RELOADS {
+                let mut game = returned(seat, "Multani's Acolyte", &["Forest"; 2], reload);
+                // Model the card entering again before the old trigger resolves.
+                enter(&mut game.state, game.creature);
+                assert_eq!(game.question(), Some(vec![]));
+                game.answer(1);
+                game.assert_resolved(Zone::Battlefield);
+                game.assert_untouched();
+            }
+        }
+    }
+}
+
 // ---- Saves ---------------------------------------------------------------------
 
 /// Only a game saved at the new question holds something new, the option to
@@ -1829,6 +1946,190 @@ fn a_save_before_or_after_the_old_answer_still_asks_for_the_tap() {
                     });
                     assert_eq!(game.life(), if tap { 19 } else { 20 });
                 }
+            }
+        }
+    }
+}
+
+mod stolen_echo {
+    use super::*;
+
+    const CARDS: [(&str, &[&str]); 5] = [
+        ("Multani's Acolyte", &["Forest"; 2]),
+        ("Yavimaya Granger", &["Forest"; 3]),
+        ("Deranged Hermit", &["Forest"; 5]),
+        ("Avalanche Riders", &["Mountain"; 4]),
+        ("Ghitu Slinger", &["Mountain"; 3]),
+    ];
+
+    // The active player has priority. Their opponent casts Dominate for
+    // exactly the creature's mana value.
+    fn take(game: &mut Echo, lands: &[&str]) {
+        let player = game.seat.opponent();
+        let state = &mut game.state;
+        let spell = put(state, player, "Dominate", Zone::Hand);
+        let x = u8::try_from(engine::object_mana_value(state, game.creature)).unwrap();
+        act(state, Action::Pass);
+        pool(state, player, &[ManaColor::U; 2], 1 + x);
+        cast(state, spell, &[Target::Object(game.creature)]);
+        settle_with(state, |_, decision| match decision {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+            other => panic!("unexpected choice for Dominate: {other:?}"),
+        });
+        assert_eq!(state.objects.get(game.creature).controller, player);
+        game.seat = player;
+        game.permanents = lands
+            .iter()
+            .map(|name| put(state, player, name, Zone::Battlefield))
+            .collect();
+        if game.reload == Reload::BeforePayment {
+            game.state = reloaded(state);
+        }
+    }
+
+    fn next_upkeep(game: &mut Echo, due: bool) {
+        // The turn number advances only as the starting player becomes active.
+        let start = (game.state.turn, game.state.active_player);
+        let player = game.seat;
+        run_until(
+            &mut game.state,
+            |s| {
+                (s.turn, s.active_player) != start
+                    && s.active_player == player
+                    && s.step == Step::Upkeep
+            },
+            |_, choice| match choice {
+                Decision::ChooseEffectOption { .. } => panic!("early echo"),
+                _ => None,
+            },
+        );
+        assert_eq!(game.state.stack.len(), usize::from(due));
+        if due {
+            assert_eq!(game.state.stack[0].source, game.creature);
+            assert_eq!(game.state.stack[0].controller, player);
+        }
+    }
+
+    fn paid(owner: PlayerId, name: &'static str, lands: &[&str], reload: Reload) -> Echo {
+        let mut game = Echo::new(start(owner), owner, name, lands, |_, _| {}).with_reload(reload);
+        assert_eq!(game.question(), Some(vec![]));
+        game.answer(0);
+        game.assert_resolved(Zone::Battlefield);
+        game
+    }
+
+    fn check_question(game: &mut Echo, taps: Vec<(ObjectId, ManaColor)>) {
+        assert_eq!(game.question(), Some(taps));
+        let views = SEATS.map(|viewer| game.saw(viewer));
+        let rows = game.input().1;
+        assert_eq!(rows.len(), 2);
+        let mut copy = game.clone();
+        copy.state = reloaded(&game.state);
+        assert_eq!(views, SEATS.map(|viewer| copy.saw(viewer)));
+        assert_eq!(rows, copy.input().1);
+    }
+
+    #[test]
+    fn dominate_after_payment_renews_echo_once_for_either_controller() {
+        for owner in SEATS {
+            for reload in RELOADS {
+                for (name, lands) in CARDS {
+                    let mut game = paid(owner, name, lands, reload);
+                    take(&mut game, lands);
+                    next_upkeep(&mut game, true);
+                    check_question(&mut game, vec![]);
+                    let mut decline = game.clone();
+                    decline.answer(1);
+                    decline.assert_resolved(Zone::Graveyard);
+                    assert!(decline.state.players[owner.index()]
+                        .graveyard
+                        .contains(&game.creature));
+
+                    game.answer(0);
+                    game.assert_resolved(Zone::Battlefield);
+                    assert_eq!(game.tapped(), game.permanents);
+                    next_upkeep(&mut game.clone(), false);
+
+                    // The first controller takes it back after both paid.
+                    take(&mut game, &[]);
+                    assert_eq!(game.seat, owner);
+                    next_upkeep(&mut game, true);
+                    check_question(&mut game, vec![]);
+                    game.answer(1);
+                    game.assert_resolved(Zone::Graveyard);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dominate_before_first_upkeep_moves_the_one_echo_to_the_new_controller() {
+        for owner in SEATS {
+            for reload in RELOADS {
+                for (name, lands) in CARDS {
+                    let mut state = start(owner);
+                    let creature = put(&mut state, owner, name, Zone::Hand);
+                    enter(&mut state, creature);
+                    settle_with(&mut state, |_, choice| match choice {
+                        Decision::ChooseTargets { .. } if name == "Ghitu Slinger" => {
+                            Action::ChooseTarget(Target::Player(owner.opponent()))
+                        }
+                        other => first_answer(other),
+                    });
+                    let mut game = Echo {
+                        state,
+                        seat: owner,
+                        name,
+                        creature,
+                        permanents: Vec::new(),
+                        reload,
+                    };
+                    take(&mut game, lands);
+                    next_upkeep(&mut game, true);
+                    check_question(&mut game, vec![]);
+                    game.answer(0);
+                    game.assert_resolved(Zone::Battlefield);
+                    next_upkeep(&mut game, false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stolen_acolyte_uses_the_same_damaging_mana_questions() {
+        for owner in SEATS {
+            for reload in RELOADS {
+                let original = paid(owner, "Multani's Acolyte", &["Forest"; 2], reload);
+                let mut unable = original.clone();
+                take(&mut unable, &["Island"; 2]);
+                next_upkeep(&mut unable, true);
+                unable.assert_resolved(Zone::Graveyard);
+                unable.assert_untouched();
+
+                let mut game = original;
+                take(&mut game, &["Forest", "Yavimaya Coast"]);
+                next_upkeep(&mut game, true);
+                let coast = game.permanents[1];
+                let mut floated = game.clone();
+                pool(&mut floated.state, floated.seat, &[ManaColor::G; 2], 0);
+                check_question(&mut floated, vec![]);
+                floated.answer(0);
+                floated.assert_resolved(Zone::Battlefield);
+                floated.assert_untouched();
+
+                check_question(&mut game, vec![(coast, ManaColor::G)]);
+                let mut decline = game.clone();
+                decline.answer(1);
+                decline.assert_resolved(Zone::Graveyard);
+                decline.assert_untouched();
+
+                game.answer(0);
+                check_question(&mut game, vec![]);
+                assert_eq!((game.life(), game.tapped()), (19, vec![coast]));
+                game.answer(0);
+                game.assert_resolved(Zone::Battlefield);
+                assert_eq!(game.tapped(), game.permanents);
+                assert_eq!((game.life(), game.pool()), (19, [0; 6]));
             }
         }
     }

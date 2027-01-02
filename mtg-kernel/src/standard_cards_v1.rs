@@ -3060,7 +3060,10 @@ pub(crate) fn try_gain_control(
     crate::full_text_v1::record_control_gained(state, object)?;
     // Echo is owed by whoever controls the creature since their last upkeep.
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    {
+        crate::eternal_premodern_p2b_v1::control_changed(state, object);
+        crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    }
     // A suspend cast's haste ends with its caster's control (wave S1e).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1e_v1::control_changed(state, object);
