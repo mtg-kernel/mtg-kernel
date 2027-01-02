@@ -2514,6 +2514,53 @@ fn undercity_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
     }
 }
 
+/// Curie's draw authenticates the combat hit and the next row together.
+/// After removal it also reads the departure and its base-power receipt.
+/// Only the incarnation named by the waiting trigger can supply those rows.
+fn curie_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
+    use crate::effect::EffectOp;
+    use crate::eternal_cards_v1::{owned_draws_v1::JournalV1, EternalOpV1};
+    use crate::eternal_legacy_e7a_v1::{curie, E7aOpV1};
+    use crate::event::CommittedEvent as E;
+    use crate::standard_cards_v1::StandardOpV1;
+    let mut links = Vec::new();
+    let history = &state.engine.event_history;
+    let stack = waiting_rows_v1(state)
+        .filter_map(|row| row.inline_effect.as_ref().zip(row.v4.ability_source_contract));
+    let queued = crate::engine::queued_triggers_v1(state)
+        .filter_map(|t| t.source_contract.map(|source| (&t.effect, source)));
+    for (effect, source) in stack.chain(queued) {
+        let EffectOp::StandardV1(StandardOpV1::EternalV1(op)) = effect else {
+            continue;
+        };
+        let EternalOpV1::E7aV1(E7aOpV1::CurieDrawBoundV1 { combat_at }) = op else {
+            continue;
+        };
+        if curie::combat_source(state, *combat_at) != Some(source) {
+            continue;
+        }
+        let card = source.source;
+        links.extend([(*combat_at, card), (*combat_at + 1, card)]);
+        let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
+        for (index, event) in history.of_kinds_v2(&kinds) {
+            let E::EternalOwnedDrawV1 { journal } = event else {
+                continue;
+            };
+            let JournalV1::CurieDeparture { at, source: old, .. } = **journal else {
+                continue;
+            };
+            if at > *combat_at
+                && at.checked_add(1) == Some(index)
+                && old.source == card
+                && old.zone_change_count == source.zone_change_count
+            {
+                links.extend([(at, card), (index, card)]);
+            }
+        }
+    }
+    links
+}
+
 /// A waiting ability can read the power that its source had last. The history
 /// row of that power names the source, and so does the ability.
 fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
@@ -4061,6 +4108,7 @@ fn export_canonical(
                 state,
             ));
         fixed_damage_links_v1(&export, &mut records);
+        records.waiting.extend(curie_links_v1(state));
         records.waiting.extend(last_power_links_v1(state));
         undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
