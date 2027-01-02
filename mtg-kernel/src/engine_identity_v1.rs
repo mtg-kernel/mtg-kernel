@@ -60,11 +60,16 @@ use serde_json::{json, Value};
 /// Needle can name the back of a double-faced card in a public zone (#1828 in
 /// part). If Karn, the Great Creator, an emblem of Tezzeret, Cruel Captain or
 /// The Fantasticar's own ability animates a permanent under Swift
-/// Reconfiguration, it is a creature (#1821). The rest is about exported games,
-/// mostly in versions 2 to 4. An export keeps the last power of Halana and
-/// Alena for their trigger (#1770 in part), the source of each Undercity room
-/// (#1838 in part) and the record of a Phyrexian Metamorph that entered without
-/// being cast (#1729 in part). A game can be exported after a discard or a card
+/// Reconfiguration, it is a creature (#1821). Valgavoth's Lair no longer asks
+/// for a color when a cast Blood Moon, Magus of the Moon or Harbinger of the
+/// Seas leaves (#1449 in part). In Standard, a token that copies a token of
+/// Reflection of Kiki-Jiki has haste (#1609). Unlicensed Hearse keeps its
+/// exiled cards and Invasion Submersible its exhaust ability's effect through
+/// phasing (#1591 in part). The rest is about exported games, mostly in
+/// versions 2 to 4. An export keeps the last power of Halana and Alena for
+/// their trigger (#1770 in part), the source of each Undercity room (#1838 in
+/// part) and the record of a Phyrexian Metamorph that entered without being
+/// cast (#1729 in part). A game can be exported after a discard or a card
 /// exiled from a hand for a cost (#1730) and after Portent (#1737), and a
 /// dredge question keeps its draw linked to the spell or ability that draws
 /// (#1737, #1769). So can a game with Class levels, crew, casts with Six, a
@@ -75,7 +80,8 @@ use serde_json::{json, Value};
 /// survive a load (#1731). It also works after Recurring Nightmare or Oath of
 /// Druids returned to a hand while its ability waits, at Show and Tell's choice
 /// of a card from the hand (#1728 in part), and after Absorbing Man was
-/// sacrificed for his own damage as a copy of Goblin Bombardment (#1733).
+/// sacrificed for his own damage as a copy of Goblin Bombardment (#1733). No
+/// export is possible while Mox Diamond waits for its land (#1764).
 ///
 /// 100 corrects payments, copies, lost abilities and exported games. The
 /// corrections that pull request #1918 brought were on main under 99 for a
