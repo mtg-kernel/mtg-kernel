@@ -80,10 +80,12 @@ fn check(
                     .unwrap();
                 let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
                 let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
-                let session = payload
-                    .import()
-                    .unwrap_or_else(|error| panic!("{at}: {error}"));
-                let mut loaded = session.game_state().clone();
+                if let Err(error) = payload.import() {
+                    panic!("{at}: {error}");
+                }
+                // The session can pass for both players and resolve Bankbuster.
+                // Read the saved decision before those passes.
+                let mut loaded: GameState = serde_json::from_value(payload.state).unwrap();
                 read(&mut loaded, me, ObjectId(slot as u32));
                 act(&mut loaded, Action::Pass).unwrap();
             }
@@ -107,6 +109,7 @@ fn issue1732_bankbuster_remembers_its_last_charge_after_leaving() {
                 ctx.source
             },
             |game, me, _| {
+                assert_eq!(game.stack.len(), 1);
                 let before = game.players[me.index()].hand.len();
                 pass_until_stack_empty(game);
                 let player = &game.players[me.index()];

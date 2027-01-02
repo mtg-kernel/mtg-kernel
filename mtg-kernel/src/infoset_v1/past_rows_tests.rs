@@ -25,6 +25,8 @@ const TALENT: &str = "Stormchaser's Talent";
 const UNNAMED: &str = "an unregistered tuple holds an object and numbers under ";
 const DISCARD_DETAIL: &str =
     "an unregistered tuple holds an object and numbers under `resolution_effect_discards`";
+pub(super) const WITHDRAWN_DETAIL: &str =
+    "a withdrawn cast makes the history of equal cards ambiguous";
 
 /// Replies until a player has priority and the stack is empty. A choice of
 /// cards or targets takes the first of `picks` that it offers.
@@ -1377,6 +1379,21 @@ fn withdraw(game: &mut GameState, me: PlayerId, first: ObjectId, mana: &[(ManaCo
     assert_eq!(game.objects.get(first).zone_change_count, before + 2);
 }
 
+fn cast_at_opponent(game: &mut GameState, spell: ObjectId, mana: &[(ManaColor, u8)], pay: bool) {
+    let me = game.objects.get(spell).owner;
+    float(game, me, mana);
+    act(game, Action::CastSpell(spell)).unwrap();
+    let choice = advance_until_decision(game);
+    assert!(matches!(choice, Decision::ChooseTargets { .. }));
+    if !pay {
+        game.players[me.index()].mana_pool.fill(0);
+    }
+    act(game, Action::ChooseTarget(Target::Player(me.opponent()))).unwrap();
+    settle(game, &[]);
+    let zone = if pay { Zone::Graveyard } else { Zone::Hand };
+    assert_eq!(game.objects.get(spell).zone, zone);
+}
+
 #[test]
 fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
     let incinerate = "Incinerate";
@@ -1386,25 +1403,12 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
         let (mut state, lists) = deal(me, &[BOLT, BOLT, incinerate], &[]);
         let bolts = all_in_hand(&state, me, BOLT);
         let burn = in_hand(&state, me, incinerate);
-        let cast_at_viewer = |game: &mut GameState, spell, mana: &[(ManaColor, u8)], pay: bool| {
-            float(game, me, mana);
-            act(game, Action::CastSpell(spell)).unwrap();
-            let choice = advance_until_decision(game);
-            assert!(matches!(choice, Decision::ChooseTargets { .. }));
-            if !pay {
-                game.players[me.index()].mana_pool.fill(0);
-            }
-            act(game, Action::ChooseTarget(Target::Player(viewer))).unwrap();
-            settle(game, &[]);
-            let zone = if pay { Zone::Graveyard } else { Zone::Hand };
-            assert_eq!(game.objects.get(spell).zone, zone);
-        };
-        cast_at_viewer(&mut state, bolts[0], &RED, false);
-        cast_at_viewer(&mut state, burn, &two, false);
-        cast_at_viewer(&mut state, burn, &two, true);
+        cast_at_opponent(&mut state, bolts[0], &RED, false);
+        cast_at_opponent(&mut state, burn, &two, false);
+        cast_at_opponent(&mut state, burn, &two, true);
         let games = [bolts[0], bolts[1]].map(|bolt| {
             let mut game = state.clone();
-            cast_at_viewer(&mut game, bolt, &RED, true);
+            cast_at_opponent(&mut game, bolt, &RED, true);
             assert_eq!(game.players[viewer.index()].life, 14);
             game
         });
@@ -1413,7 +1417,7 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
             games[1].reveal_meaning_v3.transcript(viewer)
         );
         for (mode, export) in EXPORT_MODES {
-            for game in &games {
+            for (index, game) in games.iter().enumerate() {
                 let at = format!("{me:?}, {mode}");
                 let refuse = |state| {
                     let result = export(&token_input(state, viewer, &lists));
@@ -1421,15 +1425,325 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
                     assert_export_refused(result, RefusalCodeV1::R2, detail, &at);
                 };
                 refuse(game);
-                // Older saves still have the observation notes, but no
-                // separate reveal transcript. V4 always needs the latter.
+                // Without a transcript the old ambiguity remains. Only
+                // the withdrawn Bolt ties with Incinerate in tracked_order.
                 if mode != "reveal_v4" {
                     let mut legacy = game.clone();
                     legacy.reveal_meaning_v3 = Default::default();
-                    refuse(&legacy);
+                    if index == 0 {
+                        refuse(&legacy);
+                    } else {
+                        // The last payment names the revealed Bolt on the stack.
+                        assert_export_refused(
+                            export(&token_input(&legacy, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &at,
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn issue1750_a_later_withdrawal_does_not_hide_an_earlier_bolt() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut game, lists) = deal(me, &[BOLT, BOLT, "Lotus Petal"], &[]);
+        let bolts = all_in_hand(&game, me, BOLT);
+        cast_at_opponent(&mut game, bolts[0], &RED, true);
+        cast_free(&mut game, me, "Lotus Petal");
+        cast_at_opponent(&mut game, bolts[1], &RED, false);
+        assert_eq!(game.players[viewer.index()].life, 17);
+        assert_eq!(game.objects.get(bolts[0]).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(bolts[1]).zone, Zone::Hand);
+        for (mode, export) in EXPORT_MODES {
+            let out = export(&token_input(&game, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{me:?}, {mode}: {error:?}"));
+            if mode == "reveal_v4" {
+                let hand = out.state.known_hand_cards(viewer, me);
+                assert_eq!(hand.len(), 1);
+                assert_eq!(shown(&out.state, hand[0].object), BOLT);
+            }
+        }
+    }
+}
+
+fn check_withdrawn_histories(
+    games: &[GameState; 2],
+    lists: &[Vec<u16>; 2],
+    viewer: PlayerId,
+    detail: &str,
+) {
+    let journal = |game: &GameState| game.reveal_meaning_v3.transcript(viewer).unwrap();
+    assert_eq!(journal(&games[0]), journal(&games[1]));
+    for (mode, export) in EXPORT_MODES {
+        for state in games {
+            let at = format!("{viewer:?}, {mode}");
+            let out = export(&token_input(state, viewer, lists));
+            assert_export_refused(out, RefusalCodeV1::R2, detail, &at);
+        }
+    }
+}
+
+/// Sanctuary makes the top card public. The withdrawn copy has two extra
+/// zone changes, but the viewer cannot tell which Push went on top.
+#[test]
+fn issue1750_mystic_sanctuary_does_not_identify_the_withdrawn_fatal_push() {
+    let push = "Fatal Push";
+    let land = "Mystic Sanctuary";
+    let black = [(ManaColor::B, 1)];
+    for me in BOTH {
+        let viewer = me.opponent();
+        let mine = [push, push, land, "Island", "Island", "Island", push, push];
+        let (mut game, lists) = deal(me, &mine, &[ELVES, ELVES]);
+        propose_and_commit(&mut game, ProposedEvent::draw(me));
+        for _ in 0..3 {
+            enter(&mut game, me, "Island");
+        }
+        let target = enter(&mut game, viewer, ELVES);
+        enter(&mut game, viewer, ELVES);
+        let pushes = all_in_hand(&game, me, push);
+        let sanctuary = in_hand(&game, me, land);
+        float(&mut game, me, &black);
+        act(&mut game, Action::CastSpell(pushes[0])).unwrap();
+        let choice = advance_until_decision(&mut game);
+        assert!(matches!(choice, Decision::ChooseTargets { .. }));
+        game.players[me.index()].mana_pool.fill(0);
+        act(&mut game, Action::ChooseTarget(Target::Object(target))).unwrap();
+        settle(&mut game, &[]);
+        assert_eq!(game.objects.get(pushes[0]).zone, Zone::Hand);
+        let games = [pushes[0], pushes[1]].map(|spell| {
+            let mut state = game.clone();
+            cast(&mut state, me, spell, &black, &[target]);
+            assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+            act(&mut state, Action::PlayLand(sanctuary)).unwrap();
+            assert!(!state.objects.get(sanctuary).tapped);
+            settle(&mut state, &[spell]);
+            assert_eq!(state.players[me.index()].library.first(), Some(&spell));
+            let seen = state.known_library_cards(viewer, me);
+            let top = seen.iter().find(|row| row.position == 0).unwrap();
+            assert_eq!(top.object, spell);
+            state
+        });
+        check_withdrawn_histories(&games, &lists, viewer, WITHDRAWN_DETAIL);
+        // Without a transcript the base's generation check still applies.
+        let mut legacy = games[0].clone();
+        legacy.reveal_meaning_v3 = Default::default();
+        for &(mode, export) in &EXPORT_MODES[..3] {
+            let out = export(&token_input(&legacy, viewer, &lists));
+            assert!(
+                matches!(
+                    out,
+                    Err(ExportErrorV1::Refused {
+                        code: RefusalCodeV1::R5,
+                        ..
+                    })
+                ),
+                "{me:?}, {mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue1750_withdrawing_only_bolts_does_not_identify_the_copies_cast_later() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut start, lists) = deal(me, &[BOLT, BOLT, "Lotus Petal"], &[]);
+        let bolts = all_in_hand(&start, me, BOLT);
+        cast_at_opponent(&mut start, bolts[0], &RED, false);
+        // After one or two attempts with the first Bolt, pay for either.
+        // Lotus Petal replaces the last payment. Only the history remains.
+        for twice in [false, true] {
+            let games = [0, 1].map(|which| {
+                let mut game = start.clone();
+                if twice {
+                    cast_at_opponent(&mut game, bolts[0], &RED, false);
+                }
+                cast_at_opponent(&mut game, bolts[which], &RED, true);
+                cast_free(&mut game, me, "Lotus Petal");
+                assert_eq!(game.players[viewer.index()].life, 17);
+                game
+            });
+            check_withdrawn_histories(&games, &lists, viewer, WITHDRAWN_DETAIL);
+        }
+        // Take back the same Bolt twice or each Bolt once, then pay for both.
+        let games = [0, 1].map(|which| {
+            let mut game = start.clone();
+            cast_at_opponent(&mut game, bolts[which], &RED, false);
+            for &bolt in &bolts {
+                cast_at_opponent(&mut game, bolt, &RED, true);
+            }
+            assert_eq!(game.players[viewer.index()].life, 14);
+            game
+        });
+        let order = crate::infoset_v1::export::R2_ORDER_DETAIL_V1;
+        check_withdrawn_histories(&games, &lists, viewer, order);
+    }
+}
+
+/// The other failed cast ties with just one of the two Bolts. The public
+/// reason for refusing must be the same whichever Bolt the player pays for.
+fn check_bolt_after_failure(mut game: GameState, lists: &[Vec<u16>; 2], me: PlayerId) {
+    let viewer = me.opponent();
+    let bolts = all_in_hand(&game, me, BOLT);
+    cast_at_opponent(&mut game, bolts[0], &RED, false);
+    let games = [0, 1].map(|which| {
+        let mut state = game.clone();
+        cast_at_opponent(&mut state, bolts[which], &RED, true);
+        cast_free(&mut state, me, "Lotus Petal");
+        assert_eq!(state.players[viewer.index()].life, 17);
+        state
+    });
+    check_withdrawn_histories(&games, lists, viewer, WITHDRAWN_DETAIL);
+}
+
+#[test]
+fn issue1750_the_viewers_withdrawn_spell_does_not_identify_the_bolt() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut game, lists) = deal(me, &[BOLT, BOLT, "Lotus Petal"], &[BOLT]);
+        let reply = in_hand(&game, viewer, BOLT);
+        float(&mut game, viewer, &RED);
+        act(&mut game, Action::Pass).unwrap();
+        advance_until_decision(&mut game);
+        assert_eq!(game.priority_player, viewer);
+        cast_at_opponent(&mut game, reply, &RED, false);
+        assert_eq!(game.priority_player, me);
+        check_bolt_after_failure(game, &lists, me);
+    }
+}
+
+#[test]
+fn issue1750_an_unpaid_madness_cast_does_not_identify_the_bolt() {
+    for me in BOTH {
+        let mine = [LOOTING, "Fiery Temper", BOLT, BOLT, "Lotus Petal"];
+        let (mut game, lists) = deal(me, &mine, &[]);
+        let looting = in_hand(&game, me, LOOTING);
+        let temper = in_hand(&game, me, "Fiery Temper");
+        float(&mut game, me, &RED);
+        act(&mut game, Action::CastSpell(looting)).unwrap();
+        for _ in 0..40 {
+            let action = match advance_until_decision(&mut game) {
+                Decision::Discard { count: 2, .. } => {
+                    let forest = in_hand(&game, me, "Forest");
+                    Action::Discard(vec![temper, forest])
+                }
+                Decision::ChooseMadnessCast { card, .. } => {
+                    assert_eq!(card, temper);
+                    Action::ChooseMadnessCast(true)
+                }
+                Decision::ChooseTargets { spell, .. } => {
+                    assert_eq!(spell, temper);
+                    break;
+                }
+                other => reply(&other, &[]),
+            };
+            act(&mut game, action).unwrap();
+        }
+        let target = Target::Player(me.opponent());
+        act(&mut game, Action::ChooseTarget(target)).unwrap();
+        settle(&mut game, &[]);
+        assert_eq!(game.objects.get(temper).zone, Zone::Graveyard);
+        assert_eq!(game.players[me.opponent().index()].life, 20);
+        // Clear the discard rows so v1 also reaches the ordering check.
+        pass_turns(&mut game, 2, &[]);
+        assert!(discard_rows(&game).is_empty());
+        check_bolt_after_failure(game, &lists, me);
+    }
+}
+
+fn check_public_reveals(game: &GameState, lists: &[Vec<u16>; 2]) {
+    let mut legacy = game.clone();
+    legacy.reveal_meaning_v3 = Default::default();
+    for viewer in BOTH {
+        for (mode, export) in EXPORT_MODES {
+            let read = |state| {
+                export(&token_input(state, viewer, lists))
+                    .unwrap_or_else(|error| panic!("{viewer:?}, {mode}: {error:?}"))
+                    .bytes
+            };
+            let bytes = read(game);
+            if mode != "reveal_v4" {
+                assert!(read(&legacy) == bytes, "{viewer:?}, {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1750_remand_is_a_committed_return_even_with_two_copies() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut game, lists) = deal(me, &[RING, RING, "Lotus Petal"], &["Remand"]);
+        let ring = in_hand(&game, me, RING);
+        let remand = in_hand(&game, viewer, "Remand");
+        float(&mut game, me, &ONE);
+        act(&mut game, Action::CastSpell(ring)).unwrap();
+        advance_until_decision(&mut game);
+        act(&mut game, Action::Pass).unwrap();
+        advance_until_decision(&mut game);
+        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        cast(&mut game, viewer, remand, &mana, &[ring]);
+        assert_eq!(game.objects.get(ring).zone, Zone::Hand);
+        cast(&mut game, me, ring, &ONE, &[]);
+        cast_free(&mut game, me, "Lotus Petal");
+        check_public_reveals(&game, &lists);
+    }
+}
+
+#[test]
+fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        // The rest of the hand is Islands. Duress can discard nothing.
+        let (mut game, lists) = deal(viewer, &["Duress", "Lotus Petal"], &[ELVES]);
+        let duress = in_hand(&game, viewer, "Duress");
+        let land = in_hand(&game, me, "Island");
+        let elves = in_hand(&game, me, ELVES);
+        float(&mut game, viewer, &[(ManaColor::B, 1)]);
+        act(&mut game, Action::CastSpell(duress)).unwrap();
+        let choice = advance_until_decision(&mut game);
+        assert!(matches!(choice, Decision::ChooseTargets { .. }));
+        act(&mut game, Action::ChooseTarget(Target::Player(me))).unwrap();
+        resolve(&mut game, &[]);
+        let seen = game.known_hand_cards(viewer, me);
+        for card in [land, elves] {
+            assert!(seen.iter().any(|row| row.object == card));
+        }
+        pass_turns(&mut game, 1, &[]);
+        act(&mut game, Action::PlayLand(land)).unwrap();
+        settle(&mut game, &[]);
+        cast(&mut game, me, elves, &[(ManaColor::G, 1)], &[]);
+        // Replace the last payment so it no longer names a revealed spell.
+        pass_turns(&mut game, 1, &[]);
+        cast_free(&mut game, viewer, "Lotus Petal");
+        check_public_reveals(&game, &lists);
+    }
+}
+
+#[test]
+fn issue1750_recasting_two_returned_creatures_still_exports_without_a_transcript() {
+    for me in BOTH {
+        let birds = "Birds of Paradise";
+        let (mut game, lists) = deal(me, &[ELVES, ELVES, birds, "Lotus Petal"], &[]);
+        let creatures = [in_hand(&game, me, ELVES), in_hand(&game, me, birds)];
+        for zone in [Zone::Battlefield, Zone::Hand] {
+            for card in creatures {
+                put(&mut game, card, zone);
+            }
+            settle(&mut game, &[]);
+        }
+        for card in creatures {
+            cast(&mut game, me, card, &[(ManaColor::G, 1)], &[]);
+            assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+        }
+        cast_free(&mut game, me, "Lotus Petal");
+        check_public_reveals(&game, &lists);
     }
 }
 
@@ -1477,13 +1791,23 @@ fn issue1750_duress_does_not_identify_the_needle_cast_again() {
             let label = format!("Duress, {me:?}, withdrawn {withdrawn}");
             if withdrawn {
                 for game in &games {
-                    for (_, export) in EXPORT_MODES {
+                    let mut legacy = game.clone();
+                    legacy.reveal_meaning_v3 = Default::default();
+                    for (mode, export) in EXPORT_MODES {
                         assert_export_refused(
                             export(&token_input(game, viewer, &lists)),
-                            RefusalCodeV1::R1,
-                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            RefusalCodeV1::R2,
+                            WITHDRAWN_DETAIL,
                             &label,
                         );
+                        if mode != "reveal_v4" {
+                            assert_export_refused(
+                                export(&token_input(&legacy, viewer, &lists)),
+                                RefusalCodeV1::R1,
+                                crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                                &label,
+                            );
+                        }
                     }
                 }
             } else {
@@ -1558,6 +1882,13 @@ fn issue1750_a_withdrawn_cast_hides_the_second_copy_at_cleanup() {
                 let at = format!("{name}, {me:?}, {mode}");
                 for game in [&first, &second] {
                     let out = export(&token_input(game, me.opponent(), &lists));
+                    assert_export_refused(out, RefusalCodeV1::R2, WITHDRAWN_DETAIL, &at);
+                    if mode == "reveal_v4" {
+                        continue;
+                    }
+                    let mut legacy = game.clone();
+                    legacy.reveal_meaning_v3 = Default::default();
+                    let out = export(&token_input(&legacy, me.opponent(), &lists));
                     // Version 1 walks the discard before even Talent's class level.
                     if mode == "v1" {
                         assert_export_refused(out, RefusalCodeV1::R2, DISCARD_DETAIL, &at);
