@@ -1564,7 +1564,9 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
     let mut names: Vec<&str> = Vec::new();
     for object in visible_objects(state, player) {
         let name = CARD_DEFS[usize::from(object.card_def)].object_name;
-        if name.is_empty() || names.contains(&name) {
+        // A face-up copy of a face-down creature has no name either.
+        let nameless = name.is_empty() || crate::copy_entry_v1::is_face_down_form(object.card_def);
+        if nameless || names.contains(&name) {
             continue;
         }
         names.push(name);

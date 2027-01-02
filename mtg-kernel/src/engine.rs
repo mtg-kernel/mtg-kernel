@@ -14923,7 +14923,9 @@ fn bargain_candidates(
         let def = card_def::CARD_DEFS
             .get(object.card_def as usize)
             .ok_or("Bargain permanent definition is missing")?;
-        let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH {
+        let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH
+            || crate::copy_entry_v1::is_face_down_form(object.card_def)
+        {
             crate::eternal_vintage_v1::anonymous_copy_is_token(state, object_id)
         } else {
             // A token copy shows the card it copies (#1646).
@@ -36380,7 +36382,11 @@ pub fn effective_name(state: &GameState, id: ObjectId) -> &str {
     if let Some(definition) = crate::full_text_v1::active_definition(state, id) {
         return definition.object_name;
     }
-    state.objects.get(id).name.as_str()
+    match state.objects.get(id).name.as_str() {
+        // A copy of a face-down creature has no name (CR 707.2, 708.2a).
+        crate::copy_entry_v1::FACE_DOWN_FORM => "",
+        name => name,
+    }
 }
 
 /// Exact definition-owned CDA selector, shared by native rules and extraction.

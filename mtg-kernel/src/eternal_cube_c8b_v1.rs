@@ -922,7 +922,9 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         EntryCopyKind::FrozenCreature => unreachable!("frozen offer already consumed"),
         EntryCopyKind::PhantasmalImage => {
             let chosen_link = live_link(state, chosen);
-            let Some(values) = capture_battlefield_copiable_values(state, chosen) else {
+            let Some(values) = crate::copy_entry_v1::face_down_copy_values(state, chosen)
+                .or_else(|| capture_battlefield_copiable_values(state, chosen))
+            else {
                 return Ok(true);
             };
             let mut mods = values.mods;

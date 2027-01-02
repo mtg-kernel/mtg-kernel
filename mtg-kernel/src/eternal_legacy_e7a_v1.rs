@@ -107,7 +107,8 @@ pub struct E7aStateV1 {
     /// Suspended cards, by exile incarnation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suspended: Vec<ObjectLinkV4>,
-    /// Face-down permanents put onto the battlefield by manifest dread.
+    /// Face-down permanents put onto the battlefield by manifest dread. Those
+    /// that were copied stay listed after they left.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifested: Vec<ObjectLinkV4>,
     /// Emry's "you may cast that card this turn" permissions.
@@ -2802,8 +2803,12 @@ fn prune(state: &mut GameState, events: &[CommittedEvent]) {
         .iter()
         .copied()
         .filter(|&link| {
-            crate::state::battlefield_incarnation_holds(state, link)
-                && state.objects.get(link.object).v4.face_down_v1.is_some()
+            if crate::state::battlefield_incarnation_holds(state, link) {
+                state.objects.get(link.object).v4.face_down_v1.is_some()
+            } else {
+                // A copy outlives its original and has to prove what that was.
+                crate::copy_entry_v1::form_was_copied_from(state, link)
+            }
         })
         .collect::<Vec<_>>();
     let emry = e7a
@@ -3252,6 +3257,12 @@ pub(crate) fn manifested(state: &GameState, id: ObjectId) -> bool {
                 zone_change_count: live.zone_change_count,
             })
     })
+}
+
+/// Whether manifest dread put `link` onto the battlefield face down. The
+/// record of one that left is kept only if it was copied.
+pub(crate) fn was_manifested(state: &GameState, link: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|e7a| e7a.manifested.contains(&link))
 }
 
 /// The cost of turning a manifested creature card face up: its mana cost.

@@ -4275,9 +4275,7 @@ pub(crate) fn resolve_show_and_tell(
             if let Some(copy) = copy.as_mut() {
                 pay_copy_entry_cost(state, copy)?;
                 copy.refresh_show_origin(state);
-                if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                {
+                if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
                     return Err("chosen copy source changed before its entry batch".into());
                 }
                 update_staged_metamorph_mage_copy(state, copy.clone())?;
@@ -4579,7 +4577,7 @@ pub(crate) fn pay_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]
         let copied = copy.copied;
         // Round 22: a crossing string arrives latched (the guard).
         if crate::step_bound_v1::is_err_latched_v1(pay_copy_entry_cost(state, &mut copy), state)
-            || crate::state::AbilitySourceContractV4::capture(state, copied.source) != copied
+            || crate::copy_entry_v1::donor_contract(state, copied.source) != copied
             || crate::step_bound_v1::is_err_latched_v1(
                 update_staged_metamorph_mage_copy(state, copy),
                 state,
@@ -4843,8 +4841,7 @@ fn prepare_copy_entry(
             hook_crossed(state)?;
         }
         // Validate against the unmodified battlefield before any simultaneous move.
-        if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source) != copy.copied
-        {
+        if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
             return Err("chosen copy source changed before its entry batch".into());
         }
         stage_metamorph_mage_copy(state, copy)?;

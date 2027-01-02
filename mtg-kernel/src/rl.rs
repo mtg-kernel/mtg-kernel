@@ -2957,7 +2957,7 @@ pub fn observe_premodern_ordered_registered_v1(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ObservationTextModeV2 {
+pub(crate) enum ObservationTextModeV2 {
     FullArtifact,
     /// Stable common facts consumed by the ordered Premodern envelope only.
     PremodernOrderedV1Artifact,
@@ -12419,6 +12419,7 @@ fn public_card(state: &GameState, id: ObjectId) -> Result<CardPublicV1> {
         } else if object.v4.face_index == 1
             || card_effective_identity_v1(state, id).is_some()
             || crate::continuous_characteristics_v1::creature_override(state, id).is_some()
+            || crate::copy_entry_v1::is_face_down_form(object.card_def)
         {
             engine::effective_name(state, id).to_string()
         } else {
@@ -12803,7 +12804,7 @@ pub(crate) fn core_policy_action_candidates_kaito_scoped_v75(
     Ok(candidates)
 }
 
-fn public_card_v2_non_soul_fields(
+pub(crate) fn public_card_v2_non_soul_fields(
     state: &GameState,
     id: ObjectId,
     text_mode: ObservationTextModeV2,
@@ -12888,6 +12889,11 @@ fn public_card_v2_non_soul_fields(
             || card_effective_identity_v1(state, id).is_some()
             || crate::continuous_characteristics_v1::creature_override(state, id).is_some())
         {
+            engine::effective_name(state, id).to_string()
+        } else if crate::copy_entry_v1::is_face_down_form(object.card_def)
+            && !text_mode.card_name(object.card_def).is_empty()
+        {
+            // A face-up copy of a face-down creature, in every mode with text.
             engine::effective_name(state, id).to_string()
         } else {
             text_mode.card_name(object.card_def)

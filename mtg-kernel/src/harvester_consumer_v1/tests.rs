@@ -457,3 +457,35 @@ fn paid_activation_targets_other_graveyard_and_preserves_hidden_pairs_indices_an
         assert!(matches!(body(&mut wire, 5, step), Body::Error { .. }));
     }
 }
+
+/// A face-up copy of a face-down creature has the same public definition as a
+/// face-down one. The record of an exiled Nightmare reads the actual face.
+#[test]
+fn issue1676_an_exiled_face_up_copy_was_not_a_face_down_creature() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = native::hv_ready(actor);
+        state.harvester_commit_receipts_v1 = true;
+        let source = native::paid(&mut state, actor, public::NAME, 3);
+        native::hv_main(&mut state, actor);
+        let target = native::hv_death(&mut state, actor);
+        let copy = put(&mut state, actor, "Face-down creature", Zone::Battlefield);
+        let live = state.objects.get_mut(copy);
+        assert!(live.v4.is_token);
+        live.v4
+            .effective_subtype_ids
+            .push(Subtype::Nightmare.stable_id());
+        native::hv_activate(&mut state, actor, source, target);
+        native::hv_finish_pair(&mut state);
+        let facts = direct_facts(&state, actor.opponent());
+        let [moved] = facts.activations[0].other_nightmare_movements.as_slice() else {
+            panic!("{:?}", facts.activations)
+        };
+        assert_eq!(moved.original.object, copy.0);
+        assert_eq!(
+            moved.identity,
+            IdentityV1::Known {
+                card_id: id("Face-down creature")
+            }
+        );
+    }
+}
