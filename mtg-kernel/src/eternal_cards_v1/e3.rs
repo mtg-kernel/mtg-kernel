@@ -3961,19 +3961,21 @@ pub(crate) fn set_free_quote(state: &mut GameState, card: Option<ObjectId>) {
 /// a player: Overencumbered enters enchanting its controller's opponent
 /// (wave S1f).
 pub(crate) fn show_and_tell_cards(state: &GameState, player: PlayerId) -> Vec<EffectObjectBinding> {
-    hand_bindings(state, player, |def| {
-        ([
-            CardType::Artifact,
-            CardType::Creature,
-            CardType::Enchantment,
-            CardType::Land,
-        ]
-        .into_iter()
-        .any(|card_type| def.has_type(card_type))
-            || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
-            && (!def.subtypes.contains(&Subtype::Aura)
-                || crate::eternal_sideboard_s1f_v1::enchants_player(def))
-    })
+    hand_bindings(state, player, show_and_tell_eligible)
+}
+
+pub(crate) fn show_and_tell_eligible(def: &crate::card_def::CardDef) -> bool {
+    ([
+        CardType::Artifact,
+        CardType::Creature,
+        CardType::Enchantment,
+        CardType::Land,
+    ]
+    .into_iter()
+    .any(|card_type| def.has_type(card_type))
+        || crate::eternal_cube_c9c_v1::is_grist_card(def.name))
+        && (!def.subtypes.contains(&Subtype::Aura)
+            || crate::eternal_sideboard_s1f_v1::enchants_player(def))
 }
 
 /// Show and Tell: "Each player may put an artifact, creature, enchantment,

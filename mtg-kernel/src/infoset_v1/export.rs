@@ -1,6 +1,7 @@
 //! The canonical export (W1 design v7, 6.2 steps 1 to 11).
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
+use super::past_rows;
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
 use super::projection::waiting_ward_v1;
 use super::projection::{
@@ -129,6 +130,16 @@ pub(crate) const R1_DELAYED_TRIGGER_DETAIL: &str =
 pub(crate) const R2_DELAYED_TRIGGER_COPY_DETAIL: &str =
     "the history of a delayed trigger names the parent of a spell copy";
 
+/// R1's detail for a permanent that has left the battlefield for a place where
+/// the viewer can't follow it, if a trigger that the engine hasn't collected
+/// yet reads it (#1731).
+pub(crate) const R1_UNREAD_DEPARTURE_DETAIL: &str =
+    "a trigger that waits reads a permanent that left the viewer's sight";
+
+/// R2's detail for an event that waits to be read and that the event history
+/// doesn't hold (#1731).
+pub(crate) const R2_UNREAD_EVENT_DETAIL: &str = "an unread event is not in the event history";
+
 /// R1's detail when the reveal-triggered moves-without-events rule
 /// (amendment 43.8 sections 7 and 8) is the sole test refusing the unit:
 /// the wire subclass `same_name_hand_reveal`, ineligible by definition, not
@@ -209,39 +220,38 @@ fn subtract(pool: &mut NamesV1, defs: impl IntoIterator<Item = u16>) -> Result<(
     Ok(())
 }
 
-/// Contract-pinned objects in contract order: stack position bottom to top,
-/// then the resolving item; within an item by contract kind.
+/// The incarnations named by waiting contracts, bottom to top and then
+/// the resolving item. One card may be named at more than one generation.
+pub(super) fn contract_incarnations(
+    state: &GameState,
+) -> impl Iterator<Item = (ObjectId, u32)> + '_ {
+    waiting_rows_v1(state).flat_map(|item| {
+        let v4 = &item.v4;
+        let grant = v4.cauldron_grant.0.as_ref();
+        let ability = |c: &crate::state::AbilitySourceContractV4| (c.source, c.zone_change_count);
+        [
+            v4.ability_source_contract.as_ref().map(ability),
+            v4.source_contract
+                .as_ref()
+                .map(|c| (c.source, c.zone_change_count)),
+            v4.madness_source_contract
+                .as_ref()
+                .map(|c| (c.source, c.zone_change_count)),
+            v4.granted_by.as_ref().map(ability),
+            grant.map(|g| ability(&g.host)),
+            grant.map(|g| ability(&g.donor)),
+        ]
+        .into_iter()
+        .flatten()
+    })
+}
+
+/// Distinct physical objects in order of their first contract.
 pub(crate) fn contract_pins(state: &GameState) -> Vec<ObjectId> {
     let mut out = Vec::new();
-    let items = state.stack.iter().chain(
-        state
-            .engine
-            .pending_effect
-            .as_ref()
-            .map(|pending| &pending.resolving_item),
-    );
-    for item in items {
-        let v4 = &item.v4;
-        let mut push = |id: ObjectId| {
-            if !out.contains(&id) {
-                out.push(id);
-            }
-        };
-        if let Some(c) = &v4.ability_source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.madness_source_contract {
-            push(c.source);
-        }
-        if let Some(c) = &v4.granted_by {
-            push(c.source);
-        }
-        if let Some(grant) = &v4.cauldron_grant.0 {
-            push(grant.host.source);
-            push(grant.donor.source);
+    for (id, _) in contract_incarnations(state) {
+        if !out.contains(&id) {
+            out.push(id);
         }
     }
     out
@@ -779,6 +789,89 @@ fn companion_exempt_v1(
         })
 }
 
+/// In the older modes keep the reveal guard except for a public producer
+/// return whose name the viewer's transcript clears of eventless moves.
+/// A missing transcript, or an aborted cast of any copy, keeps the guard.
+fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut ProjectionV1) {
+    let producer = |def| {
+        matches!(
+            card_name(def),
+            "Recurring Nightmare" | "Oath of Druids" | "Animate Dead"
+        )
+    };
+    if !projection.revealed.iter().copied().any(producer) {
+        return;
+    }
+    let Ok(evidence) = reveal_evidence_v4(input, RevealSourceV4::State) else {
+        return;
+    };
+    let history = &input.state.engine.event_history;
+    let returns: BTreeSet<_> = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange])
+        .filter_map(|(at, event)| {
+            let crate::event::CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                to: Zone::Hand,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            if !projection.event_observed[at].contains(object) {
+                return None;
+            }
+            let def = own_card_v1(input.state, *object);
+            projection
+                .entries
+                .contains(&(projection.event_items[at], def))
+                .then_some(def)
+        })
+        .collect();
+    projection.revealed.retain(|&def| {
+        !producer(def)
+            || evidence
+                .possible_eventless_moves
+                .iter()
+                .any(|&other| card_name(other) == card_name(def))
+            || !returns.contains(&def)
+    });
+}
+
+/// The public return of a waiting source supplies one name in hand.
+/// A later unidentified put-back or same-name departure breaks this
+/// proof. Never consult the actual occupants of the hidden hand.
+fn returned_source_in_hand(
+    state: &GameState,
+    projection: &ProjectionV1,
+    id: ObjectId,
+) -> Option<u32> {
+    let end = projection.last_span(id)?.end?;
+    let def = own_card_v1(state, id);
+    (end.entered
+        && end.from == Zone::Battlefield
+        && end.zone == Zone::Hand
+        && projection.entries.contains(&(end.item, def))
+        && !projection
+            .departures
+            .iter()
+            .any(|&(item, other)| item > end.item && card_name(other) == card_name(def))
+        && !projection.transfers.iter().any(|t| {
+            t.item > end.item
+                && t.owner == state.objects.get(id).owner
+                && t.dir == super::projection::TransferDirV1::PutBack
+        })
+        && waiting_rows_v1(state)
+            .filter_map(|row| row.v4.ability_source_contract)
+            .any(|source| {
+                source.source == id
+                    && source.zone_change_count.checked_add(1) == Some(end.last_gen)
+                    && source.card_def == def
+                    && matches!(card_name(def), "Recurring Nightmare" | "Oath of Druids")
+            }))
+    .then_some(end.last_gen)
+}
+
 /// The outcome of amendment 43.8's `same_name_hand` tests over the live
 /// references (amendment 43.10 and lead ruling 19).
 #[derive(Debug, Default)]
@@ -938,7 +1031,9 @@ fn live_storm_markers_v1(
 }
 
 /// The rows on the stack and the one that resolves.
-fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
+pub(super) fn waiting_rows_v1(
+    state: &GameState,
+) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
     let resolving = state.engine.pending_effect.iter();
     state
         .stack
@@ -977,6 +1072,38 @@ fn live_denial_markers_v1<'a>(
     waiting_rows_v1(state)
         .flat_map(|row| target_rows(state, row))
         .filter(|&(at, id)| projection.tracked_across(id, at))
+}
+
+/// A spell cast from a graveyard is checked against the costs that its player
+/// could choose from, both while they choose and while the spell waits. The
+/// spell names the same card in the same graveyard as that history row, so the
+/// link shows nothing more (#1734).
+fn live_route_markers_v1<'a>(
+    state: &'a GameState,
+    projection: &'a ProjectionV1,
+) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+    use crate::event::CommittedEvent::{SphinxLoreCastOptionsV1, SphinxLoreCastSelectedV1};
+    let history = &state.engine.event_history;
+    let chosen = waiting_rows_v1(state)
+        .filter(|row| !row.is_copy)
+        .filter_map(move |row| {
+            let binding = row.v4.source_contract?.finalized_cast_binding?;
+            let at = usize::try_from(binding.sphinx_lore_cast_v1?).ok()?;
+            match history.get(at) {
+                Some(SphinxLoreCastSelectedV1 { choice, .. }) => Some(*choice),
+                _ => None,
+            }
+        });
+    let open = state.engine.pending_cast.iter();
+    let open = open.filter_map(|cast| cast.sphinx_lore_v1);
+    chosen.chain(open).filter_map(move |choice| {
+        let at = usize::try_from(choice.options_history_index).ok()?;
+        let Some(SphinxLoreCastOptionsV1 { options }) = history.get(at) else {
+            return None;
+        };
+        projection.span_of(options.spell, options.graveyard_generation)?;
+        Some((at, options.spell))
+    })
 }
 
 /// A waiting trigger of the monarch or the initiative names both its source and
@@ -1558,6 +1685,10 @@ struct RecordLinksV1 {
     /// Rows that hold a whole permanent, with its generation there. Its cast
     /// came before that and is linked to nothing.
     saved: HashMap<(usize, ObjectId), u32>,
+    /// The saved cards of copies, by copy and generation: those of a followed
+    /// card, and those of a card with a stand-in.
+    followed_copies: BTreeSet<(ObjectId, u32)>,
+    shared_copies: HashMap<(ObjectId, u32), usize>,
 }
 
 /// One stand-in for a card in all rows of a record.
@@ -1579,32 +1710,72 @@ impl RecordLinksV1 {
         rows: &[usize],
         moves: u32,
     ) {
+        let card = RecordCardV1 {
+            last: g,
+            rows: rows.to_vec(),
+            moves,
+            copy: None,
+        };
+        self.keep_card(export, (object, g), &card);
+    }
+
+    /// As [`Self::keep_together`], for a card that can also move within the
+    /// record. `from` is its first generation there.
+    fn keep_card(
+        &mut self,
+        export: &RecordExportV1<'_>,
+        (object, from): (ObjectId, u32),
+        card: &RecordCardV1,
+    ) {
+        let rows = &card.rows;
         let span = export
             .projection
             .current_span(object)
             .filter(|_| export.known.contains_key(&object));
         if span.is_some_and(|span| {
-            span.start_gen <= g && rows.iter().all(|&at| span.start_event <= at)
+            span.start_gen <= from && rows.iter().all(|&at| span.start_event <= at)
         }) {
             return;
         }
-        let followed =
-            span.is_some_and(|span| span.start_gen == g + 1 && rows.contains(&span.start_event));
-        if followed && !export.left_with_a_twin(object, g) {
+        let followed = span.filter(|span| {
+            (from + 1..=card.last + 1).contains(&span.start_gen) && rows.contains(&span.start_event)
+        });
+        if followed.is_some_and(|span| !export.left_with_a_twin(object, span.start_gen - 1)) {
             self.followed.extend(rows.iter().map(|&at| (at, object)));
+            self.followed_copies
+                .extend(card.copy.map(|copy| (object, copy)));
             return;
         }
         // A doubled trigger has two records of one entry and one departure.
         let known = rows.iter().find_map(|&at| self.shared.get(&(at, object)));
         let shared = known.copied().unwrap_or_else(|| {
-            self.stand_ins.push(StandInV1 { from: g, moves });
+            self.stand_ins.push(StandInV1 {
+                from,
+                moves: card.moves,
+            });
             self.stand_ins.len() - 1
         });
         let stand_in = &mut self.stand_ins[shared];
-        stand_in.moves = stand_in.moves.max(moves);
+        stand_in.moves = stand_in.moves.max(card.moves);
         self.shared
             .extend(rows.iter().map(|&at| ((at, object), shared)));
+        if let Some(copy) = card.copy {
+            self.shared_copies.entry((object, copy)).or_insert(shared);
+        }
     }
+}
+
+/// One card in the rows of a record.
+#[derive(Default)]
+struct RecordCardV1 {
+    /// Its last generation that the record names.
+    last: u32,
+    rows: Vec<usize>,
+    /// 1 if the engine counts the card's departure, which is one of the rows.
+    moves: u32,
+    /// The generation in which the engine looks for the saved card that this
+    /// one was a copy of.
+    copy: Option<u32>,
 }
 
 /// What the links of a record depend on.
@@ -1612,6 +1783,7 @@ struct RecordExportV1<'a> {
     state: &'a GameState,
     projection: &'a ProjectionV1,
     bounds: &'a [usize],
+    decklists: [&'a [u16]; 2],
     /// The cards that have a handle.
     known: &'a HashMap<ObjectId, u32>,
 }
@@ -1622,8 +1794,15 @@ impl RecordExportV1<'_> {
     /// link may follow either of them.
     fn left_with_a_twin(&self, object: ObjectId, g: u32) -> bool {
         let end = self.projection.span_of(object, g).and_then(|span| span.end);
-        batch_twin_v1(self.state, self.projection, self.bounds, object, &[g])
-            .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item))
+        batch_twin_v1(
+            self.state,
+            self.projection,
+            self.bounds,
+            self.decklists,
+            object,
+            &[g],
+        )
+        .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item))
     }
 }
 
@@ -1634,6 +1813,7 @@ impl RecordExportV1<'_> {
 /// the tap of the Welder. All of them were public.
 fn ability_record_links_v1(
     export: &RecordExportV1<'_>,
+    metamorphs: &[UncastMetamorphV1],
     links: &mut RecordLinksV1,
 ) -> Result<(), ExportErrorV1> {
     use crate::event::CommittedEvent as E;
@@ -1645,6 +1825,7 @@ fn ability_record_links_v1(
             continue;
         };
         let source = publication.source.source;
+        let g = publication.source.zone_change_count;
         let taps =
             |&i: &usize| matches!(history.get(i), Some(E::Tap { object }) if *object == source);
         let moves = |&i: &usize| {
@@ -1669,6 +1850,12 @@ fn ability_record_links_v1(
             }
             _ => {}
         }
+        // The Metamorph that it put onto the battlefield names the source too.
+        let mut metamorphs = metamorphs.iter();
+        let copied = metamorphs
+            .find(|copy| copy.ability == Some((at, (source, g))))
+            .and_then(|copy| copy.cards.get(&(source, g)));
+        rows.extend(copied.iter().flat_map(|card| &card.rows));
         if waiting_rows_v1(state).any(|row| row.v4.stack_item_id == publication.item) {
             let host = publication.source.attached_to.map(|link| link.object);
             let targets = publication
@@ -1690,13 +1877,219 @@ fn ability_record_links_v1(
             continue;
         }
         // The record of the Aura's entry would show which of two Auras left.
-        let g = publication.source.zone_change_count;
         if left.is_some() && export.left_with_a_twin(source, g) {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
-        links.keep_together(export, (source, g), &rows, u32::from(left.is_some()));
+        let card = RecordCardV1 {
+            last: g,
+            rows,
+            moves: u32::from(left.is_some()).max(copied.map_or(0, |card| card.moves)),
+            copy: copied.and_then(|card| card.copy),
+        };
+        links.keep_card(export, (source, g), &card);
     }
     Ok(())
+}
+
+/// The private fields of the record of a Phyrexian Metamorph's copy that name
+/// the spell that put it onto the battlefield.
+#[derive(serde::Deserialize)]
+struct MetamorphSpellV1 {
+    cast_at: Option<usize>,
+    reanimated_by: Option<AbilitySourceContractV4>,
+    show_and_tell: Option<ShowAndTellChoiceV1>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+struct ShowAndTellChoiceV1 {
+    producer: AbilitySourceContractV4,
+    chosen_at: usize,
+}
+
+/// A Phyrexian Metamorph that entered without being cast, and what the engine
+/// proves about it for the rest of the game.
+struct UncastMetamorphV1 {
+    /// The row of the ability that put it there, and that ability's source.
+    ability: Option<(usize, (ObjectId, u32))>,
+    /// By card and by its first generation in the record.
+    cards: BTreeMap<(ObjectId, u32), RecordCardV1>,
+}
+
+impl UncastMetamorphV1 {
+    fn add(&mut self, card: (ObjectId, u32), last: u32, rows: &[usize]) -> &mut RecordCardV1 {
+        let card = self.cards.entry(card).or_default();
+        card.last = card.last.max(last);
+        card.rows.extend(rows);
+        card
+    }
+}
+
+/// Phyrexian Metamorph can enter as a copy without being cast, for example
+/// with Show and Tell, Reanimate or Goblin Welder. The engine then proves the
+/// record of the copy at every step: the choice, the entry, the card that was
+/// copied, the land that was discarded for a copy of Mox Diamond, and the
+/// spell or ability. All of this was public once the Metamorph had entered.
+fn uncast_metamorphs_v1(
+    export: &RecordExportV1<'_>,
+) -> Result<Vec<UncastMetamorphV1>, ExportErrorV1> {
+    use crate::copy_entry_v1::{ability_publication_at, EntryAnswer, ProvenanceV1};
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let state = export.state;
+    let history = &state.engine.event_history;
+    let leaves = |i: usize, card: ObjectId, zone: Zone| {
+        matches!(history.get(i),
+            Some(E::ZoneChange { object, from, .. }) if *object == card && *from == zone)
+    };
+    let mut metamorphs = Vec::new();
+    for (at, event) in history.of_kinds_v2(&[K::MeddlingMageEntryV1]) {
+        let E::MeddlingMageEntryV1 { journal } = event else {
+            continue;
+        };
+        let JournalV1::MetamorphCopied {
+            entry_history_index,
+            copy,
+            ..
+        } = &**journal
+        else {
+            continue;
+        };
+        let entry = *entry_history_index;
+        let spell: MetamorphSpellV1 = serde_json::to_value(copy)
+            .and_then(serde_json::from_value)
+            .map_err(|error| refuse(RefusalCodeV1::R2, format!("a copy record: {error}")))?;
+        let mut metamorph = UncastMetamorphV1 {
+            ability: None,
+            cards: BTreeMap::new(),
+        };
+        // The copy as it entered, and as it was chosen.
+        let mut record = vec![at];
+        record.extend(copy.prepared_at);
+        record.extend(spell.show_and_tell.map(|show| show.chosen_at));
+
+        let (card, g) = (copy.physical.source, copy.physical.zone_change_count);
+        let own = metamorph.add((card, g), g + 1, &record);
+        own.rows.push(entry);
+        own.copy = Some(g + 1);
+        // A viewer who sees where it went from the battlefield follows it.
+        let left = (entry + 1..history.len()).find(|&i| leaves(i, card, Zone::Battlefield));
+        let span = export.projection.current_span(card);
+        if span.is_some_and(|span| Some(span.start_event) == left)
+            && !export.left_with_a_twin(card, g + 1)
+        {
+            own.rows.extend(left);
+        }
+
+        let publication = copy
+            .ability
+            .and_then(|ability| ability_publication_at(state, ability.published_at));
+        let (copied, c) = (copy.copied.source, copy.copied.zone_change_count);
+        let original = metamorph.add((copied, c), c, &record);
+        original.copy = Some(c);
+        // Goblin Welder can sacrifice the artifact that is copied, and then it
+        // leaves just before the Metamorph enters.
+        let welded = copy.ability.zip(publication).filter(|(_, publication)| {
+            card_name(publication.source.card_def) == "Goblin Welder"
+                && publication.targets.first() == Some(&Target::Object(copied))
+        });
+        let mut departure = None;
+        if let Some((ability, _)) = welded {
+            let since = ability.published_at + 1;
+            departure = (since..entry)
+                .rev()
+                .find(|&i| leaves(i, copied, Zone::Battlefield));
+            original.rows.extend((since..entry).filter(|&i| {
+                matches!(history.get(i),
+                    Some(E::Sacrificed { object, .. }) if *object == copied)
+            }));
+        }
+        let departure = departure
+            .or_else(|| (entry + 1..history.len()).find(|&i| leaves(i, copied, Zone::Battlefield)));
+        if departure.is_some() {
+            // The count would show which of two equal cards was copied.
+            if export.left_with_a_twin(copied, c) {
+                return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+            }
+            original.rows.extend(departure);
+            original.moves = 1;
+        }
+        if let Some(host) = copy.copied.attached_to {
+            let host = (host.object, host.zone_change_count);
+            metamorph.add(host, host.1, &record);
+        }
+
+        if let (Some(EntryAnswer::Discard(Some(land))), Some(discarded_at)) =
+            (copy.entry_answer, copy.discarded_at)
+        {
+            let mut receipts = history.of_kinds_v2(&[K::CopyEntryProvenanceV1]);
+            let paid = receipts.find_map(|(row, event)| match event {
+                E::CopyEntryProvenanceV1 { journal } => match &**journal {
+                    ProvenanceV1::CopyDiscardPaid { discard_at, .. }
+                        if *discard_at == discarded_at =>
+                    {
+                        Some(row)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            metamorph.add((card, g), g + 1, paid.as_slice());
+            let (land, h) = (land.source, land.zone_change_count);
+            let discarded = metamorph.add((land, h), h, &record);
+            discarded.rows.push(discarded_at);
+            discarded.rows.extend(paid);
+            // The engine counts the discard.
+            discarded.moves = 1;
+        }
+
+        let producer = spell.show_and_tell.map(|show| show.producer);
+        if let (Some(producer), Some(cast_at)) = (spell.reanimated_by.or(producer), spell.cast_at) {
+            let (spell, s) = (producer.source, producer.zone_change_count);
+            let cast = metamorph.add((spell, s.saturating_sub(1)), s, &record);
+            // The receipt of the cast comes right before it.
+            cast.rows.extend([cast_at.saturating_sub(1), cast_at]);
+            let resolved = (cast_at + 1..history.len()).find(|&i| leaves(i, spell, Zone::Stack));
+            cast.rows.extend(resolved);
+        }
+
+        if let Some((ability, publication)) = copy.ability.zip(publication) {
+            let source = (ability.source.source, ability.source.zone_change_count);
+            metamorph.ability = Some((ability.published_at, source));
+            metamorph.add(source, source.1, &record);
+            let host = publication.source.attached_to;
+            if let Some(host) = host.map(|host| (host.object, host.zone_change_count)) {
+                metamorph.add(host, host.1, &record);
+            }
+            for (&(object, _), card) in &mut metamorph.cards {
+                if host.is_some_and(|host| host.object == object)
+                    || publication.targets.contains(&Target::Object(object))
+                {
+                    card.rows.push(ability.published_at);
+                }
+            }
+        }
+        metamorphs.push(metamorph);
+    }
+    Ok(metamorphs)
+}
+
+/// Keeps every card of such a record together, except the source of an
+/// ability: [`ability_record_links_v1`] does that, because the ability has a
+/// record of its own.
+fn uncast_metamorph_links_v1(
+    export: &RecordExportV1<'_>,
+    metamorphs: &[UncastMetamorphV1],
+    links: &mut RecordLinksV1,
+) {
+    for metamorph in metamorphs {
+        let source = metamorph.ability.map(|(_, source)| source);
+        for (&card, rows) in &metamorph.cards {
+            if Some(card) != source {
+                links.keep_card(export, card, rows);
+            }
+        }
+    }
 }
 
 /// A waiting Goblin Bombardment proves the sacrifice that paid for it, and
@@ -1777,11 +2170,6 @@ fn minsc_links_v1(
             .and_then(serde_json::from_value)
             .map_err(|error| refuse(RefusalCodeV1::R2, format!("a sacrifice record: {error}")))?;
         links.waiting.insert((at, proof.source.source));
-        if let Some(start) =
-            crate::eternal_cards_v1::owned_draws_v1::minsc_draws_started_at(state, at)
-        {
-            links.waiting.insert((start, proof.source.source));
-        }
         let creature = (proof.creature.source, proof.creature.zone_change_count);
         let rows = [proof.sacrifice_at, proof.move_at, at];
         links.keep_together(export, creature, &rows, 0);
@@ -1872,15 +2260,15 @@ fn standstill_sacrifices_v1(state: &GameState) -> impl Iterator<Item = (usize, [
 /// that was sacrificed for its own damage, and Standstill's sacrifice. Another
 /// field or the row of the trigger names it, so write it next to the
 /// generation for the walk. Version 1 doesn't, and refuses these games.
-/// The proof of another permanent, such as Absorbing Man, reaches further
-/// back than any link here, so its games stay refused in every version.
 fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
     use crate::event::CommittedEvent as E;
     let kinds = [crate::event_history_v1::EventKindV1::FixedDamageDepartureV3];
     let departures = state.engine.event_history.of_kinds_v2(&kinds);
     let departures = departures.filter_map(|(at, event)| match event {
         E::FixedDamageDepartureV3 { departure }
-            if card_name(departure.facts.source.card_def) == "Mogg Fanatic" =>
+            if card_name(departure.facts.source.card_def) == "Mogg Fanatic"
+                || (card_name(departure.facts.source.card_def) == "Goblin Bombardment"
+                    && departure.snapshot.name == crate::eternal_cube_c8c_v1::ABSORBING_MAN) =>
         {
             let row = "/FixedDamageDepartureV3/departure/snapshot";
             Some((at, row, departure.facts.source.source))
@@ -1901,9 +2289,9 @@ fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
 
 /// While the trigger of a Standstill that it has sacrificed still draws, the
 /// engine compares its record with the sacrifice and the departure, and its
-/// source with the row in which the draws started.
+/// source with the start row linked by active_draw_source.
 fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
-    use crate::eternal_cards_v1::owned_draws_v1::standstill::{bound, draws_started_at};
+    use crate::eternal_cards_v1::owned_draws_v1::standstill::bound;
     standstill_sacrifices_v1(state)
         .filter(move |&(triggered_at, _)| {
             waiting_effects_v1(state)
@@ -1911,14 +2299,14 @@ fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, Object
         })
         .filter_map(move |(triggered_at, rows)| {
             let card = standstill_v1(state, triggered_at)?;
-            let started = draws_started_at(state, triggered_at);
-            Some(rows.into_iter().chain(started).map(move |at| (at, card)))
+            Some(rows.into_iter().map(move |at| (at, card)))
         })
         .flatten()
 }
 
-/// Mogg Fanatic was sacrificed for its own damage. For the rest of the game
-/// the engine compares the saved permanent, its sacrifice and departure, the
+/// Mogg Fanatic or a copy of Goblin Bombardment was sacrificed for its
+/// own damage. The engine keeps comparing the saved permanent, its
+/// sacrifice and departure, the
 /// ability as it was paid for and the ability as it left the stack. Both
 /// copies of the ability name the target too. All of this was public.
 fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
@@ -1953,6 +2341,24 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
         let mut rows = vec![saved_at];
         rows.extend((saved_at + 1..at).filter(leaves));
         rows.extend(&abilities);
+        // Absorbing Man's payment also proves the copy that was active
+        // when he left. Keep the application, the saved printing and the
+        // last battlefield form with this incarnation, even after resolution.
+        let copying = card_name(source.card_def) == "Goblin Bombardment";
+        if copying {
+            let applied = history.of_kinds_v2(&[K::CopyEntryProvenanceV1]);
+            rows.extend(applied.filter_map(|(i, event)| {
+                let E::CopyEntryProvenanceV1 { journal } = event else {
+                    return None;
+                };
+                matches!(&**journal, crate::copy_entry_v1::ProvenanceV1::AbsorbingCopyApplied { host, .. }
+                    if i < saved_at && (host.object, host.zone_change_count) == (card, g)).then_some(i)
+            }));
+            rows.extend((saved_at + 1..at).filter(|&i| {
+                matches!(&history[i], E::LeftBattlefieldCopyV1 { source, .. }
+                    if (source.source, source.zone_change_count) == (card, g))
+            }));
+        }
         let targets = item
             .v4
             .target_contracts
@@ -1973,11 +2379,268 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
                 .extend(targets.map(|(target, _)| (at, target)));
             continue;
         }
-        links.keep_together(export, (card, g), &rows, 1);
+        links.keep_card(
+            export,
+            (card, g),
+            &RecordCardV1 {
+                rows,
+                last: g,
+                moves: 1,
+                copy: copying.then_some(g),
+            },
+        );
         for target in targets {
             links.keep_together(export, target, &abilities, 0);
         }
     }
+}
+
+/// Each room of the Undercity that a player entered has two history rows, and
+/// both name the card that gave the initiative. Before the next room the engine
+/// compares the two rows of the first one. The card may have left since.
+fn undercity_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
+    use crate::eternal_cards_v1::e3::dungeons::occurrences::RoomJournalV1;
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent as E;
+    let history = &export.state.engine.event_history;
+    let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
+    for (at, event) in history.of_kinds_v2(&kinds) {
+        let E::EternalOwnedDrawV1 { journal } = event else {
+            continue;
+        };
+        let JournalV1::DungeonRoomV1(RoomJournalV1::Entered(entry)) = &**journal else {
+            continue;
+        };
+        let source = entry.source;
+        if matches!(history.get(at + 1), Some(E::InitiativeTrigger { binding })
+            if binding.source == source)
+        {
+            let card = (source.source, source.zone_change_count);
+            links.keep_together(export, card, &[at, at + 1], 0);
+        }
+    }
+}
+
+/// A waiting ability can read the power that its source had last. The history
+/// row of that power names the source, and so does the ability.
+fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::PowerBeforeLeavingBattlefield];
+    let mut links = Vec::new();
+    for source in waiting_rows_v1(state).filter_map(|row| row.v4.ability_source_contract) {
+        for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+            if matches!(event, E::PowerBeforeLeavingBattlefield { object, zone_change_count, .. }
+                if *object == source.source && *zone_change_count == source.zone_change_count)
+            {
+                links.push((at, source.source));
+            }
+        }
+    }
+    links
+}
+
+/// Where each event of `event_log` stands in the history. The engine hasn't
+/// read these events yet: triggers wait in them, and Phantasmal Image's choice
+/// what to copy. It writes them to both lists in the same order, and the
+/// history can hold records in between. `None` for the two kinds that it only
+/// logs. Refuses if the history lacks any other event.
+fn unread_rows_v1(state: &GameState) -> Result<Vec<Option<usize>>, ExportErrorV1> {
+    use crate::event::CommittedEvent as E;
+    let mut history = state.engine.event_history.iter().enumerate().rev();
+    let mut places = Vec::with_capacity(state.engine.event_log.len());
+    for event in state.engine.event_log.iter().rev() {
+        places.push(match event {
+            E::OptionalAdditionalCostPaid { .. } | E::RoomDoorUnlockedV1 { .. } => None,
+            _ => {
+                let Some((at, _)) = history.find(|(_, row)| *row == event) else {
+                    return Err(refuse(RefusalCodeV1::R2, R2_UNREAD_EVENT_DETAIL));
+                };
+                Some(at)
+            }
+        });
+    }
+    places.reverse();
+    Ok(places)
+}
+
+/// Fills `event_log` with the finished history rows. They show the viewer
+/// nothing new. The events that the history doesn't hold are still there.
+fn restore_unread_v1(tagged: &mut Value, places: &[Option<usize>]) -> Result<(), ExportErrorV1> {
+    let shape = || refuse(RefusalCodeV1::R2, "engine shape");
+    let engine = &mut tagged["engine"];
+    let logged = engine["event_log"].take();
+    let mut logged = logged.as_array().into_iter().flatten();
+    let history = engine["event_history"].as_array().ok_or_else(shape)?;
+    let rows = places.iter().map(|place| match place {
+        Some(at) => history.get(*at).cloned(),
+        None => logged.next().cloned(),
+    });
+    let rows = rows.collect::<Option<Vec<Value>>>().ok_or_else(shape)?;
+    engine["event_log"] = Value::Array(rows);
+    Ok(())
+}
+
+/// The unread events in which a permanent left the battlefield.
+#[derive(Default)]
+struct UnreadDeparturesV1 {
+    /// Each of these events, by its history row and the permanent.
+    moves: BTreeSet<(usize, ObjectId)>,
+    /// Those of them that an equal card left with. The viewer can't tell which
+    /// of the two an earlier row means (lead ruling 7 (a)).
+    unsure: BTreeSet<(usize, ObjectId)>,
+    /// The unread rows that say what these were before their move.
+    marks: BTreeSet<usize>,
+    /// The unread rows about the other ones from before their move.
+    links: BTreeSet<(usize, ObjectId)>,
+    /// The other ones, with their generation on the battlefield. A leave
+    /// trigger reads what the game recorded of them there.
+    epochs: BTreeSet<(ObjectId, u32)>,
+}
+
+/// Finds them. The move itself names a permanent that the viewer has followed
+/// to where it is now, like any row since then. But a trigger looks back at the
+/// permanent as it was, so it needs the rows and records from before too. The
+/// viewer saw it leave, so these links show them nothing new.
+fn unread_departures_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+    bounds: &[usize],
+    decklists: [&[u16]; 2],
+    refs: &[(RefV1, &'static str)],
+    places: &[Option<usize>],
+) -> UnreadDeparturesV1 {
+    use crate::event::CommittedEvent as E;
+    let log = &state.engine.event_log;
+    let mut out = UnreadDeparturesV1::default();
+    for (index, event) in log.iter().enumerate() {
+        let E::ZoneChange {
+            object,
+            from: Zone::Battlefield,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let Some(at) = places[index] else {
+            continue;
+        };
+        out.moves.insert((at, *object));
+        let span = projection.current_span(*object);
+        if span.is_none_or(|span| span.start_event != at) {
+            continue;
+        }
+        let now = state.objects.get(*object).zone_change_count;
+        let g = crate::trigger::generation_before_move(*object, now, &log[index..]);
+        let Some(g) = g.filter(|g| g + 1 == now) else {
+            continue;
+        };
+        let entered = log[..index].iter().rposition(|event| {
+            matches!(event,
+                E::ZoneChange { object: moved, .. }
+                | E::CreateToken { object: moved, .. }
+                | E::Draw { object: Some(moved), .. }
+                | E::SpellCast { spell: moved, .. } if moved == object)
+        });
+        let first = entered.map_or(0, |entered| entered + 1);
+        let rows: BTreeSet<usize> = places[first..index].iter().copied().flatten().collect();
+        let mut before = Vec::new();
+        for (r, _) in refs {
+            let there = match r.class {
+                ClassV1::Event(row) => rows.contains(&row),
+                ClassV1::Record(_) => !r.generations.is_empty(),
+                ClassV1::Live => false,
+            };
+            if there && r.object == *object && r.generations.iter().all(|&named| named == g) {
+                before.push(r);
+            }
+        }
+        let twin = !before.is_empty()
+            && batch_twin_v1(state, projection, bounds, decklists, *object, &[g]).is_some();
+        let epochs = |r: &&RefV1| !r.generations.is_empty();
+        let row = |r: &RefV1| match r.class {
+            ClassV1::Event(row) => Some(row),
+            _ => None,
+        };
+        if twin {
+            out.unsure.insert((at, *object));
+            let marks = before.into_iter().filter(epochs);
+            out.marks.extend(marks.filter_map(row));
+            continue;
+        }
+        out.epochs.insert((*object, g));
+        let rows = before.into_iter().filter_map(row);
+        out.links.extend(rows.map(|row| (row, *object)));
+    }
+    out
+}
+
+/// Whether a trigger reads a permanent in one of the `lost` history rows, or
+/// what an unsure one was before. The export names placeholders there. Copies of
+/// the game collect their triggers with and without them. They must agree on the
+/// triggers, their order and every value stored in them or elsewhere in the game.
+/// Caller of the Claw needs the last part: it counts creatures without a trigger.
+fn trigger_reads_v1(
+    state: &GameState,
+    places: &[Option<usize>],
+    lost: &BTreeSet<(usize, ObjectId)>,
+    departures: &UnreadDeparturesV1,
+) -> bool {
+    use crate::event::CommittedEvent as E;
+    let mut original = state.clone();
+    let mut stand_ins = Vec::new();
+    for &(at, object) in lost {
+        let owner = state.objects.get(object).owner;
+        let card = own_card_v1(state, object);
+        let stand_in = template_object_v1(owner, card, Zone::Command, 0);
+        stand_ins.push((at, original.objects.push(stand_in)));
+    }
+    let mut gone = original.clone();
+    for (at, stand_in) in stand_ins {
+        let engine = &mut gone.engine;
+        let logged = places.iter().position(|place| *place == Some(at));
+        let logged = logged.and_then(|index| engine.event_log.get_mut(index));
+        for event in logged.into_iter().chain(engine.event_history.get_mut(at)) {
+            if let E::ZoneChange { object, .. } = event {
+                *object = stand_in;
+            }
+        }
+    }
+    let mut unmarked = original.clone();
+    let mut place = places.iter();
+    let mark = |place: Option<&Option<usize>>| {
+        place.is_some_and(|at| at.is_some_and(|at| departures.marks.contains(&at)))
+    };
+    let log = &mut unmarked.engine.event_log;
+    log.retain(|_| !mark(place.next()));
+    let unsure = |id: ObjectId| departures.unsure.iter().any(|&(_, object)| object == id);
+    let forget_unsure = |game: &mut GameState| {
+        if let Some(rows) = &mut game.counter_lki_v1 {
+            rows.retain(|row| !unsure(row.source.object));
+        }
+        if let Some(rows) = &mut game.creature_stats_lki_v1 {
+            rows.retain(|row| !unsure(row.source.object));
+        }
+    };
+    forget_unsure(&mut unmarked);
+    let collect = |mut game: GameState| {
+        let pending = game.engine.pending_effect.as_ref();
+        let resolving = pending.map(|pending| pending.resolving_item.clone());
+        let triggers = match resolving {
+            Some(item) => crate::trigger::capture_triggers_without_sba_owning(&mut game, &item),
+            None => crate::trigger::capture_triggers_without_sba(&mut game),
+        };
+        // Only what the copies were given to differ in is made equal again.
+        for &(at, object) in lost {
+            if let Some(E::ZoneChange { object: named, .. }) = game.engine.event_history.get_mut(at)
+            {
+                *named = object;
+            }
+        }
+        forget_unsure(&mut game);
+        (triggers, game)
+    };
+    let collected = collect(original);
+    collect(gone) != collected || collect(unmarked) != collected
 }
 
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
@@ -2000,6 +2663,150 @@ fn export_versioned(
     }
     let state = input.state;
     require_curator_legacy_absence(state)?;
+    let pending = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_deref();
+    let hand_choice = pending.and_then(|pending| {
+        use crate::linked_aura_operation_v1::GeneralChoiceV36;
+        match &pending.choice {
+            GeneralChoiceV36::ShowAndTellV1 { choice, .. }
+                if visibility_v2 && choice.physical.is_none() =>
+            {
+                Some((pending, choice.player))
+            }
+            _ => None,
+        }
+    });
+    if let Some((pending, chooser)) = hand_choice {
+        crate::linked_aura_operation_v1::validate(state).map_err(record_refusal_v1)?;
+        // Project the world before resolution. The live checkpoint
+        // contains both hands, the earlier player's private answer
+        // and a digest of the original world. None can be copied.
+        let origin = ExportInputV1 {
+            state: &pending.original,
+            journal: pending.original.observation_journal.notes(),
+            viewer: input.viewer,
+            decklists: input.decklists,
+            marks: input.marks,
+        };
+        let mut out = export_canonical(&origin, options, true, recovery_v3, reveal_source)?;
+        replay_show_choice(&mut out, pending, chooser, input.viewer).map_err(record_refusal_v1)?;
+        let labels: Vec<_> = out.handles.iter().map(HandleV1::label).collect();
+        out.bytes = canonical_bytes_with_schema(&out.state, &labels, out.schema);
+        out.sha256 = format!("{:x}", Sha256::digest(&out.bytes));
+        return Ok(out);
+    }
+    export_canonical(input, options, visibility_v2, recovery_v3, reveal_source)
+}
+
+/// The choice itself proves an eligible card exists. If sorting the
+/// unknown pool put every such card in the library, exchange just two
+/// ordinary refill slots. Never move a known name, a pin or a tracked card.
+fn ensure_show_menu(out: &mut InfosetV1, player: PlayerId) -> Result<(), String> {
+    use crate::eternal_cards_v1::e3::{show_and_tell_cards, show_and_tell_eligible};
+    let state = &mut out.state;
+    if !show_and_tell_cards(state, player).is_empty() {
+        return Ok(());
+    }
+    let free = |id: ObjectId| {
+        matches!(
+            out.handles[id.0 as usize],
+            HandleV1::U {
+                pinned: false,
+                known_name: false,
+                ..
+            }
+        )
+    };
+    let zones = &state.players[player.index()];
+    let hand = zones.hand.iter().copied().find(|&id| free(id));
+    let library = zones.library.iter().copied().find(|&id| {
+        free(id)
+            && show_and_tell_eligible(
+                &crate::card_def::CARD_DEFS[state.objects.get(id).card_def as usize],
+            )
+    });
+    let (Some(hand), Some(library)) = (hand, library) else {
+        return Err("no free slots for the projected Show and Tell choice".into());
+    };
+    let old = state.objects.get(hand).card_def;
+    let new = state.objects.get(library).card_def;
+    *state.objects.get_mut(hand) = template_object_v1(player, new, Zone::Hand, 1);
+    *state.objects.get_mut(library) = template_object_v1(player, old, Zone::Library, 1);
+    Ok(())
+}
+
+/// Let the engine issue its own checkpoint in the projected game. The
+/// active player chooses first if eligible. Reapply only the viewer's own
+/// answer, otherwise decline. An empty projected menu is skipped as usual.
+fn replay_show_choice(
+    out: &mut InfosetV1,
+    pending: &crate::eternal_sideboard_s1b_v1::meddling_mage_entry::CheckpointV1,
+    chooser: PlayerId,
+    viewer: PlayerId,
+) -> Result<(), String> {
+    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::linked_aura_operation_v1::{
+        self as linked, GeneralAnswerV36, GeneralChoiceV36, OperationV1,
+    };
+    if chooser != viewer {
+        ensure_show_menu(out, chooser)?;
+    }
+    let state = &mut out.state;
+    match &pending.operation {
+        OperationV1::Advance => {}
+        OperationV1::Step(Action::Pass) => {
+            crate::engine::issue_standing_decision_v1(state)?;
+            step(state, Action::Pass)?;
+        }
+        _ => return Err("Show and Tell did not start with priority passing".into()),
+    }
+    let first = advance_until_decision(state);
+    if matches!(first, Decision::ChooseEffectTargets { player, .. } if player == state.active_player && player != chooser)
+    {
+        let selected = match pending.answers.as_slice() {
+            [GeneralAnswerV36::ShowAndTellV1 { choice, selected }] if choice.player == viewer => {
+                selected.map(|source| source.source)
+            }
+            _ => None,
+        };
+        let action = match selected {
+            Some(id) => {
+                let slot = out
+                    .tracked_natives
+                    .iter()
+                    .position(|&native| native == id)
+                    .ok_or("Show and Tell lost the viewer's card")?;
+                Action::ChooseEffectTarget(Target::Object(ObjectId(slot as u32)))
+            }
+            None => Action::FinishEffectSelection,
+        };
+        step(state, action)?;
+        advance_until_decision(state);
+    }
+    let current = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_ref();
+    if !matches!(current.map(|p| &p.choice), Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. })
+        if choice.physical.is_none() && choice.player == chooser)
+    {
+        return Err("Show and Tell has no matching choice in the projected hand".into());
+    }
+    linked::validate(state)
+}
+
+fn export_canonical(
+    input: &ExportInputV1<'_>,
+    options: ExportOptionsV1,
+    visibility_v2: bool,
+    recovery_v3: bool,
+    reveal_source: Option<RevealSourceV4<'_>>,
+) -> Result<InfosetV1, ExportErrorV1> {
+    let state = input.state;
     let reveal_evidence_v4 = reveal_source
         .map(|source| reveal_evidence_v4(input, source))
         .transpose()?;
@@ -2023,7 +2830,19 @@ fn export_versioned(
     }
     // An entry's `original_sha256` covers the whole game, hidden cards
     // included, and stays in the history. Blank it before lifting this refusal.
-    if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state) {
+    // The record of a Metamorph that wasn't cast has no such hash, unless it
+    // copied a Meddling Mage. Version 1 refuses it all the same.
+    let named_entry = if visibility_v2 {
+        let names = state
+            .eternal_v1
+            .as_ref()
+            .map(|eternal| &eternal.s1b.mage_names);
+        crate::copy_entry_v1::flat_requires_successor(state)
+            || names.is_some_and(|names| !names.is_empty())
+    } else {
+        crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
+    };
+    if named_entry {
         return Err(refuse(
             RefusalCodeV1::R3,
             "Meddling Mage named entry is unavailable in this infoset export",
@@ -2129,12 +2948,30 @@ fn export_versioned(
             // or another cast reference has since changed zones.
             tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
         }
+        let discards = if visibility_v2 {
+            past_rows::name_rows(&mut tagged);
+            past_rows::take_discards(&mut tagged)
+        } else {
+            None
+        };
         let detached_receipts = if reveal_evidence_v4.is_some() {
             mark_detached_receipts_v4(state, &mut tagged, v)?
         } else {
             Vec::new()
         };
-        Ok((tagged, live_offer, detached_receipts))
+        // The unread events come back at the end, from the finished history.
+        // Version 1 keeps placeholders in all of them.
+        let unread = if visibility_v2 {
+            let places = unread_rows_v1(state)?;
+            if let Some(events) = tagged["engine"]["event_log"].as_array_mut() {
+                let mut place = places.iter();
+                events.retain(|_| matches!(place.next(), Some(None)));
+            }
+            Some(places)
+        } else {
+            None
+        };
+        Ok((tagged, live_offer, detached_receipts, discards, unread))
     };
     let prepared = prepared();
     let kept = prepared.as_ref().map_or_else(
@@ -2150,6 +2987,8 @@ fn export_versioned(
         projection
             .revealed
             .clone_from(&evidence.possible_eventless_moves);
+    } else if visibility_v2 {
+        public_producer_returns(input, &mut projection);
     }
     // Version 1 refuses all these games, with or without equal cards.
     if visibility_v2
@@ -2330,7 +3169,9 @@ fn export_versioned(
     }
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
-    let (mut tagged, live_offer, detached_receipts) = prepared?;
+    let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
+    let copied = copy_record_field_v1(state).is_some();
+    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -2452,7 +3293,15 @@ fn export_versioned(
     let bounds = projection.batch_bounds(input.marks);
     for (r, _) in &checked_refs {
         if !hand.reveal_refuses(r)
-            && batch_twin_v1(state, &projection, &bounds, r.object, &r.generations).is_some()
+            && batch_twin_v1(
+                state,
+                &projection,
+                &bounds,
+                input.decklists,
+                r.object,
+                &r.generations,
+            )
+            .is_some()
         {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
@@ -2604,11 +3453,34 @@ fn export_versioned(
             bound_names.extend(std::iter::repeat_n(def, count));
         }
     }
-    if reveal_evidence_v4.is_some() && pinned_defs(opp).iter().any(|id| bound_names.contains(id)) {
-        return Err(refuse(
-            RefusalCodeV1::R7,
-            "reveal-name bound overlaps an unresolved physical pin",
-        ));
+    let mut known_pins = BTreeMap::new();
+    if reveal_evidence_v4.is_some() {
+        for &id in &pinned_untracked {
+            let object = state.objects.get(id);
+            if object.owner != opp || !bound_names.contains(&object.card_def) {
+                continue;
+            }
+            let Some(g) = returned_source_in_hand(state, &projection, id) else {
+                return Err(refuse(
+                    RefusalCodeV1::R7,
+                    "reveal-name bound overlaps an unresolved physical pin",
+                ));
+            };
+            known_pins.insert(id, g);
+        }
+        // Each proven pin has already been subtracted from the refill pool.
+        for &id in known_pins.keys() {
+            let Some(i) = bound_names
+                .iter()
+                .position(|&def| def == own_card_v1(state, id))
+            else {
+                return Err(refuse(
+                    RefusalCodeV1::R7,
+                    "more public returns than known hand slots",
+                ));
+            };
+            bound_names.swap_remove(i);
+        }
     }
     for f in projection
         .hand_facts
@@ -2757,6 +3629,12 @@ fn export_versioned(
             .ok_or_else(|| refuse(RefusalCodeV1::R7, "no feasible joint pin allocation"))?
     };
     for ((id, pin), zone) in opp_pins.iter().zip(&pin_inputs).zip(&zones) {
+        if known_pins.contains_key(id) && *zone != Zone::Hand {
+            return Err(refuse(
+                RefusalCodeV1::R7,
+                "a known return must occupy a hand slot",
+            ));
+        }
         pin_zone.insert(*id, (*zone, u32::from(*zone != pin.last_zone)));
     }
     for id in pinned_untracked
@@ -2874,7 +3752,7 @@ fn export_versioned(
             let (known_name, pinned) = match fills[i] {
                 FillV1::Pin { object, .. } => {
                     new_id.insert(object, handles.len() as u32);
-                    (false, true)
+                    (known_pins.contains_key(&object), true)
                 }
                 FillV1::KnownName(_) => (true, false),
                 FillV1::Refill(_) => (false, false),
@@ -2971,21 +3849,57 @@ fn export_versioned(
             state,
             projection: &projection,
             bounds: &bounds,
+            decklists: input.decklists,
             known: &new_id,
         };
         records
             .waiting
             .extend(live_cast_receipts_v1(state, &projection));
-        ability_record_links_v1(&export, &mut records)?;
+        let metamorphs = uncast_metamorphs_v1(&export)?;
+        ability_record_links_v1(&export, &metamorphs, &mut records)?;
+        uncast_metamorph_links_v1(&export, &metamorphs, &mut records);
         records.waiting.extend(bombardment_links_v1(state));
         minsc_links_v1(&export, &mut records)?;
         records.waiting.extend(standstill_links_v1(state));
+        records
+            .waiting
+            .extend(crate::eternal_cards_v1::owned_draws_v1::active_draw_source(
+                state,
+            ));
         fixed_damage_links_v1(&export, &mut records);
+        records.waiting.extend(last_power_links_v1(state));
+        undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
+    let departures = unread.as_ref().map_or_else(Default::default, |places| {
+        unread_departures_v1(state, &projection, &bounds, input.decklists, &refs, places)
+    });
+    continuation.extend(&departures.links);
+    let copy_record = copy_record_v1(&tagged);
+    // The history names the cards that the caster of Portent looked at. That
+    // row links a card only for a viewer who has followed it since then. Anyone
+    // else may know the card by now, but not that it was one of the three.
+    let portent_look = |e: usize| {
+        use crate::eternal_cards_v1::owned_draws_v1::{portent, JournalV1};
+        let event = &state.engine.event_history[e];
+        matches!(event, crate::event::CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(**journal, JournalV1::PortentV1(portent::JournalV1::Look { .. })))
+    };
     let linkable = |r: &RefV1| -> bool {
         if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
             return true;
+        }
+        if r.class == ClassV1::Record(copy_record)
+            && matches!(r.generations[..], [g]
+                if records.followed_copies.contains(&(r.object, g)))
+        {
+            return true;
+        }
+        if matches!(r.class, ClassV1::Record(_)) && !r.generations.is_empty() {
+            let mut named = r.generations.iter();
+            if named.all(|&g| departures.epochs.contains(&(r.object, g))) {
+                return true;
+            }
         }
         if l8_bound.contains(&r.object) {
             let Some(span) = projection.last_span(r.object) else {
@@ -3013,6 +3927,10 @@ fn export_versioned(
         };
         if is(MutantV1::L5) {
             return true;
+        }
+        // The caster's look comes right after the row.
+        if matches!(r.class, ClassV1::Event(e) if portent_look(e) && span.start_event > e + 1) {
+            return false;
         }
         if !r.generations.is_empty() {
             return r.generations.iter().all(|&g| g >= span.start_gen);
@@ -3141,7 +4059,6 @@ fn export_versioned(
     };
     // A copy record of a permanent that has left keeps its link while a live
     // reference names the same incarnation: an ability on the stack needs it.
-    let copy_record = copy_record_v1(&tagged);
     let live_copy = |r: &RefV1| {
         r.class == ClassV1::Record(copy_record)
             && refs.iter().any(|(live, region)| {
@@ -3157,6 +4074,9 @@ fn export_versioned(
     waiting_markers.extend(live_ornament_markers_v1(state));
     waiting_markers.extend(live_denial_markers_v1(state, &projection));
     waiting_markers.extend(trigger_sources);
+    if visibility_v2 {
+        waiting_markers.extend(live_route_markers_v1(state, &projection));
+    }
     waiting_markers.append(&mut records.waiting);
     let mut shared_ids: Vec<Option<u32>> = vec![None; records.stand_ins.len()];
     let life_payments = if visibility_v2 {
@@ -3168,6 +4088,7 @@ fn export_versioned(
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
     let mut paid_k = 0u32;
+    let mut lost = departures.unsure.clone();
     {
         let mut resolve = |r: RefV1| -> Result<ResolvedV1, ExportErrorV1> {
             let o = r.object;
@@ -3192,25 +4113,38 @@ fn export_versioned(
                 paid_k += 1;
                 return Ok(Some((id, vec![0; r.generations.len()])));
             }
-            if let ClassV1::Event(e) = r.class {
-                if let Some(&shared) = records.shared.get(&(e, o)) {
-                    let stand_in = &records.stand_ins[shared];
-                    let id = *shared_ids[shared].get_or_insert_with(|| {
-                        let owner = state.objects.get(o).owner;
-                        let def = own_card_v1(state, o);
-                        let id = tomb_base + tombstones.len() as u32;
-                        tombstones.push(template(owner, def, Zone::Command, stand_in.moves));
-                        handles.push(HandleV1::H {
-                            e: e as u32,
-                            j: r.slot,
-                            named: true,
-                        });
-                        id
-                    });
-                    let g = r.generations.iter();
-                    let g = g.map(|g| g.saturating_sub(stand_in.from)).collect();
-                    return Ok(Some((id, g)));
+            // The saved card of a copy names the stand-in too, unless the copy is
+            // linked as it is.
+            let shared = match (r.class, &r.generations[..]) {
+                (ClassV1::Event(e), _) => records.shared.get(&(e, o)).map(|shared| (e, shared)),
+                (ClassV1::Record(record), &[g])
+                    if record == copy_record && !linkable(&r) && !live_copy(&r) =>
+                {
+                    let e = state.engine.event_history.len() + record;
+                    records.shared_copies.get(&(o, g)).map(|shared| (e, shared))
                 }
+                _ => None,
+            };
+            if let Some((e, &shared)) = shared {
+                if departures.moves.contains(&(e, o)) {
+                    lost.insert((e, o));
+                }
+                let stand_in = &records.stand_ins[shared];
+                let id = *shared_ids[shared].get_or_insert_with(|| {
+                    let owner = state.objects.get(o).owner;
+                    let def = own_card_v1(state, o);
+                    let id = tomb_base + tombstones.len() as u32;
+                    tombstones.push(template(owner, def, Zone::Command, stand_in.moves));
+                    handles.push(HandleV1::H {
+                        e: e as u32,
+                        j: r.slot,
+                        named: true,
+                    });
+                    id
+                });
+                let g = r.generations.iter();
+                let g = g.map(|g| g.saturating_sub(stand_in.from)).collect();
+                return Ok(Some((id, g)));
             }
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
@@ -3247,6 +4181,9 @@ fn export_versioned(
                 )),
                 ClassV1::Event(e) | ClassV1::Record(e) => {
                     if let ClassV1::Event(e) = r.class {
+                        if departures.moves.contains(&(e, o)) {
+                            lost.insert((e, o));
+                        }
                         let seen = projection.tracked_across(o, e);
                         // The cast makes a spell that cost X life public right
                         // after its payment. As in the cast receipt, a viewer
@@ -3258,7 +4195,10 @@ fn export_versioned(
                                 crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
                                     if *spell == o
                             );
-                        if !event_kind_ok(e) && !seen && !paid_life {
+                        // After version 1, an unnamed tombstone stands for a
+                        // card that Portent showed to its caster.
+                        let looked = visibility_v2 && portent_look(e);
+                        if !event_kind_ok(e) && !seen && !paid_life && !looked {
                             return Err(refuse(
                                 RefusalCodeV1::R2,
                                 format!(
@@ -3344,6 +4284,13 @@ fn export_versioned(
     if let Some(at) = live_offer {
         tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
             tagged["stack"][state.stack.len() - 1].clone();
+    }
+    past_rows::restore_discards(&mut tagged, discards)?;
+    if let Some(places) = &unread {
+        restore_unread_v1(&mut tagged, places)?;
+        if !lost.is_empty() && trigger_reads_v1(state, places, &lost, &departures) {
+            return Err(refuse(RefusalCodeV1::R1, R1_UNREAD_DEPARTURE_DETAIL));
+        }
     }
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
@@ -3539,7 +4486,14 @@ fn export_versioned(
         });
     }
     for (i, f) in fills.iter().enumerate() {
-        if let FillV1::KnownName(_) = f {
+        if let FillV1::Pin { object, .. } = f {
+            if let Some(&g) = known_pins.get(object) {
+                hand_knowledge[v.index()][opp.index()].push(HandKnowledgeEntry {
+                    object: ObjectId(slot_id[i]),
+                    zone_change_count: phi(*object, g).unwrap_or(1),
+                });
+            }
+        } else if let FillV1::KnownName(_) = f {
             hand_knowledge[v.index()][opp.index()].push(HandKnowledgeEntry {
                 object: ObjectId(slot_id[i]),
                 zone_change_count: 1,
@@ -3564,6 +4518,7 @@ fn export_versioned(
         .collect();
     let next = rank.len() as u64 + 1;
     rewrite_timestamps(&mut tagged, &rank)?;
+    past_rows::unname_rows(&mut tagged);
     tagged["engine"]["next_effect_timestamp"] = json!(next);
 
     // Step 11: static assertions, then the canonical state.
@@ -3701,9 +4656,13 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
 /// rows at every step. A game in which they don't agree would stop, so refuse
 /// to export it.
 fn record_assertions_v1(out: &GameState) -> Result<(), ExportErrorV1> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry;
     use crate::eternal_vintage_e7b_v1::minsc;
     use crate::source_power_activation_v1::bombardment;
     crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)?;
+    if meddling_mage_entry::requires_successor(out) {
+        meddling_mage_entry::validate_retained(out).map_err(record_refusal_v1)?;
+    }
     crate::fixed_source_damage_v3::validate_state(out).map_err(record_refusal_v1)?;
     for row in waiting_rows_v1(out) {
         if bombardment::selected(out, row) {
@@ -3755,6 +4714,7 @@ pub(crate) fn batch_twin_v1(
     state: &GameState,
     projection: &ProjectionV1,
     bounds: &[usize],
+    decklists: [&[u16]; 2],
     object: ObjectId,
     generations: &[u32],
 ) -> Option<(u32, usize, Zone, ObjectId)> {
@@ -3776,6 +4736,28 @@ pub(crate) fn batch_twin_v1(
             }
             lapsed = !end.split;
             let batch = projection.batch_of(bounds, end.item);
+            // A card can leave the same zone twice with a hidden move in
+            // between. If its owner has two copies, the viewer cannot tell
+            // that the earlier departure was this card's. Treat it just like
+            // the departure of the other copy. A public split alone doesn't
+            // break tracking, and a decision separates the batches.
+            if track.spans.iter().any(|earlier| {
+                earlier.end.is_some_and(|e| {
+                    e.item < span.start_item
+                        && e.from == end.from
+                        && projection.batch_of(bounds, e.item) == batch
+                        && projection
+                            .lapse_after(object, earlier)
+                            .is_some_and(|lost| lost.item < span.start_item)
+                })
+            }) && decklists[o.owner.index()]
+                .iter()
+                .filter(|&&d| card_name(d) == name)
+                .nth(1)
+                .is_some()
+            {
+                return Some((g, end.item, end.from, object));
+            }
             let twin = projection.objects.iter().enumerate().find(|(i, other)| {
                 let id = ObjectId(*i as u32);
                 let other_obj = state.objects.get(id);
@@ -3913,9 +4895,14 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
         if *region != "live" {
             continue;
         }
-        let Some((g, item, from, twin)) =
-            batch_twin_v1(state, &projection, &bounds, r.object, &r.generations)
-        else {
+        let Some((g, item, from, twin)) = batch_twin_v1(
+            state,
+            &projection,
+            &bounds,
+            input.decklists,
+            r.object,
+            &r.generations,
+        ) else {
             continue;
         };
         let o = state.objects.get(r.object);
@@ -4188,24 +5175,6 @@ fn lost_equal_card_v1(
     })
 }
 
-/// The events in `event_log`, by their place, that made a permanent which is
-/// still on the battlefield. The engine hasn't read this log yet: Phantasmal
-/// Image's choice what to copy and "enters" abilities wait in it.
-fn unread_entries_v1(state: &GameState) -> BTreeSet<usize> {
-    use crate::event::CommittedEvent as E;
-    let mut last_move = BTreeMap::new();
-    for (at, event) in state.engine.event_log.iter().enumerate() {
-        if let E::ZoneChange { object, .. } | E::CreateToken { object, .. } = event {
-            last_move.insert(*object, at);
-        }
-    }
-    last_move
-        .into_iter()
-        .filter(|&(object, _)| state.objects.get(object).zone == Zone::Battlefield)
-        .map(|(_, at)| at)
-        .collect()
-}
-
 /// Fields rebuilt by the export instead of rewritten.
 const REBUILT_V1: &[&str] = &["objects", "library_knowledge", "hand_knowledge"];
 
@@ -4219,13 +5188,6 @@ fn rewrite_state(
     let copied = copy_record_field_v1(state).is_some();
     let copies = COPY_RECORDS_V1
         .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
-    // Both players see such a permanent, so the entry names it as it is now.
-    // A game without a copy keeps the placeholder there.
-    let entries = if copied {
-        unread_entries_v1(state)
-    } else {
-        BTreeSet::new()
-    };
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
@@ -4288,17 +5250,9 @@ fn rewrite_state(
                     }
                 } else if ek == "event_log" {
                     if let Some(events) = ef.as_array_mut() {
-                        for (at, event) in events.iter_mut().enumerate() {
+                        for event in events.iter_mut() {
                             walker.slot = 0;
-                            walker.membership = entries.contains(&at);
-                            let class = if walker.membership {
-                                ClassV1::Live
-                            } else {
-                                ClassV1::Record(record)
-                            };
-                            let walked = walker.walk(event, class, "event_log");
-                            walker.membership = false;
-                            walked?;
+                            walker.walk(event, ClassV1::Record(record), "event_log")?;
                             record += 1;
                         }
                     }
