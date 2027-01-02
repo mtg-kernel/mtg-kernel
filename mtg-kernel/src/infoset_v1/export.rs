@@ -838,6 +838,53 @@ fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut Projectio
     });
 }
 
+/// An aborted cast advances the native generation twice without a committed
+/// move. If a card of that name returns to hand and a copy leaves it again,
+/// the opponent cannot tell which copy's generations are ahead of the walk.
+/// Keep old rows of that name for the reveal rule in both games.
+fn uncertain_returns_v1(
+    input: &ExportInputV1<'_>,
+    projection: &ProjectionV1,
+    evidence: Option<&RevealEvidenceV4>,
+) -> BTreeSet<&'static str> {
+    let deck = input.decklists[input.viewer.opponent().index()];
+    let mut names = BTreeSet::new();
+    for &def in &projection.revealed {
+        let name = card_name(def);
+        let same = |&&(_, d): &&(usize, u16)| card_name(d) == name;
+        let Some(&(entered, _)) = projection.entries.iter().find(same) else {
+            continue;
+        };
+        if projection
+            .departures
+            .iter()
+            .rev()
+            .find(same)
+            .is_some_and(|&(left, _)| left > entered)
+            && deck
+                .iter()
+                .filter(|&&d| card_name(d) == name)
+                .nth(1)
+                .is_some()
+        {
+            names.insert(name);
+        }
+    }
+    // V4 already narrowed the reveals to possible eventless moves. Older
+    // modes can exclude an ordinary bounce when the transcript proves it.
+    if evidence.is_none() && !names.is_empty() {
+        if let Ok(proof) = reveal_evidence_v4(input, RevealSourceV4::State) {
+            names.retain(|&name| {
+                proof
+                    .possible_eventless_moves
+                    .iter()
+                    .any(|&d| card_name(d) == name)
+            });
+        }
+    }
+    names
+}
+
 /// The public return of a waiting source supplies one name in hand.
 /// A later unidentified put-back or same-name departure breaks this
 /// proof. Never consult the actual occupants of the hidden hand.
@@ -3217,7 +3264,12 @@ fn export_canonical(
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
-    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
+    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref());
+    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged, |id| {
+        !uncertain.is_empty()
+            && state.objects.get(id).owner == opp
+            && uncertain.contains(card_name(own_card_v1(state, id)))
+    });
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));

@@ -1318,3 +1318,105 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
         }
     }
 }
+
+/// A failed payment returns the first copy without a committed move. Cast
+/// it, bounce it, then discard it or the other copy at cleanup.
+fn withdrawn_cleanup(
+    me: PlayerId,
+    name: &str,
+    other_copy: bool,
+    other_hand: bool,
+) -> (GameState, [Vec<u16>; 2]) {
+    let chain = "Chain of Vapor";
+    let mut mine = ["Forest"; 12];
+    mine[..3].copy_from_slice(&[name, chain, BOLT]);
+    mine[if other_copy { 3 } else { 11 }] = name;
+    let mut theirs = ["Island"; 12];
+    theirs[if other_hand { 4 } else { 11 }] = "Mountain";
+    let (mut game, lists) = deal(me, &mine, &theirs);
+    let first = in_hand(&game, me, name);
+    // Remove the mana between announcement and payment so that the
+    // engine takes back the cast and publishes the hand reveal itself.
+    let blue = [(ManaColor::U, 1)];
+    let mana = if name == TALENT { &blue } else { &ONE };
+    float(&mut game, me, mana);
+    let before = game.objects.get(first).zone_change_count;
+    act(&mut game, Action::CastSpell(first)).unwrap();
+    game.players[me.index()].mana_pool.fill(0);
+    settle(&mut game, &[]);
+    assert_eq!(game.objects.get(first).zone, Zone::Hand);
+    assert_eq!(game.objects.get(first).zone_change_count, before + 2);
+    cast(&mut game, me, first, mana, &[]);
+    let path = if name == TALENT {
+        let bolt = in_hand(&game, me, BOLT);
+        put(&mut game, bolt, Zone::Graveyard);
+        let cost = [(ManaColor::U, 1), (ManaColor::C, 3)];
+        activate(&mut game, me, first, &cost, &[bolt]);
+        "/standard_v1/class_levels"
+    } else {
+        "/eternal_v1/lurrus/needle_names"
+    };
+    let bounce = in_hand(&game, me, chain);
+    cast(&mut game, me, bounce, &blue, &[first]);
+    assert_eq!(game.objects.get(first).zone, Zone::Hand);
+    for _ in 0..4 {
+        propose_and_commit(&mut game, ProposedEvent::draw(me));
+    }
+    assert_eq!(game.players[me.index()].hand.len(), 8);
+    let discard = all_in_hand(&game, me, name)
+        .into_iter()
+        .find(|&id| (id != first) == other_copy)
+        .unwrap();
+    for _ in 0..60 {
+        let decision = advance_until_decision(&mut game);
+        if matches!(decision, Decision::Discard { count: 1, .. }) {
+            assert_eq!(game.step, crate::state::Step::Cleanup);
+            act(&mut game, Action::Discard(vec![discard])).unwrap();
+            break;
+        }
+        act(&mut game, reply(&decision, &[])).unwrap();
+    }
+    assert_eq!(game.objects.get(discard).zone, Zone::Graveyard);
+    assert_eq!(rows_at(&game, path), 1);
+    (game, lists)
+}
+
+#[test]
+fn issue1750_a_withdrawn_cast_hides_the_second_copy_at_cleanup() {
+    for me in BOTH {
+        for name in ["Pithing Needle", TALENT] {
+            let (first, lists) = withdrawn_cleanup(me, name, false, false);
+            let second = withdrawn_cleanup(me, name, true, false).0;
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{name}, {me:?}, {mode}");
+                for game in [&first, &second] {
+                    let out = export(&token_input(game, me.opponent(), &lists));
+                    if name == TALENT && mode == "v1" {
+                        assert_export_refused(
+                            out,
+                            RefusalCodeV1::R2,
+                            &format!("{UNNAMED}`class_levels`"),
+                            &at,
+                        );
+                    } else {
+                        assert_export_refused(
+                            out,
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &at,
+                        );
+                    }
+                }
+            }
+            // The owner sees the other copy in hand. Hold that fact fixed
+            // and swap a land between the opponent's hand and library.
+            for (other, game) in [(false, &first), (true, &second)] {
+                let alternate = withdrawn_cleanup(me, name, other, true).0;
+                for (mode, export) in EXPORT_MODES {
+                    let read = |state| export(&token_input(state, me, &lists)).map(|out| out.bytes);
+                    assert!(read(game) == read(&alternate), "{name}, {me:?}, {mode}");
+                }
+            }
+        }
+    }
+}
