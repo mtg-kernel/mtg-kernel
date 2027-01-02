@@ -2439,6 +2439,34 @@ fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     links
 }
 
+/// Keep the released Pauper encoding when no waiting permanent needs a
+/// link. For example, draws before Brainstorm's choice and a creature
+/// returned by Snap without a leave trigger need no new handles. The larger
+/// catalogs also have copies and abilities that watch other permanents leave.
+fn needs_unread_links_v1(state: &GameState) -> bool {
+    use crate::event::CommittedEvent as E;
+    use crate::trigger::{battlefield_entry_object, triggers_for, TriggerCondition};
+
+    cfg!(feature = "standard-magezero-fixtures")
+        || state.engine.event_log.iter().any(|event| match event {
+            E::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Hand,
+                object,
+                ..
+            } if (object.0 as usize) < state.objects.len() => {
+                triggers_for(state.objects.get(*object).card_def)
+                    .iter()
+                    .any(|ability| ability.condition == TriggerCondition::LeftBattlefield)
+            }
+            E::ZoneChange {
+                from: Zone::Battlefield,
+                ..
+            } => true,
+            _ => battlefield_entry_object(event).is_some(),
+        })
+}
+
 /// Where each event of `event_log` stands in the history. The engine hasn't
 /// read these events yet: triggers wait in them, and Phantasmal Image's choice
 /// what to copy. It writes them to both lists in the same order, and the
@@ -2977,18 +3005,18 @@ fn export_canonical(
         } else {
             Vec::new()
         };
-        // The unread events come back at the end, from the finished history.
-        // Version 1 keeps placeholders in all of them.
-        let unread = if visibility_v2 {
-            let places = unread_rows_v1(state)?;
+        // Check the history even when the released placeholders suffice.
+        // Only linked events come back at the end from the finished history.
+        let unread = visibility_v2
+            .then(|| unread_rows_v1(state))
+            .transpose()?
+            .filter(|_| needs_unread_links_v1(state));
+        if let Some(places) = &unread {
             if let Some(events) = tagged["engine"]["event_log"].as_array_mut() {
                 let mut place = places.iter();
                 events.retain(|_| matches!(place.next(), Some(None)));
             }
-            Some(places)
-        } else {
-            None
-        };
+        }
         Ok((tagged, live_offer, detached_receipts, discards, unread))
     };
     let prepared = prepared();
