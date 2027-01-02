@@ -51,19 +51,6 @@ back.
     - base: `9718d841dbabcee0a1f3a346cfabca4adfc8a3b4cb80428751d09e5e989f4c61`
     - rules 97: `20e767e08470482af26b0d33706cd8f9d9ed38785f9bbd38748e4e17d4df3064`
 
-- **Mox Diamond** (#1764), both `tinker-mox-diamond-without-lands-p0` and
-  `tinker-mox-diamond-without-lands-p1`. Steps 0 through 3 are unchanged.
-  At step 4 the chooser sees the selected card in the library without its
-  position. After the player declines, the card has moved directly to the
-  graveyard before Tinker finishes. At step 5 the graveyard therefore has
-  Mox Diamond before Tinker. All five scorers still encode.
-  - Step 4
-    - Base `0015e362881b54085dc4750a0c53a68f6431cc2d237cde35ed7819bc4ee7b45c`
-    - Updated `86b34f1a0967c6f38abe52bd7858dd7a3f38d8a1d16da9d54bc1b1a3ef31e085`
-  - Step 5
-    - Base `87334ff0ea96041a3e2a18194c15d49ba249e6ed90cea40f4a5b94fbd1b24279`
-    - Updated `4e55d84943d93d041cabfa034507dd31241e9bb432d98f6efdc9288fbbc4d944`
-
 ## Regenerating
 
 1. On the candidate, run the action-coverage suite with

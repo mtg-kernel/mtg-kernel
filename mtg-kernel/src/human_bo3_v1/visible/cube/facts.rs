@@ -503,14 +503,7 @@ fn options(menu: &CubeMenu<'_>, action: &A, handles: &Handles) -> Option<Vec<Str
     else {
         return None;
     };
-    // Tinker has selected this card from the library. The chooser already
-    // knows it, but it has no battlefield handle until the discard is paid.
-    let selected_mox = source.zone == Zone::Library
-        && source.owner == *actor
-        && crate::copy_entry_v1::printed_mox_menu(state).is_some_and(|menu| {
-            menu.physical.source.0 == source.arena_id && PlayerSeatV1::from(menu.player) == *actor
-        });
-    if handles.get(source).is_err() || (source.zone == Zone::Library && !selected_mox) {
+    if handles.get(source).is_err() || source.zone == Zone::Library {
         return None;
     }
     // V4 binds a pending effect to its public source at activation or

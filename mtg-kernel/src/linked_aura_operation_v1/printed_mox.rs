@@ -1,5 +1,5 @@
-//! The printed Mox uses the same discard menu and operation replay as a
-//! copy. No permanent, zone change or trigger exists at the checkpoint.
+//! Pre-entry discards use the same menu and operation replay as a copy.
+//! Library entries still ask on the battlefield (#1764).
 use super::*;
 use crate::copy_entry_v1::{mox_options, EntryAnswer, Requirement};
 use crate::ids::ObjectId;
@@ -15,7 +15,7 @@ pub(super) fn waiting(state: &GameState) -> bool {
     if !cfg!(feature = "eternal-fixtures") {
         return false;
     }
-    use crate::effect::{EffectFrame, EffectOp, LibrarySearchDestinationV1, PendingEffectChoice};
+    use crate::effect::{EffectOp, PendingEffectChoice};
     use crate::eternal_cards_v1::EternalOpV1;
     use crate::eternal_legacy_e5b_v1::E5bOpV1;
     use crate::eternal_legacy_e8a_v1::E8aOpV1;
@@ -34,7 +34,7 @@ pub(super) fn waiting(state: &GameState) -> bool {
         state
             .objects
             .try_get(id)
-            .is_some_and(|card| definition(card.card_def))
+            .is_some_and(|card| card.zone != Zone::Library && definition(card.card_def))
     };
     let target = |t: &Target| matches!(t, Target::Object(id) if mox(*id));
     if let Some(row) = state.stack.last() {
@@ -56,16 +56,7 @@ pub(super) fn waiting(state: &GameState) -> bool {
     let Some(pending) = state.engine.pending_effect.as_ref() else {
         return false;
     };
-    // The last pick clears the choice. On the next advance Tinker and
-    // Urza's Saga move the selected card from the saved search frame.
     matches!(
-        pending.frames.last(),
-        Some(EffectFrame::SearchLibraryCardsToDestination {
-            destination: LibrarySearchDestinationV1::Battlefield { .. },
-            selected,
-            ..
-        }) if selected.iter().any(|card| mox(card.object))
-    ) || matches!(
         pending.choice.as_ref(),
         Some(PendingEffectChoice::SelectTargets { selected, legal, .. })
             if selected.iter().chain(legal).any(|candidate| target(&candidate.target))
@@ -149,7 +140,10 @@ pub(super) fn prepare(state: &mut GameState, events: &mut [ProposedEvent]) -> bo
         let Some(card) = state.objects.try_get(id) else {
             continue;
         };
-        if card.zone == Zone::Battlefield || !definition(card.card_def) {
+        // Another entrant can own the replay. Even then a library Mox
+        // must wait for its public battlefield row. FlatV9 has no way to
+        // name a printed card after the search without giving its position.
+        if matches!(card.zone, Zone::Battlefield | Zone::Library) || !definition(card.card_def) {
             continue;
         }
         let physical = AbilitySourceContractV4::capture(state, id);

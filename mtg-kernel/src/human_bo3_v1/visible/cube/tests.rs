@@ -740,12 +740,8 @@ fn issue1764_tinker_finishes_before_the_battlefield_mox_menu() {
             assert!(state.engine.pending_effect.is_none());
             assert!(crate::copy_entry_v1::printed_mox_menu(&state).is_none());
             for viewer in [actor, actor.opponent()] {
-                assert!(
-                    crate::rl::policy_observation_extensions_cube_v1(&state, viewer)
-                        .unwrap()
-                        .decision_local_library
-                        .is_none()
-                );
+                let view = crate::rl::policy_observation_extensions_cube_v1(&state, viewer);
+                assert!(view.unwrap().decision_local_library.is_none());
             }
             check_mox_actions(state, mox, land);
         }

@@ -52,6 +52,8 @@ use serde_json::{json, Value};
 /// creature, and Titania, Protector of Argoth makes an Elemental for a land
 /// side that dies (#1823 in part). Mox Diamond asks for a land before entry.
 /// Without a discard it goes straight to the graveyard (#1764 in part).
+/// A Mox put onto the battlefield from a library by Tinker, Urza's Saga
+/// or another effect still enters and leaves if the player declines.
 /// Token copies can still ask after entry, as can a Mox that became a
 /// creature and returns from Palace Jailer or Parallax Wave. Returns from
 /// Banishing Light or Pinnacle Starcage also ask after entry, including when
