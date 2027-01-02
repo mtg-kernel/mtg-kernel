@@ -436,9 +436,10 @@ fn issue1731_the_image_keeps_both_entry_triggers_behind_two_legend_choices() {
 }
 
 /// `own` has entered as the first copy of the game, and `me` has to choose what
-/// it copies. The first choice is `donor`: their own card in `from`, or a
-/// creature that the opponent puts in with it by Show and Tell. Their `others`
-/// were in play before.
+/// it copies. The first choice is `donor`, their own card in `from`. From the
+/// hand, `donor` is a creature that the opponent puts in with it by Show and
+/// Tell, and the first choice is the first of `others` (614.12a). Their
+/// `others` were in play before.
 fn first_copy_question(
     me: PlayerId,
     own: &str,
@@ -529,8 +530,8 @@ fn issue1731_a_creature_in_play_still_triggers_on_a_first_copy() {
 
 #[test]
 fn issue1731_a_creature_that_enters_with_a_first_copy_still_triggers() {
-    let [image, inspector] = ["Phantasmal Image", "Thraben Inspector"];
-    check_first_copy(image, inspector, Zone::Hand, &[], &[inspector, inspector]);
+    let [image, inspector, strix] = ["Phantasmal Image", "Thraben Inspector", "Baleful Strix"];
+    check_first_copy(image, inspector, Zone::Hand, &[strix], &[strix, inspector]);
 }
 
 /// Five cards that ask while they handle hidden cards.
