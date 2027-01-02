@@ -939,7 +939,10 @@ fn unmatched_returns_v1(
         if card.owner != input.viewer.opponent() || !card.is_physical_card() {
             continue;
         }
-        if let Some(count) = returns.get_mut(&own_card_v1(input.state, *object)) {
+        // The reducer uses the first definition with this exact public name.
+        let name = card_name(own_card_v1(input.state, *object));
+        let printing = crate::card_def::card_id_by_name(name);
+        if let Some(count) = printing.and_then(|def| returns.get_mut(&def)) {
             *count = count.saturating_sub(1);
         }
     }
