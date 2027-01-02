@@ -251,9 +251,8 @@ fn issue1677_reflection_of_kiki_jiki_copies_the_ward_of_a_disguised_creature() {
 
         let token = reflect(&mut state, player, fable, original);
         let opponent = player.opponent();
-        let seen = |game: &GameState| {
-            rl::observe_v2(game, &HarnessSurfaceV2::new(), opponent, 0).unwrap()
-        };
+        let seen =
+            |game: &GameState| rl::observe_v2(game, &HarnessSurfaceV2::new(), opponent, 0).unwrap();
         assert_eq!(seen(&state), seen(&other));
         assert_disguised(&state, original, player);
 
