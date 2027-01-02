@@ -42,15 +42,16 @@ use serde_json::{json, Value};
 /// paid before (#1607). Their echo can still be paid after the creature has
 /// left, for example to Wirewood Symbiote, and declining it doesn't touch the
 /// creature if it has come back since (#1679 in part). The rest is about
-/// exported games. If the casts of two different cards were taken back, more
-/// exports for the other player are refused, because they could show which of
-/// two equal cards was cast later (#1750 in part). In export versions 2 to 4,
-/// the waiting draw of Curie, Emergent Intelligence survives her removal, a
-/// Circle of Protection still prevents damage from the permanent that the
-/// chosen spell became (#1770 in part), Show and Tell and Reanimate can be
-/// exported while the first Phyrexian Metamorph asks what to copy (#1728 and
-/// #1729 in part), and so can games with seven more records of Standard cards,
-/// such as the last charge of Reckoner Bankbuster (#1732 in part).
+/// exported games. If the casts of two different cards were taken back, an
+/// export that is made with a reveal transcript no longer shows which of two
+/// equal cards was cast later: it is refused for both (#1750 in part). In
+/// export versions 2 to 4, the waiting draw of Curie, Emergent Intelligence
+/// survives her removal, a Circle of Protection still prevents damage from the
+/// permanent that the chosen spell became (#1770 in part), Show and Tell and
+/// Reanimate can be exported while the first Phyrexian Metamorph asks what to
+/// copy (#1728 and #1729 in part), and so can games with seven more records of
+/// Standard cards, such as the last charge of Reckoner Bankbuster (#1732 in
+/// part).
 ///
 /// 102 corrects land types, echo, copies of face-down creatures, deaths that
 /// happen together and exported games. Magus of the Moon and Harbinger of
