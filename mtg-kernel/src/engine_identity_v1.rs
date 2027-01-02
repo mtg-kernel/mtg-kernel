@@ -25,40 +25,35 @@ use serde_json::{json, Value};
 /// Crowns. A land that loses all abilities keeps a type that was set but
 /// can't tap for its mana, such as Dryad Arbor under a Moon or an animated
 /// Multiversal Passage, both beside Dress Down. Valgavoth's Lair that entered
-/// under such a creature, which was cast, asks for a color when the creature
-/// leaves without its abilities, no longer as soon as it loses them (#1451 in
-/// part). If echo can be paid only with mana that deals damage to the player,
-/// the player is asked which permanent to tap for it, with sacrificing as
-/// the last answer, and can still decline after each tap. Multani's Acolyte
-/// with a Forest and a Yavimaya Coast is an example. Where that question
-/// is asked, the first answer now means a tap and not "pay", so recorded
-/// answers must not be used again. A game saved at the old question on such
-/// a board is refused, and so are its player exports. The Premodern line
-/// server names its profile v2 and refuses v1 (#1793 in part). Phantasmal
-/// Image can copy a creature that is face down through manifest or morph, and
-/// so can a Phyrexian Metamorph that wasn't cast. The copy is a face-up 2/2
-/// creature without a name: Pithing Needle can't name "Face-down creature",
-/// and views show an empty name. Player exports are refused after such a
-/// Metamorph copied one (#1676 in part, #1677 in part). If permanents leave
-/// together because of state-based actions, it is settled before the first
-/// one leaves which of them still have their abilities: a creature that
-/// Tishana's Tidebinder had stripped of its abilities doesn't trigger if
-/// both die together (#1796). If Cloak and Dagger, Entwined, Brutal Cathar or
+/// under such a creature, which was cast, no longer asks for a color as soon as
+/// the creature loses its abilities, but it can still ask later, for example
+/// when the creature leaves (#1451 in part). If echo can be paid only with mana
+/// that deals damage to the player, the player is asked which permanent to tap
+/// for it, with sacrificing as the last answer, and can still decline after
+/// each tap. Multani's Acolyte with a Forest and a Yavimaya Coast is an
+/// example. Where that question is asked, the first answer now means a tap and
+/// not "pay", so recorded answers must not be used again. A game saved at the
+/// old question on such a board is refused, and so are its player exports. The
+/// Premodern line server names its profile v2 and refuses v1 (#1793 in part).
+/// Phantasmal Image can copy a creature that is face down through manifest or
+/// morph, and so can a Phyrexian Metamorph that wasn't cast. The copy is a
+/// face-up 2/2 creature without a name: Pithing Needle can't name "Face-down
+/// creature", and views show an empty name. Player exports are refused after
+/// such a Metamorph copied one (#1676 in part, #1677 in part). If permanents
+/// leave together because of state-based actions, it is settled before the
+/// first one leaves which of them still have their abilities: a creature that
+/// Tishana's Tidebinder had stripped of its abilities doesn't trigger if both
+/// die together (#1796). If Cloak and Dagger, Entwined, Brutal Cathar or
 /// Lagrella, the Magpie dies while it holds Meddling Mage in exile, the other
-/// creatures that die with it still die, and the game goes on after the name
-/// is chosen. If a player loses in the same check, the game ends without that
-/// question. While a permanent holds the Mage like this, a Mox Diamond that
-/// became a creature and returns because Lagrella or Cloak and Dagger died in
-/// combat asks for a land before entry, not after it. It asks even if a player
-/// has just lost, and before the Mage if both return together, whoever's turn
-/// it is. A game saved at another entry question, such as Mox Diamond's, in a
-/// check in which a player also loses is refused if a permanent holds the Mage
-/// (#1945 in part). The rest is about exported games. A cast that was taken
-/// back is no longer confused with a card that the opponent only revealed,
-/// for example to Duress, so two Pithing Needles stay alike in more exports,
-/// and where they can't, the export is refused (#1750 in part). A trigger of
-/// Halana and Alena that isn't on the stack yet also keeps their last power
-/// (#1770 in part).
+/// creatures that die with it still die, and the game goes on after the name is
+/// chosen. If a player loses in the same check, the game ends without that
+/// question. A game saved at another entry question, in a check in which a
+/// player also loses, can be refused if a permanent holds the Mage (#1945 in
+/// part). The rest is about exported games. A cast that was taken back is no
+/// longer confused with a card that the opponent only revealed, for example to
+/// Duress, so two Pithing Needles stay alike in more exports, and where they
+/// can't, the export is refused (#1750 in part). A trigger of Halana and Alena
+/// that isn't on the stack yet also keeps their last power (#1770 in part).
 ///
 /// 101 corrects costs, targets, double-faced cards, Mox Diamond and exported
 /// games. Casualty, bargain and blight accept each payment that the game
