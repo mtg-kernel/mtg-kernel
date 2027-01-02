@@ -1421,19 +1421,21 @@ fn live_cast_receipt_v1(
     same_cast.then_some(receipt_at)
 }
 
-/// Show and Tell and Animate Dead prove their own cast again: Show and Tell
-/// when it resolves, Animate Dead once it has entered. The receipt comes just
+/// Show and Tell, Animate Dead and Reanimate targeting a Metamorph prove
+/// their own cast again during resolution or entry. The receipt comes just
 /// before the spell's span, so the usual rule doesn't link it. The waiting
 /// spell already shows everything this link shows.
 fn live_cast_receipts_v1<'a>(
     state: &'a GameState,
     projection: &'a ProjectionV1,
 ) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::resolving_copy_waiting;
     waiting_rows_v1(state)
         .filter(|row| row.kind == StackItemKind::Spell && !row.is_copy)
         .filter(|row| {
             let name = card_name(state.objects.get(row.source).card_def);
             matches!(name, "Show and Tell" | "Animate Dead")
+                || (name == "Reanimate" && resolving_copy_waiting(state, row))
         })
         .filter_map(|row| {
             let item = row.v4.stack_item_id;
@@ -2890,18 +2892,18 @@ fn export_versioned(
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
         .as_deref();
-    let hand_choice = pending.and_then(|pending| {
-        use crate::linked_aura_operation_v1::GeneralChoiceV36;
-        match &pending.choice {
-            GeneralChoiceV36::ShowAndTellV1 { choice, .. }
-                if visibility_v2 && choice.physical.is_none() =>
-            {
-                Some((pending, choice.player))
-            }
-            _ => None,
+    use crate::linked_aura_operation_v1::{GeneralAnswerV36, GeneralChoiceV36};
+    let replay = pending.filter(|pending| match &pending.choice {
+        GeneralChoiceV36::ShowAndTellV1 { .. } => pending.answers.iter().all(|answer| {
+            matches!(answer, GeneralAnswerV36::ShowAndTellV1 { choice, .. }
+                if choice.physical.is_none())
+        }),
+        GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. } => {
+            pending.answers.is_empty() && card_name(choice.producer.card_def) == "Reanimate"
         }
+        _ => false,
     });
-    if let Some((pending, chooser)) = hand_choice {
+    if let Some(pending) = replay.filter(|_| visibility_v2) {
         crate::linked_aura_operation_v1::validate(state).map_err(record_refusal_v1)?;
         // Project the world before resolution. The live checkpoint
         // contains both hands, the earlier player's private answer
@@ -2914,7 +2916,7 @@ fn export_versioned(
             marks: input.marks,
         };
         let mut out = export_canonical(&origin, options, true, recovery_v3, reveal_source)?;
-        replay_show_choice(&mut out, pending, chooser, input.viewer).map_err(record_refusal_v1)?;
+        replay_entry_choice(&mut out, pending, input.viewer).map_err(record_refusal_v1)?;
         let labels: Vec<_> = out.handles.iter().map(HandleV1::label).collect();
         out.bytes = canonical_bytes_with_schema(&out.state, &labels, out.schema);
         out.sha256 = format!("{:x}", Sha256::digest(&out.bytes));
@@ -2926,10 +2928,18 @@ fn export_versioned(
 /// The choice itself proves an eligible card exists. If sorting the
 /// unknown pool put every such card in the library, exchange just two
 /// ordinary refill slots. Never move a known name, a pin or a tracked card.
-fn ensure_show_menu(out: &mut InfosetV1, player: PlayerId) -> Result<(), String> {
+fn ensure_show_menu(
+    out: &mut InfosetV1,
+    player: PlayerId,
+    revealed: Option<u16>,
+) -> Result<(), String> {
     use crate::eternal_cards_v1::e3::{show_and_tell_cards, show_and_tell_eligible};
     let state = &mut out.state;
-    if !show_and_tell_cards(state, player).is_empty() {
+    let matches = |id| revealed.is_none_or(|def| state.objects.get(id).card_def == def);
+    if show_and_tell_cards(state, player)
+        .iter()
+        .any(|c| matches(c.object))
+    {
         return Ok(());
     }
     let free = |id: ObjectId| {
@@ -2946,6 +2956,7 @@ fn ensure_show_menu(out: &mut InfosetV1, player: PlayerId) -> Result<(), String>
     let hand = zones.hand.iter().copied().find(|&id| free(id));
     let library = zones.library.iter().copied().find(|&id| {
         free(id)
+            && matches(id)
             && show_and_tell_eligible(
                 &crate::card_def::CARD_DEFS[state.objects.get(id).card_def as usize],
             )
@@ -2961,20 +2972,37 @@ fn ensure_show_menu(out: &mut InfosetV1, player: PlayerId) -> Result<(), String>
 }
 
 /// Let the engine issue its own checkpoint in the projected game. The
-/// active player chooses first if eligible. Reapply only the viewer's own
-/// answer, otherwise decline. An empty projected menu is skipped as usual.
-fn replay_show_choice(
+/// earlier hand answer stays private until both players have answered.
+/// At the copy question the entrants have been revealed, but the identity
+/// of a particular copy in the opponent's hand is still private.
+fn replay_entry_choice(
     out: &mut InfosetV1,
     pending: &crate::eternal_sideboard_s1b_v1::meddling_mage_entry::CheckpointV1,
-    chooser: PlayerId,
     viewer: PlayerId,
 ) -> Result<(), String> {
-    use crate::engine::{advance_until_decision, step, Action, Decision};
+    use crate::engine::{advance_until_decision, step, Action};
     use crate::linked_aura_operation_v1::{
         self as linked, GeneralAnswerV36, GeneralChoiceV36, OperationV1,
     };
-    if chooser != viewer {
-        ensure_show_menu(out, chooser)?;
+    let hand = match &pending.choice {
+        GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none() => {
+            Some(choice.player)
+        }
+        _ => None,
+    };
+    let selected = |player| {
+        pending.answers.iter().find_map(|answer| match answer {
+            GeneralAnswerV36::ShowAndTellV1 { choice, selected } if choice.player == player => {
+                *selected
+            }
+            _ => None,
+        })
+    };
+    let opponent = viewer.opponent();
+    if hand == Some(opponent) {
+        ensure_show_menu(out, opponent, None)?;
+    } else if let Some(shown) = selected(opponent).filter(|_| hand.is_none()) {
+        ensure_show_menu(out, opponent, Some(shown.card_def))?;
     }
     let state = &mut out.state;
     match &pending.operation {
@@ -2983,27 +3011,37 @@ fn replay_show_choice(
             crate::engine::issue_standing_decision_v1(state)?;
             step(state, Action::Pass)?;
         }
-        _ => return Err("Show and Tell did not start with priority passing".into()),
+        _ => return Err("the entry did not start with priority passing".into()),
     }
-    let first = advance_until_decision(state);
-    if matches!(first, Decision::ChooseEffectTargets { player, .. } if player == state.active_player && player != chooser)
-    {
-        let selected = match pending.answers.as_slice() {
-            [GeneralAnswerV36::ShowAndTellV1 { choice, selected }] if choice.player == viewer => {
-                selected.map(|source| source.source)
-            }
-            _ => None,
+    advance_until_decision(state);
+    for _ in 0..2 {
+        let current = &state.engine.linked_aura_operation_v1.pending_meddling_mage_v1;
+        let Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. }) =
+            current.as_ref().map(|p| &p.choice)
+        else {
+            break;
         };
-        let action = match selected {
-            Some(id) => {
+        if choice.physical.is_some() || hand == Some(choice.player) {
+            break;
+        }
+        let action = match selected(choice.player) {
+            Some(own) if choice.player == viewer => {
                 let slot = out
                     .tracked_natives
                     .iter()
-                    .position(|&native| native == id)
+                    .position(|&native| native == own.source)
                     .ok_or("Show and Tell lost the viewer's card")?;
                 Action::ChooseEffectTarget(Target::Object(ObjectId(slot as u32)))
             }
-            None => Action::FinishEffectSelection,
+            Some(shown) if hand.is_none() => {
+                let card = choice
+                    .candidates
+                    .iter()
+                    .find(|card| card.card_def == shown.card_def)
+                    .ok_or("Show and Tell lost a revealed entrant")?;
+                Action::ChooseEffectTarget(Target::Object(card.source))
+            }
+            _ => Action::FinishEffectSelection,
         };
         step(state, action)?;
         advance_until_decision(state);
@@ -3013,10 +3051,24 @@ fn replay_show_choice(
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
         .as_ref();
-    if !matches!(current.map(|p| &p.choice), Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. })
-        if choice.physical.is_none() && choice.player == chooser)
-    {
-        return Err("Show and Tell has no matching choice in the projected hand".into());
+    let same = match (&pending.choice, current.map(|p| &p.choice)) {
+        (
+            GeneralChoiceV36::ShowAndTellV1 { choice: a, .. },
+            Some(GeneralChoiceV36::ShowAndTellV1 { choice: b, .. }),
+        ) => a.player == b.player && a.physical.is_some() == b.physical.is_some(),
+        (
+            GeneralChoiceV36::ReanimateMetamorphV1 { choice: a, .. },
+            Some(GeneralChoiceV36::ReanimateMetamorphV1 { choice: b, .. }),
+        ) => a.chooser() == b.chooser() && a.stack_item == b.stack_item,
+        _ => false,
+    };
+    if !same {
+        return Err("no matching entry choice in the projected game".into());
+    }
+    for row in state.known_hand_cards(viewer, opponent) {
+        if let HandleV1::U { known_name, .. } = &mut out.handles[row.object.0 as usize] {
+            *known_name = true;
+        }
     }
     linked::validate(state)
 }
