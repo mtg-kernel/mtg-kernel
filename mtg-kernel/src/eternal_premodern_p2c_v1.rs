@@ -10,9 +10,10 @@
 //! created) until one of these cards needs it.
 //!
 //! Primitives added here:
-//! - Undiscovered Paradise's return to hand during its controller's next
-//!   untap step, Reflecting Pool's colors (the types a land its controller
-//!   controls could produce), Hermit Druid's reveal until a basic land;
+//! - Undiscovered Paradise's return to hand during the next untap step of
+//!   the player who tapped it for mana, Reflecting Pool's colors (the types a
+//!   land its controller controls could produce), Hermit Druid's reveal until
+//!   a basic land;
 //! - Exhume's choice by each player from their own graveyard (the
 //!   Show and Tell shape), Death's reanimation with life loss, Life's
 //!   animation of every land its controller controls;
@@ -72,8 +73,9 @@ const SAPROLING_TOKEN: &str = "Saproling Token";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct P2cStateV1 {
-    /// Undiscovered Paradise incarnations tapped for mana that return to
-    /// their owner's hand in their controller's next untap step.
+    /// Only in games saved by an earlier version: Undiscovered Paradise
+    /// incarnations tapped for mana, without the player who tapped them. They
+    /// return to their owner's hand in their controller's next untap step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paradise_returns: Vec<ObjectLinkV4>,
     /// Each Petradon incarnation with the lands it exiled (their exile
@@ -91,6 +93,11 @@ pub struct P2cStateV1 {
     /// Nishoba incarnations that already lost their counter for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nishoba_batch: Option<Vec<ObjectLinkV4>>,
+    /// Undiscovered Paradise incarnations and the player who tapped them for
+    /// mana: "during your next untap step" is that player's (109.5), whoever
+    /// controls the land by then. Both players can have tapped the same one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paradise_return_players: Vec<(ObjectLinkV4, PlayerId)>,
 }
 
 impl Hash for P2cStateV1 {
@@ -104,6 +111,11 @@ impl Hash for P2cStateV1 {
             self.life_lands.hash(state);
             self.devourer_triggered.hash(state);
             self.nishoba_batch.hash(state);
+            // A game without such a land hashes as before the field existed.
+            if !self.paradise_return_players.is_empty() {
+                b"paradise-return-players/v1".hash(state);
+                self.paradise_return_players.hash(state);
+            }
         }
     }
 }
