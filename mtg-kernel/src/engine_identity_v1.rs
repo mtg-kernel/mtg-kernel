@@ -22,24 +22,27 @@ use serde_json::{json, Value};
 /// together. If a creature is tapped for mana with an ability that it has from
 /// Agatha's Soul Cauldron, whatever adds mana to that tap now does so, such as
 /// Badgermole Cub. The tap isn't offered if the mana pool has no room for all
-/// of it. Gwenna, Eyes of Gaea still gets nothing extra (#1768 in part). If
-/// Absorbing Man copies a land that Thespian's Stage has become, he also has
-/// the ability that the Stage kept (#1557). Spider-Woman, Stunning Savior,
-/// Archon of Emeria and Root Maze tap only what enters after them, not what
-/// enters together with them, for example through Exhume. If one of them leaves
-/// at that moment, it still taps what enters. In builds with the December
-/// cards, a Mockingbird that enters as a copy together with Root Maze or Archon
-/// of Emeria can still be tapped (#1756). A Phyrexian Metamorph that wasn't
-/// cast can copy a Metamorph that copied nothing. It is a plain Metamorph then
-/// and isn't asked again. This game stopped before, and it still stops if the
-/// copied card is a Phantasmal Image or Superior Spider-Man that copied nothing
-/// (#1766). If Phantasmal Image enters together with other cards, for example
-/// through Show and Tell, it can copy only creatures that were there before. If
-/// there were none, it isn't asked (#1675). Its question can have fewer answers
-/// than before, and their positions change, so recorded answers must not be
-/// used again. An older program refuses a save in which Absorbing Man has the
-/// Stage's ability, or in which such an Image still has to choose from the
-/// shorter list.
+/// of it. So a tap that is borrowed from Forbidden Orchard gives the opponent a
+/// Spirit. Gwenna, Eyes of Gaea and a creature that has her ability from the
+/// Cauldron still get nothing extra (#1768 in part). If Absorbing Man copies a
+/// land that Thespian's Stage has become, he also has the ability that the
+/// Stage kept (#1557). Spider-Woman, Stunning Savior, Archon of Emeria and Root
+/// Maze tap only what enters after them, not what enters together with them,
+/// for example through Exhume. If one of them leaves at that moment, it still
+/// taps what enters. In builds with the December cards, a Mockingbird that
+/// enters as a copy together with Root Maze or Archon of Emeria can still be
+/// tapped (#1756). A Phyrexian Metamorph that wasn't cast can copy a Metamorph
+/// that copied nothing. It is a plain Metamorph then and isn't asked again.
+/// This game stopped before, and it still stops if the copied card is a
+/// Phantasmal Image or Superior Spider-Man that copied nothing (#1766). If
+/// Phantasmal Image enters together with other cards, for example through Show
+/// and Tell, it can copy only creatures that were there before. If there were
+/// none, it isn't asked (#1675). Its question can have fewer answers than
+/// before, and their positions change, so recorded answers must not be used
+/// again. A game that an older version saved at that question keeps the longer
+/// list. An older program refuses a save in which Absorbing Man has the Stage's
+/// ability, or in which such an Image still has to choose from the shorter
+/// list.
 ///
 /// 103 corrects a dungeon room, chosen card names, payments after a spell was
 /// changed, echo, phasing and exported games. Mad Wizard's Lair counts its own
