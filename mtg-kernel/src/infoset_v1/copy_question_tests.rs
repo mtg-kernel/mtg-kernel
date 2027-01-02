@@ -129,6 +129,65 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
     }
 }
 
+/// Both graveyards are empty at export. Exhume still needs its receipt
+/// when a response makes Metamorph eligible before resolution.
+#[test]
+fn issue1728_exhume_returns_a_metamorph_killed_in_response() {
+    use super::copied_permanent::{play_copy, reply_until};
+
+    const BOLT: &str = "Lightning Bolt";
+    let template = import_template();
+    for me in BOTH {
+        let them = me.opponent();
+        let wait = |game: &mut GameState| {
+            let donor = in_hand(game, them, ELVES);
+            let card = in_hand(game, me, COPY);
+            let spell = in_hand(game, me, EXHUME);
+            let bolt = in_hand(game, them, BOLT);
+            put(game, donor, Zone::Battlefield);
+            play_copy(game, me, card, donor);
+            // Both projections must keep the response in hand.
+            game.reveal_hand_card(me, them, bolt).unwrap();
+            float(game, me, BLACK);
+            float(game, them, &[(ManaColor::R, 1)]);
+            act(game, Action::CastSpell(spell)).unwrap();
+            reply_until(game, &[], |g| g.priority_player == them);
+            assert_eq!(game.stack.last().unwrap().source, spell);
+            assert!(game.players.iter().all(|p| p.graveyard.is_empty()));
+        };
+        let play = |mut game: GameState| {
+            let card = game.players[me.index()].battlefield[0];
+            assert_eq!(shown(&game, card), ELVES);
+            let bolt = in_hand(&game, them, BOLT);
+            act(&mut game, Action::CastSpell(bolt)).unwrap();
+            reply_until(&mut game, &[card], |g| {
+                g.objects.get(bolt).zone == Zone::Graveyard
+            });
+            assert_eq!(game.objects.get(card).zone, Zone::Graveyard);
+            assert_eq!(shown(&game, card), COPY);
+            assert_eq!(resolve_exhume(&mut game, me, false, true), card);
+            answer(&game, me, EXHUME, false, true)
+        };
+        let mine = [COPY, EXHUME];
+        let theirs = [ELVES, BOLT];
+        let (mut game, lists) = deal(me, &mine, &theirs);
+        wait(&mut game);
+        let expected = play(game.clone());
+        for viewer in BOTH {
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("Exhume after Bolt {me:?} {viewer:?} {mode}");
+                let out = export(&token_input(&game, viewer, &lists))
+                    .unwrap_or_else(|err| panic!("{at}: {err:?}"));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let loaded = payload.import().unwrap_or_else(|err| panic!("{at}: {err}"));
+                let result = play(loaded.game_state().clone());
+                assert_same_outcome(Next::Turns(1), &result, &expected, &at);
+            }
+        }
+        check_hidden_land_swap(me, &mine, &theirs, wait);
+    }
+}
+
 const AURA: &str = "Animate Dead";
 const NIGHTMARE: &str = "Recurring Nightmare";
 const OATH: &str = "Oath of Druids";
