@@ -32,6 +32,9 @@ mod fixed_damage;
 #[path = "last_power_tests.rs"]
 mod last_power;
 
+#[path = "circle_tests.rs"]
+mod circle;
+
 #[path = "undercity_tests.rs"]
 mod undercity;
 
