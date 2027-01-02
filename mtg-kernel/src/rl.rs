@@ -2460,7 +2460,7 @@ fn public_ward_payments_v1(
                     })?;
                 let index = u32::try_from(index)
                     .map_err(|_| RlContractError("Ward targeter index exceeds u32".into()))?;
-                Ok((index, targeter.controller.into(), cost))
+                Ok((index, trigger.controller.opponent().into(), cost))
             })
             .transpose()
     };
@@ -7618,7 +7618,7 @@ fn policy_observation_extensions_conqueror_inner_v49_fake_v50(
                 Ok(WardPaymentV6 {
                     targeting_stack_index: u32::try_from(index)
                         .map_err(|_| RlContractError("Ward targeter index exceeds u32".into()))?,
-                    payer: targeter.controller.into(),
+                    payer: item.controller.opponent().into(),
                     generic,
                 })
             })

@@ -409,7 +409,7 @@ fn payment(
 ) -> Result<HumanWardLifePaymentV8, Error> {
     let targeting_item = stack_ref(observation, fee.targeting_stack_index, handles)?;
     let targeter = &observation.projection.surface.stack[fee.targeting_stack_index as usize];
-    if targeter.controller != fee.payer {
+    if !crate::policy_observation_v6::ward_payer_fits_v6(targeter.controller, fee.payer) {
         return Err(Error::InvalidVisibleReference);
     }
     Ok(HumanWardLifePaymentV8 {
