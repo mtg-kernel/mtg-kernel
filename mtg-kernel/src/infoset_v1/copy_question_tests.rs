@@ -401,6 +401,11 @@ fn question(
         resolve_exhume(&mut game, me, picks, true);
         return (game, lists);
     }
+    if matches!(route, SHALLOW | DANCE) {
+        wait_for_spell(&mut game, me, route);
+        reach_copy(&mut game, route);
+        return (game, lists);
+    }
     let source = in_hand(&game, me, route);
     let donor = in_hand(&game, me.opponent(), ELVES);
     put(&mut game, donor, Zone::Battlefield);
@@ -616,4 +621,14 @@ fn issue1728_oath_keeps_the_revealed_prefix_at_the_copy_question() {
 fn issue1728_exhume_keeps_the_graveyard_picks_at_the_copy_question() {
     check_question(EXHUME, false);
     check_question(EXHUME, true);
+}
+
+#[test]
+fn issue1728_shallow_grave_exiles_the_copy_after_the_question() {
+    check_question(SHALLOW, false);
+}
+
+#[test]
+fn issue1728_corpse_dance_exiles_the_copy_after_the_question() {
+    check_question(DANCE, false);
 }
