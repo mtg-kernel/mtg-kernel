@@ -163,7 +163,7 @@ class ResourceTests(QueueCase):
         # Exercise real process handles, ancestry and private counters without
         # compiling anything. Only the idle helper's image name is simulated.
         command = [DIRECT_PYTHON, "-I", "-B", "-c",
-                   "import sys; buf=bytearray(8*1024*1024); print('ready', flush=True); sys.stdin.read(1)"]
+                   "import sys; buf=bytearray(b'x')*(8*1024*1024); print('ready', flush=True); sys.stdin.buffer.read(1)"]
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 self.assertEqual(child.stdout.readline().strip(), b"ready")
@@ -178,15 +178,41 @@ class ResourceTests(QueueCase):
                     procs[child.pid] = (pid, "rustc.exe")
                     return procs
 
-                with patch.object(slots, "process_table", side_effect=table):
-                    result = resources._with_compiler(claim, (pid,), replace(self.job, build_jobs=1), (0, 0))
+                samples = []
+                read_private = resources._private_memory
+
+                def record(native, handle):
+                    sample = read_private(native, handle)
+                    samples.append(sample)
+                    return sample
+
+                # The ready line precedes the blocking read, which can still
+                # fault pages. Allow the same worker to settle only after an
+                # unstable sample or a probe spanning the 100 ms freshness limit.
+                build = replace(self.job, build_jobs=1)
+                with patch.object(slots, "process_table", side_effect=table), \
+                        patch.object(resources, "_private_memory", record):
+                    for attempt in range(1, 9):
+                        if attempt > 1:
+                            time.sleep(0.02)
+                        samples.clear()
+                        start = time.monotonic()
+                        result = resources._with_compiler(claim, (pid,), build, (0, 0))
+                        elapsed = time.monotonic() - start
+                        if len(samples) != 3:
+                            break
+                        if len(set(samples)) != 1:
+                            self.assertEqual(result, (0, 0), samples)
+                        elif result != (0, 0) or elapsed < 0.1:
+                            break
                 if result == (0, 0):
                     # Older systems do not implement PROCESS_MEMORY_COUNTERS_EX2.
                     try:
                         resources._private_memory(slots, slots._GetCurrentProcess())
                     except OSError:
                         self.skipTest("no private working set counter")
-                self.assertGreaterEqual(min(result), 4)
+                self.assertGreaterEqual(min(result), 4, f"{attempt=} {elapsed=} {samples=}")
+                self.assertEqual(len(samples), 3)
                 evidence(f"Windows private worker RAM and commit MiB {result}")
             finally:
                 child.stdin.close()
