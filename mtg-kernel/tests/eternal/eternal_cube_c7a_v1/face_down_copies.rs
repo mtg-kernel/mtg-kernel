@@ -205,13 +205,14 @@ fn issue1677_metamorph_from_show_and_tell_copies_a_face_down_creature() {
 }
 
 const MAGE_ENTRY: &str = "Meddling Mage named entry is unavailable in this infoset export";
+const UNCAST_COPY: &str = "Phyrexian Metamorph as a copy of a face-down creature is unavailable";
 const FACE_DOWN: &str = "active face-down object is not representable in infoset v2";
 const HIDDEN: &str = "a CopyEntryProvenanceV1 event names a hidden object";
 
 /// Who gets an export, and why not otherwise. So `assert_same_views` doesn't compare two refusals
-/// that nobody expected. No export covers a Metamorph that wasn't cast, whatever it copies. While
-/// the original is face down, only its controller gets one. A manifested card was never shown
-/// before it was copied, so after that the other player gets none.
+/// that nobody expected. No export covers the open choice of a Metamorph that wasn't cast, or its
+/// copy of a face-down creature. While the original is face down, only its controller gets one. A
+/// manifested card was never shown before it was copied, so after that the other player gets none.
 #[test]
 fn issue1676_exports_work_before_and_after_the_copy() {
     let mut wrong = Vec::new();
@@ -219,9 +220,10 @@ fn issue1676_exports_work_before_and_after_the_copy() {
         for copier in COPIERS {
             for (actor, holder) in SEATS {
                 let mut game = offered_by(build, copier, actor, holder, cards);
-                let mut check = |game: &AtChoice, gone: bool| {
+                let mut check = |game: &AtChoice, chosen: bool, gone: bool| {
                     for viewer in [P0, P1] {
                         let expected = match (copier, viewer == holder, gone) {
+                            (Reanimate | ShowAndTell, ..) if chosen => Some(UNCAST_COPY),
                             (Reanimate | ShowAndTell, ..) => Some(MAGE_ENTRY),
                             (Image, true, _) => None,
                             (Image, false, false) => Some(FACE_DOWN),
@@ -235,20 +237,20 @@ fn issue1676_exports_work_before_and_after_the_copy() {
                             };
                             if !as_expected {
                                 wrong.push(format!(
-                                    "{} {copier:?}, gone {gone}, actor {actor:?}, holder \
-                                     {holder:?}, viewer {viewer:?}: {refusal:?}",
+                                    "{} {copier:?}, chosen {chosen}, gone {gone}, actor \
+                                     {actor:?}, holder {holder:?}, viewer {viewer:?}: {refusal:?}",
                                     cards[0]
                                 ));
                             }
                         }
                     }
                 };
-                check(&game, false);
+                check(&game, false, false);
                 copier.copy(&mut game.state, game.metamorph, game.original);
-                check(&game, false);
+                check(&game, true, false);
                 assert_eq!(exile(&mut game.state, game.original), actor);
                 game.decks[actor.index()].push(id("Swords to Plowshares"));
-                check(&game, true);
+                check(&game, true, true);
             }
         }
     }
@@ -265,6 +267,28 @@ fn exile(state: &mut GameState, object: ObjectId) -> PlayerId {
     assert_eq!(resolve(state), None);
     assert_eq!(zone(state, object), Zone::Exile);
     player
+}
+
+/// Ward that is printed on the hidden card doesn't count while it is face down (CR 708.2a). So
+/// whether the copy works tells nobody that the card has ward.
+#[test]
+fn issue1676_a_printed_ward_stays_hidden() {
+    for copier in [Image, Reanimate] {
+        for (actor, holder) in SEATS {
+            let mut games = [
+                ["Kappa Cannoneer", "Patchwork Automaton"],
+                ["Patchwork Automaton", "Kappa Cannoneer"],
+            ]
+            .map(|cards| offered(copier, actor, holder, cards));
+            assert_same_views(&games);
+            for game in &mut games {
+                assert_eq!(game.state.objects.get(game.original).v4.ward_generic, 0);
+                copier.copy(&mut game.state, game.metamorph, game.original);
+                copier.assert_copy(&game.state, game.metamorph);
+            }
+            assert_same_views(&games);
+        }
+    }
 }
 
 /// Turning the original face up or exiling it changes nothing about the copy.

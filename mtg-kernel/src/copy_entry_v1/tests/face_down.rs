@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::actor_graph_v1::GraphErrorV1;
-use crate::optional_trigger_public_v1::{shown_identity, IdentityV1};
+use crate::mana::ManaColor;
+use crate::optional_trigger_public_v1::IdentityV1;
+use crate::policy_observation_v6::tests::{put, ready_state_for};
 use crate::rl::{self, ObservationTextModeV2};
 use crate::state::FaceDownV1;
 
@@ -74,6 +76,8 @@ fn issue1676_face_up_copy_has_no_name_in_any_text_mode() {
     }
 }
 
+/// The same for the Greatwurm and Harvester receipts is in the tests of their consumers, which
+/// only the Foundations build has.
 #[test]
 fn issue1676_public_identities_read_the_actual_face() {
     use crate::edict_receipts_v1::VictimV1;
@@ -105,9 +109,6 @@ fn issue1676_public_identities_read_the_actual_face() {
         let own = state.objects.get(object).card_def;
         assert_eq!(&crate::next_five_public_v59::identity(form, own), expected);
     }
-    // The Greatwurm and Harvester receipts say themselves whether it was face down.
-    assert_eq!(shown_identity(form, None), known);
-    assert_eq!(shown_identity(form, Some(true)), face_down);
 }
 
 #[test]
@@ -143,49 +144,119 @@ fn issue1676_actor_graph_accepts_a_face_up_copy_only() {
     }
 }
 
-/// The views without text and the newer one with text accept the copy, and don't tell which card
-/// is face down. Only its controller, who may look at it (CR 708.5), has a row that names it.
+type Copied = fn(PlayerId, &str) -> GameState;
+type ObserveV6 = fn(
+    &GameState,
+    &crate::policy_surface_v5::PolicySurfaceV5,
+    PlayerId,
+    u64,
+    u64,
+    u32,
+    u32,
+) -> Result<crate::policy_observation_v6::ObservationV6, rl::RlContractError>;
+
+/// Turns `object` face down for `player`, who may look at it (CR 708.5).
+fn hide(state: &mut GameState, player: PlayerId, object: ObjectId) {
+    state.objects.get_mut(object).v4.face_down_v1 = Some(FaceDownV1 {
+        lookers: 1 << player.index(),
+        ..FACE_DOWN
+    });
+}
+
+/// Passes until the stack is empty.
+fn empty_the_stack(state: &mut GameState) {
+    for _ in 0..24 {
+        match advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+            Decision::CastSpellOrPass { .. } => {
+                crate::engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        }
+    }
+    panic!("the stack never emptied");
+}
+
+/// Phyrexian Metamorph, put onto the battlefield by Reanimate, copied the face-down `hidden`.
+fn reanimated_copy(player: PlayerId, hidden: &str) -> GameState {
+    let (mut state, entrant, donor) = offered_copy_state_of(player, hidden, |state, donor| {
+        hide(state, player, donor);
+    });
+    let copy = Action::ChooseEffectTarget(Target::Object(donor));
+    crate::engine::issue_and_step_for_test(&mut state, copy).unwrap();
+    empty_the_stack(&mut state);
+    assert!(is_face_up_form(&state, entrant));
+    state
+}
+
+/// Phantasmal Image was cast and copied the face-down `hidden`.
+fn image_copy(player: PlayerId, hidden: &str) -> GameState {
+    let mut state = ready_state_for(player);
+    let donor = put(&mut state, player, hidden, Zone::Battlefield);
+    hide(&mut state, player, donor);
+    let image = put(&mut state, player, "Phantasmal Image", Zone::Hand);
+    state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+    advance_until_decision(&mut state);
+    crate::engine::issue_and_step_for_test(&mut state, Action::CastSpell(image)).unwrap();
+    for _ in 0..2 {
+        advance_until_decision(&mut state);
+        crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    }
+    let asked = advance_until_decision(&mut state);
+    assert!(
+        matches!(asked, Decision::ChooseEffectOption { source, .. } if source == image),
+        "{asked:?}"
+    );
+    // Option 0 copies nothing. The face-down creature is the only other one.
+    crate::engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    empty_the_stack(&mut state);
+    assert!(is_face_up_form(&state, image));
+    state
+}
+
+/// The older views, with and without text, don't tell which card is face down. Only its
+/// controller has a row that names it, and nothing else differs for that player either. The one
+/// with text still refuses every game with a Metamorph that wasn't cast.
 #[test]
 fn issue1677_flat_and_newer_views_accept_the_copy_and_hide_the_card() {
-    for player in [PlayerId::P0, PlayerId::P1] {
-        let games = ["Llanowar Elves", "Baleful Strix"].map(|hidden| {
-            let (mut state, entrant, donor) =
-                offered_copy_state_of(player, hidden, |state, donor| {
-                    state.objects.get_mut(donor).v4.face_down_v1 = Some(FACE_DOWN);
+    let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
+    let uncast = "Meddling Mage named entry requires its consumer successor";
+    let copies: [(Copied, _); 2] = [(reanimated_copy, Some(uncast)), (image_copy, None)];
+    for (copied, text_refusal) in copies {
+        let views: [(ObserveV6, _); 3] = [
+            (rl::observe_policy_v6, text_refusal),
+            (rl::observe_policy_v6_unhashed_for_flat_policy, None),
+            (rl::observe_policy_v6_unhashed_for_cube_flat_policy, None),
+        ];
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let games = ["Llanowar Elves", "Baleful Strix"].map(|hidden| copied(player, hidden));
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let may_look = viewer == player;
+                let [left, right] = games.each_ref().map(|state| {
+                    let mut seen = rl::observe_policy_v5_unhashed_for_flat_policy(
+                        state, &surface, viewer, 0, 0, 0, 1,
+                    )
+                    .unwrap();
+                    let named = std::mem::take(&mut seen.known_face_down_cards).len();
+                    assert_eq!(named, usize::from(may_look));
+                    seen
                 });
-            let copy = Action::ChooseEffectTarget(Target::Object(donor));
-            crate::engine::issue_and_step_for_test(&mut state, copy).unwrap();
-            while !matches!(
-                advance_until_decision(&mut state),
-                Decision::CastSpellOrPass { .. } if state.stack.is_empty()
-            ) {
-                crate::engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
-            }
-            assert!(is_face_up_form(&state, entrant));
-            state
-        });
-        let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
-        for viewer in [PlayerId::P0, PlayerId::P1] {
-            let may_look = viewer == player;
-            let [left, right] = games.each_ref().map(|state| {
-                let mut seen = rl::observe_policy_v5_unhashed_for_flat_policy(
-                    state, &surface, viewer, 0, 0, 0, 1,
-                )
-                .unwrap();
-                let named = std::mem::take(&mut seen.known_face_down_cards).len();
-                assert_eq!(named, usize::from(may_look));
-                seen
-            });
-            assert_eq!(left, right);
-            for observe in [
-                rl::observe_policy_v6,
-                rl::observe_policy_v6_unhashed_for_flat_policy,
-                rl::observe_policy_v6_unhashed_for_cube_flat_policy,
-            ] {
-                let [left, right] = games
-                    .each_ref()
-                    .map(|state| observe(state, &surface, viewer, 0, 0, 0, 1).unwrap());
-                assert_eq!(left == right, !may_look);
+                assert_eq!(left, right);
+
+                for (observe, refusal) in views {
+                    let [left, right] = games.each_ref().map(|state| {
+                        let mut seen = observe(state, &surface, viewer, 0, 0, 0, 1)?;
+                        let named = std::mem::take(&mut seen.known_face_down_cards).len();
+                        assert_eq!(named, usize::from(may_look));
+                        if may_look {
+                            // It covers the row that was just taken out.
+                            seen.visible_projection_hash = 0;
+                        }
+                        Ok::<_, rl::RlContractError>(seen)
+                    });
+                    assert_eq!(left.as_ref().err().map(|error| error.0.as_str()), refusal);
+                    assert_eq!(left, right);
+                }
             }
         }
     }

@@ -2848,6 +2848,13 @@ fn export_canonical(
             "Meddling Mage named entry is unavailable in this infoset export",
         ));
     }
+    if crate::copy_entry_v1::uncast_metamorph_became_the_form(state) {
+        return Err(refuse(
+            RefusalCodeV1::R3,
+            "Phyrexian Metamorph as a copy of a face-down creature is unavailable in this infoset \
+             export",
+        ));
+    }
     if crate::text_color_change_v1::requires_successor(state) {
         return Err(refuse(
             RefusalCodeV1::R3,

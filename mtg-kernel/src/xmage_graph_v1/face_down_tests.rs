@@ -934,3 +934,58 @@ fn issue1724_a_face_down_creature_that_dies_is_named_for_both_players() {
         play
     });
 }
+
+/// A face-up copy of a face-down creature has no name (CR 707.2, 708.2a), as a
+/// permanent and as the target that a spell has lost. The player who may look
+/// at the original sees its card, so for that player nothing is left that the
+/// graph could call a face-down creature.
+#[test]
+fn issue1676_a_face_up_copy_of_a_face_down_creature_has_no_name() {
+    for blind in SEATS {
+        let looker = blind.opponent();
+        let mut play = manifested(blind, "Island");
+        let image = play.put(blind, "Phantasmal Image", Zone::Hand);
+        play.mana(blind, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        play.act(Action::CastSpell(image));
+        play.run(|_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { source, .. } if *source == image)
+        });
+        // Option 0 copies nothing. The others are the creatures, P0's first.
+        let option = SEATS
+            .iter()
+            .flat_map(|seat| &play.state.players[seat.index()].battlefield)
+            .filter(|&&id| {
+                id != image && engine::object_has_type(&play.state, id, CardType::Creature)
+            })
+            .position(|&id| id == play.card)
+            .unwrap();
+        play.act(Action::ChooseEffectOption(
+            u16::try_from(option + 1).unwrap(),
+        ));
+        play.settle(looker);
+        assert!(crate::copy_entry_v1::is_face_up_form(&play.state, image));
+        play.look("a face-up copy", looker, true);
+
+        let swords = play.put(looker, "Swords to Plowshares", Zone::Hand);
+        play.mana(looker, &[(ManaColor::W, 1)]);
+        play.act(Action::CastSpell(swords));
+        play.aim(Target::Object(image));
+        // The copy is sacrificed when it becomes the target.
+        play.run(|state, decision| {
+            state.objects.get(image).zone == Zone::Graveyard && has_priority(decision, looker)
+        });
+        assert_eq!(play.state.stack.len(), 1);
+        play.look("a spell that lost the copy", looker, true);
+
+        for moment in &play.seen {
+            for reload in [false, true] {
+                let (_, graph) = view(moment, CombatDecisionsV1::Legacy, reload, true);
+                let names = graph.unwrap().debug.unwrap().node_names;
+                let wrong: Vec<_> = names.iter().filter(|n| n.contains("Face-down")).collect();
+                let place = format!("{}, {looker:?}, reload: {reload}", moment.what);
+                assert!(wrong.is_empty(), "{place}: {wrong:?}");
+                assert!(names.iter().any(|name| name.is_empty()), "{place}");
+            }
+        }
+    }
+}

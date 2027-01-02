@@ -1333,14 +1333,7 @@ pub(crate) fn face_down_copy_values(
     if !live.v4.face_down_v1?.disguised || live.v4.ward_generic != 0 {
         return None;
     }
-    Some(CopiableValuesV1 {
-        card_def: face_down_form()?,
-        face_index: 0,
-        mods: C8bCopyModsV1::default(),
-        copied_end_step_sacrifices_v1: 0,
-        copied_nightmare_v1: false,
-        prototyped: false,
-    })
+    Some(CopiableValuesV1::plain(face_down_form()?))
 }
 
 /// The public contract of a permanent that can be copied. It doesn't disclose
@@ -1379,6 +1372,23 @@ pub(crate) fn form_was_copied_from(state: &GameState, link: ObjectLinkV4) -> boo
                         && is_face_down_form(copy.copied.card_def)
             ),
             _ => false,
+        })
+}
+
+/// Whether a Phyrexian Metamorph that wasn't cast entered as the form. The
+/// engine proves the record of that copy at every step, and for that it needs
+/// the record that the original was face down. No infoset export keeps those
+/// two together. That the copy has the form is public.
+pub(crate) fn uncast_metamorph_became_the_form(state: &GameState) -> bool {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::MeddlingMageEntryV1])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::MeddlingMageEntryV1 { journal }
+                if matches!(journal.as_ref(), JournalV1::MetamorphCopied { copy, .. }
+                    if is_face_down_form(copy.copied.card_def)))
         })
 }
 

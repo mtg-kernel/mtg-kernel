@@ -643,6 +643,16 @@ fn card_name(state: &GameState, id: ObjectId) -> &str {
         })
 }
 
+/// The name of a definition that a face-up object shows. The form of a
+/// face-down creature is then a copy of one, and has no name.
+fn shown_name(card_def: u16) -> &'static str {
+    if crate::copy_entry_v1::is_face_down_form(card_def) {
+        ""
+    } else {
+        CARD_DEFS[usize::from(card_def)].name
+    }
+}
+
 /// The name of a face-down object if `viewer` may not look at its card
 /// (406.3, 708.5; #1724), as the ordinary view names it. Otherwise `None`.
 fn hidden_name(state: &GameState, viewer: PlayerId, id: ObjectId) -> Option<&'static str> {
@@ -1636,7 +1646,7 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
     };
     CardT {
         name: name.to_string(),
-        def_name: Leaf::plain(def.name),
+        def_name: Leaf::plain(shown_name(card_def)),
         types: type_leaves,
         printed_mask: crate::card_def::mana_colors_mask(def.colors_for_face(face)),
         subtypes: def
@@ -1879,15 +1889,16 @@ impl<'a> Enc<'a> {
         if let Some(name) = self.hidden(id) {
             return std::rc::Rc::new(hidden_template(name, o.zone));
         }
+        let name = card_name(self.s, id);
         let key = (o.card_def, o.v4.face_index);
         let cached = TEMPLATE_CACHE.with(|on| on.get());
         if cached {
             let hit = TEMPLATES.with(|t| t.borrow().get(&key).cloned());
-            if let Some(t) = hit.filter(|t| t.name == o.name) {
+            if let Some(t) = hit.filter(|t| t.name == name) {
                 return t;
             }
         }
-        let t = std::rc::Rc::new(card_template(o.card_def, o.v4.face_index, &o.name));
+        let t = std::rc::Rc::new(card_template(o.card_def, o.v4.face_index, name));
         if cached {
             TEMPLATES.with(|map| map.borrow_mut().insert(key, t.clone()));
         }
@@ -2163,7 +2174,7 @@ impl<'a> Enc<'a> {
             .collect();
         if !linked.is_empty() {
             let key = linked_zone_key(id, o.zone_change_count);
-            let zone_name = format!("{} - Exile", hidden.unwrap_or(def.name));
+            let zone_name = format!("{} - Exile", hidden.unwrap_or(shown_name(o.card_def)));
             if self
                 .g
                 .node(NodeType::Zone, &zone_name, key, parent, "exiled")
@@ -2320,7 +2331,7 @@ impl<'a> Enc<'a> {
             let hidden = hidden_name_at(s, self.decider, source, Zone::Battlefield, zcc);
             let name = format!(
                 "{} - Exile",
-                hidden.unwrap_or(CARD_DEFS[s.objects.get(source).card_def as usize].name)
+                hidden.unwrap_or(shown_name(s.objects.get(source).card_def))
             );
             self.g.node(NodeType::Zone, &name, key, parent, "NONE");
             let cards: Vec<ObjectId> = linked
@@ -2623,12 +2634,12 @@ impl<'a> Enc<'a> {
                                 "stack-target:{}:{i}",
                                 item.v4.stack_item_id.0
                             ));
-                            let printed = CARD_DEFS.get(card_def as usize)?.name;
+                            CARD_DEFS.get(card_def as usize)?;
                             let hidden =
                                 hidden_name_at(s, self.decider, object, zone, zone_change_count);
                             self.g.node(
                                 NodeType::Card,
-                                hidden.unwrap_or(printed),
+                                hidden.unwrap_or(shown_name(card_def)),
                                 id,
                                 k,
                                 &format!("TARGET@{i}"),
