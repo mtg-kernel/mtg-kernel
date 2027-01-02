@@ -2086,9 +2086,12 @@ fn issue1823_titania(state: &mut GameState, me: PlayerId, departed: Departed) ->
     }
 }
 
-/// Titania and the animated land side have three damage each, so they die at once.
-/// The engine moves them one by one, Titania first. The history says which face
-/// left only if her ability triggers.
+/// Titania and the animated land side are dealt three damage each before the game
+/// looks at either, so they die at once. The engine moves them one by one, Titania
+/// first. The history says which face left only if her ability triggers.
+///
+/// The damage has to be dealt by an event. At an open priority the game checks for
+/// dead creatures only if something has happened.
 ///
 /// The row `Owned` pins a limit of the engine. The other rows are the rules.
 #[test]
@@ -2114,8 +2117,20 @@ fn issue1823_a_titania_that_does_not_trigger_leaves_no_note() {
                     (Zone::Battlefield, me),
                     "{context}"
                 );
+                let enforcer = put(&mut state, me.opponent(), "Myr Enforcer", Zone::Battlefield);
                 for card in [titania, land] {
-                    state.objects.get_mut(card).damage = 3;
+                    event::propose_and_commit(
+                        &mut state,
+                        ProposedEvent::damage(enforcer, Target::Object(card), 3),
+                    );
+                }
+                for card in [titania, land] {
+                    let live = state.objects.get(card);
+                    assert_eq!(
+                        (live.zone, live.damage),
+                        (Zone::Battlefield, 3),
+                        "{context}: both wait for the same check"
+                    );
                 }
                 issue1823_finish(&mut state, saved);
                 for card in [titania, land] {
