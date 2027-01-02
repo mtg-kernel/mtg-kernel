@@ -3192,6 +3192,7 @@ mod redirected_storm {
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
     use super::continuation_tests::{check_exports, Next};
+    use super::timestamps::{each_export, imported, link, FIRST};
     use super::{assert_export_refused, copy_game, copy_game_starting, hand_card};
     use super::{token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
@@ -3567,6 +3568,12 @@ mod phased_out_tidebinder {
         pool(state, player, &[color], 0);
         act(state, Action::CastSpell(spell));
         choose(state, Target::Object(target));
+        pay_wards(state, player)
+    }
+
+    /// Plays on until the stack is empty while `player` pays for each ward.
+    /// Returns how many asked.
+    fn pay_wards(state: &mut GameState, player: PlayerId) -> usize {
         let mut asked = 0;
         loop {
             match advance_until_decision(state) {
@@ -3689,6 +3696,138 @@ mod phased_out_tidebinder {
                 }
             }
         }
+    }
+
+    const TIDEBINDER: &str = "Tishana's Tidebinder";
+    const WASP: &str = "The Wondrous Wasp";
+    const OKO: &str = "Oko, Thief of Crowns";
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_tishanas_tidebinder_and_a_ward() {
+        check_record_after_an_export(TIDEBINDER);
+    }
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_the_wondrous_wasp_and_a_ward() {
+        check_record_after_an_export(WASP);
+    }
+
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_okos_elk_and_a_ward() {
+        check_record_after_an_export(OKO);
+    }
+
+    /// Every record that takes the abilities of a creature: the card that did
+    /// it, that permanent, and the creature. The record of an Elk has no source.
+    fn removals(
+        state: &GameState,
+        host: ObjectId,
+    ) -> Vec<(&'static str, Option<ObjectLinkV4>, ObjectLinkV4)> {
+        let mut all = Vec::new();
+        if let Some(upgrade) = &state.objects.get(host).v4.creature_upgrade {
+            let bound = upgrade.suppressed_by.iter();
+            all.extend(bound.map(|by| (TIDEBINDER, Some(by.source), link(state, host))));
+        }
+        if let Some(eternal) = &state.eternal_v1 {
+            let stings = eternal.c7c.wasp_stings.iter();
+            all.extend(stings.map(|sting| (WASP, Some(sting.wasp), sting.target)));
+            all.extend(eternal.e5a.elks.iter().map(|(elk, _)| (OKO, None, *elk)));
+        }
+        all
+    }
+
+    /// Recruitment Officer loses its abilities to `remover`. A Hexing Squelcher
+    /// is older than that, or newer, or there is one of each. In the game, in
+    /// its save, and in the game rebuilt from every export of both, a Lightning
+    /// Bolt meets only the ward of the newer one (#1600).
+    fn check_record_after_an_export(remover: &str) {
+        for owner in [P0, P1] {
+            for (older, newer) in [(1, 0), (1, 1), (0, 1)] {
+                let at = format!("{owner:?}, {remover}, {older} older, {newer} newer");
+                let (state, lists) = game_with_record(owner, remover, older, newer);
+                let meets = |state: GameState, at: &str| {
+                    let officer = in_play(&state, owner, "Recruitment Officer");
+                    let source = (remover != OKO)
+                        .then(|| link(&state, in_play(&state, owner.opponent(), remover)));
+                    let removal = (remover, source, link(&state, officer));
+                    assert_eq!(removals(&state, officer), [removal], "{at}");
+                    let asked = wards_of_a_bolted(state, owner.opponent(), officer);
+                    assert_eq!(asked, newer, "{at}");
+                };
+                let mut saved: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                assert_eq!(saved.state_hash(), state.state_hash(), "{at}");
+                // The observer keeps these outside the saved game.
+                saved.observation_journal = state.observation_journal.clone();
+                saved.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+                for (game, from) in [(state, "live"), (saved, "saved")] {
+                    let at = format!("{at}, {from}");
+                    meets(game.clone(), &at);
+                    each_export(&game, &lists, |out, viewer, mode| {
+                        let at = format!("{at}, {mode}");
+                        meets(imported(out, viewer, &at), &at);
+                    });
+                }
+            }
+        }
+    }
+
+    /// The game of that check, at the priority of the Officer's opponent.
+    fn game_with_record(
+        owner: PlayerId,
+        remover: &str,
+        older: usize,
+        newer: usize,
+    ) -> (GameState, [Vec<u16>; 2]) {
+        let rival = owner.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[owner.index()] = vec![id("Recruitment Officer")];
+        lists[owner.index()].extend(vec![id("Hexing Squelcher"); older + newer]);
+        let holder = if remover == OKO { owner } else { rival };
+        lists[holder.index()].push(id(remover));
+        lists[rival.index()].push(id("Lightning Bolt"));
+        let drawn = lists.each_ref().map(Vec::len);
+        let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+        lists[owner.index()].extend([id("Island"); 4]);
+        // Whatever an export puts in the rival's hidden hand, it is a Bolt.
+        lists[rival.index()].extend([id("Lightning Bolt"); 4]);
+        let mut state = copy_game_starting(&lists, &draws, owner);
+        // A removal that kept its old time would look newer in an export.
+        state.engine.next_effect_timestamp = FIRST;
+
+        let officer = enters(&mut state, owner, "Recruitment Officer");
+        for _ in 0..older {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        match remover {
+            TIDEBINDER => {
+                pool(&mut state, owner, &[ManaColor::W], 3);
+                act(&mut state, Action::ActivateAbility(officer, 0));
+                counter_with_tidebinder(&mut state, rival);
+            }
+            WASP => {
+                wait_for(&mut state, rival, 0);
+                let wasp = hand_card(&state, rival, id(WASP));
+                pool(&mut state, rival, &[ManaColor::U], 1);
+                act(&mut state, Action::CastSpell(wasp));
+                for _ in 0..2 {
+                    act(&mut state, Action::Pass);
+                }
+                choose(&mut state, Target::Object(officer));
+                assert_eq!(pay_wards(&mut state, rival), older);
+            }
+            _ => {
+                let oko = enters(&mut state, owner, OKO);
+                act(&mut state, Action::ActivateAbility(oko, 1));
+                choose(&mut state, Target::Object(officer));
+                wait_for(&mut state, owner, 0);
+            }
+        }
+        for _ in 0..newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        wait_for(&mut state, rival, 0);
+        (state, lists)
     }
 
     /// `player` casts Dominate ({X}{1}{U}{U}, X = 4) on the Bloodletter, which

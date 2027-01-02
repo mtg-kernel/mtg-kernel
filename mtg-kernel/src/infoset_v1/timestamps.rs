@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 /// The first timestamp of every game here. No other number in a saved game
 /// comes near it, so one that was not replaced can be found by its value.
-const FIRST: u64 = 1 << 40;
+pub(super) const FIRST: u64 = 1 << 40;
 
 const G: (ManaColor, u8) = (ManaColor::G, 1);
 const U: (ManaColor, u8) = (ManaColor::U, 1);
@@ -96,7 +96,7 @@ fn cast(
     spell
 }
 
-fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
+pub(super) fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
     ObjectLinkV4 {
         object,
         zone_change_count: state.objects.get(object).zone_change_count,
@@ -120,7 +120,7 @@ fn largest_number(value: &Value, below: u64) -> u64 {
 
 /// Exports the game for both players in every mode, and hands over each
 /// exported game. None may hold a number that was a timestamp before.
-fn each_export(
+pub(super) fn each_export(
     state: &GameState,
     lists: &[Vec<u16>; 2],
     mut check: impl FnMut(&InfosetV1, PlayerId, &str),

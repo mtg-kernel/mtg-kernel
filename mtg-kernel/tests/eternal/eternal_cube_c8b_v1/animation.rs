@@ -178,6 +178,55 @@ fn issue1663_metamorph_as_armor_animates_after_dress_down() {
     }
 }
 
+/// Dress Down is older than the animation, so the Armor keeps what the
+/// animation gives it (613.7). No copy effect is in this game. Sacred Cat shows
+/// that Dress Down works. It is no artifact, so the bonus doesn't count it.
+#[test]
+fn issue1663_armor_animated_after_dress_down_keeps_flying_and_bonus() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let armor = put(&mut state, actor, ARMOR, Zone::Battlefield);
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        let cat = put(&mut state, actor, "Sacred Cat", Zone::Battlefield);
+        assert!(keyword(&state, cat, Keywords::LIFELINK));
+        let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, dress, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, dress), Zone::Battlefield);
+        animate(&mut state, actor, armor, 2);
+        live_and_reloaded(state, |state| {
+            assert_eq!(zone(state, dress), Zone::Battlefield);
+            assert!(!keyword(state, cat, Keywords::LIFELINK));
+            check_armor(state, armor, (2, 2), true);
+        });
+    }
+}
+
+/// The animation is older than Dress Down, so the Armor loses what the
+/// animation gave it (613.7). No copy effect is in this game.
+#[test]
+fn issue1663_armor_animated_before_dress_down_loses_flying_and_bonus() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let armor = put(&mut state, actor, ARMOR, Zone::Battlefield);
+        put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        animate(&mut state, actor, armor, 2);
+        // Keep the 0/0 alive so both grants can be checked separately.
+        state.objects.get_mut(armor).counters.plus1_plus1 = 1;
+        check_armor(&state, armor, (3, 3), true);
+        let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, dress, &[]);
+        live_and_reloaded(state, |state| {
+            settled(state);
+            assert_eq!(zone(state, dress), Zone::Battlefield);
+            check_armor(state, armor, (1, 1), false);
+            check_armor(&reload(state), armor, (1, 1), false);
+        });
+    }
+}
+
 /// Tidebinder counters the top activation. The older activation then
 /// resolves while the permanent has no printed abilities (#1574).
 #[test]
