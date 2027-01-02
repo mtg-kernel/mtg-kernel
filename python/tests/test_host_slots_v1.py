@@ -1183,6 +1183,30 @@ class MutexSignalProcessTests(unittest.TestCase):
                     proc.wait()
 
 
+class RefusedReleaseProcessTests(unittest.TestCase):
+    """The line about a release that failed for good, written by a real process."""
+
+    def test_the_line_never_changes_the_exit_code(self):
+        body = ("def refuse(*_, **__):\n    raise PermissionError(13, 'simulated')\n"
+                "mutex = h.Mutex().__enter__()\nsys.stdin.read()\nh.Path.unlink = refuse\n"
+                "mutex.__exit__()\nsys.exit(7)\n")
+        for closed in (False, True):
+            with self.subTest(closed=closed), tempfile.TemporaryDirectory() as temp:
+                env = {**os.environ, slots.ROOT_ENV: temp, slots.HOST_ENV: "TESTHOST"}
+                (Path(temp) / "TESTHOST.slots").mkdir()
+                # A standard error that nobody reads: text left in Python's buffer would end the process with 120.
+                with subprocess.Popen([sys.executable, "-B", script(Path(temp), "release.py", body)], env=env,
+                                      stdin=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    if closed:
+                        process.stderr.close()
+                    process.stdin.close()
+                    said = b"" if closed else process.stderr.read()
+                    self.assertEqual(process.wait(timeout=60), 7, said)
+                if not closed:
+                    self.assertEqual(said.count(b"\n"), 1, said)
+                    self.assertIn(b"cannot release", said)
+
+
 class SuspensionHandshakeTests(unittest.TestCase):
     def test_failed_windows_suspend_never_acknowledges_vacated_cores(self):
         tree = object.__new__(slots.Tree)
