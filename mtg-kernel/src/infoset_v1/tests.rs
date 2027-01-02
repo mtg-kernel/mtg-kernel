@@ -361,7 +361,21 @@ fn check_mox_discard_exports(
             if player == actor && source == mox && option_count == options
     ));
     assert_eq!(game.objects.get(mox).zone, source_zone);
-    check_mox_export_refusal(game, lists);
+    if source_zone == Zone::Battlefield {
+        // Tinker has finished. This is the ordinary public entry question,
+        // with no pending discard in any of the three replay checkpoints.
+        assert!(game.engine.pending_effect.is_none());
+        assert!(crate::copy_entry_v1::printed_mox_menu(game).is_none());
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(game, viewer, lists);
+            for (mode, export) in EXPORT_MODES {
+                export(&input).unwrap_or_else(|e| panic!("{mode} {actor:?} {viewer:?}: {e:?}"));
+            }
+            export_reveal_v4_from_journal(&input, &game.reveal_meaning_v3).unwrap();
+        }
+    } else {
+        check_mox_export_refusal(game, lists);
+    }
     for index in 0..options {
         let mut answered = game.clone();
         issue_and_step_for_test(&mut answered, Action::ChooseEffectOption(index)).unwrap();
@@ -508,7 +522,7 @@ fn issue1764_tinker_exports_follow_the_search_and_the_mox_discard() {
         }
         issue_and_step_for_test(&mut game, Action::ChooseEffectTarget(Target::Object(mox)))
             .unwrap();
-        check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Library, 2);
+        check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Battlefield, 2);
     }
 }
 

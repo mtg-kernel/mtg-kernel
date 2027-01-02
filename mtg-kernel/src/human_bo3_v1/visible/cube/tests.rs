@@ -687,7 +687,7 @@ fn cube_thoughtseize_shows_the_revealed_land_without_offering_it() {
 }
 
 #[test]
-fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() {
+fn issue1764_tinker_finishes_before_the_battlefield_mox_menu() {
     use crate::engine::{advance_until_decision, issue_and_step_for_test, step, Action, Decision};
     use crate::policy_observation_v6::tests::ready_state_for;
     use crate::state::Target;
@@ -733,26 +733,20 @@ fn issue1764_tinker_keeps_the_mox_menu_while_the_card_is_still_in_the_library() 
             Decision::ChooseEffectOption { player, source, option_count: 2 }
                 if player == actor && source == mox
         ));
-        assert_eq!(game.objects.get(mox).zone, Zone::Library);
+        assert_eq!(game.objects.get(mox).zone, Zone::Battlefield);
+        assert_eq!(game.objects.get(tinker).zone, Zone::Graveyard);
         let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
         for state in [game, resumed, loaded] {
-            let chooser = crate::rl::policy_observation_extensions_cube_v1(&state, actor)
-                .unwrap()
-                .decision_local_library
-                .unwrap();
-            assert_eq!(chooser.chooser, actor.into());
-            assert_eq!(chooser.library_owner, actor.into());
-            assert_eq!(chooser.cards.len(), 1);
-            assert_eq!(
-                chooser.cards[0].stable,
-                crate::rl::card_ref(&state, mox).unwrap()
-            );
-            assert!(
-                crate::rl::policy_observation_extensions_cube_v1(&state, actor.opponent())
-                    .unwrap()
-                    .decision_local_library
-                    .is_none()
-            );
+            assert!(state.engine.pending_effect.is_none());
+            assert!(crate::copy_entry_v1::printed_mox_menu(&state).is_none());
+            for viewer in [actor, actor.opponent()] {
+                assert!(
+                    crate::rl::policy_observation_extensions_cube_v1(&state, viewer)
+                        .unwrap()
+                        .decision_local_library
+                        .is_none()
+                );
+            }
             check_mox_actions(state, mox, land);
         }
     }

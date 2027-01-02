@@ -1416,9 +1416,8 @@ fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// Tinker selects Mox Diamond with no land in hand. The discard menu
-/// belongs to the selected Mox and carries no interposed marker. Declining
-/// moves the card directly from the library to the graveyard (#1764).
+/// Tinker finishes before the battlefield Mox asks for a discard (#1764).
+/// The chooser has no land. Neither a search nor a copy entry is pending.
 fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let tinker = put(&mut state, actor, "Tinker", Zone::Hand);
@@ -1440,17 +1439,21 @@ fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
         options_of_v1(menu, mox, 1)
     });
     let source = run.state().objects.get(mox);
-    assert_eq!(source.zone, Zone::Library);
+    assert_eq!(source.zone, Zone::Battlefield);
+    assert!(run.state().engine.pending_effect.is_none());
+    let (observation, actions) = python_input_v1(&run.session);
+    assert!(observation["extensions"]["decision_local_library"].is_null());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["semantic"]["source"]["zone"], "Battlefield");
     let generation = source.zone_change_count;
     run.answer(0);
     run.settle(|_, _| None);
     let result = run.state().objects.get(mox);
     assert_eq!(result.zone, Zone::Graveyard);
     assert_eq!(result.zone_change_count, generation + 1);
-    // The decline now resolves before Tinker finishes (step 5).
     assert!(run.state().players[actor.index()]
         .graveyard
-        .ends_with(&[mox, tinker]));
+        .ends_with(&[tinker, mox]));
     run
 }
 
