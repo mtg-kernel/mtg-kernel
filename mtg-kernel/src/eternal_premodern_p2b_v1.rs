@@ -11,8 +11,7 @@
 //! Oracle text, checked against its XMage source.
 //!
 //! Primitives added here:
-//! - echo (702.30): owed from the turn a permanent enters until its
-//!   controller's next upkeep, where it is paid or the permanent sacrificed;
+//! - echo (702.30): due at the next upkeep after gaining control;
 //! - fading 3 (Blastoderm; the counters are this module's own, as in P1b);
 //! - Gaea's Cradle's board-dependent mana, Yavimaya Hollow's targeted
 //!   regeneration, Glory's activation from the graveyard and its protection
@@ -808,10 +807,25 @@ fn note_turned_face_up(state: &mut GameState, events: &[CommittedEvent]) {
     }
 }
 
-/// Echo (702.30a): "At the beginning of your upkeep, if this permanent came
-/// under your control since the beginning of your last upkeep, sacrifice it
-/// unless you pay its echo cost." The permanents owed are recorded as they
-/// enter.
+/// A new controller owes echo even if the previous controller already paid.
+/// A transfer before the first upkeep can reuse the entry record (702.30a).
+pub(crate) fn control_changed(state: &mut GameState, object: ObjectId) {
+    let live = state.objects.get(object);
+    if live.v4.face_index != 0
+        || live.v4.face_down_v1.is_some()
+        || definition_name(state, object).is_none_or(|name| statics::echo_cost(name).is_none())
+    {
+        return;
+    }
+    let link = live_link(state, object);
+    let owed = &mut p2b_state(state).echo_owed;
+    if !owed.contains(&link) {
+        owed.push(link);
+    }
+}
+
+/// The controller's next upkeep consumes the record even if the permanent
+/// no longer has the ability then.
 fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
     for event in events {
         let CommittedEvent::UpkeepBegan { player } = *event else {
@@ -829,6 +843,11 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
         });
         p2b_state(state).echo_owed = waiting;
         for link in due {
+            if !definition_name(state, link.object).is_some_and(|name| {
+                statics::echo_cost(name).is_some() && active_named(state, link.object, name)
+            }) {
+                continue;
+            }
             let source = AbilitySourceContractV4::capture(state, link.object);
             queue_trigger(state, source, player, p2b(P2bOpV1::EchoUpkeepV1), None);
         }
