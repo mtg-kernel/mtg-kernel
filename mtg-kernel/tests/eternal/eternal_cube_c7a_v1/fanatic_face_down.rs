@@ -590,7 +590,7 @@ fn assert_stopped(state: &mut GameState, asked: &GameState, metamorph: ObjectId)
     assert_eq!(changed, ["/engine/halted", "/engine/pending_effect"]);
 }
 
-/// The game stops before the entry, as it does for a Metamorph that is cast.
+/// The game stops before the entry.
 #[test]
 #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
 fn a_catalog_without_the_nameless_form_stops_before_the_entry() {

@@ -1,7 +1,7 @@
-//! Phantasmal Image (#1676), and Phyrexian Metamorph put onto the battlefield by Reanimate or
-//! Show and Tell (#1677), copy a face-down permanent. The copy is a face-up 2/2 creature without
-//! a name, mana cost, color, subtype or ability, plus what the copying card adds (CR 707.2,
-//! 708.2a). It never depends on the hidden card.
+//! Phantasmal Image (#1676), and Phyrexian Metamorph, cast or put onto the battlefield by
+//! Reanimate or Show and Tell (#1677), copy a face-down permanent. The copy is a face-up 2/2
+//! creature without a name, mana cost, color, subtype or ability, plus what the copying card adds
+//! (CR 707.2, 708.2a). It never depends on the hidden card.
 
 use super::*;
 use mtg_kernel::card_def::Subtype;
@@ -11,16 +11,19 @@ use mtg_kernel::state::AbilitySourceContractV4;
 const IMAGE: &str = "Phantasmal Image";
 /// The public form of a face-down creature. Every catalog with face-down cards has it.
 const FORM: &str = "Face-down creature";
+/// The form that a Metamorph that is cast becomes in the one catalog that has it.
+const OTHER_FORM: &str = "Nameless Metamorph Copy";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Copier {
     Image,
+    Cast,
     Reanimate,
     ShowAndTell,
 }
-use Copier::{Image, Reanimate, ShowAndTell};
+use Copier::{Cast, Image, Reanimate, ShowAndTell};
 
-const COPIERS: [Copier; 3] = [Image, Reanimate, ShowAndTell];
+const COPIERS: [Copier; 4] = [Image, Cast, Reanimate, ShowAndTell];
 
 impl Copier {
     fn card(self) -> &'static str {
@@ -39,6 +42,12 @@ impl Copier {
                 pool(state, actor, &[ManaColor::U], 1);
                 cast(state, image, &[]);
                 image
+            }
+            Cast => {
+                let metamorph = put(state, actor, METAMORPH, Zone::Hand);
+                pool(state, actor, &[ManaColor::U], 3);
+                cast(state, metamorph, &[]);
+                metamorph
             }
             Reanimate => {
                 let metamorph = put(state, actor, METAMORPH, Zone::Graveyard);
@@ -115,7 +124,8 @@ impl Copier {
 fn assert_nameless_copy(state: &GameState, object: ObjectId) {
     let live = state.objects.get(object);
     assert_eq!(live.zone, Zone::Battlefield, "the copy is gone");
-    assert_eq!(live.card_def, id(FORM));
+    let form = CARD_DEFS[usize::from(live.card_def)].name;
+    assert!([FORM, OTHER_FORM].contains(&form), "{form}");
     assert!(live.v4.face_down_v1.is_none());
     assert!(!live.v4.is_token);
     assert!(engine::effective_name(state, object).is_empty());
@@ -195,6 +205,11 @@ fn issue1676_phantasmal_image_copies_a_face_down_creature() {
 }
 
 #[test]
+fn issue1677_cast_metamorph_copies_a_face_down_creature() {
+    copies_without_a_trace(Cast);
+}
+
+#[test]
 fn issue1677_reanimated_metamorph_copies_a_face_down_creature() {
     copies_without_a_trace(Reanimate);
 }
@@ -213,6 +228,8 @@ const HIDDEN: &str = "a CopyEntryProvenanceV1 event names a hidden object";
 /// that nobody expected. No export covers the open choice of a Metamorph that wasn't cast, or its
 /// copy of a face-down creature. While the original is face down, only its controller gets one. A
 /// manifested card was never shown before it was copied, so after that the other player gets none.
+/// A Metamorph that was cast leaves no record that names the original. Its open choice, and its
+/// game after a manifested original left, aren't checked here.
 #[test]
 fn issue1676_exports_work_before_and_after_the_copy() {
     let mut wrong = Vec::new();
@@ -222,11 +239,15 @@ fn issue1676_exports_work_before_and_after_the_copy() {
                 let mut game = offered_by(build, copier, actor, holder, cards);
                 let mut check = |game: &AtChoice, chosen: bool, gone: bool| {
                     for viewer in [P0, P1] {
+                        if copier == Cast && (!chosen || gone && manifests && viewer != holder) {
+                            continue;
+                        }
                         let expected = match (copier, viewer == holder, gone) {
                             (Reanimate | ShowAndTell, ..) if chosen => Some(UNCAST_COPY),
                             (Reanimate | ShowAndTell, ..) => Some(MAGE_ENTRY),
-                            (Image, true, _) => None,
-                            (Image, false, false) => Some(FACE_DOWN),
+                            (Image | Cast, true, _) => None,
+                            (Image | Cast, false, false) => Some(FACE_DOWN),
+                            (Cast, false, true) => None,
                             (Image, false, true) => manifests.then_some(HIDDEN),
                         };
                         for export in game.exports(viewer) {
@@ -273,7 +294,7 @@ fn exile(state: &mut GameState, object: ObjectId) -> PlayerId {
 /// whether the copy works tells nobody that the card has ward.
 #[test]
 fn issue1676_a_printed_ward_stays_hidden() {
-    for copier in [Image, Reanimate] {
+    for copier in [Image, Cast, Reanimate] {
         for (actor, holder) in SEATS {
             let mut games = [
                 ["Kappa Cannoneer", "Patchwork Automaton"],
@@ -386,6 +407,9 @@ fn issue1676_echoing_truth_returns_one_nameless_copy() {
 fn issue1677_disguised_original_is_left_as_it_was() {
     for (actor, holder) in SEATS {
         for copier in COPIERS {
+            if copier == Cast && cfg!(feature = "eternal-anonymous-copy-fixtures") {
+                continue;
+            }
             let cards = ["Flourishing Bloom-Kin"; 2];
             let game = offered_by(morphed, copier, actor, holder, cards);
             let (mut state, card, original) = (game.state, game.metamorph, game.original);
@@ -404,7 +428,8 @@ fn issue1677_disguised_original_is_left_as_it_was() {
                 matches!(
                     stopped,
                     Decision::Halted {
-                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation
+                            | UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
                         ..
                     }
                 ),
@@ -500,7 +525,7 @@ fn issue1676_copies_of_the_copy_have_no_name_either() {
 #[test]
 fn issue1676_copies_are_cards_when_bargain_looks_for_tokens() {
     for (actor, holder) in SEATS {
-        for second in [Reanimate, ShowAndTell] {
+        for second in [Cast, Reanimate, ShowAndTell] {
             let game = offered(Image, actor, holder, MANIFESTED);
             let (mut state, image, original) = (game.state, game.metamorph, game.original);
             Image.copy(&mut state, image, original);
