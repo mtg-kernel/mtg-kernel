@@ -11,6 +11,7 @@ const MEDDLING: &str = "Meddling Mage";
 const PHELIA: &str = "Phelia, Exuberant Shepherd";
 const ELVES: &str = "Llanowar Elves";
 const COLOSSUS: &str = "Blightsteel Colossus";
+const LAGRELLA: &str = "Lagrella, the Magpie";
 
 fn naming(decision: &Decision) -> bool {
     matches!(decision, Decision::ChooseMeddlingMageNameV1 { .. })
@@ -18,15 +19,18 @@ fn naming(decision: &Decision) -> bool {
 
 /// The owner of `cloak` casts it and exiles `held`, a creature of the opponent.
 fn cloak_exiles(state: &mut GameState, cloak: ObjectId, held: ObjectId) {
-    exiles(state, cloak, (&[ManaColor::W, ManaColor::B], 1), held);
+    exiles(state, cloak, (&[ManaColor::W, ManaColor::B], 1), &[held]);
 }
 
 /// The owner of `source` casts it from their hand for `mana` in their main phase,
-/// and it exiles `held`, a creature of the opponent.
-fn exiles(state: &mut GameState, source: ObjectId, mana: (&[ManaColor], u8), held: ObjectId) {
+/// and it exiles each creature of `held`, chosen in this order.
+fn exiles(state: &mut GameState, source: ObjectId, mana: (&[ManaColor], u8), held: &[ObjectId]) {
     let holder = state.objects.get(source).owner;
     let opponent = Target::Player(holder.opponent());
-    let wanted = Target::Object(held);
+    let wanted = |legal: &[Target]| {
+        let mut held = held.iter().map(|&card| Target::Object(card));
+        held.find(|card| legal.contains(card))
+    };
     run_until(state, priority_for(holder));
     pool(state, holder, mana.0, mana.1);
     act(state, Action::CastSpell(source));
@@ -35,15 +39,17 @@ fn exiles(state: &mut GameState, source: ObjectId, mana: (&[ManaColor], u8), hel
             Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&opponent) => {
                 Action::ChooseTarget(opponent)
             }
-            Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&wanted) => {
-                Action::ChooseTarget(wanted)
+            Decision::ChooseTargets { legal_targets, .. } if wanted(&legal_targets).is_some() => {
+                Action::ChooseTarget(wanted(&legal_targets).unwrap())
             }
             Decision::ChooseEffectTargets {
                 legal_targets,
                 selected_count: 0,
                 ..
-            } if legal_targets.contains(&wanted) => Action::ChooseEffectTarget(wanted),
-            _ if zone(state, held) == Zone::Exile => {
+            } if wanted(&legal_targets).is_some() => {
+                Action::ChooseEffectTarget(wanted(&legal_targets).unwrap())
+            }
+            _ if held.iter().all(|&card| zone(state, card) == Zone::Exile) => {
                 settle(state);
                 assert_eq!(zone(state, source), Zone::Battlefield);
                 return;
@@ -250,7 +256,7 @@ fn issue1945_brutal_cathar_and_lagrella_die_in_combat() {
                 let attacker = put(&mut state, other, TIDEBINDER, Zone::Battlefield);
                 let source = early.unwrap_or_else(|| put(&mut state, holder, name, Zone::Hand));
                 assert_eq!(source < attacker, holder_first);
-                exiles(&mut state, source, mana, mage);
+                exiles(&mut state, source, mana, &[mage]);
                 fight(&mut state, attacker, source);
                 for (mut state, restored) in [(reload(&state), true), (state, false)] {
                     let case =
@@ -305,6 +311,158 @@ fn issue1945_no_name_is_asked_when_combat_ends_the_game() {
             for (mut state, restored) in [(reload(&state), true), (state, false)] {
                 let case = format!("{holder:?} cloak_first={cloak_first} restored={restored}");
                 assert_won_without_a_name(&mut state, other, &[cloak, tidebinder], mage, &case);
+            }
+        }
+    }
+}
+
+/// A Mox Diamond of `player` that is a 3/3 Robot, as an emblem of Tezzeret, Cruel
+/// Captain makes it. Placed by hand.
+fn robot_mox(state: &mut GameState, player: PlayerId) -> ObjectId {
+    let mox = put(state, player, "Mox Diamond", Zone::Battlefield);
+    state.objects.get_mut(mox).counters.plus1_plus1 = 3;
+    let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+    eternal.vintage.robots.push(ObjectLinkV4 {
+        object: mox,
+        zone_change_count: 0,
+    });
+    mox
+}
+
+/// The owner of `lagrella` casts her, and she exiles `held`.
+fn lagrella_exiles(state: &mut GameState, lagrella: ObjectId, held: &[ObjectId]) {
+    let mana = [ManaColor::G, ManaColor::W, ManaColor::U];
+    exiles(state, lagrella, (&mana, 0), held);
+}
+
+/// Each player has a Lagrella. The one of `holder` has exiled the opponent's Mage,
+/// the other one the Mox of `holder`. They fight in the next turn of `holder`, each
+/// with 1 damage placed by hand, so that both die. With `wins`, an unblocked
+/// Blightsteel Colossus of `holder` attacks too. `mage_first`: whether the Lagrella
+/// with the Mage has the lower object number. Returns the game before the damage,
+/// both Lagrellas, the Mage and the Mox.
+fn two_lagrellas(holder: PlayerId, mage_first: bool, wins: bool) -> (GameState, [ObjectId; 4]) {
+    let other = holder.opponent();
+    let mut state = main_of(holder);
+    let mage = put(&mut state, other, MEDDLING, Zone::Battlefield);
+    let mox = robot_mox(&mut state, holder);
+    let early = mage_first.then(|| put(&mut state, holder, LAGRELLA, Zone::Hand));
+    let second = put(&mut state, other, LAGRELLA, Zone::Hand);
+    let first = early.unwrap_or_else(|| put(&mut state, holder, LAGRELLA, Zone::Hand));
+    assert_eq!(first < second, mage_first);
+    lagrella_exiles(&mut state, first, &[mage]);
+    to_main_of(&mut state, other);
+    lagrella_exiles(&mut state, second, &[mox]);
+    let colossus = wins.then(|| put(&mut state, holder, COLOSSUS, Zone::Battlefield));
+    fight_beside(&mut state, first, second, colossus);
+    for lagrella in [first, second] {
+        state.objects.get_mut(lagrella).damage = 1;
+    }
+    (state, [first, second, mage, mox])
+}
+
+/// Plays on to the question for `mox`, which has entered by then. Its owner has only
+/// lands in hand, and discards one if `discards`. With `restored`, the game is saved
+/// and loaded before the answer.
+fn answer_mox(state: &mut GameState, mox: ObjectId, discards: bool, restored: bool, case: &str) {
+    run_until(state, |_, decision| {
+        matches!(decision, Decision::ChooseEffectOption { source, .. }
+            if *source == mox)
+    });
+    if restored {
+        *state = reload(state);
+    }
+    let owner = state.objects.get(mox).owner;
+    let lands = state.players[owner.index()].hand.len();
+    assert!(lands > 0, "{case}");
+    assert_eq!(zone(state, mox), Zone::Battlefield, "{case}: after entry");
+    let Decision::ChooseEffectOption {
+        player,
+        option_count,
+        ..
+    } = next(state)
+    else {
+        panic!("{case}: the land to discard")
+    };
+    assert_eq!(player, owner, "{case}");
+    assert_eq!(usize::from(option_count), lands + 1, "{case}");
+    act(state, Action::ChooseEffectOption(u16::from(discards)));
+    let (end, left) = if discards {
+        (Zone::Battlefield, lands - 1)
+    } else {
+        (Zone::Graveyard, lands)
+    };
+    assert_eq!(zone(state, mox), end, "{case}");
+    assert_eq!(state.players[owner.index()].hand.len(), left, "{case}");
+}
+
+/// Two Lagrellas die together. One holds the Mage, the other a Mox Diamond that was
+/// a creature. The name is asked for first, and the Mox asks after it has entered.
+#[test]
+fn issue1945_two_lagrellas_return_the_mage_and_a_mox() {
+    for holder in SEATS {
+        for mage_first in [true, false] {
+            let (state, [first, second, mage, mox]) = two_lagrellas(holder, mage_first, false);
+            for restored in [true, false] {
+                for discards in [true, false] {
+                    let case =
+                        format!("{holder:?} first={mage_first} restored={restored} {discards}");
+                    let mut state = if restored {
+                        reload(&state)
+                    } else {
+                        state.clone()
+                    };
+                    name_bolt(&mut state, mage, restored);
+                    answer_mox(&mut state, mox, discards, restored, &case);
+                    assert_died_once(&state, &[first, second], &case);
+                    assert_goes_on(&mut state, mage, &case);
+                }
+            }
+        }
+    }
+}
+
+/// One Lagrella holds both cards and dies alone. They return together, whichever she
+/// exiled first, and again the Mox asks after it has entered.
+#[test]
+fn issue1945_one_lagrella_returns_the_mage_and_a_mox() {
+    for holder in SEATS {
+        for mage_first in [true, false] {
+            let other = holder.opponent();
+            let mut state = main_of(holder);
+            let mage = put(&mut state, other, MEDDLING, Zone::Battlefield);
+            let mox = robot_mox(&mut state, holder);
+            let colossus = put(&mut state, other, COLOSSUS, Zone::Battlefield);
+            let lagrella = put(&mut state, holder, LAGRELLA, Zone::Hand);
+            let held = if mage_first { [mage, mox] } else { [mox, mage] };
+            lagrella_exiles(&mut state, lagrella, &held);
+            fight(&mut state, lagrella, colossus);
+            for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                let case = format!("{holder:?} mage_first={mage_first} restored={restored}");
+                name_bolt(&mut state, mage, restored);
+                answer_mox(&mut state, mox, true, restored, &case);
+                assert_died_once(&state, &[lagrella], &case);
+                assert_goes_on(&mut state, mage, &case);
+            }
+        }
+    }
+}
+
+/// Two Lagrellas die while an unblocked Blightsteel Colossus wins the game, under the
+/// rule that a loss ends it at once. The finished game keeps no open question, which
+/// player exports would refuse.
+#[test]
+fn issue1945_a_finished_game_keeps_no_question_for_a_mox() {
+    for holder in SEATS {
+        for mage_first in [true, false] {
+            let (mut state, [first, second, mage, mox]) = two_lagrellas(holder, mage_first, true);
+            state.engine.runtime_rules.loss_ends_game = true;
+            for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                let case = format!("{holder:?} mage_first={mage_first} restored={restored}");
+                assert_won_without_a_name(&mut state, holder, &[first, second], mage, &case);
+                let pending = mtg_kernel::linked_aura_operation_v1::has_pending(&state);
+                assert!(!pending, "{case}");
+                assert_eq!(zone(&state, mox), Zone::Battlefield, "{case}");
             }
         }
     }
