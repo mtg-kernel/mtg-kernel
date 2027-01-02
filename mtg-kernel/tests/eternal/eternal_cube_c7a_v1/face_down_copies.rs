@@ -120,14 +120,18 @@ impl Copier {
     }
 }
 
-/// What every copy has, whatever its own card adds.
+/// What every copy that is a card has, whatever its own card adds.
 fn assert_nameless_copy(state: &GameState, object: ObjectId) {
+    assert!(!state.objects.get(object).v4.is_token);
+    assert_nameless_permanent(state, object);
+}
+
+fn assert_nameless_permanent(state: &GameState, object: ObjectId) {
     let live = state.objects.get(object);
     assert_eq!(live.zone, Zone::Battlefield, "the copy is gone");
     let form = CARD_DEFS[usize::from(live.card_def)].name;
     assert!([FORM, OTHER_FORM].contains(&form), "{form}");
     assert!(live.v4.face_down_v1.is_none());
-    assert!(!live.v4.is_token);
     assert!(engine::effective_name(state, object).is_empty());
     assert!(engine::effective_names(state, object).is_empty());
     assert!(engine::effective_supertypes(state, object).is_empty());
@@ -398,6 +402,54 @@ fn issue1676_echoing_truth_returns_one_nameless_copy() {
         assert_eq!(zone(&state, metamorph), Zone::Hand);
         assert_eq!(zone(&state, original), Zone::Battlefield);
         Image.assert_copy(&state, image);
+    }
+}
+
+/// The only token on `player`'s side that is a copy of a face-down creature.
+fn nameless_token(state: &GameState, player: PlayerId) -> ObjectId {
+    let mut tokens = state.players[player.index()].battlefield.clone();
+    tokens.retain(|&object| {
+        let live = state.objects.get(object);
+        live.v4.is_token && live.card_def == id(FORM)
+    });
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    let token = tokens[0];
+    assert_nameless_permanent(state, token);
+    let subtypes = &state.objects.get(token).v4.effective_subtype_ids;
+    assert!(subtypes.is_empty());
+    assert!(!engine::object_has_type(state, token, CardType::Artifact));
+    token
+}
+
+/// Fractured Identity exiles the face-down creature, which everybody then sees. The opponent of
+/// its controller gets a token of what it was before, and that token can be copied.
+#[test]
+fn issue1676_fractured_identity_makes_a_nameless_token() {
+    for (build, [first, second]) in BUILDS {
+        for (actor, holder) in SEATS {
+            let tokens = [[first, second], [second, first]].map(|cards| {
+                let (mut state, original) = build(actor, holder, cards);
+                let spell = put(&mut state, actor, "Fractured Identity", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::W, ManaColor::U], 3);
+                cast(&mut state, spell, &[Target::Object(original)]);
+                assert_eq!(resolve(&mut state), None);
+                assert_eq!(zone(&state, original), Zone::Exile);
+                assert_eq!(engine::effective_name(&state, original), cards[0]);
+                let token = nameless_token(&state, holder.opponent());
+                let saved = serde_json::to_value(state.objects.get(token)).unwrap();
+
+                let image = Image.begin(&mut state, actor, token);
+                Image.copy(&mut state, image, token);
+                let metamorph = Reanimate.begin(&mut state, actor, token);
+                Reanimate.copy(&mut state, metamorph, token);
+                play_a_round(&mut state, actor);
+                assert_eq!(nameless_token(&state, holder.opponent()), token);
+                Image.assert_copy(&state, image);
+                Reanimate.assert_copy(&state, metamorph);
+                (token, saved)
+            });
+            assert_eq!(tokens[0], tokens[1]);
+        }
     }
 }
 
