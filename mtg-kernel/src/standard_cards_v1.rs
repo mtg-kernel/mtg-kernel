@@ -3160,8 +3160,9 @@ fn is_face_down_permanent(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// The definition and face of a token copy of `original`. A face-down permanent copies as a
-/// creature without a name, never as the hidden card (CR 707.2, 708.2a). `None` if the catalog
-/// doesn't have that token.
+/// creature without a name, never as the hidden card (CR 707.2, 708.2a). Without a token of its
+/// own for that, the catalog's face-down form serves, face up. `None` if neither fits: a
+/// disguised permanent also has ward {2}.
 fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
     if !is_face_down_permanent(state, original) {
         let live = state.objects.get(original);
@@ -3169,6 +3170,10 @@ fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
     }
     crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
         .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
+        .or_else(|| {
+            crate::copy_entry_v1::face_down_copy_values(state, original)
+                .map(|values| values.card_def)
+        })
         .map(|nameless| (nameless, 0))
 }
 
