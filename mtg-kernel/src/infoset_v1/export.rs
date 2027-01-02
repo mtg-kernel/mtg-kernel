@@ -2474,7 +2474,22 @@ fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     use crate::event::CommittedEvent as E;
     let kinds = [crate::event_history_v1::EventKindV1::PowerBeforeLeavingBattlefield];
     let mut links = Vec::new();
-    for source in waiting_rows_v1(state).filter_map(|row| row.v4.ability_source_contract) {
+    // Halana and Alena read the marker on resolution, even if they left
+    // before placement. Heartfire Hero already captured the amount.
+    let queued = crate::engine::queued_triggers_v1(state)
+        .filter(|t| {
+            matches!(
+                t.effect,
+                crate::effect::EffectOp::StandardLegendV1(
+                    crate::standard_legends_v1::LegendEffectV1::SourcePowerCountersAndHaste
+                )
+            )
+        })
+        .filter_map(|t| t.source_contract);
+    for source in waiting_rows_v1(state)
+        .filter_map(|row| row.v4.ability_source_contract)
+        .chain(queued)
+    {
         for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
             if matches!(event, E::PowerBeforeLeavingBattlefield { object, zone_change_count, .. }
                 if *object == source.source && *zone_change_count == source.zone_change_count)
