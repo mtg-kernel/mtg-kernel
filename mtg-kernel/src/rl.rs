@@ -3719,7 +3719,7 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
             accept_divine,
             accept_conqueror,
             accept_fake,
-            text_mode.complete_source_scope(),
+            text_mode,
             conqueror_proof,
         )?,
         combat: combat_public_v2(state, acting_player)?,
@@ -4574,7 +4574,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
 ) -> Result<ObservationV6> {
     crate::elenda_public_v52::require_legacy_visible(state, Some(acting_player))
         .map_err(RlContractError)?;
-    build_policy_observation_v6(PolicyObservationBuildV5 {
+    let mut observation = build_policy_observation_v6(PolicyObservationBuildV5 {
         state,
         surface,
         acting_player,
@@ -4583,7 +4583,9 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
         substep_index,
         substep_count,
         text_mode: ObservationTextModeV2::FlatForbiddenElided,
-    })
+    })?;
+    entry_library_v1(state, acting_player, &mut observation.extensions, false);
+    Ok(observation)
 }
 
 /// Cube always uses flat text. Its observation and both action/scoring
@@ -4634,7 +4636,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
+    entry_library_v1(state, acting_player, &mut observation.extensions, true);
     Ok(observation)
 }
 
@@ -6979,11 +6981,13 @@ pub(crate) fn policy_observation_extensions_v6(
     state: &GameState,
     acting_player: PlayerId,
 ) -> Result<PolicyObservationExtensionsV6> {
-    policy_observation_extensions_with_text_v6(
+    let mut extensions = policy_observation_extensions_with_text_v6(
         state,
         acting_player,
         ObservationTextModeV2::FlatForbiddenElided,
-    )
+    )?;
+    entry_library_v1(state, acting_player, &mut extensions, false);
+    Ok(extensions)
 }
 
 pub(crate) fn policy_observation_extensions_cube_v1(
@@ -7012,31 +7016,42 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
+    entry_library_v1(state, acting_player, &mut extensions, true);
     Ok(extensions)
 }
 
-/// FlatV9's copy entry (C/R addendum v3 A2 C, B38): an admitted copy
-/// entry's Tinker entrant that its chooser does not know is shown to the
-/// chooser alone as a one-card decision-local library, positionless, as a
-/// search card is, so no library depth reaches the encoding. Only inside the
-/// V9 scope, when no decision-local library was built, and when the entrant
-/// is in the chooser's own library with no known-library entry; a known
-/// entrant (Oath of Druids reveals it to both players) keeps its known row.
-fn cube_v9_copy_entry_library_v1(
+/// Keep the entrant selected with a search visible to its chooser alone,
+/// without its library position. Printed Mox Diamond offers its discard
+/// menu in ordinary flat sessions too. Copy entry stays scoped to Cube FlatV9 (B38).
+/// An entrant already visible in known library cards keeps its known row.
+fn entry_library_v1(
     state: &GameState,
     acting_player: PlayerId,
     extensions: &mut PolicyObservationExtensionsV6,
+    cube: bool,
 ) {
-    if !crate::flat_policy_v6::in_v9_scope_v1() || extensions.decision_local_library.is_some() {
+    if extensions.decision_local_library.is_some() {
         return;
     }
-    let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+    let (entrant, chooser) = if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
+        let card = menu.physical;
+        if card.zone != Zone::Library
+            || state.objects.try_get(card.source).is_none()
+            || crate::state::AbilitySourceContractV4::capture(state, card.source) != card
+        {
+            return;
+        }
+        (card, menu.player)
+    } else if cube && crate::flat_policy_v6::in_v9_scope_v1() {
+        let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+            return;
+        };
+        (authority.entrant, authority.chooser)
+    } else {
         return;
     };
-    let entrant = authority.entrant;
     if entrant.zone != Zone::Library
-        || authority.chooser != acting_player
+        || chooser != acting_player
         || entrant.owner != acting_player
         || state.library_knowledge[acting_player.index()][acting_player.index()]
             .iter()
@@ -8098,7 +8113,9 @@ pub fn legal_action_candidates_v5(
     decision: &PolicyDecisionV5,
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
-    legal_action_records_v5(core_policy_action_candidates_v5(decision, state)?)
+    let mut core = core_policy_action_candidates_v5(decision, state)?;
+    name_captured_source_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
+    legal_action_records_v5(core)
 }
 
 /// The legal actions a policy is offered at `decision`: the original
@@ -8177,7 +8194,141 @@ fn feasible_core_policy_action_candidates_v5(
             _ => true,
         });
     }
+    name_captured_source_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
     Ok(core)
+}
+
+/// Names the source of a resolving ability's answers as the ability captured
+/// it, as the observation's pending effect does. The answering player must not
+/// learn from their own answers where the source went: after a bounce and
+/// Brainstorm, only its owner knows whether it is in their hand or library.
+/// - A ward payment has one rule for every zone, as
+///   [`canonical_effect_rows_v1`] has it.
+/// - Any other ability's answers name a source in a public zone where it is.
+/// - A question that a later life of the same card asks isn't the ability's
+///   ([`later_life_asks_v1`]). It names that card where it is.
+///
+/// This is for the public records only. The core rows keep the live reference,
+/// because FlatV1 and FlatV2 look the card up by it.
+///
+/// Whatever records core rows for a player goes through here, through
+/// [`canonical_effect_rows_v1`], or takes the source from the observation.
+pub(crate) fn name_captured_source_v1<'a>(
+    state: &GameState,
+    rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
+) -> Result<()> {
+    let Some(ability) = state
+        .engine
+        .pending_effect
+        .as_ref()
+        .map(|pending| &pending.resolving_item)
+        .filter(|item| {
+            item.kind != StackItemKind::Spell
+                && (source_is_hidden_v1(state, item)
+                    || item.inline_effect.as_ref().is_some_and(is_ward_payment_v1))
+        })
+    else {
+        return Ok(());
+    };
+    let mut sources = rows
+        .filter_map(effect_source_mut_v1)
+        .filter(|source| source.arena_id == ability.source.0)
+        .peekable();
+    if sources.peek().is_none() || later_life_asks_v1(state, ability.source) {
+        return Ok(());
+    }
+    let captured = stack_source_ref(state, ability)?;
+    for source in sources {
+        *source = captured.clone();
+    }
+    Ok(())
+}
+
+/// Whether the open question comes from what happens to `card` now, and not
+/// from its ability that is resolving. The driver asks such questions before
+/// the ability's own: the order in which cards go to a graveyard, a choice for
+/// a card that is entering, or whether to reveal a drawn card for its miracle.
+/// Only the card's owner or the player who puts it in is asked.
+fn later_life_asks_v1(state: &GameState, card: ObjectId) -> bool {
+    use crate::graveyard_order_v1 as graveyard_order;
+    use crate::linked_aura_operation_v1 as linked;
+    if graveyard_order::paused(state) || graveyard_order::has_saved_choice_v1(state) {
+        return true;
+    }
+    if linked::has_pending(state) {
+        return linked::pending_decision_source_v1(state) == Some(card)
+            && !resolving_effect_asks_linked_v1(state);
+    }
+    cfg!(feature = "eternal-fixtures")
+        && crate::eternal_cards_v1::e3::entry_choice_decision(state).is_some()
+}
+
+/// Whether the pending linked operation asks about damage, a new token, a
+/// graveyard replacement or what Aether Vial puts in. Such a question names
+/// the source of an ability, and not a card that is entering.
+fn resolving_effect_asks_linked_v1(state: &GameState) -> bool {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let linked = &state.engine.linked_aura_operation_v1;
+    let entry = linked.pending_meddling_mage_v1.as_ref();
+    let general = linked.pending_general_v36.as_ref();
+    linked.pending_hallow_v1.is_some()
+        || linked.pending_token_attachment_v48.is_some()
+        || entry
+            .map(|pending| &pending.choice)
+            .into_iter()
+            .chain(general.map(|pending| &pending.choice))
+            .any(|choice| match choice {
+                GeneralChoiceV36::HallowV1 { .. }
+                | GeneralChoiceV36::TokenEquipmentV48 { .. }
+                | GeneralChoiceV36::VialMetamorphV1 { .. } => true,
+                #[cfg(feature = "popular-202612-fixtures")]
+                GeneralChoiceV36::ExileOrderV1 { .. } => true,
+                GeneralChoiceV36::ShowAndTellV1 { choice, .. } => choice.physical.is_none(),
+                _ => false,
+            })
+}
+
+/// Whether the source of `ability` is where a player may not know it: in a
+/// hand, in a library or face down. One that came back face down looks like any
+/// other card. One that is still the same permanent was seen turning face down.
+fn source_is_hidden_v1(state: &GameState, ability: &StackItem) -> bool {
+    let captured = ability
+        .v4
+        .source_contract
+        .map(|source| source.zone_change_count)
+        .or_else(|| {
+            let source = ability.v4.ability_source_contract?;
+            Some(source.zone_change_count)
+        });
+    state
+        .objects
+        .try_get(ability.source)
+        .is_some_and(|live| match live.zone {
+            Zone::Hand | Zone::Library => true,
+            Zone::Exile => live.v4.face_down_v1.is_some(),
+            Zone::Battlefield | Zone::Stack => {
+                live.v4.face_down_v1.is_some() && captured != Some(live.zone_change_count)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `effect` is a ward trigger, for any cost.
+pub(crate) fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
+    use crate::effect::EffectOp;
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::is_waterbend_ward(effect) {
+        return true;
+    }
+    matches!(
+        effect,
+        EffectOp::CounterUnlessPaysGeneric { .. }
+            | EffectOp::CounterUnlessPaysLife { .. }
+            | EffectOp::CounterUnlessPaysLifeWithChoice { .. }
+            | EffectOp::CounterUnlessDiscardsCard { .. }
+            | EffectOp::CounterUnlessCollectsEvidence { .. }
+    )
 }
 
 fn legal_action_records_v5(
@@ -8803,7 +8954,8 @@ pub fn legal_action_candidates_v1(
     decision: &SurfaceDecision,
     state: &GameState,
 ) -> Result<Vec<LegalActionCandidateV1>> {
-    let core = core_surface_action_candidates_v1(decision, state)?;
+    let mut core = core_surface_action_candidates_v1(decision, state)?;
+    name_captured_source_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
     let out = core
         .into_iter()
         .enumerate()
@@ -9498,7 +9650,9 @@ fn core_surface_action_candidates_fake_scoped_v50(
                 // incarnation its trigger showed (`ward_payments`), never by
                 // a zone it has since moved to: a bounced source put back
                 // into its owner's library (Brainstorm) stays hidden. Every
-                // other mode keeps the current reference.
+                // other mode keeps the current reference in these rows. The
+                // public records replace it for every ward cost
+                // (`name_captured_source_v1`).
                 let ward = matches!(
                     purpose,
                     crate::effect::EffectBooleanChoicePurpose::CounterUnlessPaysGeneric { .. }
@@ -15673,7 +15827,7 @@ fn stack_public_conqueror_v49_fake_v50(
     accept_divine: bool,
     accept_conqueror: bool,
     accept_fake: bool,
-    prepared_scope: Option<CommonProjectionScopeV42>,
+    text_mode: ObservationTextModeV2,
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
 ) -> Result<Vec<StackItemPublicV2>> {
     if let Some(proof) = conqueror_proof {
@@ -15685,6 +15839,19 @@ fn stack_public_conqueror_v49_fake_v50(
         .iter()
         .enumerate()
         .map(|(stack_index, item)| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if text_mode == ObservationTextModeV2::PublicShroudV5Artifact {
+                if let Some(row) =
+                    crate::engine::public_payment_row(state, item).map_err(RlContractError)?
+                {
+                    return stack_item_public_v2_from_frozen(
+                        state,
+                        acting_player,
+                        stack_index as u32,
+                        &row,
+                    );
+                }
+            }
             stack_item_public_conqueror_v49_fake_v50(
                 state,
                 acting_player,
@@ -15694,7 +15861,7 @@ fn stack_public_conqueror_v49_fake_v50(
                 accepted_sources,
                 (accept_divine, accept_conqueror),
                 accept_fake,
-                prepared_scope,
+                text_mode.complete_source_scope(),
                 conqueror_proof,
             )
         })
@@ -16528,16 +16695,11 @@ pub(crate) fn frozen_stack_source_ref(
     let historical = state.objects.try_get(item.source).ok_or_else(|| {
         RlContractError("ability stack source references an unknown arena object".to_string())
     })?;
-    // A copy that left the battlefield (Phyrexian Metamorph) is its own
-    // card again; its copied definition stays recorded for the incarnation.
+    // A copy that left the battlefield (Phyrexian Metamorph, or a creature
+    // with Assimilation Aegis) is its own card again; its copied definition
+    // stays recorded for the incarnation.
     let same_card = historical.card_def == card_def
-        || (cfg!(feature = "eternal-fixtures")
-            && crate::standard_cards_v1::had_card_def(
-                state,
-                item.source,
-                zone_change_count,
-                card_def,
-            ));
+        || crate::standard_cards_v1::had_card_def(state, item.source, zone_change_count, card_def);
     let sampled_face = item.v4.ability_source_contract.and_then(|contract| {
         state
             .sampled_history_v1
@@ -16620,13 +16782,12 @@ pub(crate) fn frozen_stack_target_refs(
                         crate::sampled_history_v1::object_target_face(state, item, slot, contract);
                     let same_card = historical.card_def == card_def
                         || sampled_face.is_some()
-                        || (cfg!(feature = "eternal-fixtures")
-                            && crate::standard_cards_v1::had_card_def(
-                                state,
-                                object,
-                                zone_change_count,
-                                card_def,
-                            ));
+                        || crate::standard_cards_v1::had_card_def(
+                            state,
+                            object,
+                            zone_change_count,
+                            card_def,
+                        );
                     if !same_card || historical.owner != owner {
                         return Err(RlContractError(
                             "stack target contract changed stable arena identity".to_string(),
@@ -17874,6 +18035,7 @@ mod adventure_and_monarch_rl_tests {
             visible_to_mask: 3,
             power_lki: Some(2),
             face_down_v1: Default::default(),
+            permanent_v1: Default::default(),
         };
         let sentinel = card_id_by_name("Face-down creature").unwrap();
         for actor in [PlayerId::P0, PlayerId::P1] {

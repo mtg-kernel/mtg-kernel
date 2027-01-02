@@ -1,4 +1,4 @@
-"""Reservation-backed CPU admission for native-expanded training and collection.
+"""Supervised CPU admission for native-expanded training and collection.
 
 Qualification runs one complete initial update, or at most 20 evaluation games.
 Production requires compatible measured serial/parallel receipts and the fastest
@@ -728,6 +728,8 @@ def native_child_environment(request):
 
 
 def validate_request(request, qualification):
+    if "fixed_claim" in request:
+        fixed_claim(request)
     require(request["schema"] == SCHEMA, "unsupported request")
     require(request["kind"] in ("training", "evaluation"), "unsupported native workload")
     profile_gae_requested(request)
@@ -1036,6 +1038,13 @@ def qualification_evidence(report, request, config, runtime, family, resolve, ve
     require(report["schema"] == SCHEMA and report["qualification"] and report["complete"],
             "not completed qualification")
     original = read(resolve(report["request"]))
+    if any("fixed_claim" in item for item in (request, original, report)):
+        require(all("fixed_claim" in item for item in (request, original, report))
+                and fixed_claim(original) == fixed_claim(request) == report["fixed_claim"]
+                and original["lane"] == request["lane"] and original["stop_files"] == request["stop_files"]
+                and original["placement"]["cpu_affinity"] == request["placement"]["cpu_affinity"]
+                and report["launcher_sha256"] == pin(__file__)["sha256"],
+                "qualification differs from the fixed claim or launcher")
     require(not profile_gae_requested(original),
             "profiled qualification cannot select production allocation")
     expected_host = (owned_linux_computehost(request)
@@ -1257,6 +1266,7 @@ def require_choice(path, request, verify_outputs=False, validated=None):
     validated from this request (its storage check walks the accounting trees, so it runs once)."""
     choice = read(checked(path))
     require(choice["schema"] == CHOICE, "unsupported throughput choice")
+    require("fixed_claim" not in request or "packs" not in choice, "fixed claims cannot use packs")
     config, runtime = validate_request(request, False) if validated is None else validated
     owned_name = owned_linux_computehost(request)
     require((OWNED_LINUX_COMPUTEHOST in choice) == (owned_name is not None)
@@ -1282,6 +1292,12 @@ def require_choice(path, request, verify_outputs=False, validated=None):
             continue
         original, original_config, actual_config, actual = qualification_evidence(
             report, request, config, runtime, family, resolve, verify_outputs)
+        if "fixed_claim" in request:
+            # A rejected final checkpoint may leave an otherwise valid
+            # report.pending. Only the published receipt can price a run.
+            published = Path(original["root"]) / "report.json"
+            require(Path(ref["path"]) == published and published.resolve() == published,
+                    "fixed qualification requires the published report.json")
         require("start_barrier" not in original, "a packed trial cannot price a solo allocation")
         placement = report["placement"]
         require(placement == original["placement"] and placement["host"] in eligible,
@@ -1343,6 +1359,8 @@ def require_choice(path, request, verify_outputs=False, validated=None):
             selected |= best[4]
     if not verify_outputs:
         verification = read(checked(request["choice_verification"]))
+        if "fixed_claim" in request:
+            require(verification.get("launcher") == pin(__file__), "fixed-claim verification launcher changed")
         require(verification["schema"] == CHOICE and verification["choice"] == path
                 and verification["selected"] == selected and verification["outputs_verified"],
                 "missing or incompatible verified qualification snapshot")
@@ -1521,15 +1539,120 @@ def busy_pattern(binary=None):
     return pattern + r"|^trainer$" + ("|^" + re.escape(Path(binary).name) + "$" if binary else "")
 
 
-def execute(request_path, qualification):
+def fixed_claim(request):
+    """Static identity, also checkable after the Windows slot has been released."""
+    value = request["fixed_claim"]
+    require(isinstance(value, dict) and set(value) == {"id", "work_id", "pid", "creation_time"}
+            and isinstance(value["id"], str) and re.fullmatch("[a-f0-9]{32}", value["id"])
+            and isinstance(value["work_id"], str) and value["work_id"].strip()
+            and all(type(value[k]) is int and value[k] > 0 for k in ("pid", "creation_time"))
+            and isinstance(request.get("lane"), str) and request["lane"].strip()
+            and request["placement"]["host"] == "desktop" and "start_barrier" not in request,
+            "fixed Windows desktop claim required")
+    stops = request.get("stop_files")
+    require(isinstance(stops, list) and stops and all(isinstance(p, str) and Path(p).is_absolute() for p in stops),
+            "declare absolute STOP paths for the fixed claim")
+    return value
+
+
+def check_claim_ancestry(slots, pid):
+    """Follow live parent links back to this claim, refusing PID reuse."""
+    table = slots.process_table()
+    child, born = slots.self_identity()
+    seen = set()
+    while child != pid:
+        require(child in table and child not in seen, "missing or cyclic slot ancestry")
+        seen.add(child)
+        parent = table[child][0]
+        created = slots.creation_time(parent) if parent else None
+        require(created is not None and created <= born, "unverified or reused slot ancestor")
+        child, born = parent, created
+    require(seen, "the dispatcher must be a descendant of the slot owner")
+
+
+def check_claim_tree(slots, pid, cores):
+    """The launcher is a supervised descendant, with the grant's entire fixed affinity."""
+    import ctypes
+    from ctypes import wintypes
+    check_claim_ancestry(slots, pid)
+    process = slots._GetCurrentProcess()
+    priority = slots._fn(slots._k32, "GetPriorityClass", wintypes.DWORD, wintypes.HANDLE)
+    inside = wintypes.BOOL()
+    require(slots._IsProcessInJob(process, None, ctypes.byref(inside)) and inside.value
+            and slots.current_affinity() == cores and priority(process) == slots.PRIORITY_CLASS["below_normal"],
+            "dispatcher outside the fixed BelowNormal slot tree")
+
+
+def bounded_stop_check(paths):
+    """A final stop read must not tie up the slot registry if a volume stalls."""
+    result = []
+
+    def scan():
+        try:
+            result.append(not any(Path(p).exists() for p in paths))
+        except OSError:
+            result.append(False)
+
+    worker = threading.Thread(target=scan, daemon=True)
+    worker.start()
+    worker.join(timeout=.5)
+    require(result == [True], "STOP or unconfirmed stop check during fixed dispatch")
+
+
+def check_fixed_claim(request, *, final=False):
+    """Check the canonical foreground grant before launch and during the attempt."""
+    import host_slots_v1 as slots
+
+    grant = fixed_claim(request)
+    cores = sorted(request["placement"]["cpu_affinity"])
+    require(WINDOWS and platform.node().upper() == HOSTS["desktop"]
+            and not any(k in os.environ for k in (slots.ROOT_ENV, slots.HOST_ENV, slots.TOKEN_ENV,
+                                                  "MTG_HOST_RESERVATION_TEST_ROOT"))
+            and slots.root_dir() == Path(slots.CANONICAL_ROOT)
+            and os.environ.get(slots.CLAIM_ENV) == grant["id"]
+            and os.environ.get(slots.CORES_ENV) == slots.format_cores(cores),
+            "wrong host, claim or inherited cores for fixed dispatch")
+    require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
+    # Check the grant after the process walk. A suspended monitor can miss
+    # an entire transition while walking the tree.
+    check_claim_tree(slots, grant["pid"], cores)
+    with slots.Mutex():
+        # The last post-wait STOP check and grant read form one decision.
+        # A controller cannot suspend and resume us between these checks.
+        if final:
+            bounded_stop_check(request["stop_files"])
+        row = slots.read_json(slots.slots_dir() / ("claim-" + grant["id"] + ".json"))
+        # A fresh foreground claim starts running without state_at. The
+        # supervisor stamps every transition, even when both this monitor
+        # and its child were suspended and missed the entire conflict.
+        require(row and row["schema"] == slots.SCHEMA and all(row.get(k) == v for k, v in grant.items())
+                and row["lane"] == request["lane"] and row["state"] == "running" and "state_at" not in row
+                and not row.get("overdue")
+                and row.get("on_overdue") == "kill" and row.get("deadline_mono", 0) > time.monotonic()
+                and not row["background"] and not row.get("shared") and row["priority"] == "below_normal"
+                and sorted(row["cores"]) == row.get("core_pool") == cores and row.get("core_pool_reason") == "timing"
+                and slots.process_state(grant["pid"], grant["creation_time"]) == "alive"
+                and not slots.claim_conflicts(cores, False),
+                "lost, conflicting or mismatched fixed timing claim")
+    # Both the mutex and the process walk can block after the first check.
+    if not final:
+        require(not any(Path(p).exists() for p in request["stop_files"]), "STOP during fixed dispatch")
+    require(row["deadline_mono"] > time.monotonic(), "fixed dispatch deadline reached")
+
+
+def execute(request_path, qualification, *, fixed=False):
     from public_training_storage_v1 import archive_native
     import host_reservation_v1 as reservations
     started = time.monotonic()
     request = read(request_path)
+    require(fixed == ("fixed_claim" in request), "fixed claim and dispatch entry disagree")
     config, runtime = validate_request(request, qualification)
     token = os.environ.get("MTG_HOST_RESERVATION_TOKEN")
-    require(token and reservations.status(token).get("token_fate") == "holds",
-            "canonical host reservation is not held")
+    if fixed:
+        check_fixed_claim(request)
+    else:
+        require(token and reservations.status(token).get("token_fate") == "holds",
+                "canonical host reservation is not held")
     selected = None if qualification else require_choice(request["choice"], request, validated=(config, runtime))
     seed_emergency()
     shared = (request.get("admission") or {}).get("shared_walk")
@@ -1561,34 +1684,46 @@ def execute(request_path, qualification):
 def run_attempt(request_path, request, qualification, config, runtime, selected, shared, root, cold, placed,
                 command, started, token, archive_native, reservations):
     """The attempt after its admission checks: the barrier, the native child, its records and archive."""
+    def checkpoint(child):
+        check_stop(root, child)
+        if "fixed_claim" in request:
+            check_fixed_claim(request)
+            check_stop(root, child)
+
     barrier = start_barrier(request, qualification)
     barrier_seconds = 0.0 if barrier is None else await_release(barrier, request_path,
                                                                  checkpoint=lambda: check_stop(root, None))
     started += barrier_seconds  # waiting for the other packed trials is not this trial's time
     if request["placement"]["host"] == "runpod":
         require_host(request)  # the lease still has the work's time and allows new work, after the checks above
-    check_stop(root, None)
+    if "fixed_claim" not in request:
+        checkpoint(None)
     failure = None
     with (root/"stdout.jsonl").open("x") as stdout, (root/"stderr.log").open("x") as stderr, \
             (root/"telemetry.jsonl").open("x") as telemetry:
         # Linux: nice 10 before exec, so every native thread inherits it.
         options = ({"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW}
                    if WINDOWS else {"preexec_fn": lambda: os.nice(10)})
+        if "fixed_claim" in request:
+            checkpoint(None)
         child_started = time.monotonic()
         child = subprocess.Popen(command, stdout=stdout, stderr=stderr,
                                  env=native_child_environment(request), **options)
         STOP["child"] = child
         # Before the reservation's lock, which packed trials take one after another.
         started_unix = time.time()
-        reservations.record_descendant(token, child.pid)
-        write(root/"started.json", {"pid": child.pid, "started_unix": started_unix,
-                                    "placement": request["placement"], "request": pin(request_path)})
+        grant = {"fixed_claim": request["fixed_claim"]} if "fixed_claim" in request else {}
+        # Under host_slots the entire tree already belongs to its kill-on-close Job.
+        if not grant:
+            reservations.record_descendant(token, child.pid)
         try:
+            write(root/"started.json", {"pid": child.pid, "started_unix": started_unix,
+                                        "placement": request["placement"], "request": pin(request_path), **grant})
             if not WINDOWS:
                 require_mapped_libraries(child, runtime, checkpoint=lambda: check_stop(root, child))
             sample_at = time.monotonic() + MONITOR_POLL_SECONDS
             while child.poll() is None:
-                check_stop(root, child)
+                checkpoint(child)
                 remaining = request["wall_seconds"] - (time.monotonic() - started)
                 require(remaining > 0, "native wall-time limit exceeded")
                 try:
@@ -1601,7 +1736,7 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
                         telemetry.write(json.dumps(sample) + "\n"); telemetry.flush()
                         require(sample["rss_bytes"] <= request["placement"]["memory_bytes"],
                                 "native memory limit exceeded")
-            check_stop(root, child)  # a stop as the child ended: recorded with its exit code
+            checkpoint(child)  # a stop as the child ended: recorded with its exit code
             require(child.returncode == 0, "native process failed")
         except BaseException as error:
             failure = str(error)
@@ -1632,7 +1767,7 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
                 last = json.loads(line)
     require(last is not None, "missing native result")
     write(root/"native-result.json", last)
-    check_stop(root, child)
+    checkpoint(child)
     fingerprint_started = time.monotonic()
     validated_files = {}
     fingerprint_timing = {}
@@ -1655,7 +1790,7 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
     storage_validation_seconds = time.monotonic() - storage_started
     # Existing checked, durable, two-shard archive includes full readback. Raw
     # outputs remain. Both locations count against the same campaign allowance.
-    check_stop(root, child)
+    checkpoint(child)
     try:
         write(root / ARCHIVE_PROGRESS_RECORD, {"root": str(cold)})
     except OSError:
@@ -1681,21 +1816,32 @@ def run_attempt(request_path, request, qualification, config, runtime, selected,
                                   "storage_validation_seconds": storage_validation_seconds,
                                   "archive_seconds": archive["seconds"]},
               "native_logical_bytes": archive["source_bytes"], "recovery_bytes": archive["compressed_bytes"],
-              "selected": selected}
+              "selected": selected, **grant}
     if request["kind"] == "evaluation":
         report["collection"] = pin(Path(placed["output_directory"])/"collection.json")
     else:
         report["run"] = pin(Path(placed["output_directory"])/"run.json")
         report["exposure_inputs"] = exposure_pin
-    check_stop(root, child)
-    write(root/"report.json", report)
+    if grant:
+        # Finish slow output I/O before the final grant check. Only the
+        # same-directory, no-replacement Windows rename remains after it.
+        staged = root / "report.pending"
+        write(staged, report)
+        check_stop(root, child)
+        check_fixed_claim(request, final=True)
+        check_stop(root, child)
+        staged.rename(root / "report.json")
+    else:
+        checkpoint(child)
+        write(root/"report.json", report)
     print(json.dumps({"complete": True, "report": pin(root/"report.json")}))
 
 
 def main():
     require(not sys.flags.optimize, "optimized execution bypasses imported archive checks")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("qualify", "dispatch", "_qualify", "_dispatch", "check-choice"))
+    parser.add_argument("action", choices=("qualify", "dispatch", "_qualify", "_dispatch", "check-choice",
+                                            "claim-qualify", "claim-dispatch"))
     parser.add_argument("request", type=Path)
     # WMI-created supervisors inherit no environment: the launching shell's
     # COMPUTE_HOST_NAME travels to the guarded child on its command line.
@@ -1705,10 +1851,13 @@ def main():
         HOSTS["computehost"] = args.compute_host_name.upper()
     require(args.request.is_absolute(), "absolute request path required")
     request = read(args.request)
-    qualification = args.action in ("qualify", "_qualify")
-    if args.action.startswith("_"):
+    qualification = args.action in ("qualify", "_qualify", "claim-qualify")
+    fixed = args.action.startswith("claim-")
+    if args.action != "check-choice":
+        require(fixed == ("fixed_claim" in request), "fixed claim and dispatch entry disagree")
+    if fixed or args.action.startswith("_"):
         try:
-            execute(args.request, qualification)
+            execute(args.request, qualification, fixed=fixed)
         except BaseException as error:
             # The attempt's own record of a launcher-side failure (a storage refusal after the native run,
             # say): its driver reads the cause from failure.json, since this process's stderr is not kept.

@@ -183,7 +183,8 @@ pub(crate) fn not_a_creature(state: &GameState, id: ObjectId) -> bool {
         .is_some_and(|object| object.v4.time_counters_v1 > 0 || object.v4.enduring_enchantment_v1)
 }
 
-fn is_enduring(card_def: u16) -> bool {
+/// Whether `card_def` is a card whose death trigger returns it as an enchantment.
+pub(crate) fn is_enduring(card_def: u16) -> bool {
     CARD_DEFS
         .get(usize::from(card_def))
         .is_some_and(|def| matches!(def.name, "Enduring Curiosity" | "Enduring Innocence"))

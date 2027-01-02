@@ -159,7 +159,7 @@ fn until_dress_down_is_gone(state: &mut GameState) {
 
 /// Exports the game for both players in every version, and hands over each
 /// exported game after saving and loading it. A version may refuse the game only if
-/// it refuses it too when each Painter has a color, as before #1449. Returns how
+/// it refuses it too when each Painter and Lair has a color. Returns how
 /// many exports there were.
 fn each_export(
     state: &GameState,
@@ -169,7 +169,11 @@ fn each_export(
 ) -> usize {
     let mut colored = state.clone();
     for me in SEATS {
-        for object in painters(state, me) {
+        for &object in &state.players[me.index()].battlefield {
+            if ![id(PAINTER), id("Valgavoth's Lair")].contains(&state.objects.get(object).card_def)
+            {
+                continue;
+            }
             let v4 = &mut colored.objects.get_mut(object).v4;
             v4.chosen_color = v4.chosen_color.or(Some(R));
         }
@@ -194,6 +198,35 @@ fn each_export(
         }
     }
     exports
+}
+
+#[test]
+fn issue1449_exports_keep_lair_without_a_color_after_blood_moon() {
+    for me in SEATS {
+        let mut lists = [vec![id("Island"); 6], vec![id("Island"); 6]];
+        let cards = ["Blood Moon", "Valgavoth's Lair", "Disenchant"];
+        for (slot, name) in lists[me.index()].iter_mut().zip(cards) {
+            *slot = id(name);
+        }
+        let mut state = copy_game_starting(&lists, &[me; 3], me);
+        let moon = hand_card(&state, me, id(cards[0]));
+        let lair = hand_card(&state, me, id(cards[1]));
+        cast(&mut state, me, cards[0], &[(R, 1), (C, 2)], None);
+        act(&mut state, Action::PlayLand(lair));
+        asks_nothing(&mut state, "under Blood Moon");
+        disenchant(&mut state, me, moon);
+        asks_nothing(&mut state, "after Blood Moon");
+        let exports = each_export(&state, &lists, None, |mut game, _, at| {
+            asks_nothing(&mut game, at);
+            let land = game.players[me.index()]
+                .battlefield
+                .iter()
+                .find(|&&object| game.objects.get(object).card_def == id(cards[1]))
+                .unwrap();
+            assert_eq!(game.objects.get(*land).v4.chosen_color, None, "{at}");
+        });
+        assert!(exports > 0, "{me:?}");
+    }
 }
 
 /// The opponent's Dress Down is in play as the Painter is cast. No exported game

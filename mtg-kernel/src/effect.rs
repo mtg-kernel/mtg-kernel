@@ -7521,7 +7521,7 @@ pub(crate) fn validate_ward_targeter_provenance(
         controller: target_controller,
         zone: Zone::Battlefield,
         zone_change_count,
-        spell_copy_origin: None,
+        ..
     } = ward_target
     else {
         return Err("Ward lost its battlefield-permanent target contract".to_string());
@@ -7551,6 +7551,9 @@ pub(crate) fn validate_ward_targeter_provenance(
         || (same_incarnation && !on_battlefield)
     {
         return Err("Ward source incarnation metadata is inconsistent".to_string());
+    }
+    if !crate::engine::ward_copy_record_holds(state, ward_target, targeting_stack_item) {
+        return Err("Ward source is not the copied spell that its record names".to_string());
     }
 
     let matches = state
@@ -11762,6 +11765,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     alesha_optional_v1::validate_continuation(state, pending)?;
     crate::frenzied_goblin_v1::validate_continuation(state, pending)?;
     validate_answered_choice_guard(state, pending)?;
+    crate::eternal_cards_v1::e3::validate_answered_cast(state, pending)?;
     nonland_copy_v1::validate_boundary(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     if let Some((
@@ -13628,6 +13632,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             EffectOptionChoicePurpose::Generic => {
                 for option in options {
                     validate_resumable_program(option)?;
+                    crate::eternal_cards_v1::e3::validate_offered_cast(state, pending, option)?;
                 }
             }
             EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from } => {
@@ -14622,6 +14627,22 @@ fn shuffle_after_search_move(
         crate::step_bound_v1::carry_staged_work_v1(state, staged);
     }
     shuffled.map_err(|error| error.to_string())
+}
+
+/// Puts the +1/+1 counter of an explore on `explorer`, which `player` controls.
+fn explore_counter_v1(
+    state: &mut GameState,
+    explorer: ObjectId,
+    player: PlayerId,
+) -> Result<(), String> {
+    if crate::doubling_season_v48::requires_successor(state) {
+        return event::add_plus_one_counters(state, explorer, player, 1);
+    }
+    let counters = &mut state.objects.get_mut(explorer).counters.plus1_plus1;
+    *counters = counters
+        .checked_add(1)
+        .ok_or("Explore +1/+1 counter overflow")?;
+    Ok(())
 }
 
 fn drive_resumable_in_departure_scope_v1(
@@ -18797,8 +18818,22 @@ fn drive_resumable_in_departure_scope_v1(
                             && live.zone_change_count == contract.zone_change_count
                     }
                 };
-                let player = continuation.ctx.controller;
+                // The exploring permanent's controller reveals and chooses
+                // (701.44a), even if another player controls the ability.
+                let player = if explorer_on_battlefield {
+                    state.objects.get(target).controller
+                } else {
+                    continuation.ctx.controller
+                };
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
+                    // A creature that another player took explores for them,
+                    // and their library may be empty. No land is revealed, so
+                    // it gets its counter (701.44a), whatever lies on top of
+                    // the other library (#1735). One that explores for the
+                    // ability's own controller still gets none (#1772).
+                    if explorer_on_battlefield && player != continuation.ctx.controller {
+                        explore_counter_v1(state, target, player)?;
+                    }
                     continue;
                 };
                 // spellbench-public-reveal: public reveal to both players.
@@ -18817,12 +18852,7 @@ fn drive_resumable_in_departure_scope_v1(
                     continue;
                 }
                 if explorer_on_battlefield {
-                    if crate::doubling_season_v48::requires_successor(state) {
-                        event::add_plus_one_counters(state, target, player, 1)?;
-                    } else {
-                        let counters = &mut state.objects.get_mut(target).counters.plus1_plus1;
-                        *counters = counters.checked_add(1).ok_or("Explore +1/+1 counter overflow")?;
-                    }
+                    explore_counter_v1(state, target, player)?;
                 }
                 let canonical_path = path.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseOption {
@@ -25532,8 +25562,14 @@ fn execute_in_departure_scope_v1(
             }
             #[cfg(feature = "eternal-fixtures")]
             let source_card_def = source.card_def;
+            // When a temporary copy animates itself, cleanup restores its
+            // previous card before checking the animation's duration.
+            let origin = crate::eternal_cube_c8b_v1::has_saheeli_copy(state, ctx.source)
+                .then_some(source.card_def);
             let timestamp = crate::engine::next_timestamp(state);
-            state.objects.get_mut(ctx.source).v4.animation_timestamp = Some(timestamp);
+            let live = state.objects.get_mut(ctx.source);
+            live.v4.animation_timestamp = Some(timestamp);
+            live.v4.animation_source_v1 = origin;
             #[cfg(feature = "eternal-fixtures")]
             if let Some(stack_item) = ctx.stack_item_id {
                 if crate::copy_entry_v1::record_land_animated(

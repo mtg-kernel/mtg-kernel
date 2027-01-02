@@ -1184,6 +1184,71 @@ fn oswald_fiddlebender_finds_an_artifact_one_mana_value_greater() {
     assert!(state.objects.get(oswald).tapped);
 }
 
+/// Liquimetal Coating made the sacrificed creature an artifact. Its card
+/// doesn't show that, but it paid the cost, so its mana value counts.
+#[test]
+fn issue1622_oswald_uses_the_permanent_that_paid_even_if_its_card_is_no_artifact() {
+    for me in [P0, P1] {
+        let mut state = game(&["Plains", "Nutrient Block", "Grim Monolith", "Plains"]);
+        state.active_player = me;
+        state.priority_player = me;
+        let monolith = state.players[me.index()].library[2];
+        let oswald = put(&mut state, me, "Oswald Fiddlebender", Zone::Battlefield);
+        let coating = put(&mut state, me, "Liquimetal Coating", Zone::Battlefield);
+        let elves = put(&mut state, me, "Llanowar Elves", Zone::Battlefield);
+        activate(&mut state, coating, 0, &[Target::Object(elves)]);
+        settled(&mut state);
+        pool(&mut state, me, &[ManaColor::W], 0);
+        activate(&mut state, oswald, 0, &[]);
+        act(&mut state, Action::ChooseCostTarget(elves));
+        let _ = engine::advance_until_decision(&mut state);
+        assert_eq!(zone(&state, elves), Zone::Graveyard);
+        let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for mut game in [state, saved] {
+            settle_choosing(&mut game, monolith);
+            assert_eq!(zone(&game, monolith), Zone::Battlefield, "mana value 1 + 1");
+            assert!(named(&game, me, "Nutrient Block").is_empty());
+        }
+    }
+}
+
+/// The token copy that Vaultborn Tyrant leaves is an artifact too, which its
+/// card doesn't show. It has mana value 7, so Oswald finds Cityscape Leveler.
+#[test]
+fn issue1622_oswald_uses_a_token_copy_that_was_also_an_artifact() {
+    const TYRANT: &str = "Vaultborn Tyrant";
+    for me in [P0, P1] {
+        let mut state = game(&["Plains", "Plains", "Cityscape Leveler", "Plains", "Plains"]);
+        state.active_player = me;
+        state.priority_player = me;
+        let leveler = state.players[me.index()].library[2];
+        let tyrant = put(&mut state, me, TYRANT, Zone::Battlefield);
+        let wrath = put(&mut state, me, "Wrath of God", Zone::Hand);
+        pool(&mut state, me, &[ManaColor::W, ManaColor::W], 2);
+        cast(&mut state, wrath, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, tyrant), Zone::Graveyard);
+        let [copy] = named(&state, me, TYRANT)[..] else {
+            panic!("one token copy");
+        };
+        assert!(state.objects.get(copy).v4.is_token);
+        let oswald = put(&mut state, me, "Oswald Fiddlebender", Zone::Battlefield);
+        pool(&mut state, me, &[ManaColor::W], 0);
+        activate(&mut state, oswald, 0, &[]);
+        let asked = engine::advance_until_decision(&mut state);
+        if matches!(asked, Decision::ChooseCostTargets { .. }) {
+            act(&mut state, Action::ChooseCostTarget(copy));
+            let _ = engine::advance_until_decision(&mut state);
+        }
+        assert!(named(&state, me, TYRANT).is_empty(), "sacrificed");
+        let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for mut game in [state, saved] {
+            settle_choosing(&mut game, leveler);
+            assert_eq!(zone(&game, leveler), Zone::Battlefield, "mana value 7 + 1");
+        }
+    }
+}
+
 #[test]
 fn sowing_mycospawn_fetches_a_land_and_exiles_a_land_when_kicked() {
     let mut state = game(&["Forest", "Plains", "Plains"]);

@@ -1358,8 +1358,7 @@ fn image_of_the_only_arbor(state: &mut GameState, actor: PlayerId) -> ObjectId {
 /// and so has a Vehicle that Saheeli makes a copy of it (707.9a). Blood Moon still
 /// takes that trigger from the Vehicle, as before #1519, so Liquimetal Coating
 /// can target it. Karn's +1 comes after Swift Reconfiguration or before it. In the
-/// first order the Vehicle is a creature by the rules, and Dress Down takes the
-/// trigger. The engine misses that creature.
+/// first order the Vehicle is a creature (#1821), and Dress Down takes the trigger.
 #[test]
 fn issue1519_a_vehicle_that_copies_phantasmal_image_stays_as_it_was_under_blood_moon() {
     for actor in [P0, P1] {

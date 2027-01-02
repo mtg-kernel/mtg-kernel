@@ -839,6 +839,62 @@ fn adversary_escape_records_power_when_each_order_pays_casualty() {
     }
 }
 
+/// Commandeer takes Ob Nixilis while the casualty trigger waits. The thief gets
+/// the planeswalker, and the player who cast it gets the token (#1694).
+#[test]
+fn issue1694_a_stolen_adversary_is_copied_for_its_caster() {
+    use mtg_kernel::planeswalker_v1::loyalty;
+    for caster in [P0, P1] {
+        let thief = caster.opponent();
+        for reload in [false, true] {
+            let mut s = plains();
+            (s.active_player, s.priority_player) = (caster, caster);
+            let creature = put(&mut s, caster, "Wall of Roots", Zone::Battlefield);
+            s.objects.get_mut(creature).counters.plus1_plus1 = 5;
+            let spell = put(&mut s, caster, ADVERSARY, Zone::Hand);
+            pool(&mut s, caster, &[B, R], 1);
+            cast(&mut s, spell, &[]);
+            for _ in 0..3 {
+                let action = match next(&mut s) {
+                    Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                    Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(creature),
+                    _ => break,
+                };
+                act(&mut s, action);
+            }
+            cast_finished(&mut s);
+            assert_eq!(zone(&s, creature), Zone::Graveyard);
+            act(&mut s, Action::Pass);
+            let commandeer = put(&mut s, thief, "Commandeer", Zone::Hand);
+            pool(&mut s, thief, &[U, U], 5);
+            cast(&mut s, commandeer, &[Target::Object(spell)]);
+            for _ in 0..6 {
+                cast_finished(&mut s);
+                if zone(&s, commandeer) == Zone::Graveyard {
+                    break;
+                }
+                act(&mut s, Action::Pass);
+            }
+            let [row, trigger] = s.stack.as_slice() else {
+                panic!("expected Ob Nixilis and its casualty trigger");
+            };
+            assert_eq!((row.source, row.controller), (spell, thief));
+            assert_eq!((trigger.source, trigger.controller), (spell, caster));
+            if reload {
+                s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            }
+            settled(&mut s);
+            assert_eq!(s.players[thief.index()].battlefield, [spell]);
+            assert_eq!(loyalty(&s, spell), Some(3));
+            let [token] = s.players[caster.index()].battlefield[..] else {
+                panic!("expected only the token");
+            };
+            assert!(s.objects.get(token).v4.is_token);
+            assert_eq!(loyalty(&s, token), Some(5));
+        }
+    }
+}
+
 #[test]
 fn adversary_plus_opponent_chooses_discard_and_gain_checks_your_devils() {
     for (has_card, discard, devil) in [

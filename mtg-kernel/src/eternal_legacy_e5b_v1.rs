@@ -1006,20 +1006,50 @@ fn was_cat_creature(state: &GameState, object: ObjectId) -> bool {
     })
 }
 
+/// Whether `events[index]` moved `object` off the battlefield while it wasn't a
+/// creature, such as Ajani, Nacatl Avenger. Its card may be one (603.10a). The
+/// game records each permanent that leaves as a creature, but it can miss one
+/// that was crewed under Swift Reconfiguration (#1848). So a permanent that was
+/// crewed this turn is still judged by its card.
+///
+/// A game without that record is one that no creature has left yet, not an older
+/// one: the record is older than Ajani. So its absence says that this was no
+/// creature either.
+fn left_as_noncreature(
+    state: &GameState,
+    events: &[CommittedEvent],
+    index: usize,
+    object: ObjectId,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
+        .is_some_and(|departed| {
+            !crate::eternal_legacy_e9a_v1::left_as_creature(state, object, departed)
+                && !crate::standard_cards_v1::was_crewed_this_turn(state, object, departed)
+        })
+}
+
+/// Whether `events[index]` is another Cat creature of `controller` dying.
 fn other_cat_died(
     state: &GameState,
-    event: &CommittedEvent,
+    events: &[CommittedEvent],
+    index: usize,
     source: ObjectId,
     controller: PlayerId,
 ) -> bool {
     matches!(
-        *event,
+        events[index],
         CommittedEvent::ZoneChange {
             object,
             from: Zone::Battlefield,
             to: Zone::Graveyard,
             controller_before,
-        } if object != source && controller_before == controller && was_cat_creature(state, object)
+        } if object != source
+            && controller_before == controller
+            && was_cat_creature(state, object)
+            && !left_as_noncreature(state, events, index, object)
     )
 }
 
@@ -1033,10 +1063,9 @@ pub(crate) fn trigger_matches(
     let controller = state.objects.get(source).controller;
     match condition {
         E5bTriggerV1::OtherCatsYouControlDieV1 => {
-            other_cat_died(state, &events[index], source, controller)
-                && !events[..index]
-                    .iter()
-                    .any(|event| other_cat_died(state, event, source, controller))
+            other_cat_died(state, events, index, source, controller)
+                && !(0..index)
+                    .any(|earlier| other_cat_died(state, events, earlier, source, controller))
         }
         E5bTriggerV1::YourEndStepIfGainedLifeV1 => {
             matches!(

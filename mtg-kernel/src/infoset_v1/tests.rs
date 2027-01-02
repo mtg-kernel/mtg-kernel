@@ -271,6 +271,176 @@ const EXPORT_MODES: [(&str, ExportModeV1); 4] = [
     ("reveal_v4", export_reveal_v4),
 ];
 
+#[cfg(feature = "eternal-fixtures")]
+fn check_mox_discard_exports(
+    game: &mut crate::state::GameState,
+    lists: &[Vec<u16>; 2],
+    actor: PlayerId,
+    mox: crate::ids::ObjectId,
+    source_zone: crate::state::Zone,
+    options: u16,
+) {
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::state::Zone;
+
+    let expected = ExportErrorV1::refuse(
+        RefusalCodeV1::R3,
+        "Pending entry discard is unavailable in this infoset export",
+    );
+    assert!(matches!(
+        advance_until_decision(game),
+        Decision::ChooseEffectOption { player, source, option_count }
+            if player == actor && source == mox && option_count == options
+    ));
+    assert_eq!(game.objects.get(mox).zone, source_zone);
+    for viewer in [actor, actor.opponent()] {
+        let input = token_input(game, viewer, lists);
+        for (mode, export) in EXPORT_MODES {
+            assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+        }
+        // The bridge can supply its own journal. Refuse before reading it.
+        assert_eq!(
+            export_reveal_v4_from_journal(&input, &Default::default()).unwrap_err(),
+            expected
+        );
+    }
+    for index in 0..options {
+        let mut answered = game.clone();
+        issue_and_step_for_test(&mut answered, Action::ChooseEffectOption(index)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut answered),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert!(answered.stack.is_empty());
+        assert_eq!(
+            answered.objects.get(mox).zone,
+            if index == 0 {
+                Zone::Graveyard
+            } else {
+                Zone::Battlefield
+            }
+        );
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(&answered, viewer, lists);
+            for (mode, export) in EXPORT_MODES {
+                export(&input).unwrap_or_else(|e| {
+                    panic!("{mode} {actor:?} {viewer:?} answer {index}: {e:?}")
+                });
+            }
+            export_reveal_v4_from_journal(&input, &answered.reveal_meaning_v3).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_printed_mox_refuses_export_only_while_the_discard_is_pending() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{issue_and_step_for_test, Action};
+    use crate::state::Zone;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        // Same public lists, with one or two lands in the chooser's hand.
+        let lists = [PlayerId::P0, PlayerId::P1].map(|seat| {
+            if seat == actor {
+                vec![id("Mox Diamond"), id("Forest"), id("Island"), id("Snap")]
+            } else {
+                vec![id("Mountain"), id("Swamp")]
+            }
+        });
+        for options in [3, 2] {
+            let mut dealt = lists.clone();
+            if options == 2 {
+                dealt[actor.index()].swap(2, 3);
+            }
+            let mut game =
+                copy_game_starting(&dealt, &[actor, actor, actor, actor.opponent()], actor);
+            let mox = hand_card(&game, actor, id("Mox Diamond"));
+            issue_and_step_for_test(&mut game, Action::CastSpell(mox)).unwrap();
+            for _ in 0..2 {
+                issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+            }
+            check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Stack, options);
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_tinker_exports_follow_the_search_and_the_mox_discard() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let lists = [PlayerId::P0, PlayerId::P1].map(|seat| {
+            if seat == actor {
+                vec![
+                    id("Sol Ring"),
+                    id("Tinker"),
+                    id("Forest"),
+                    id("Mox Diamond"),
+                    id("Island"),
+                ]
+            } else {
+                vec![id("Mountain"), id("Swamp")]
+            }
+        });
+        let mut game = copy_game_starting(&lists, &[actor, actor, actor, actor.opponent()], actor);
+        let ring = hand_card(&game, actor, id("Sol Ring"));
+        let tinker = hand_card(&game, actor, id("Tinker"));
+        let mox = game.players[actor.index()].library[0];
+        assert_eq!(game.objects.get(mox).card_def, id("Mox Diamond"));
+
+        game.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+        issue_and_step_for_test(&mut game, Action::CastSpell(ring)).unwrap();
+        pass_until_stack_empty(&mut game);
+        let pool = &mut game.players[actor.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::C.pool_index()] = 2;
+        issue_and_step_for_test(&mut game, Action::CastSpell(tinker)).unwrap();
+        loop {
+            match advance_until_decision(&mut game) {
+                Decision::ChooseCostTargets { .. } => {
+                    issue_and_step_for_test(&mut game, Action::ChooseCostTarget(ring)).unwrap();
+                }
+                Decision::CastSpellOrPass { .. } if !game.stack.is_empty() => {
+                    issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+                }
+                Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    ..
+                } if player == actor && legal_targets.contains(&Target::Object(mox)) => break,
+                other => panic!("unexpected Tinker decision {other:?}"),
+            }
+        }
+
+        // Before the pick, each viewer still gets the usual search refusal.
+        for viewer in [actor, actor.opponent()] {
+            let input = token_input(&game, viewer, &lists);
+            let expected = if viewer == actor {
+                ExportErrorV1::refuse(RefusalCodeV1::R3b, super::export::R3B_OWN_DETAIL)
+            } else {
+                ExportErrorV1::refuse(RefusalCodeV1::R3, super::export::R3_OPPONENT_DETAIL)
+            };
+            for (mode, export) in EXPORT_MODES {
+                assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+            }
+            assert_eq!(
+                export_reveal_v4_from_journal(&input, &game.reveal_meaning_v3).unwrap_err(),
+                expected
+            );
+        }
+        issue_and_step_for_test(&mut game, Action::ChooseEffectTarget(Target::Object(mox)))
+            .unwrap();
+        check_mox_discard_exports(&mut game, &lists, actor, mox, Zone::Library, 2);
+    }
+}
+
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
@@ -2582,7 +2752,7 @@ mod redirected_storm {
     #[test]
     fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
         use crate::eternal_cards_v1::e3::storm_cast_records_v1;
-        use crate::infoset_v1::{export::R1_SAME_NAME_HAND_REVEAL_DETAIL, HandleV1, RefusalCodeV1};
+        use crate::infoset_v1::HandleV1;
 
         let id = |name: &str| card_id_by_name(name).unwrap();
         let template = super::import_template();
@@ -2617,8 +2787,8 @@ mod redirected_storm {
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
                 assert!(storm_cast_records_v1(&state).is_empty());
-                // Vintage retains the earlier stack payment until the next
-                // cast. That independent reference still trips the hand rule.
+                // The game keeps the payment for the last spell until the next
+                // cast. That is history too, and no export needs the card.
                 let has_payment = |game: &GameState| {
                     game.eternal_v1
                         .as_ref()
@@ -2628,38 +2798,35 @@ mod redirected_storm {
                         .iter()
                         .any(|paid| paid.spell.object == freeze)
                 };
+                let check = |state: &GameState| {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                        let exported = export(&token_input(state, P1, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        for slot in &exported.state.players[0].hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[slot.0 as usize],
+                                    HandleV1::U {
+                                        owner: 0,
+                                        pinned: false,
+                                        ..
+                                    }
+                                ),
+                                "{at}"
+                            );
+                        }
+                        super::import_and_resume(&template, state, &exported, P1, &at);
+                    }
+                };
                 assert!(has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    super::assert_export_refused(
-                        export(&token_input(&state, P1, &lists)),
-                        RefusalCodeV1::R1,
-                        R1_SAME_NAME_HAND_REVEAL_DETAIL,
-                        &format!("{response}, before trigger {before_trigger}, {mode}"),
-                    );
-                }
+                check(&state);
                 issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
                 assert_eq!(state.players[0].hand, [freeze]);
                 assert!(!has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
-                    let exported = export(&token_input(&state, P1, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                    let slot = exported.state.players[0].hand[0];
-                    assert!(
-                        matches!(
-                            exported.handles[slot.0 as usize],
-                            HandleV1::U {
-                                owner: 0,
-                                pinned: false,
-                                ..
-                            }
-                        ),
-                        "{at}"
-                    );
-                    super::import_and_resume(&template, &state, &exported, P1, &at);
-                }
+                check(&state);
             }
         }
     }

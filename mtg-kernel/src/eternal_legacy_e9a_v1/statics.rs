@@ -164,14 +164,24 @@ fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
     if state.objects.get(painter).v4.enduring_enchantment_v1 {
         return false;
     }
-    let is_dress_down = |object: ObjectId| {
+    entered_under_cast_suppressor(state, painter, dress_down)
+}
+
+/// A cast permanent entered alone, before the entry whose choice we are
+/// checking. Count by printing because exports can give a departure a
+/// different object number. A fresh entry resets the answer.
+pub(crate) fn entered_under_cast_suppressor(
+    state: &GameState,
+    entrant: ObjectId,
+    suppressor: u16,
+) -> bool {
+    let matches_card = |object: ObjectId| {
         state
             .objects
             .try_get(object)
-            .is_some_and(|live| live.card_def == dress_down)
+            .is_some_and(|live| live.card_def == suppressor)
     };
-    // The Dress Downs in play that were cast. One that wasn't can take the place of
-    // one that was as it leaves, but never adds one.
+    // A copy that wasn't cast can decrease the count, but never adds one.
     let mut in_play = 0_u32;
     let mut entered_under = false;
     for (_, event) in state.engine.event_history.of_kinds_v2(&[
@@ -186,7 +196,7 @@ fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
                 ..
             }
             | CommittedEvent::CreateToken { object, .. }
-                if object == painter =>
+                if object == entrant =>
             {
                 entered_under = in_play > 0;
             }
@@ -195,14 +205,14 @@ fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
                 from: Zone::Stack,
                 to: Zone::Battlefield,
                 ..
-            } if is_dress_down(object) => in_play += 1,
+            } if matches_card(object) => in_play += 1,
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Battlefield,
                 ..
-            } if is_dress_down(object) => in_play = in_play.saturating_sub(1),
+            } if matches_card(object) => in_play = in_play.saturating_sub(1),
             CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
-                if is_dress_down(object) =>
+                if matches_card(object) =>
             {
                 entered_under = false;
             }
@@ -211,7 +221,7 @@ fn entered_under_dress_down(state: &GameState, painter: ObjectId) -> bool {
     }
     entered_under
         && !state.objects.iter().any(|(object, live)| {
-            live.card_def == dress_down
+            live.card_def == suppressor
                 && live.v4.face_down_v1.is_none()
                 && (crate::state::object_is_phased_out(state, object)
                     || (live.zone == Zone::Battlefield

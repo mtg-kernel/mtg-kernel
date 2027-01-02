@@ -31,7 +31,10 @@ def validate(command: list[str], jobs: int, cached: bool) -> None:
     if not jobs or not args or args[0] not in ("build", "check", "test", "clippy"):
         raise ValueError("specify --build-jobs for a direct cargo build, check, test or clippy")
     for arg in args:
-        if arg.split("=", 1)[0] in ("--jobs", "--config") or re.fullmatch(r"-[a-zA-Z]*j.*", arg):
+        # -F and -p consume the rest of a short option cluster as their
+        # value. A j before the value still overrides the worker limit.
+        short = re.split("[Fp]", arg, maxsplit=1)[0]
+        if arg.split("=", 1)[0] in ("--jobs", "--config") or re.match(r"-[a-zA-Z]*j", short):
             raise ValueError("use --build-jobs instead of overriding Cargo jobs")
     if not {"--locked", "--frozen"}.intersection(args):
         raise ValueError("Cargo commands must use --locked or --frozen")
@@ -113,6 +116,9 @@ def run(root: Path, command: list[str], start, report, *, reuse: bool, request: 
     """Consume a previous success once. A failed or interrupted run leaves no reusable marker."""
     key = inputs(command) if reuse else None
     marker = root / f"{key}.json" if reuse else None
+    pending = root / f"{request}.pending"
+    if reuse and present(pending):
+        raise ValueError("unexpected existing Cargo receipt")
     reused = marker is not None and present(marker)
     if reused:
         previous = decode(marker.read_bytes())
@@ -136,13 +142,26 @@ def run(root: Path, command: list[str], start, report, *, reuse: bool, request: 
         record = {"key": key, "generation": target.name, "outputs": outputs(target)}
         # A successful Cargo process may still have live helpers. Only the
         # supervisor can publish this receipt once the whole tree is gone.
-        with (root / f"{request}.pending").open("x", encoding="utf-8") as stream:
-            json.dump(record, stream)
+        # Even a failed close may leave valid-looking bytes. Only expose a
+        # pending receipt after a complete, successfully closed write.
+        staging = root / f"{request}.writing"
+        try:
+            with staging.open("x", encoding="utf-8") as stream:
+                json.dump(record, stream)
+            os.link(staging, pending)
+            staging.unlink()
+        except FileExistsError as exc:
+            raise ValueError("unexpected existing Cargo receipt") from exc
+        except OSError as exc:
+            report(cache_error=request, reason=str(exc))
     return result
 
 
 def publish(root: Path, request: str) -> None:
     pending = root / f"{request}.pending"
+    if not present(pending):
+        # The dispatch already reported a failed optional write.
+        return
     key = decode(pending.read_bytes())["key"]
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
         raise ValueError("invalid Cargo receipt")

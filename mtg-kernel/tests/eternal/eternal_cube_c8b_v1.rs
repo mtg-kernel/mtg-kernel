@@ -3,6 +3,8 @@
 #![cfg(feature = "eternal-fixtures")]
 #![allow(dead_code, unused_imports)]
 
+#[path = "eternal_cube_c8b_v1/animation.rs"]
+mod animation;
 #[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
 mod metamorph_copy;
 
@@ -28,6 +30,9 @@ mod saga_return;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
+
+#[path = "eternal_cube_c8b_v1/moon_land_sides.rs"]
+mod moon_land_sides;
 
 const C8B_CARDS: [&str; 6] = [
     "Phantasmal Image",
@@ -1345,6 +1350,107 @@ fn springheart_nantuko_bestow_landfall_copy_decline_opponent_host_detach_and_fiz
     assert_eq!(zone(&state, nantuko), Zone::Battlefield);
     assert!(has_type(&state, nantuko, CardType::Creature));
     assert_eq!(power_toughness(&state, nantuko), (1, 1));
+}
+
+/// `actor` controls Summon: Bahamut at two lore counters with Springheart
+/// Nantuko attached, and pays for a copy of it as a land enters. Chapter I of
+/// the token can destroy the opponent's Sol Ring. Stop before choosing to pay.
+fn nantuko_landfall(state: &mut GameState, actor: PlayerId) -> (ObjectId, ObjectId) {
+    let bahamut = put(state, actor, "Summon: Bahamut", Zone::Battlefield);
+    state.objects.get_mut(bahamut).counters.lore = 2;
+    let ring = put(state, actor.opponent(), "Sol Ring", Zone::Battlefield);
+    let nantuko = put(state, actor, "Springheart Nantuko", Zone::Hand);
+    pool(state, actor, &[ManaColor::G], 1);
+    cast_mode(state, nantuko, 1, &[Target::Object(bahamut)]);
+    settled(state);
+    pool(state, actor, &[ManaColor::G], 1);
+    let forest = put(state, actor, "Forest", Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(forest));
+    (bahamut, ring)
+}
+
+fn pay_for_bahamut_copy(state: &mut GameState, actor: PlayerId, ring: ObjectId) -> ObjectId {
+    let mut chapter_prompts = 0;
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&Target::Object(ring)));
+            chapter_prompts += 1;
+            Action::ChooseTarget(Target::Object(ring))
+        }
+        other => first_answer(other),
+    });
+    assert_eq!(chapter_prompts, 1, "the token's chapter I");
+    assert_eq!(zone(state, ring), Zone::Graveyard);
+    let tokens = named(state, actor, "Summon: Bahamut")
+        .into_iter()
+        .filter(|&object| state.objects.get(object).v4.is_token)
+        .collect::<Vec<_>>();
+    assert_eq!(tokens.len(), 1);
+    tokens[0]
+}
+
+/// Fails on `main`: Springheart Nantuko creates its copy on a path of its
+/// own, and the token has no counter. With it, chapters I to IV come on four
+/// turns of its controller in a row (715.3a, 715.3c). Then the token is
+/// sacrificed and stays gone (715.4).
+#[test]
+fn issue1725_nantukos_copy_of_bahamut_plays_its_chapters_turn_after_turn_and_is_gone() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let (bahamut, ring) = nantuko_landfall(&mut state, actor);
+        let saved = reload(&state);
+        for mut state in [state, saved] {
+            let token = pay_for_bahamut_copy(&mut state, actor, ring);
+            let lore =
+                |state: &GameState, object: ObjectId| state.objects.get(object).counters.lore;
+            let chapters = |state: &GameState| {
+                state
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter_map(|event| match event {
+                        event::CommittedEvent::SagaChapter {
+                            source, chapter, ..
+                        } if *source == token => Some(*chapter),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lore(&state, token), 1);
+            assert_eq!(lore(&state, bahamut), 2, "the counters aren't copied");
+            for chapter in 2..=4u8 {
+                for player in [actor.opponent(), actor] {
+                    run_until(
+                        &mut state,
+                        |state| {
+                            state.active_player == player
+                                && state.step == Step::Main1
+                                && state.stack.is_empty()
+                                && state.engine.pending_triggers.is_empty()
+                        },
+                        |_, decision| {
+                            // Chapter II names no target.
+                            matches!(decision, Decision::ChooseTargets { .. })
+                                .then_some(Action::FinishEffectSelection)
+                        },
+                    );
+                }
+                assert_eq!(chapters(&state), (1..=chapter).collect::<Vec<_>>());
+                let in_play = state.players[actor.index()].battlefield.contains(&token);
+                assert_eq!(in_play, chapter < 4);
+                if in_play {
+                    assert_eq!(lore(&state, token), i16::from(chapter));
+                }
+            }
+            to_next_main(&mut state, actor);
+            assert!(named(&state, actor, "Summon: Bahamut").is_empty());
+            assert_eq!(chapters(&state), [1, 2, 3, 4]);
+        }
+    }
 }
 
 #[test]
@@ -7592,6 +7698,156 @@ fn cube_copies_load_accepts_a_copy_of_a_token_that_copied_nothing() {
             next(state);
             assert_eq!(named(state, actor, "Servo Token"), [servo, copy]);
             assert!(!saves_exceptions(state, copy));
+        });
+    }
+}
+
+/// `actor` has Llanowar Elves, Great Furnace and a Phyrexian Metamorph that is a
+/// copy of the opponent's Servo token. The copy shows a token card and is a card.
+fn metamorph_as_a_servo(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let mut state = main_phase_of(actor);
+    let [elves, furnace] = ["Llanowar Elves", "Great Furnace"]
+        .map(|name| put(&mut state, actor, name, Zone::Battlefield));
+    let servo = ProposedEvent::create_token(id("Servo Token"), actor.opponent());
+    event::propose_and_commit(&mut state, servo);
+    settled(&mut state);
+    let servo = named(&state, actor.opponent(), "Servo Token")[0];
+    let copy = metamorph_returns_as(&mut state, actor, servo);
+    let live = state.objects.get(copy);
+    assert_eq!(live.card_def, id("Servo Token"));
+    assert!(!live.v4.is_token);
+    (state, [elves, furnace, copy])
+}
+
+/// Casts `spell`, aims it at `target` if it asks, and pays its optional cost with
+/// `paid`, or doesn't pay it.
+fn cast_with_optional_cost(
+    state: &mut GameState,
+    spell: ObjectId,
+    target: Option<ObjectId>,
+    paid: Option<ObjectId>,
+) {
+    act(state, Action::CastSpell(spell));
+    for _ in 0..4 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { .. } => {
+                Action::ChooseEffectOption(u16::from(paid.is_some()))
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target.unwrap())),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&paid.unwrap()), "{candidates:?}");
+                Action::ChooseCostTarget(paid.unwrap())
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(zone(state, spell), Zone::Stack);
+}
+
+/// The Metamorph `copy` is still a Servo, unless it was `paid`. Then its own card
+/// is in the graveyard.
+fn left_as_its_own_card(state: &GameState, copy: ObjectId, paid: Option<ObjectId>) {
+    let expected = if paid == Some(copy) {
+        (Zone::Graveyard, id("Phyrexian Metamorph"))
+    } else {
+        (Zone::Battlefield, id("Servo Token"))
+    };
+    let live = state.objects.get(copy);
+    assert_eq!((live.zone, live.card_def), expected);
+}
+
+/// A card that is a copy of a token doesn't stop a spell with bargain or casualty,
+/// and it can pay for both (#1646).
+#[test]
+fn issue1646_a_copy_of_a_token_stands_beside_and_pays_both_costs() {
+    for actor in [P0, P1] {
+        let (state, [elves, furnace, copy]) = metamorph_as_a_servo(actor);
+        for paid in [None, Some(furnace), Some(copy)] {
+            live_and_reloaded(state.clone(), |state| {
+                let beseech = put(state, actor, "Beseech the Mirror", Zone::Hand);
+                pool(state, actor, &[ManaColor::B; 3], 1);
+                cast_with_optional_cost(state, beseech, None, paid);
+                left_as_its_own_card(state, copy, paid);
+                live_and_reloaded(state.clone(), |state| {
+                    settle_first(state);
+                    assert_eq!(zone(state, beseech), Zone::Graveyard);
+                });
+            });
+        }
+        for paid in [None, Some(elves), Some(copy)] {
+            live_and_reloaded(state.clone(), |state| {
+                let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+                pool(state, actor, &[ManaColor::R], 0);
+                cast(state, bolt, &[Target::Player(actor.opponent())]);
+                let counter = put(state, actor, "Make Disappear", Zone::Hand);
+                pool(state, actor, &[ManaColor::U], 1);
+                cast_with_optional_cost(state, counter, Some(bolt), paid);
+                left_as_its_own_card(state, copy, paid);
+                // The Bolt, Make Disappear and its casualty trigger.
+                assert_eq!(state.stack.len(), 2 + usize::from(paid.is_some()));
+                live_and_reloaded(state.clone(), |state| {
+                    settle_first(state);
+                    assert_eq!(zone(state, counter), Zone::Graveyard);
+                });
+            });
+        }
+    }
+}
+
+/// A token whose mark a changed save took away is no copy, so it is still refused,
+/// also beside a card that is a copy of such a token.
+#[test]
+fn issue1646_an_unmarked_token_beside_a_copy_of_one_is_refused() {
+    for actor in [P0, P1] {
+        for unmarked in [false, true] {
+            let (mut state, [_, _, copy]) = metamorph_as_a_servo(actor);
+            let servo = ProposedEvent::create_token(id("Servo Token"), actor);
+            event::propose_and_commit(&mut state, servo);
+            settled(&mut state);
+            let mut servos = named(&state, actor, "Servo Token");
+            servos.retain(|&servo| servo != copy);
+            assert_eq!(servos.len(), 1);
+            let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B; 3], 1);
+            let mut state = reload(&state);
+            state.objects.get_mut(servos[0]).v4.is_token = !unmarked;
+            let halted = |state: &mut GameState| {
+                let decision = engine::advance_until_decision(state);
+                matches!(decision, Decision::Halted { .. })
+            };
+            let stops = halted(&mut state)
+                || engine::step(&mut state, Action::CastSpell(beseech)).is_err()
+                || halted(&mut state);
+            assert_eq!(stops, unmarked, "{actor:?}");
+        }
+    }
+}
+
+/// The same copy is blighted for Requiting Hex and dies as a 1/1.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1646_popular_a_copy_of_a_token_can_be_blighted() {
+    for actor in [P0, P1] {
+        let (mut state, [elves, _, copy]) = metamorph_as_a_servo(actor);
+        let target = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, actor, "Requiting Hex", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B], 0);
+        cast_with_optional_cost(&mut state, hex, Some(target), Some(copy));
+        left_as_its_own_card(&state, copy, Some(copy));
+        let life = state.players[actor.index()].life;
+        live_and_reloaded(state, |state| {
+            settled(state);
+            assert_eq!(zone(state, target), Zone::Graveyard);
+            assert_eq!(zone(state, elves), Zone::Battlefield);
+            assert_eq!(state.players[actor.index()].life, life + 2);
         });
     }
 }

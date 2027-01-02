@@ -1,4 +1,5 @@
 //! A waiting Chandra copies the spell as it was most recently on the stack.
+//! So do the spell's own casualty and replicate triggers.
 use super::*;
 use mtg_kernel::effect::EffectOp;
 use mtg_kernel::ids::StackItemId;
@@ -14,7 +15,7 @@ fn with_chandra(caster: PlayerId) -> (GameState, ObjectId) {
     (state, chandra)
 }
 
-fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
+pub(super) fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
     let mut replay = live.clone();
     play(&mut live, false);
     play(&mut replay, true);
@@ -22,7 +23,7 @@ fn compare_replay(mut live: GameState, play: impl Fn(&mut GameState, bool)) {
     assert_eq!(live, replay);
 }
 
-fn checkpoint(state: &mut GameState, reload: bool) {
+pub(super) fn checkpoint(state: &mut GameState, reload: bool) {
     if reload {
         let decision = next(state);
         let hash = state.state_hash();
@@ -264,7 +265,10 @@ fn remove_original(state: &mut GameState, caster: PlayerId, name: &str, original
         act(state, Action::FinishEffectSelection);
     }
     pass_until(state, |s| s.objects.get(answer).zone == Zone::Graveyard);
-    assert!(state.stack.iter().all(|row| row.source != original));
+    assert!(state
+        .stack
+        .iter()
+        .all(|row| row.kind != StackItemKind::Spell || row.source != original));
 }
 
 fn check_player_redirect(name: &str, countered: bool) {
@@ -1229,6 +1233,348 @@ fn issue1699_a_copy_of_grab_the_prize_uses_the_card_discarded_for_the_original()
                 assert_eq!(state.players[caster.index()].life, 20);
                 assert_eq!(state.objects.get(discard).zone, Zone::Graveyard);
             });
+        }
+    }
+}
+
+// ---- The spell's own casualty and replicate triggers (#1694) -------------------
+
+/// The spell that each copy of a casualty or replicate trigger copies.
+fn own_snapshots(trigger: &StackItem) -> Vec<&StackItem> {
+    let ops = match trigger.inline_effect.as_ref() {
+        Some(EffectOp::Sequence(ops)) => ops.as_slice(),
+        Some(op) => std::slice::from_ref(op),
+        None => panic!("expected a copy trigger"),
+    };
+    ops.iter()
+        .map(|op| match op {
+            EffectOp::CopySpellSnapshot { spell } => spell.as_ref(),
+            other => panic!("expected a copy of a spell, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Casts `spell` at `target` and pays its casualty or replicate, `option` times.
+fn cast_for_copies(state: &mut GameState, spell: ObjectId, target: Target, option: u16) {
+    assert!(castable(state, spell));
+    act(state, Action::CastSpell(spell));
+    for _ in 0..5 {
+        let action = match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target));
+                Action::ChooseTarget(target)
+            }
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(option),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                Action::ChooseCostTarget(candidates[0])
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    priority(state);
+    let trigger = state.stack.last().unwrap();
+    assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(trigger.source, spell);
+}
+
+/// `actor` changes `original` with Misdirection or Commandeer. Its waiting
+/// trigger stays with the caster and names the spell as it is now.
+fn changed_under_its_trigger(
+    state: &mut GameState,
+    actor: PlayerId,
+    name: &str,
+    original: ObjectId,
+    new_target: Target,
+    reload: bool,
+) {
+    let caster = actor.opponent();
+    act(state, Action::Pass);
+    redirect(state, actor, name, original, new_target, reload);
+    let [.., row, trigger] = state.stack.as_slice() else {
+        panic!("expected the spell and its trigger");
+    };
+    assert_eq!(row.source, original);
+    assert_eq!(row.targets, [new_target]);
+    let holder = if name == "Commandeer" { actor } else { caster };
+    assert_eq!((row.controller, trigger.controller), (holder, caster));
+    assert!(own_snapshots(trigger).iter().all(|copied| *copied == row));
+}
+
+/// Answers the caster's choice for the next copy: a new target, or the old one.
+fn answer_copy(
+    state: &mut GameState,
+    caster: PlayerId,
+    original: ObjectId,
+    replacement: Option<Target>,
+    reload: bool,
+) {
+    let prompt = settle(state).expect("the copy may get a new target");
+    let Decision::ChooseEffectTargets {
+        player,
+        source,
+        can_finish: true,
+        legal_targets,
+        ..
+    } = prompt
+    else {
+        panic!("unexpected copy prompt {prompt:?}");
+    };
+    assert_eq!((player, source), (caster, original));
+    checkpoint(state, reload);
+    act(
+        state,
+        replacement.map_or(Action::FinishEffectSelection, |target| {
+            assert!(legal_targets.contains(&target));
+            Action::ChooseEffectTarget(target)
+        }),
+    );
+}
+
+/// The copies on the stack belong to `caster` and have these targets.
+fn copies_are(state: &GameState, caster: PlayerId, original: ObjectId, targets: &[Target]) {
+    let copies: Vec<_> = state.stack.iter().filter(|row| row.is_copy).collect();
+    assert_eq!(copies.len(), targets.len());
+    for (copy, target) in copies.into_iter().zip(targets) {
+        assert_eq!(copy.controller, caster);
+        assert_eq!(copy.targets, [*target]);
+        let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, original);
+    }
+}
+
+/// Whether a changed save stops before the waiting trigger offers a choice.
+fn stops(state: &GameState) -> bool {
+    let mut state: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for _ in 0..3 {
+        match engine::advance_until_decision(&mut state) {
+            Decision::Halted { .. } => return true,
+            Decision::CastSpellOrPass { .. } => {}
+            _ => return false,
+        }
+        if engine::step(&mut state, Action::Pass).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// `caster` has cast Gigadrowse at the first of the opponent's three Myr
+/// Enforcers and paid for replicate twice.
+fn waiting_replicate(caster: PlayerId) -> (GameState, ObjectId, [ObjectId; 3]) {
+    let mut state = first_main(caster);
+    let enforcers = [(); 3].map(|()| {
+        put(
+            &mut state,
+            caster.opponent(),
+            "Myr Enforcer",
+            Zone::Battlefield,
+        )
+    });
+    let drowse = put(&mut state, caster, "Gigadrowse", Zone::Hand);
+    pool(&mut state, caster, &[ManaColor::U; 3], 0);
+    cast_for_copies(&mut state, drowse, Target::Object(enforcers[0]), 2);
+    let [row, trigger] = state.stack.as_slice() else {
+        panic!("expected Gigadrowse and its replicate trigger");
+    };
+    assert_eq!(own_snapshots(trigger), [row, row]);
+    (state, drowse, enforcers)
+}
+
+#[test]
+fn issue1694_replicate_copies_a_changed_spell_as_it_last_was() {
+    for caster in [P0, P1] {
+        let (game, drowse, enforcers) = waiting_replicate(caster);
+        let [_, y, z] = enforcers.map(Target::Object);
+        for name in ["Misdirection", "Commandeer"] {
+            for countered in [false, true] {
+                compare_replay(game.clone(), |state, reload| {
+                    changed_under_its_trigger(state, caster.opponent(), name, drowse, y, reload);
+                    if countered {
+                        counter_original(state, caster, drowse);
+                        checkpoint(state, reload);
+                    }
+                    answer_copy(state, caster, drowse, None, reload);
+                    answer_copy(state, caster, drowse, Some(z), reload);
+                    priority(state);
+                    copies_are(state, caster, drowse, &[y, z]);
+                    checkpoint(state, reload);
+                    settled(state);
+                    assert_eq!(state.objects.get(drowse).zone, Zone::Graveyard);
+                    let tapped = enforcers.map(|enforcer| state.objects.get(enforcer).tapped);
+                    assert_eq!(tapped, [false, true, true], "{name}, {countered}");
+                });
+            }
+        }
+    }
+}
+
+/// Misdirection changes a spell above, and the replicate trigger stays as it is.
+#[test]
+fn issue1694_replicate_ignores_a_change_of_another_spell() {
+    for caster in [P0, P1] {
+        let (mut game, drowse, enforcers) = waiting_replicate(caster);
+        let [x, _, z] = enforcers.map(Target::Object);
+        let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Player(caster.opponent())]);
+        priority(&mut game);
+        act(&mut game, Action::Pass);
+        compare_replay(game, |state, reload| {
+            let trigger = state.stack[1].clone();
+            let last = Target::Player(caster);
+            redirect(state, caster.opponent(), "Misdirection", bolt, last, reload);
+            assert_eq!(state.stack[1], trigger);
+            answer_copy(state, caster, drowse, None, reload);
+            answer_copy(state, caster, drowse, Some(z), reload);
+            priority(state);
+            copies_are(state, caster, drowse, &[x, z]);
+            settled(state);
+            let tapped = enforcers.map(|enforcer| state.objects.get(enforcer).tapped);
+            assert_eq!(tapped, [true, false, true]);
+            assert_eq!(state.players[caster.index()].life, 17);
+        });
+    }
+}
+
+#[test]
+fn issue1694_casualty_copies_a_changed_spell_for_its_caster() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let mut game = first_main(caster);
+        put(&mut game, caster, "Llanowar Elves", Zone::Battlefield);
+        let [first, second] = [(); 2].map(|()| {
+            let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+            pool(&mut game, caster, &[ManaColor::R], 0);
+            cast(&mut game, bolt, &[Target::Player(other)]);
+            priority(&mut game);
+            Target::Object(bolt)
+        });
+        let vanish = put(&mut game, caster, "Make Disappear", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::U], 1);
+        cast_for_copies(&mut game, vanish, first, 1);
+        assert_eq!(own_snapshots(&game.stack[3]), [&game.stack[2]]);
+        for name in ["Misdirection", "Commandeer"] {
+            for (countered, replace) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                compare_replay(game.clone(), |state, reload| {
+                    changed_under_its_trigger(state, other, name, vanish, second, reload);
+                    if countered {
+                        counter_original(state, caster, vanish);
+                        checkpoint(state, reload);
+                    }
+                    answer_copy(state, caster, vanish, replace.then_some(first), reload);
+                    priority(state);
+                    copies_are(
+                        state,
+                        caster,
+                        vanish,
+                        &[if replace { first } else { second }],
+                    );
+                    checkpoint(state, reload);
+                    // Nobody pays for the Bolts.
+                    while let Some(decision) = settle(state) {
+                        assert!(
+                            matches!(decision, Decision::ChooseEffectBoolean { .. }),
+                            "{decision:?}"
+                        );
+                        act(state, Action::ChooseEffectBoolean(false));
+                    }
+                    assert_eq!(state.objects.get(vanish).zone, Zone::Graveyard);
+                    let bolts = if replace && !countered { 0 } else { 1 };
+                    assert_eq!(state.players[other.index()].life, 20 - 3 * bolts);
+                });
+            }
+        }
+    }
+}
+
+/// Consign to Memory can be turned to its own replicate trigger, which has left
+/// the stack when the copy is made. The copy can still counter the first target.
+#[test]
+fn issue1694_consign_to_memory_turned_to_its_own_trigger_is_copied() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let mut game = first_main(other);
+        let inspector = put(&mut game, other, "Thraben Inspector", Zone::Hand);
+        pool(&mut game, other, &[ManaColor::W], 0);
+        cast(&mut game, inspector, &[]);
+        pass_until(&mut game, |state| {
+            state.objects.get(inspector).zone == Zone::Battlefield && !state.stack.is_empty()
+        });
+        let [investigate] = game.stack.as_slice() else {
+            panic!("expected only the Inspector's trigger");
+        };
+        let investigate = Target::StackItem(investigate.v4.stack_item_id);
+        act(&mut game, Action::Pass);
+        let consign = put(&mut game, caster, "Consign to Memory", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::U], 1);
+        cast_for_copies(&mut game, consign, investigate, 1);
+        let own = Target::StackItem(game.stack[2].v4.stack_item_id);
+        for name in ["Misdirection", "Commandeer"] {
+            for replace in [false, true] {
+                compare_replay(game.clone(), |state, reload| {
+                    changed_under_its_trigger(state, other, name, consign, own, reload);
+                    let replacement = replace.then_some(investigate);
+                    answer_copy(state, caster, consign, replacement, reload);
+                    priority(state);
+                    copies_are(state, caster, consign, &[replacement.unwrap_or(own)]);
+                    checkpoint(state, reload);
+                    settled(state);
+                    assert_eq!(state.objects.get(consign).zone, Zone::Graveyard);
+                    // The countered trigger makes no Clue.
+                    let permanents = state.players[other.index()].battlefield.len();
+                    assert_eq!(permanents, if replace { 1 } else { 2 }, "{name}");
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1694_changed_saves_with_a_waiting_replicate_are_refused() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (game, drowse, enforcers) = waiting_replicate(caster);
+        let [x, y, _] = enforcers.map(Target::Object);
+        let at_cast = game.stack[1].inline_effect.clone();
+        assert!(!stops(&game));
+        // The trigger still belongs to the player who cast the spell.
+        let given_away = |state: &GameState| {
+            let mut state = state.clone();
+            let trigger = state.stack.last_mut().unwrap();
+            trigger.controller = other;
+            trigger.v4.source_contract.as_mut().unwrap().controller = other;
+            state
+        };
+        for name in ["Misdirection", "Commandeer"] {
+            let mut state = game.clone();
+            changed_under_its_trigger(&mut state, other, name, drowse, y, false);
+            assert!(!stops(&state), "{name}");
+            let mut stale = state.clone();
+            stale.stack[1].inline_effect.clone_from(&at_cast);
+            assert!(stops(&stale), "{name}, the spell from the cast");
+            assert!(stops(&given_away(&state)), "{name}, another player");
+
+            counter_original(&mut state, caster, drowse);
+            priority(&mut state);
+            assert!(!stops(&state), "{name}, countered");
+            assert!(
+                stops(&given_away(&state)),
+                "{name}, countered, another player"
+            );
+            // An older version kept the spell from the cast. Such a save still
+            // loads once the spell has left, and copies the first target.
+            let mut old = state.clone();
+            old.stack[0].inline_effect.clone_from(&at_cast);
+            answer_copy(&mut old, caster, drowse, None, true);
+            answer_copy(&mut old, caster, drowse, None, true);
+            priority(&mut old);
+            copies_are(&old, caster, drowse, &[x, x]);
+            settled(&mut old);
+            let tapped = enforcers.map(|enforcer| old.objects.get(enforcer).tapped);
+            assert_eq!(tapped, [true, false, false]);
         }
     }
 }

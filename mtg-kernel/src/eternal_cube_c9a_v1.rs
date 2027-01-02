@@ -997,6 +997,50 @@ pub(crate) fn resolution_cast_card(
         .find(|binding| binding.object == object)
 }
 
+/// Whether Crabomination exiled a card that takes a land to cast, can be cast
+/// now, and isn't in its list. An older game counted other permanents as
+/// lands. A save keeps only the offered cards, but the event log still has
+/// every exile of this resolution: it is emptied before a spell or ability
+/// resolves. An exported game names no cards in this log, so they are read
+/// from the history, whose last exiles are the same ones. A card that isn't
+/// among them proves nothing.
+pub(crate) fn leaves_out_a_land_spell(state: &GameState, choice: &E3ChoiceV1) -> bool {
+    if !matches!(
+        choice.kind,
+        E3ChoiceKindV1::C9aV1(C9aChoiceV1::CrabominationCastV1)
+    ) {
+        return false;
+    }
+    let exiled = |event: &CommittedEvent| match *event {
+        CommittedEvent::ZoneChange {
+            object,
+            from,
+            to: Zone::Exile,
+            ..
+        } => Some((object, from)),
+        _ => None,
+    };
+    let engine = &state.engine;
+    let mut history = engine.event_history.iter().rev().filter_map(exiled);
+    let mut cards = Vec::new();
+    for (_, from) in engine.event_log.iter().rev().filter_map(exiled) {
+        match history.next() {
+            Some((card, came_from)) if came_from == from => cards.push(card),
+            _ => return false,
+        }
+    }
+    cards.into_iter().any(|object| {
+        crate::engine::lands_to_sacrifice_v1(state, object) > 0
+            && !choice.bindings.iter().any(|card| card.object == object)
+            && crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
+                state,
+                choice.player,
+                bind(state, object),
+                None,
+            )
+    })
+}
+
 /// Authenticates the free resolution cast authorized by Crabomination's ETB.
 pub(crate) fn validate_resolution_cast(
     suspended: &EffectContinuation,

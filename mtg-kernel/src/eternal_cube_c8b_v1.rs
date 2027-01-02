@@ -1179,9 +1179,10 @@ pub(crate) fn adds_vigilance(state: &GameState, object: ObjectId) -> bool {
 /// Whether `object` has haste in Layer 1 by copying Reflection of Kiki-Jiki's
 /// token or a copy of it.
 pub(crate) fn adds_haste(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && (crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object)
-            || active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
+    (cfg!(feature = "eternal-fixtures")
+        && crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object))
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
 }
 
 /// Battlefield permanent `object` copied the haste of Reflection of
@@ -1349,7 +1350,9 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
 /// Absorbing Man copies unwind), so it arrives in its new zone as its physical
 /// card.
 pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") || read_state(state).is_none_or(C8bStateV1::is_empty) {
+    if !cfg!(feature = "standard-magezero-fixtures")
+        || read_state(state).is_none_or(C8bStateV1::is_empty)
+    {
         return;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -1471,7 +1474,7 @@ pub(crate) fn enters_as_a_copy(card_def: u16) -> bool {
 /// run, so Doubling Season extra tokens receive the same mods and entry
 /// triggers see the final types, subtypes, name, and base P/T.
 pub(crate) fn apply_pending_token_mods(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "standard-magezero-fixtures") {
         return;
     }
     let Some(mods) = read_state(state).and_then(|c8b| c8b.pending_token_mods.clone()) else {
@@ -1746,6 +1749,13 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     let host_link = live_link(state, target_artifact);
     let model_link = live_link(state, copied_perm);
     let own_def = state.objects.get(target_artifact).card_def;
+    // Layer 1 changes the card, not an animation that already resolved.
+    // A second copy must not replace the first animation's source.
+    let host = state.objects.get_mut(target_artifact);
+    if host.v4.animation_timestamp.is_some() && CARD_DEFS[usize::from(own_def)].animation.is_some()
+    {
+        host.v4.animation_source_v1.get_or_insert(own_def);
+    }
     if !crate::copy_order_v1::start(state, host_link, CopyKindV1::Saheeli) {
         crate::eternal_pauper_pf2c_v1::save_saheeli_prototype(state, target_artifact);
         let prev_mods = current_copy_mods(state, host_link);

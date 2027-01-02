@@ -475,19 +475,95 @@ fn reload_for_view(state: &GameState) -> GameState {
 /// Why no view shows a row that lacks something its cast announced.
 const HIDDEN: &str = "stack target specification does not match its definition";
 
-/// The row has no targets yet, and no view may say that the spell has none. So
-/// both players' views still stop at this question, with another error than
-/// before. Once the payment is over they show the target.
+/// Mechanism check only. This combines cards from different decks and
+/// supplies a finality counter. No supported list was found for this line.
+/// The cascade selection is still a frame in the original game. The same
+/// advance starts the child spell and pays its only possible sacrifice.
+/// A finality counter and Head of the Hunt both want to exile that creature.
 #[test]
-fn issue1837_no_view_shows_a_spell_in_payment_without_its_target() {
+fn issue1837_cascade_starts_and_pays_in_one_advance_without_a_pending_cast() {
+    for player in SEATS {
+        let mut game = ready_state_for(player);
+        let party = put(&mut game, player, "Boarding Party", Zone::Hand);
+        let bargain = put(&mut game, player, "Reckoner's Bargain", Zone::Library);
+        for _ in 0..4 {
+            put(&mut game, player, "Island", Zone::Library);
+        }
+        let creature = put(&mut game, player, "Llanowar Elves", Zone::Battlefield);
+        game.objects
+            .get_mut(creature)
+            .v4
+            .creature_upgrade
+            .get_or_insert_with(Default::default)
+            .finality = 1;
+        put(
+            &mut game,
+            player.opponent(),
+            "Head of the Hunt",
+            Zone::Battlefield,
+        );
+        float(&mut game, player, &[(ManaColor::R, 1), (ManaColor::C, 5)]);
+        act(&mut game, Action::CastSpell(party));
+        for _ in 0..16 {
+            let decision = advance_until_decision(&mut game);
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectOption {
+                    source,
+                    option_count: 2,
+                    ..
+                } if source == creature => break,
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(Target::Object(bargain))
+                }
+                other => panic!("unexpected cascade decision: {other:?}"),
+            };
+            step(&mut game, action).unwrap();
+        }
+        let (original, operation) = pending_original_operation(&game).unwrap();
+        assert!(matches!(operation, OperationV1::Advance));
+        assert!(original.engine.pending_cast.is_none());
+        assert_eq!(original.objects.get(bargain).zone, Zone::Exile);
+        assert_eq!(game.stack.last().unwrap().source, bargain);
+        assert!(receipt_at(&game, bargain).is_none());
+        // The old receipt check still rejects the saved position. Both
+        // answers work live. Keep this boundary explicit until a real game
+        // needs the exception for a spell created inside the operation.
+        check_refused(&game, "one-step cascade payment");
+        for index in [0, 1] {
+            let mut live = game.clone();
+            step(&mut live, Action::ChooseEffectOption(index)).unwrap();
+            settle(&mut live);
+            assert!(receipt_at(&live, bargain).is_some());
+            assert_eq!(live.objects.get(creature).zone, Zone::Exile);
+            assert_eq!(live.objects.get(party).zone, Zone::Battlefield);
+            assert_eq!(live.players[player.index()].hand.len(), 2);
+        }
+    }
+}
+
+/// The row is still unpaid, but the announced target is already public.
+#[test]
+fn issue1837_payment_views_show_the_announced_therapy_target() {
     for player in SEATS {
         let paid = therapy(player);
         let loaded = reload_for_view(&paid.game);
         for (what, game) in [("running", &paid.game), ("loaded", &loaded)] {
             for viewer in SEATS {
                 let what = format!("{player:?} seen by {viewer:?}, {what}");
-                let error = view(game, viewer).unwrap_err();
-                assert!(error.contains(HIDDEN), "{what}: {error}");
+                let shown = view(game, viewer).unwrap_or_else(|error| panic!("{what}: {error}"));
+                let [row] = shown.projection.surface.stack.as_slice() else {
+                    panic!("{what}: expected the unpaid spell");
+                };
+                assert_eq!(row.source.arena_id, paid.therapy.0);
+                assert_eq!(
+                    row.targets,
+                    [TargetRefV1::Player {
+                        player: paid.opponent.into()
+                    }]
+                );
+                assert!(row.paid_cost_refs.is_empty());
             }
         }
 
@@ -528,7 +604,7 @@ struct Announcement {
     left: u8,
     /// The finished row.
     row: Row,
-    /// The row in payment is the same, so the views show it.
+    /// The unpaid row already agrees with the finished row.
     shown: bool,
 }
 
@@ -770,11 +846,10 @@ fn issue1837_an_announced_choice_goes_on_from_a_save_during_its_payment() {
     }
 }
 
-/// No view shows the first mode, X = 0 or an unkicked spell when the player
-/// announced something else (107.3a, 601.2b). Both players' views stop at such a
-/// question instead. A row that already shows everything is shown.
+/// Project the announcement for both players. A bargained spell still
+/// refuses because the public row has no optional cost field.
 #[test]
-fn issue1837_no_view_shows_a_spell_in_payment_with_a_wrong_choice() {
+fn issue1837_payment_views_show_mode_x_and_kicker_but_refuse_unrepresented_costs() {
     for (player, cast) in SEATS
         .into_iter()
         .flat_map(|seat| announcements().into_iter().map(move |cast| (seat, cast)))
@@ -802,7 +877,7 @@ fn issue1837_no_view_shows_a_spell_in_payment_with_a_wrong_choice() {
                     "{player:?}, {}, {}, {route}, seen by {viewer:?}",
                     cast.spell, cast.what
                 );
-                if cast.shown {
+                if !cast.row.3 {
                     assert_eq!(shown(game, viewer, &what), 0, "{what}");
                 } else {
                     let error = view(game, viewer).unwrap_err();
