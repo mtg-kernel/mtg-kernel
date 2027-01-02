@@ -156,9 +156,9 @@ New, each built once in the first wave that needs it:
   exile (empty in best-of-one mainboard sessions); Urza's Saga gains its
   chapter abilities; Phyrexian Metamorph enters as a copy the way Assimilation Aegis
   copies; Witch Enchanter's land face reuses E3's modal land back (Sink into Stupor);
-  Anointed Peacekeeper names any registry card by letter, then name; Chancellor of the
-  Annex's opening-hand reveal is offered as the game's first upkeep begins. Companions
-  (reveal, pay 3, put into hand) and Lurrus's graveyard casting move to E4b.
+  Anointed Peacekeeper names either face of any registry card by letter, then name;
+  Chancellor of the Annex's opening-hand reveal is offered as the game's first upkeep begins.
+  Companions (reveal, pay 3, put into hand) and Lurrus's graveyard casting move to E4b.
 - E4b, built in `src/eternal_lurrus_v1.rs` and `build_eternal_lurrus_v1.rs`: a custom
   deck may name a companion (`CustomDeckV1::companion`, absent from the wire and every
   hash when unset), checked against its deck condition at reset and placed face up in

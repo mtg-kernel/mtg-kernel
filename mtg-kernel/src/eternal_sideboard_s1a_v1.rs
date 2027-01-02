@@ -37,6 +37,7 @@ use crate::effect::{
     CreatureFilter, EffectCond, EffectOp, ExecCtx, ObjectRef, PlayerRef, TargetRef,
 };
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
@@ -54,9 +55,9 @@ use std::hash::{Hash, Hasher};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S1aStateV1 {
-    /// Disruptor Flute incarnations and the definition whose name each chose.
+    /// Disruptor Flute incarnations and the name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flute_names: Vec<(ObjectLinkV4, u16)>,
+    pub flute_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
     /// Whether the opening-hand Leyline permission was offered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leylines_offered: bool,
@@ -118,8 +119,8 @@ pub enum S1aOpV1 {
     DestroyArtifactsAndEnchantmentsV1,
     /// All creatures get -2/-2 until end of turn.
     MassacreV1,
-    /// The resolving Disruptor Flute enters naming definition `named`.
-    FluteNamedV1 { named: u16 },
+    /// The resolving Disruptor Flute enters with the name `named` chosen.
+    FluteNamedV1 { named: ChosenCardNameV1 },
     /// Leyline of the Void: put the opening-hand card onto the battlefield.
     LeylineEnterV1,
     /// Lavinia, Azorius Renegade: counter the spell `spell` an opponent cast
@@ -359,11 +360,11 @@ pub fn surgical_extraction() -> EffectOp {
 pub fn disruptor_flute() -> EffectOp {
     EffectOp::Choice {
         controller: PlayerRef::Controller,
-        options: crate::eternal_vintage_v1::nameable_definitions()
+        options: crate::eternal_vintage_v1::nameable_cards()
             .iter()
-            .map(|ids| EffectOp::Choice {
+            .map(|names| EffectOp::Choice {
                 controller: PlayerRef::Controller,
-                options: ids
+                options: names
                     .iter()
                     .map(|&named| s1a(S1aOpV1::FluteNamedV1 { named }))
                     .collect(),
