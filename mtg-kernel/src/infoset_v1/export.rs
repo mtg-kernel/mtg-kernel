@@ -897,9 +897,12 @@ fn uncertain_returns_v1(
         else {
             continue;
         };
-        if !projection.event_observed[at].contains(object)
-            || input.state.objects.get(*object).owner != input.viewer.opponent()
-        {
+        if !projection.event_observed[at].contains(object) {
+            continue;
+        }
+        // The reveal journal never counts tokens or returned spell copies.
+        let card = input.state.objects.get(*object);
+        if card.owner != input.viewer.opponent() || !card.is_physical_card() {
             continue;
         }
         if let Some(count) = returns.get_mut(&own_card_v1(input.state, *object)) {

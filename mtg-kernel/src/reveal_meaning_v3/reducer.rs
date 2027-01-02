@@ -350,6 +350,7 @@ mod tests {
                 reveal("Forest", Some("arrival:0:0")),
                 stack,
                 reveal("Island", Some("arrival:0:2")),
+                reveal("Island", None), // Seeing the name again adds no stack return.
                 reveal("Swamp", None),
             ],
         )]);
