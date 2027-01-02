@@ -202,6 +202,30 @@ fn flash_question(me: PlayerId, other: &str) -> (GameState, [Vec<u16>; 2], Objec
 }
 
 #[test]
+fn issue1731_flash_hides_the_other_cards_at_its_payment_choice() {
+    for me in BOTH {
+        super::copied_permanent::check_hidden_land_swap(
+            me,
+            &["Flash", "Thraben Inspector"],
+            &[],
+            |state| {
+                let inspector = in_hand(state, me, "Thraben Inspector");
+                cast_to_question(state, me, "Flash", &FLASH, &[inspector], entered);
+                float(state, me, &[(ManaColor::W, 1)]);
+                let choice = advance_until_decision(state);
+                assert!(
+                    matches!(choice,
+                        Decision::ChooseEffectOption { player, option_count: 2, .. } if player == me
+                    ),
+                    "{choice:?}"
+                );
+                assert!(state.engine.event_log.iter().any(entered));
+            },
+        );
+    }
+}
+
+#[test]
 fn issue1731_flash_keeps_the_trigger_of_its_creature() {
     for me in BOTH {
         let (state, lists, _) = flash_question(me, "Llanowar Elves");

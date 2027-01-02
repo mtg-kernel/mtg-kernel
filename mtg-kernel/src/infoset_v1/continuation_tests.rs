@@ -6644,6 +6644,52 @@ mod copied_permanent {
         (copy_game_starting(&lists, &draws, starting), lists)
     }
 
+    /// Exchange the fifth card in one hand with the top of its library.
+    /// The other player sees the same play and the same public decklists.
+    pub(super) fn check_hidden_land_swap(
+        me: PlayerId,
+        mine: &[&'static str],
+        theirs: &[&'static str],
+        play: impl Fn(&mut GameState),
+    ) {
+        let world = |swap: Option<PlayerId>| {
+            let cards = |player, hand: &[&'static str]| {
+                assert!(hand.len() <= 4);
+                let mut names = hand.to_vec();
+                names.resize(4, "Forest");
+                names.extend(["Plains", "Swamp"]);
+                if swap == Some(player) {
+                    names.swap(4, 5);
+                }
+                names
+            };
+            let (mut state, lists) = deal(me, &cards(me, mine), &cards(me.opponent(), theirs));
+            play(&mut state);
+            (state, lists)
+        };
+        let (state, lists) = world(None);
+        for viewer in BOTH {
+            let hidden = viewer.opponent();
+            let (other, _) = world(Some(hidden));
+            let has_plains = |game: &GameState| {
+                game.players[hidden.index()]
+                    .hand
+                    .iter()
+                    .any(|&id| shown(game, id) == "Plains")
+            };
+            assert!(has_plains(&state) && !has_plains(&other));
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let read = |game| {
+                    export(&token_input(game, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                        .bytes
+                };
+                assert!(read(&state) == read(&other), "{at}: revealed a hidden land");
+            }
+        }
+    }
+
     pub(super) fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
         propose_and_commit(state, ProposedEvent::zone_change(object, zone));
         assert_eq!(state.objects.get(object).zone, zone);

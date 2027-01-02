@@ -453,6 +453,44 @@ fn issue1732_a_row_does_not_tell_which_of_two_equal_cards_it_means() {
     }
 }
 
+fn retrace_petal(state: &mut GameState, me: PlayerId) -> ObjectId {
+    enter(state, me, "Six");
+    let petal = in_hand(state, me, "Lotus Petal");
+    put(state, petal, Zone::Graveyard);
+    let land = in_hand(state, me, "Forest");
+    act(state, Action::CastSpell(petal)).unwrap();
+    loop {
+        let decision = advance_until_decision(state);
+        match &decision {
+            Decision::CastSpellOrPass { .. } => break,
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&land), "{candidates:?}");
+                act(state, Action::ChooseCostTarget(land)).unwrap();
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(state.objects.get(petal).zone, Zone::Stack);
+    assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+    assert_eq!(rows_at(state, "/eternal_v1/c6b/six_casts"), 1);
+    petal
+}
+
+#[test]
+fn issue1732_the_cast_with_six_hides_the_land_not_discarded() {
+    for me in BOTH {
+        super::copied_permanent::check_hidden_land_swap(
+            me,
+            &["Six", "Lotus Petal", "Mox Ruby", "Forest"],
+            &[BOLT],
+            |state| {
+                retrace_petal(state, me);
+                float(state, me.opponent(), &RED);
+            },
+        );
+    }
+}
+
 /// `me` casts Lotus Petal from the graveyard with the retrace that Six gives
 /// it, and discards a land for that. The game keeps a row about the cast.
 #[test]
@@ -461,26 +499,8 @@ fn issue1732_a_card_cast_with_the_retrace_of_six_exports() {
     let mine = ["Six", "Lotus Petal", "Mox Ruby", "Forest"];
     for me in BOTH {
         let (mut state, lists) = deal(me, &mine, &[BOLT]);
-        enter(&mut state, me, "Six");
-        let petal = in_hand(&state, me, "Lotus Petal");
-        put(&mut state, petal, Zone::Graveyard);
-        let land = in_hand(&state, me, "Forest");
-        act(&mut state, Action::CastSpell(petal)).unwrap();
-        loop {
-            let decision = advance_until_decision(&mut state);
-            match &decision {
-                Decision::CastSpellOrPass { .. } => break,
-                Decision::ChooseCostTargets { candidates, .. } => {
-                    assert!(candidates.contains(&land), "{candidates:?}");
-                    act(&mut state, Action::ChooseCostTarget(land)).unwrap();
-                }
-                other => panic!("{other:?}"),
-            }
-        }
+        let petal = retrace_petal(&mut state, me);
         let label = format!("{me:?}, the Petal waits");
-        assert_eq!(state.objects.get(petal).zone, Zone::Stack);
-        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
-        assert_eq!(rows_at(&state, path), 1, "{label}");
         // The opponent keeps a response, so that no pass is forced.
         let mut waiting = state.clone();
         float(&mut waiting, me.opponent(), &RED);
@@ -1081,6 +1101,52 @@ fn check_looting_resolution(state: &GameState, lists: &[Vec<u16>; 2], me: Player
     }
 }
 
+fn flashback_question(state: &mut GameState, me: PlayerId, name: &str) -> (ObjectId, ObjectId) {
+    let ring = enter(state, me.opponent(), RING);
+    let spell = in_hand(state, me, name);
+    put(state, spell, Zone::Graveyard);
+    let mage = in_hand(state, me, "Snapcaster Mage");
+    put(state, mage, Zone::Battlefield);
+    settle(state, &[spell]);
+    // Enough for either cost.
+    let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
+    float(state, me, &mana);
+    // The opponent keeps a response, so that no pass is forced.
+    float(state, me.opponent(), &RED);
+    act(state, Action::CastSpell(spell)).unwrap();
+    let menu = advance_until_decision(state);
+    assert!(
+        matches!(
+            menu,
+            Decision::ChooseEffectOption {
+                option_count: 2,
+                ..
+            }
+        ),
+        "{menu:?}"
+    );
+    (spell, ring)
+}
+
+#[test]
+fn issue1734_neither_flashback_cost_reveals_a_hidden_land() {
+    for me in BOTH {
+        for cost in [0, 1] {
+            super::copied_permanent::check_hidden_land_swap(
+                me,
+                &[LOOTING, "Snapcaster Mage"],
+                &[RING, BOLT],
+                |state| {
+                    let (spell, _) = flashback_question(state, me, LOOTING);
+                    act(state, Action::ChooseEffectOption(cost)).unwrap();
+                    reply_until(state, &[], |_| true);
+                    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+                },
+            );
+        }
+    }
+}
+
 /// Faithless Looting and Ancient Grudge have a flashback cost of their own, and
 /// Snapcaster Mage gives them a second one. The game checks the choice between
 /// the two while `me` chooses and while the spell waits. Every export after
@@ -1091,29 +1157,7 @@ fn issue1734_a_spell_with_two_flashback_costs_exports() {
     for me in BOTH {
         for name in [LOOTING, "Ancient Grudge"] {
             let (mut state, lists) = deal(me, &[name, "Snapcaster Mage"], &[RING, BOLT]);
-            let ring = enter(&mut state, me.opponent(), RING);
-            let spell = in_hand(&state, me, name);
-            put(&mut state, spell, Zone::Graveyard);
-            let mage = in_hand(&state, me, "Snapcaster Mage");
-            put(&mut state, mage, Zone::Battlefield);
-            settle(&mut state, &[spell]);
-            // Enough for either cost.
-            let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
-            float(&mut state, me, &mana);
-            // The opponent keeps a response, so that no pass is forced.
-            float(&mut state, me.opponent(), &RED);
-            act(&mut state, Action::CastSpell(spell)).unwrap();
-            let menu = advance_until_decision(&mut state);
-            assert!(
-                matches!(
-                    menu,
-                    Decision::ChooseEffectOption {
-                        option_count: 2,
-                        ..
-                    }
-                ),
-                "{menu:?}"
-            );
+            let (spell, ring) = flashback_question(&mut state, me, name);
             for &(mode, export) in &EXPORT_MODES[1..] {
                 for viewer in BOTH {
                     let at = format!("{name}, {me:?} chooses, {mode}, {viewer:?}");
