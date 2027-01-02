@@ -148,12 +148,8 @@ fn issue1353_commandeer_gives_a_spell_no_target_twice() {
         let third = with_third.then(|| enters("Delver of Secrets"));
         let fire = put(&mut game, caster, "Cast into the Fire", Zone::Hand);
         pool(&mut game, caster, &[ManaColor::R], 1);
-        cast(&mut game, fire, &[]);
-        assert!(matches!(next(&mut game), Decision::ChooseSpellMode { .. }));
-        act(&mut game, Action::ChooseSpellMode(0));
-        for target in [token, creature] {
-            choose_target(&mut game, target);
-        }
+        // No artifact is in play, so nobody is asked for the spell's mode.
+        cast(&mut game, fire, &[token, creature]);
         priority(&mut game);
         act(&mut game, Action::Pass);
         let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
