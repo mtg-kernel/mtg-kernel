@@ -1487,6 +1487,7 @@ fn withdrawn_cleanup(
         act(&mut game, reply(&decision, &[])).unwrap();
     }
     assert_eq!(game.objects.get(discard).zone, Zone::Graveyard);
+    assert!(discard_rows(&game).iter().any(|&(_, _, id)| id == discard));
     assert_eq!(rows_at(&game, path), 1);
     (game, lists)
 }
@@ -1501,13 +1502,9 @@ fn issue1750_a_withdrawn_cast_hides_the_second_copy_at_cleanup() {
                 let at = format!("{name}, {me:?}, {mode}");
                 for game in [&first, &second] {
                     let out = export(&token_input(game, me.opponent(), &lists));
-                    if name == TALENT && mode == "v1" {
-                        assert_export_refused(
-                            out,
-                            RefusalCodeV1::R2,
-                            &format!("{UNNAMED}`class_levels`"),
-                            &at,
-                        );
+                    // Version 1 walks the discard before even Talent's class level.
+                    if mode == "v1" {
+                        assert_export_refused(out, RefusalCodeV1::R2, DISCARD_DETAIL, &at);
                     } else {
                         assert_export_refused(
                             out,
@@ -1522,7 +1519,15 @@ fn issue1750_a_withdrawn_cast_hides_the_second_copy_at_cleanup() {
             // and swap a land between the opponent's hand and library.
             for (other, game) in [(false, &first), (true, &second)] {
                 let alternate = withdrawn_cleanup(me, name, other, true).0;
-                for (mode, export) in EXPORT_MODES {
+                for state in [game, &alternate] {
+                    assert_export_refused(
+                        export_v1_default(&token_input(state, me, &lists)),
+                        RefusalCodeV1::R2,
+                        DISCARD_DETAIL,
+                        &format!("{name}, owner {me:?}, v1"),
+                    );
+                }
+                for (mode, export) in &EXPORT_MODES[1..] {
                     let read = |state| export(&token_input(state, me, &lists)).map(|out| out.bytes);
                     assert!(read(game) == read(&alternate), "{name}, {me:?}, {mode}");
                 }
