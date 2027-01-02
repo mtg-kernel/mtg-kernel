@@ -16697,9 +16697,24 @@ pub(crate) fn frozen_stack_source_ref(
     })?;
     // A copy that left the battlefield (Phyrexian Metamorph, or a creature
     // with Assimilation Aegis) is its own card again; its copied definition
-    // stays recorded for the incarnation.
+    // stays recorded for the incarnation. Heartfire Immolator's ability is the
+    // exception: this row would name that other card and couldn't tell the
+    // saved power, so only the Heartfire history view and its successors show
+    // it (docs/design/fdn_heartfire_history_v1.md).
+    let needs_history_view = matches!(
+        item.inline_effect,
+        Some(crate::effect::EffectOp::StandardV1(
+            crate::standard_cards_v1::StandardOpV1::SourceLastPowerDamageV1
+        ))
+    );
     let same_card = historical.card_def == card_def
-        || crate::standard_cards_v1::had_card_def(state, item.source, zone_change_count, card_def);
+        || (!needs_history_view
+            && crate::standard_cards_v1::had_card_def(
+                state,
+                item.source,
+                zone_change_count,
+                card_def,
+            ));
     let sampled_face = item.v4.ability_source_contract.and_then(|contract| {
         state
             .sampled_history_v1

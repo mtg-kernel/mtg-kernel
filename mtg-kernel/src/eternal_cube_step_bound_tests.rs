@@ -78,10 +78,11 @@ impl Operation {
     }
 }
 
-fn spell_underneath() -> (GameState, ObjectId) {
+/// A free spell that stays on the stack under the resolving item.
+fn spell_underneath(name: &str) -> (GameState, ObjectId) {
     let mut state = ready_state();
     put(&mut state, P1, "Island", Zone::Graveyard);
-    let underneath = put(&mut state, P0, "Mox Diamond", Zone::Hand);
+    let underneath = put(&mut state, P0, name, Zone::Hand);
     engine::issue_and_step_for_test(&mut state, Action::CastSpell(underneath)).unwrap();
     assert!(matches!(
         engine::advance_until_decision(&mut state),
@@ -137,7 +138,12 @@ impl Case {
     }
 
     fn of_kind(name: &str, zone: Zone, kind: StackItemKind) -> Self {
-        let (mut state, underneath) = spell_underneath();
+        // These cases call a dispatcher without the driver's resolving scope,
+        // so the dispatcher itself must name its source. Over a Mox Diamond
+        // each event is replayed, and the replay settles the crossing first:
+        // only the driver's scope names the source there. The paid test below
+        // covers that with the real driver.
+        let (mut state, underneath) = spell_underneath("Mox Ruby");
         let source = if zone == Zone::Stack {
             let spell = put(&mut state, P0, name, Zone::Hand);
             assert_eq!(state.players[0].hand.pop(), Some(spell));
@@ -1086,7 +1092,7 @@ fn paid_boundary(
 
 #[test]
 fn paid_path_reports_the_instant_above_another_spell() {
-    let (mut state, underneath) = spell_underneath();
+    let (mut state, underneath) = spell_underneath("Mox Diamond");
     let caster = state.priority_player;
     let owner = caster.opponent();
     let forest = put(&mut state, owner, "Forest", Zone::Library);
