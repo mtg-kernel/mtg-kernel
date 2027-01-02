@@ -1446,6 +1446,30 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
 }
 
 #[test]
+fn issue1750_a_later_withdrawal_does_not_hide_an_earlier_bolt() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut game, lists) = deal(me, &[BOLT, BOLT, "Lotus Petal"], &[]);
+        let bolts = all_in_hand(&game, me, BOLT);
+        cast_at_opponent(&mut game, bolts[0], &RED, true);
+        cast_free(&mut game, me, "Lotus Petal");
+        cast_at_opponent(&mut game, bolts[1], &RED, false);
+        assert_eq!(game.players[viewer.index()].life, 17);
+        assert_eq!(game.objects.get(bolts[0]).zone, Zone::Graveyard);
+        assert_eq!(game.objects.get(bolts[1]).zone, Zone::Hand);
+        for (mode, export) in EXPORT_MODES {
+            let out = export(&token_input(&game, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{me:?}, {mode}: {error:?}"));
+            if mode == "reveal_v4" {
+                let hand = out.state.known_hand_cards(viewer, me);
+                assert_eq!(hand.len(), 1);
+                assert_eq!(shown(&out.state, hand[0].object), BOLT);
+            }
+        }
+    }
+}
+
+#[test]
 fn issue1750_withdrawing_only_bolts_does_not_identify_the_copies_cast_later() {
     for me in BOTH {
         let viewer = me.opponent();
