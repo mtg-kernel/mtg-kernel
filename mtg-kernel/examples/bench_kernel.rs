@@ -63,8 +63,17 @@ const DECISION_SAFETY_CAP: u64 = 200_000;
 const ATTACK_INCLUDE_CHANCE: (u64, u64) = (1, 2);
 const BLOCK_CHANCE: (u64, u64) = (35, 100);
 
+#[cfg(feature = "engine-ir-fixture")]
+#[path = "bench_kernel/engine_ir.rs"]
+mod engine_ir;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "engine-ir-fixture")]
+    if args.first().map(String::as_str) == Some("--engine-ir") {
+        engine_ir::run(&args[1..]);
+        return;
+    }
     if args.first().map(String::as_str) == Some("--matched-uniform-runtime-json-v2") {
         match MatchedUniformConfigV2::parse(&args[1..]) {
             Ok(config) => run_matched_uniform_runtime_json_v2(config),
@@ -1461,6 +1470,12 @@ mod counting_alloc {
     }
 
     pub fn snapshot() -> (u64, u64) {
+        #[cfg(feature = "engine-ir-counters")]
+        {
+            let a = mtg_kernel::engine_ir_counters::allocations();
+            (a[0] + a[2], a[1] + a[3])
+        }
+        #[cfg(not(feature = "engine-ir-counters"))]
         (
             ALLOC_COUNT.load(Ordering::Relaxed),
             ALLOC_BYTES.load(Ordering::Relaxed),
@@ -1469,7 +1484,8 @@ mod counting_alloc {
 }
 
 #[cfg(feature = "count_allocs")]
-#[global_allocator]
+#[cfg_attr(not(feature = "engine-ir-counters"), global_allocator)]
+#[allow(dead_code)]
 static GLOBAL: counting_alloc::CountingAlloc = counting_alloc::CountingAlloc;
 
 #[cfg(feature = "count_allocs")]

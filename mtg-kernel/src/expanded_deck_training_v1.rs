@@ -7,6 +7,8 @@ pub mod b_width_prescreen_v1;
 pub(crate) mod cache_diagnostics_v1;
 pub mod card_wave_transfer_v1;
 pub mod e_supported_teacher_v1;
+#[cfg(feature = "engine-ir-fixture")]
+pub mod engine_ir_fixture;
 pub mod ex1_collect_v1;
 pub mod ex1_update_v1;
 pub mod exploration_probe_v1;
@@ -2137,6 +2139,8 @@ impl TensorBitsV1 {
     /// wrappers, so a caller passes `&tensor.common` regardless of which
     /// generation produced `tensor`, and this type never needs a V4 sibling.
     fn from_tensor(t: &NativeFlatDecisionTensorV2) -> Self {
+        #[cfg(feature = "engine-ir-counters")]
+        let _record_tensor = crate::engine_ir_counters::Phase::TensorCopy.measure();
         Self {
             state: bits(&t.state),
             object_features: bits(&t.object_features),
@@ -4485,6 +4489,8 @@ fn collect_episode_hooked_with_options_v1(
                     decisions.len() < episode.max_policy_steps as usize,
                     "policy step limit",
                 )?;
+                #[cfg(feature = "engine-ir-counters")]
+                let select_record = crate::engine_ir_counters::Phase::SelectRecord.measure();
                 let acting = acting_policy_v1(
                     policy,
                     opponent.as_mut().map(|other| &mut other.policy),
@@ -4600,6 +4606,10 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
+                #[cfg(feature = "engine-ir-counters")]
+                drop(select_record);
+                #[cfg(feature = "engine-ir-counters")]
+                let step = crate::engine_ir_counters::Phase::EngineStep.measure();
                 #[cfg(not(feature = "eternal-fixtures"))]
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 #[cfg(feature = "eternal-fixtures")]
@@ -4621,6 +4631,8 @@ fn collect_episode_hooked_with_options_v1(
                     &mut accepted_policy_step,
                 )
                 .map_err(err)?;
+                #[cfg(feature = "engine-ir-counters")]
+                drop(step);
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }

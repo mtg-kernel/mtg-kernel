@@ -1,0 +1,458 @@
+{
+  "source": "1c093cc95a5b95c6b7bcdf97ddf91311e645eb38",
+  "reference": "0a7c0e2be8c83b21043048972c8bf0d004347bb6",
+  "typed_binary_sha256": "78b4722457a0c32d12b0d023f1d61b89bfeda960e53fdd32b299dd6ec2aea5bc",
+  "same_seeds_and_pins_as": "engine_ir_pauper_windows.json",
+  "build_claim": "a04dae232aa140d88d4a4bde5e221c31",
+  "profile_claim": "4636f5ad25c647feb45707b29ccfb6d9",
+  "profile_cores": [
+    0,
+    1
+  ],
+  "sha256": {
+    "clean-collector-1-0.json": "1dbc7079eb4f29e26bedb6d723d8725819607d5432fe8f06602c0a1b40687b07",
+    "clean-collector-1-1.json": "2af7d5f81c2a7d328fc46593057fc4a7249a5300a183677ed594632cc6b00b55",
+    "clean-collector-4-0.json": "82d6817c649b7ad19ae515cac719f815e806559c5e1e09e040854f1254af4bca",
+    "clean-collector-4-1.json": "4b9db3a03dc3e990c90fbcf198a416762287428df930d746d862ee912c4499aa",
+    "clean-raw-1-0.json": "0a2bd1ac73edb1e3c68a3c398b9d5cad9065057fdc82d3134a5e1f98057380e5",
+    "clean-raw-1-1.json": "8d4488bb4415f9cead7e4635dade4d5ef668b7cfbf450207ad7e598fc413d0c3",
+    "clean-raw-4-0.json": "f110ac4e6a0d55c8d2ae49d71f5a1645d0f3fc260b85e90b978d8205056c4494",
+    "clean-raw-4-1.json": "cddff9de6a0892c37cc4db1239bb588f0a94ad198eb477e9539e93592faa8052",
+    "meter-collector-1-0.json": "6bdb0078d09d8988940002dc7502fe07f22aca10f84c3676e1ab63f74cc58900",
+    "meter-collector-1-1.json": "0abfb11d08d25ab7fa53141eb137ebecfaf227927f27ff2971c9407aa03f90ba",
+    "meter-collector-4-0.json": "4af407e0973cd93d4e9d50d2597401d80db87c591dfe4aded1e846ebd6b269dc",
+    "meter-collector-4-1.json": "34dacddadfdb149f60778dc90d2bd9b7901e86a5a81d8e030c5d0928c71045be",
+    "meter-raw-1-0.json": "a6fd0745472c7df57ee3f44345290ff5db85a84e3a956fd1f3c4665a58b345b5",
+    "meter-raw-1-1.json": "a58173f1c3e234492b6456b98ea059f90bf136f7b350489949aa83d467edcd0c",
+    "meter-raw-4-0.json": "8fc8a811004aafaa3854781f506e0dfaef7943f537cf7d59895e582daa2a42fe",
+    "meter-raw-4-1.json": "b4b7121b711dcd1357ee4495ab57a87ce5c1d05eafef042581d4a09d78da63c3",
+    "timings.json": "982e371887ee2af8cc01921978d7b79dddb5c6d967abb1cc98c000e8be19230a"
+  },
+  "raw": {
+    "1": {
+      "metrics": {
+        "allocation": [
+          42005,
+          8035553,
+          1199,
+          769176
+        ],
+        "attribution": {
+          "arena_handle_clones": 27,
+          "collector_regions": [
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              17227,
+              546189,
+              768,
+              44800,
+              847,
+              2869300
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "sites": {
+            "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 85100,
+              "clones": 9,
+              "copied": 1090,
+              "detach_ns": 356000,
+              "detaches": 9,
+              "first_detaches": 9,
+              "objects_at_clone": 1090
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 71600,
+              "clones": 18,
+              "copied": 1090,
+              "detach_ns": 386100,
+              "detaches": 9,
+              "first_detaches": 9,
+              "objects_at_clone": 2180
+            }
+          }
+        }
+      },
+      "result": {
+        "audit": [],
+        "forced": 747,
+        "games": 1,
+        "posed": 937
+      },
+      "wall_ns": 21062300
+    },
+    "4": {
+      "metrics": {
+        "allocation": [
+          112113,
+          21712998,
+          3765,
+          2556948
+        ],
+        "attribution": {
+          "arena_handle_clones": 75,
+          "collector_regions": [
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            [
+              35443,
+              1063978,
+              2282,
+              136736,
+              2275,
+              5989200
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "sites": {
+            "mtg-kernel\\src\\spell_costs_v1.rs:2302": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 11500,
+              "clones": 2,
+              "copied": 245,
+              "detach_ns": 71300,
+              "detaches": 2,
+              "first_detaches": 2,
+              "objects_at_clone": 245
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 184300,
+              "clones": 23,
+              "copied": 2797,
+              "detach_ns": 814600,
+              "detaches": 23,
+              "first_detaches": 23,
+              "objects_at_clone": 2797
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 153300,
+              "clones": 50,
+              "copied": 2797,
+              "detach_ns": 1003600,
+              "detaches": 23,
+              "first_detaches": 23,
+              "objects_at_clone": 6084
+            }
+          }
+        }
+      },
+      "result": {
+        "audit": [],
+        "forced": 1931,
+        "games": 4,
+        "posed": 2508
+      },
+      "wall_ns": 48794000
+    }
+  },
+  "collector": {
+    "1": {
+      "metrics": {
+        "allocation": [
+          45159,
+          118791868,
+          3935,
+          10134640
+        ],
+        "attribution": {
+          "arena_handle_clones": 18,
+          "collector_regions": [
+            [
+              14054,
+              78619216,
+              3303,
+              9350100,
+              109,
+              85713800
+            ],
+            [
+              29236,
+              4794729,
+              488,
+              610856,
+              109,
+              11909500
+            ],
+            [
+              1172,
+              1458580,
+              0,
+              0,
+              109,
+              233600
+            ],
+            [
+              13535,
+              455093,
+              304,
+              17600,
+              547,
+              1763500
+            ],
+            [
+              2106,
+              1188658,
+              314,
+              1458432,
+              109,
+              2166200
+            ]
+          ],
+          "sites": {
+            "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 39700,
+              "clones": 6,
+              "copied": 721,
+              "detach_ns": 53800,
+              "detaches": 6,
+              "first_detaches": 6,
+              "objects_at_clone": 721
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 25500,
+              "clones": 12,
+              "copied": 721,
+              "detach_ns": 233100,
+              "detaches": 6,
+              "first_detaches": 6,
+              "objects_at_clone": 1442
+            }
+          }
+        }
+      },
+      "result": {
+        "collect_ns": 99000100,
+        "games": 1,
+        "substeps": 109,
+        "trajectory_sha256": []
+      },
+      "wall_ns": 133089100
+    },
+    "4": {
+      "metrics": {
+        "allocation": [
+          216101,
+          166277760,
+          23452,
+          49151496
+        ],
+        "attribution": {
+          "arena_handle_clones": 90,
+          "collector_regions": [
+            [
+              81860,
+              107284343,
+              17635,
+              45229992,
+              566,
+              184020500
+            ],
+            [
+              129945,
+              23150503,
+              5508,
+              3156624,
+              566,
+              79718300
+            ],
+            [
+              6260,
+              9219376,
+              0,
+              0,
+              566,
+              2355300
+            ],
+            [
+              42994,
+              1278986,
+              3476,
+              250720,
+              2191,
+              9445300
+            ],
+            [
+              15669,
+              7222133,
+              2133,
+              13258592,
+              566,
+              17100700
+            ]
+          ],
+          "sites": {
+            "mtg-kernel\\src\\spell_costs_v1.rs:2302": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 70200,
+              "clones": 6,
+              "copied": 728,
+              "detach_ns": 304800,
+              "detaches": 6,
+              "first_detaches": 6,
+              "objects_at_clone": 728
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:2393": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 254000,
+              "clones": 24,
+              "copied": 2898,
+              "detach_ns": 352100,
+              "detaches": 24,
+              "first_detaches": 24,
+              "objects_at_clone": 2898
+            },
+            "mtg-kernel\\src\\spell_costs_v1.rs:90": {
+              "ambiguous_original_writes": 0,
+              "clone_ns": 223800,
+              "clones": 60,
+              "copied": 2533,
+              "detach_ns": 708400,
+              "detaches": 21,
+              "first_detaches": 21,
+              "objects_at_clone": 7252
+            }
+          }
+        }
+      },
+      "result": {
+        "collect_ns": 266655500,
+        "games": 4,
+        "substeps": 566,
+        "trajectory_sha256": []
+      },
+      "wall_ns": 306854700
+    }
+  },
+  "paired_collector_times_ns": [
+    {
+      "trial": 1,
+      "typed1": 100463900,
+      "typed4": 229647600,
+      "reference1": 102516100,
+      "reference4": 221291300,
+      "select_record": 82754000,
+      "tensor_copy": 1522100,
+      "priority_menu": 5244900,
+      "observation": 10777800,
+      "clone_ns": 362800,
+      "detach_ns": 666000
+    },
+    {
+      "trial": 2,
+      "typed1": 105114100,
+      "typed4": 239866700,
+      "reference1": 97451300,
+      "reference4": 225115000,
+      "select_record": 83606200,
+      "tensor_copy": 1655900,
+      "priority_menu": 5900700,
+      "observation": 11293700,
+      "clone_ns": 380900,
+      "detach_ns": 801700
+    },
+    {
+      "trial": 3,
+      "typed1": 99000100,
+      "typed4": 266655500,
+      "reference1": 95143200,
+      "reference4": 246446000,
+      "select_record": 98306700,
+      "tensor_copy": 2121700,
+      "priority_menu": 7681800,
+      "observation": 14934500,
+      "clone_ns": 482800,
+      "detach_ns": 1078400
+    },
+    {
+      "trial": 4,
+      "typed1": 92188700,
+      "typed4": 249958500,
+      "reference1": 107560700,
+      "reference4": 244659800,
+      "select_record": 97835300,
+      "tensor_copy": 1896800,
+      "priority_menu": 6722500,
+      "observation": 13052700,
+      "clone_ns": 445500,
+      "detach_ns": 1052000
+    },
+    {
+      "trial": 5,
+      "typed1": 102657600,
+      "typed4": 273791300,
+      "reference1": 96253000,
+      "reference4": 344222200,
+      "select_record": 103216100,
+      "tensor_copy": 1915100,
+      "priority_menu": 7701700,
+      "observation": 13959600,
+      "clone_ns": 502200,
+      "detach_ns": 1137100
+    }
+  ]
+}

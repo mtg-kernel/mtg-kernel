@@ -23795,6 +23795,8 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         // your library any time."
         #[cfg(feature = "eternal-fixtures")]
         crate::eternal_e5a_v1::permissions::look_at_library_tops(state);
+        #[cfg(feature = "engine-ir-counters")]
+        let _menu = crate::engine_ir_counters::Phase::PriorityMenu.measure();
         // The castability quotes' previews are this interval's work: their
         // charges are carried, and a crossing ends the interval at the card
         // whose check crossed, before any part of the menu is issued.
