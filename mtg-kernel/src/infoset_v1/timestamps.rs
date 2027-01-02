@@ -43,6 +43,8 @@ const LISTS: &[(&str, &str, Between)] = &[
     ("p3f", "skirges", Between::Nothing),
     ("s1g", "spirits", Between::Nothing),
     ("c9b", "crewed_after_reconfig", Between::Nothing),
+    ("c9b", "karn_after_reconfig", Between::Player),
+    ("c9b", "robots_after_reconfig", Between::Nothing),
     ("c9c", "breach_haste", Between::Nothing),
     ("p2c", "life_lands", Between::Turn),
     ("s1e", "hasty_spells", Between::Player),
@@ -508,6 +510,8 @@ fn issue1711_elks_and_rancor_keep_their_order_in_exports() {
 /// `added_subtype_v1`.
 const TIMESTAMPS: &[&str] = &[
     "C9bStateV1.crewed_after_reconfig",
+    "C9bStateV1.karn_after_reconfig",
+    "C9bStateV1.robots_after_reconfig",
     "C9cStateV1.breach_haste",
     "C9cStateV1.nissa_emblems",
     "CreatureUpgradeV1.base_stats",
@@ -533,7 +537,10 @@ const TIMESTAMPS: &[&str] = &[
 ];
 
 /// Lists under a "timestamp" name. Exports refuse a game with one (#1732).
-const REFUSED: &[&str] = &["RainGrantTimestampsV1", "SagaGrantTimestampsV1"];
+const REFUSED: &[&str] = &["RainGrantTimestampsV1"];
+
+/// Such a list whose rows get names for the export. Only version 1 refuses it.
+const NAMED: &[&str] = &["SagaGrantTimestampsV1"];
 
 /// Numbers that are no timestamps: identifiers, history positions and random
 /// seeds.
@@ -604,7 +611,7 @@ fn issue1711_a_new_saved_number_is_sorted_into_a_list() {
             }
         }
     }
-    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, OTHER]
+    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, NAMED, OTHER]
         .concat()
         .into_iter()
         .map(String::from)

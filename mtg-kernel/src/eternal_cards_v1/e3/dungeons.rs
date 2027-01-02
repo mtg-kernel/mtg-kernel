@@ -856,9 +856,10 @@ pub(crate) fn mad_wizard_choice(
         .iter()
         .copied()
         .filter(|&card| {
-            crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
-                state, player, card, None,
-            )
+            !crate::engine::needs_a_land_side_to_cast_v1(state, player, card.object)
+                && crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
+                    state, player, card, None,
+                )
         })
         .collect::<Vec<_>>();
     (!castable.is_empty()).then(|| E3ChoiceV1 {

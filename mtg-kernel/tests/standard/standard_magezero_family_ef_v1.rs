@@ -835,7 +835,8 @@ fn temple_of_power_cannot_attack() {
 
 /// Casts Blue Sun's Twilight at `target`, announcing `x`.
 fn cast_twilight(state: &mut GameState, target: ObjectId, x: u8) {
-    let twilight = put(state, P0, "Blue Sun's Twilight", Zone::Hand);
+    let player = state.active_player;
+    let twilight = put(state, player, "Blue Sun's Twilight", Zone::Hand);
     next(state);
     act(state, Action::CastSpell(twilight));
     loop {
@@ -857,6 +858,89 @@ fn cast_twilight(state: &mut GameState, target: ObjectId, x: u8) {
                 act(state, Action::OrderTriggers((0..pending.len()).collect()))
             }
             other => panic!("unexpected decision: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn issue1609_twilight_copies_reflection_haste_without_its_sacrifice() {
+    for player in [P0, P1] {
+        for owner in [player, player.opponent()] {
+            let mut state = game();
+            state.active_player = player;
+            state.priority_player = player;
+            let fable = put(
+                &mut state,
+                owner,
+                "Fable of the Mirror-Breaker",
+                Zone::Battlefield,
+            );
+            resolve_with_discards(&mut state, &[]);
+            event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+            let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+            if owner != player {
+                act(&mut state, Action::Pass);
+            }
+            state.players[owner.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+            act(&mut state, Action::ActivateAbility(fable, 0));
+            act(&mut state, Action::ChooseTarget(Target::Object(elves)));
+            resolve_stack(&mut state);
+            let first = battlefield_named(&state, owner, "Llanowar Elves")
+                .into_iter()
+                .find(|&id| id != elves)
+                .unwrap();
+            assert!(engine::has_effective_keyword(
+                &state,
+                first,
+                Keywords::HASTE
+            ));
+            #[cfg(not(feature = "eternal-fixtures"))]
+            if owner == player {
+                // A second Reflection activation already supplies its own haste.
+                let mut chain = state.clone();
+                chain.objects.get_mut(fable).tapped = false;
+                chain.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+                act(&mut chain, Action::ActivateAbility(fable, 0));
+                act(&mut chain, Action::ChooseTarget(Target::Object(first)));
+                resolve_stack(&mut chain);
+                let copy = battlefield_named(&chain, player, "Llanowar Elves")
+                    .into_iter()
+                    .find(|&id| id != elves && id != first)
+                    .unwrap();
+                assert!(engine::has_effective_keyword(&chain, copy, Keywords::HASTE));
+                assert!(chain.eternal_v1.is_none());
+            }
+            state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 7;
+            let saved = serde_json::to_vec(&state).unwrap();
+            for mut game in [state, serde_json::from_slice(&saved).unwrap()] {
+                cast_twilight(&mut game, first, 5);
+                let second = battlefield_named(&game, player, "Llanowar Elves")
+                    .into_iter()
+                    .find(|&id| id != elves && id != first)
+                    .unwrap();
+                let saved = serde_json::to_vec(&game).unwrap();
+                for mut branch in [game, serde_json::from_slice(&saved).unwrap()] {
+                    assert!(engine::has_effective_keyword(
+                        &branch,
+                        second,
+                        Keywords::HASTE
+                    ));
+                    assert!(to_declare_attackers(&mut branch).contains(&second));
+                    to_end_step(&mut branch);
+                    assert_eq!(branch.objects.get(second).zone, Zone::Battlefield);
+                    if owner == player {
+                        assert_ne!(branch.objects.get(first).zone, Zone::Battlefield);
+                    }
+                    #[cfg(not(feature = "eternal-fixtures"))]
+                    {
+                        event::propose_and_commit(
+                            &mut branch,
+                            ProposedEvent::zone_change(second, Zone::Graveyard),
+                        );
+                        assert!(branch.eternal_v1.is_none());
+                    }
+                }
+            }
         }
     }
 }

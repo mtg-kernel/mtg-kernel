@@ -143,12 +143,10 @@ fn absorbing_game(state: &mut GameState, me: PlayerId) -> ObjectId {
     man
 }
 
-/// Absorbing Man sacrifices himself as Goblin Bombardment. The proof of his
-/// payment reaches back to the card he copied, and no export links that yet.
-/// Every version refuses these games in the same words as before. Version 1
-/// already refuses them for the copy.
+/// Absorbing Man sacrifices himself as Goblin Bombardment. His last
+/// battlefield appearance must survive the copy ending. V1 refuses copies.
 #[test]
-fn issue1733_absorbing_man_is_still_refused() {
+fn issue1733_absorbing_man_plays_on_after_sacrificing_himself() {
     for me in BOTH {
         let (mut state, lists) = deal(me, &[MAN], &[BOLT, BOMBARDMENT]);
         let man = absorbing_game(&mut state, me);
@@ -156,7 +154,9 @@ fn issue1733_absorbing_man_is_still_refused() {
         assert_eq!(shown(&state, man), MAN);
         let waits = state.clone();
         resolve(&mut state, me, 19);
-        for (position, game) in [("the damage waits", waits), ("resolved", state)] {
+        let games = [("the damage waits", waits), ("resolved", state)];
+        check_games(&games, &lists, MAN, &[]);
+        for (position, game) in games {
             let label = format!("{position}, {me:?}");
             for viewer in BOTH {
                 assert_export_refused(
@@ -165,9 +165,6 @@ fn issue1733_absorbing_man_is_still_refused() {
                     "an unregistered tuple holds an object and numbers under `copied_card_defs`",
                     &format!("{label}, v1, {viewer:?}"),
                 );
-            }
-            for mode in &EXPORT_MODES[1..] {
-                check_snapshot_refused(&game, &lists, mode, &label);
             }
         }
     }
@@ -222,7 +219,12 @@ fn issue1733_standstill_plays_on_in_every_export() {
 
 /// The first card in the hand of `player` goes back into the library and is
 /// drawn again. Gives a card called `name`: that one, or another one.
-fn after_a_redraw(state: &mut GameState, player: PlayerId, name: &str, redrawn: bool) -> ObjectId {
+pub(super) fn after_a_redraw(
+    state: &mut GameState,
+    player: PlayerId,
+    name: &str,
+    redrawn: bool,
+) -> ObjectId {
     let first = state.players[player.index()].hand[0];
     put(state, first, Zone::Library);
     propose_and_commit(state, ProposedEvent::draw(player));
@@ -235,7 +237,12 @@ fn after_a_redraw(state: &mut GameState, player: PlayerId, name: &str, redrawn: 
 }
 
 /// Checks each position of `worlds`, which look the same to `viewer`.
-fn check_worlds(worlds: &[Vec<Game>], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+pub(super) fn check_worlds(
+    worlds: &[Vec<Game>],
+    lists: &[Vec<u16>; 2],
+    viewer: PlayerId,
+    label: &str,
+) {
     for (position, (when, _)) in worlds[0].iter().enumerate() {
         let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
         check_alike(&games, lists, viewer, &format!("{label}, {when}"));
@@ -310,7 +317,7 @@ fn issue1733_the_sacrificed_standstill_shows_no_hidden_card() {
     }
 }
 
-/// Both players pass until the opponent of the caster is asked whether to
+/// Both players pass until the drawer is asked whether to
 /// dredge `loam` instead of drawing.
 pub(super) fn until_the_dredge_question(state: &mut GameState, loam: ObjectId) {
     loop {
@@ -481,5 +488,50 @@ fn issue1733_version_1_still_refuses_mogg_fanatic() {
                 &format!("{position}, {me:?}"),
             );
         }
+    }
+}
+
+const TOP: &str = "Sensei's Divining Top";
+
+/// The Top leaves before its draw. Its last appearance still identifies
+/// the ability asking about dredge, whichever answer the player gives.
+fn top_asks(state: &mut GameState, me: PlayerId) -> ObjectId {
+    let top = in_hand(state, me, TOP);
+    let loam = in_hand(state, me, LOAM);
+    put(state, top, Zone::Battlefield);
+    put(state, loam, Zone::Graveyard);
+    announce(state, me, Action::ActivateAbility(top, 1), &[], &[]);
+    put(state, top, Zone::Graveyard);
+    until_the_dredge_question(state, loam);
+    loam
+}
+
+#[test]
+fn issue1769_top_leaves_before_dredge() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[TOP, LOAM], &[BOLT]);
+        let loam = top_asks(&mut state, me);
+        let games = [("the Top is gone", state)];
+        check_games(&games, &lists, TOP, &[]);
+        check_games(&games, &lists, TOP, &[loam]);
+    }
+}
+
+#[test]
+fn issue1733_absorbing_man_keeps_hidden_hands_private() {
+    for me in BOTH {
+        check_hidden_land(me, &[MAN], &[BOLT, BOMBARDMENT], MAN, |state| {
+            let man = absorbing_game(state, me);
+            shoot(state, me, man, man, Target::Player(me.opponent()));
+        });
+    }
+}
+
+#[test]
+fn issue1769_top_keeps_hidden_hands_private() {
+    for me in BOTH {
+        check_hidden_land(me, &[TOP, LOAM], &[BOLT], TOP, |state| {
+            top_asks(state, me);
+        });
     }
 }

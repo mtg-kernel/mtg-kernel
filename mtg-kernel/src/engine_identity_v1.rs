@@ -18,6 +18,71 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 101 corrects costs, targets, double-faced cards, Mox Diamond and exported
+/// games. Casualty, bargain and blight accept each payment that the game
+/// offers, such as an animated land, a crewed Vehicle, a face-down permanent,
+/// an opponent's permanent that the player controls, a copy of a token, a card
+/// that an Enduring trigger returned as an enchantment, or Blightsteel Colossus
+/// (#1621, #1645, #1646, #1654, #1664). The payment also holds after Commandeer
+/// took the spell (#1655). A casualty or replicate trigger copies the spell as
+/// it last was, for the player who cast it, also if Commandeer or Misdirection
+/// changed the spell while the trigger waited (#1694). Only a permanent that is
+/// a land at that moment can be sacrificed as a land: no face-down card, Elk or
+/// Vehicle that isn't a land, but the land side of a double-faced card (#1738
+/// in part, #1779). Baloth Prime and Heaped Harvest judge the permanent that
+/// was sacrificed, not the front of its card (#1633, #1760 in part). The ward
+/// that Hexing Squelcher gave resolves after the last Squelcher has left
+/// (#1604), and a spell or ability can target a token copy of Sage of the Skies
+/// with a granted ward (#1696). The answers to a ward payment and to an
+/// ability's own choices no longer show where its source went (#1604, #1687 in
+/// part). Subterranean Schooner's attack trigger takes its target, and the
+/// creature explores (#1735). The player who activated an ability stays its
+/// controller for its targets, also if its source is stolen, sacrificed or
+/// taken back, such as a Map (#1771). If a spell that Commandeer takes has no
+/// legal new target, nobody is asked and it keeps the one it has, and it gets
+/// the same target twice only in rare cases (#1353 in part). Two spells that
+/// target each other no longer stop the game, and Misdirection can turn a spell
+/// such as Counterspell to itself (#1346 in part). If Curie, Emergent
+/// Intelligence phases out while her draw waits, the draw uses the base power
+/// she had (#1614). The -10 that Avatar of Burgeoning Echoes gives a
+/// planeswalker on the back of a card resolves (#1826 in part). The land side
+/// of a double-faced card enters untapped and without a question under Blood
+/// Moon, Magus of the Moon, Harbinger of the Seas and Alpine Moon (#1752).
+/// Ajani, Nacatl Pariah no longer asks for a Cat card that died without being a
+/// creature, and Titania, Protector of Argoth makes an Elemental for a land
+/// side that dies (#1823 in part). Mox Diamond asks for a land before it
+/// enters, and without one it goes straight to the graveyard (#1764). A human
+/// player gets a text for Liliana of the Veil's piles, discover, hideaway and
+/// The Irencrag (#1790, #1803). At a question in the middle of a spell's
+/// payment, builds with the December cards show both players its targets, mode,
+/// X and kicker (#1837 in part). Etali, Primal Conqueror offers a card such as
+/// Stifle that can target only Etali's own ability (#1801 in part). Pithing
+/// Needle can name the back of a double-faced card in a public zone (#1828 in
+/// part). If Karn, the Great Creator, an emblem of Tezzeret, Cruel Captain or
+/// The Fantasticar's own ability animates a permanent under Swift
+/// Reconfiguration, it is a creature (#1821). Valgavoth's Lair no longer asks
+/// for a color when a cast Blood Moon, Magus of the Moon or Harbinger of the
+/// Seas leaves (#1449 in part). In Standard, a token that copies a token of
+/// Reflection of Kiki-Jiki has haste (#1609). Unlicensed Hearse keeps its
+/// exiled cards and Invasion Submersible its exhaust ability's effect through
+/// phasing (#1591 in part). The rest is about exported games, mostly in
+/// versions 2 to 4. An export keeps the last power of Halana and Alena for
+/// their trigger (#1770 in part), the source of each Undercity room (#1838 in
+/// part) and the record of a Phyrexian Metamorph that entered without being
+/// cast (#1729 in part). A game can be exported after a discard or a card
+/// exiled from a hand for a cost (#1730) and after Portent (#1737), and a
+/// dredge question keeps its draw linked to the spell or ability that draws
+/// (#1737, #1769). So can a game with Class levels, crew, casts with Six, a
+/// token of Reflection of Kiki-Jiki or the chapters of Urza's Saga (#1732 in
+/// part). An export leaves out old payments, colors, names and choices of a
+/// card that the viewer has lost (#1734 in part, #1750 in part), and it keeps
+/// the events that the engine hasn't read yet, so waiting triggers and choices
+/// survive a load (#1731). It also works after Recurring Nightmare or Oath of
+/// Druids returned to a hand while its ability waits, at Show and Tell's choice
+/// of a card from the hand (#1728 in part), and after Absorbing Man was
+/// sacrificed for his own damage as a copy of Goblin Bombardment (#1733). No
+/// export is possible while Mox Diamond waits for its land (#1764).
+///
 /// 100 corrects payments, copies, lost abilities and exported games. The
 /// corrections that pull request #1918 brought were on main under 99 for a
 /// short time before this change. They come first. A correct life payment, such
@@ -40,40 +105,51 @@ use serde_json::{json, Value};
 /// that is a copy leaves a card without a back face in exile, and a token
 /// doesn't come back (#1652). A Painter's Servant that was turned face up, or
 /// that entered when a Dress Down that was cast was already there, is no longer
-/// asked for a color later (#1449 in part). Dress Down takes the granted
-/// abilities of a face-down creature whatever card it hides (#1506). A creature
-/// that can't be blocked this turn stays so when it loses its abilities
-/// (#1506). The record of a Viridian Longbow shot no longer shows how many
-/// abilities the hidden card of a face-down creature has (#1506). Builds with
-/// only the Standard cards also take the keywords of an animated land, such as
-/// Restless Reef's deathtouch, after Tishana's Tidebinder (#1840). A later loss
-/// of all abilities takes the haste that Anger gives, if the game's history
-/// shows the order (#1749 in part). The monarch's creatures can block an Azure
-/// Fleet Admiral that is face down or has lost its abilities (#1761). An Aura
-/// that Portable Hole, Leyline Binding, Aang's Iceberg or Temporary Lockdown
-/// exiled returns attached if there is exactly one thing it can enchant and no
-/// color to choose, and stays in exile if there is none (#1864 in part). A
-/// creature that Ghost Vacuum returned stays a 1/1 Spirit with flying through
-/// phasing (#1591 in part). A manifested Aura card stays on the battlefield
-/// face down (#1716 in part). Monstrous Emergence and its copy no longer stop
-/// the game when the creature chosen on the battlefield is an animated land
-/// (#1699). An exported game no longer stops when Show and Tell or Animate Dead
-/// resolves, or after an ability of Recurring Nightmare or Goblin Welder (#1728
-/// in part). Nor does one that was exported while the damage of Minsc & Boo or
-/// Goblin Bombardment for a sacrificed creature was waiting (#1769). A game can
-/// be exported after Mogg Fanatic was sacrificed for its own damage or
-/// Standstill for its trigger (#1733 in part). The other corrections are new
-/// with 100. A permanent that was sacrificed face up counts as it last was on
-/// the battlefield for Broadside Bombardiers, Oswald Fiddlebender, Repurposing
-/// Bay and Reckoner's Bargain: a copy has the mana value that it had as a copy,
-/// and Oswald also searches for one that another effect made an artifact (#1622
-/// in part). A token that is a copy of a Saga enters with its first lore
-/// counter, so its first chapter triggers (#1725). An animated permanent that
-/// Saheeli, Sublime Artificer turns into a copy keeps its animation, and one
-/// that Zoetic Glyph enchants keeps the abilities and creature types that the
-/// animation gave it (#1663). A face-up creature that loses all abilities to
-/// Tishana's Tidebinder, The Wondrous Wasp or Oko, Thief of Crowns also loses
-/// ward from an older Hexing Squelcher or Coppercoat Vanguard (#1600 in part).
+/// asked for a color later, and a face-down Dress Down that stays on the
+/// battlefield or phased out is no reason to ask either, which would show the
+/// hidden card (#1449 in part). Dress Down takes
+/// the granted abilities of a face-down creature whatever card it hides
+/// (#1506). A creature that can't be blocked this turn stays so when it loses
+/// its abilities (#1506). The record of a Viridian Longbow shot no longer shows
+/// how many abilities the hidden card of a face-down creature has (#1506).
+/// Builds with only the Standard cards also take the keywords of an animated
+/// land, such as Restless Reef's deathtouch, after Tishana's Tidebinder
+/// (#1840). A later loss of all abilities takes the haste that Anger gives, if
+/// the game's history shows the order (#1749 in part). The monarch's creatures
+/// can block an Azure Fleet Admiral that is face down or has lost its abilities
+/// (#1761). An Aura that Portable Hole, Leyline Binding, Aang's Iceberg or
+/// Temporary Lockdown exiled returns attached if there is exactly one thing it
+/// can enchant and no color to choose, and stays in exile if there is none
+/// (#1864 in part). A creature that Ghost Vacuum returned stays a 1/1 Spirit
+/// with flying through phasing (#1591 in part). A manifested Aura card stays on
+/// the battlefield face down (#1716 in part). Monstrous Emergence and its copy
+/// no longer stop the game when the creature chosen on the battlefield is an
+/// animated land (#1699). An exported game no longer stops when Show and Tell
+/// or Animate Dead resolves, or after an ability of Recurring Nightmare or
+/// Goblin Welder (#1728 in part). Nor does one that was exported while the
+/// damage of Minsc & Boo or Goblin Bombardment for a sacrificed creature was
+/// waiting (#1769). If the draw after Boo's sacrifice asks about dredge, an
+/// export keeps that draw linked to its source, also when Minsc has left
+/// (#1769). A game can be exported after Mogg Fanatic was sacrificed for its
+/// own damage or Standstill for its trigger (#1733 in part). The other
+/// corrections are new with 100. A permanent that was sacrificed face up counts
+/// as it last was on the battlefield for Broadside Bombardiers, Oswald
+/// Fiddlebender, Repurposing Bay and Reckoner's Bargain: a copy has the mana
+/// value that it had as a copy, and Oswald also searches for one that another
+/// effect made an artifact (#1622 in part). A token that is a copy of a Saga
+/// enters with its first lore counter, so its first chapter triggers (#1725).
+/// An animated permanent that Saheeli, Sublime Artificer turns into a copy
+/// keeps its animation, and one that Zoetic Glyph enchants keeps the abilities
+/// and creature types that the animation gave it (#1663). If a permanent that
+/// Saheeli made a copy of Iron Man Armor until end of turn, such as a Sol Ring,
+/// animates itself, the animation ends with the turn. Before, it was a creature
+/// again without paying when it became such a copy on a later turn (#1663). An
+/// animated Iron Man Armor, even one that no copy effect touched, now keeps its
+/// bonus for artifacts beside a loss of all abilities that is older than the
+/// animation, such as an earlier Dress Down's. It already kept flying (#1663).
+/// A face-up creature that loses all abilities to Tishana's Tidebinder, The
+/// Wondrous Wasp or Oko, Thief of Crowns also loses ward from an older Hexing
+/// Squelcher or Coppercoat Vanguard (#1600 in part).
 ///
 /// 99 corrects eight separate faults. A permanent that was sacrificed face down
 /// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
@@ -497,7 +573,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 100;
+pub const ENGINE_RULES_VERSION_V1: u32 = 101;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

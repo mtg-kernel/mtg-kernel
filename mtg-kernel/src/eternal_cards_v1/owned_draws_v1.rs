@@ -603,18 +603,17 @@ pub(crate) fn try_record(
         })
 }
 
-/// Only the draw in progress still checks its source against Minsc's
-/// sacrifice. Both ordinary and extra draws use the same start contract.
-pub(crate) fn minsc_draws_started_at(state: &GameState, sacrifice: usize) -> Option<usize> {
-    let started_at = state.eternal_owned_draw_progress_v1?.started_at;
-    let CommittedEvent::EternalOwnedDrawV1 { journal } =
-        state.engine.event_history.get(started_at)?
-    else {
-        return None;
+/// A suspended draw checks its start row against the resolving item again
+/// after import. Only that row and its source share the live reference. A
+/// second target of Flame of Anor is not the source.
+pub(crate) fn active_draw_source(state: &GameState) -> Option<(usize, ObjectId)> {
+    let pending = state.engine.pending_effect.as_ref()?;
+    let (active, started, _) = progress(state, pending)?;
+    let source = match started.source {
+        SourceV1::Spell(spell) | SourceV1::FlameOfAnor { spell, .. } => spell.source,
+        SourceV1::Ability(ability) => ability.source,
     };
-    let (started, _) = journal.start()?;
-    matches!(started.instruction, InstructionV1::Minsc { sacrifice: at } if at == sacrifice)
-        .then_some(started_at)
+    Some((active.started_at, source))
 }
 
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {

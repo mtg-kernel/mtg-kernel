@@ -1061,7 +1061,8 @@ pub enum CommittedEvent {
     /// Precedes a transforming permanent's departure from the battlefield
     /// while it showed a face other than its front, so leave triggers see
     /// the face that left. Only the Standard catalog's transforming cards
-    /// record it.
+    /// record it, and the land sides that Titania sees going to a graveyard
+    /// (`eternal_cube_c5b_v1::note_land_side`).
     LeftBattlefieldFaceV1 {
         object: ObjectId,
         zone_change_count: u32,
@@ -7238,9 +7239,21 @@ fn materialize_event_v1(
                         }
                     }
                 }
+                // Titania reads whether a double-faced card left with its land
+                // side up (#1823). A batch has noted that for all its members.
+                #[cfg(feature = "eternal-fixtures")]
+                if from == Zone::Battlefield && z.to_zone == Zone::Graveyard && !batch_decided {
+                    crate::eternal_cube_c5b_v1::note_land_side(state, z.object).ok()?;
+                }
                 if from == Zone::Battlefield {
                     record_counter_lki(state, z.object);
-                    if departure_pt.is_some() {
+                    // A batch recorded its creatures before the first one moved.
+                    // Judged again now, an Equipment that isn't a creature while
+                    // attached would be one, once its host has left in the same
+                    // batch (603.10a, #1823).
+                    let batch_recorded =
+                        batch_decided && cfg!(feature = "standard-magezero-fixtures");
+                    if departure_pt.is_some() && !batch_recorded {
                         crate::creature_stats_lki_v1::record_creature_stats_lki_with_pt(
                             state,
                             z.object,
@@ -7248,7 +7261,9 @@ fn materialize_event_v1(
                         );
                     } else {
                         #[cfg(feature = "standard-magezero-fixtures")]
-                        crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        if !batch_recorded {
+                            crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        }
                     }
                     #[cfg(feature = "popular-202612-fixtures")]
                     if z.to_zone == Zone::Exile
@@ -7391,6 +7406,22 @@ fn materialize_event_v1(
                     crate::eternal_vintage_v1::end_copy_before_departure(state, z.object);
                     crate::eternal_legacy_e7a_v1::release_unlinked_exiles(state, z.object);
                     crate::eternal_cube_c4b_v1::note_departure(state, z.object);
+                }
+            }
+            // Without Eternal the only copy modification to clear here
+            // is haste on a copy of Reflection's token.
+            #[cfg(all(
+                feature = "standard-magezero-fixtures",
+                not(feature = "eternal-fixtures")
+            ))]
+            if from == Zone::Battlefield {
+                crate::eternal_cube_c8b_v1::end_permanent_copy_before_departure(state, z.object);
+                if state
+                    .eternal_v1
+                    .as_ref()
+                    .is_some_and(|e| e.c8b.is_empty() && *e == Default::default())
+                {
+                    state.eternal_v1 = None;
                 }
             }
             materialize_zone_change_v1(
@@ -7674,9 +7705,9 @@ fn materialize_event_v1(
             // What a copied permanent's own copy effect added is there before
             // any rule reads how the token enters. A token that can itself enter
             // as a copy gets it only afterwards, because that copy replaces it.
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             let enters_as_a_copy = crate::eternal_cube_c8b_v1::enters_as_a_copy(t.token_def);
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             if !enters_as_a_copy {
                 crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
             }
@@ -7762,7 +7793,7 @@ fn materialize_event_v1(
                     state.engine.combat.attackers.push(object);
                 }
             }
-            #[cfg(feature = "eternal-fixtures")]
+            #[cfg(feature = "standard-magezero-fixtures")]
             if enters_as_a_copy {
                 crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
             }
@@ -8840,6 +8871,14 @@ fn commit_batch_survivors_native(
         if let ProposedEvent::ZoneChange(change) = event {
             if state.objects.get(change.object).zone == Zone::Battlefield {
                 crate::standard_statics_v1::record_creature_stats_lki(state, change.object);
+            }
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    for event in &survivors {
+        if let ProposedEvent::ZoneChange(change) = event {
+            if change.to_zone == Zone::Graveyard {
+                crate::eternal_cube_c5b_v1::note_land_side(state, change.object)?;
             }
         }
     }
