@@ -436,12 +436,8 @@ pub(crate) fn trigger_matches(
             else {
                 return false;
             };
-            let land_card = state
-                .objects
-                .try_get(object)
-                .is_some_and(|card| CARD_DEFS[usize::from(card.card_def)].has_type(CardType::Land));
             if object == source
-                || !land_card
+                || !left_as_land(state, events, index, object)
                 || definition(state, source).is_none_or(|def| def.name != TITANIA)
             {
                 return false;
@@ -458,50 +454,169 @@ pub(crate) fn trigger_matches(
                 }
                 live.controller
             } else {
-                let Some((position, controller)) =
-                    events
-                        .iter()
-                        .enumerate()
-                        .find_map(|(position, event)| match *event {
-                            CommittedEvent::ZoneChange {
-                                object: leaver,
-                                from: Zone::Battlefield,
-                                controller_before: before,
-                                ..
-                            } if leaver == source => Some((position, before)),
-                            _ => None,
-                        })
-                else {
-                    return false;
-                };
-                // A Titania that had lost its abilities as it left (Dress
-                // Down) has no trigger: the engine marks that just before
-                // the move.
-                let abilities_removed = events[..position]
-                    .iter()
-                    .rev()
-                    .take_while(|event| !matches!(event, CommittedEvent::ZoneChange { .. }))
-                    .any(|event| {
-                        matches!(
-                            event,
-                            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
-                                object: marked,
-                                ..
-                            } if *marked == source
-                        )
-                    });
-                if abilities_removed {
-                    return false;
+                match departed_titania(state, events, source) {
+                    Some(controller) => controller,
+                    None => return false,
                 }
-                // The trigger is controlled by the card's current controller.
-                if controller != live.controller {
-                    return false;
-                }
-                controller
             };
             titania_controller == controller_before
         }
     }
+}
+
+/// The player for whom the Titania `source`, which isn't on the battlefield any
+/// more, still sees what left during `events`. `None` if her ability can't trigger.
+fn departed_titania(
+    state: &GameState,
+    events: &[CommittedEvent],
+    source: ObjectId,
+) -> Option<PlayerId> {
+    let live = state.objects.try_get(source)?;
+    let (position, controller) =
+        events
+            .iter()
+            .enumerate()
+            .find_map(|(position, event)| match *event {
+                CommittedEvent::ZoneChange {
+                    object: leaver,
+                    from: Zone::Battlefield,
+                    controller_before: before,
+                    ..
+                } if leaver == source => Some((position, before)),
+                _ => None,
+            })?;
+    // A Titania that had lost its abilities as it left (Dress Down), or lay face
+    // down, has no trigger: the engine marks that just before the move.
+    let abilities_removed = events[..position]
+        .iter()
+        .rev()
+        .take_while(|event| !matches!(event, CommittedEvent::ZoneChange { .. }))
+        .any(|event| {
+            matches!(
+                event,
+                CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object: marked,
+                    ..
+                } if *marked == source
+            )
+        });
+    // The trigger is controlled by the card's current controller.
+    (!abilities_removed && controller == live.controller).then_some(controller)
+}
+
+/// Whether the permanent `object` that `events[index]` moved off the
+/// battlefield was a land. A card with a land on its front counts, as before.
+/// For a land on the back of a double-faced card, `note_land_side` wrote down
+/// which face was up, and only for a land.
+///
+/// Other cards that turn over write down their face whatever they are. They don't
+/// count, as before, and neither does a permanent that was a copy: it gets no note.
+fn left_as_land(
+    state: &GameState,
+    events: &[CommittedEvent],
+    index: usize,
+    object: ObjectId,
+) -> bool {
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return false;
+    };
+    if def.has_type(CardType::Land) {
+        return true;
+    }
+    if !def.types_for_face(1).contains(&CardType::Land)
+        || crate::standard_cards_v1::records_departure_face(def)
+    {
+        return false;
+    }
+    let Some(departed) =
+        crate::trigger::generation_before_move(object, live.zone_change_count, &events[index..])
+    else {
+        return false;
+    };
+    events[..index].iter().any(|event| {
+        matches!(event, CommittedEvent::LeftBattlefieldFaceV1 {
+            object: left,
+            zone_change_count,
+            face_index: 1,
+        } if *left == object && *zone_change_count == departed)
+    })
+}
+
+/// Writes down that `object` is the land on the back of a double-faced card,
+/// just before it goes from the battlefield to a graveyard. A double-faced
+/// permanent has only the characteristics of the face that is up (712.8e), and
+/// Titania looks back at them (603.10a), but the card shows its front again once
+/// it has left.
+///
+/// This uses the note that other cards which turn over already leave. It is
+/// written only if a Titania of the same player sees the land leave, so no other
+/// game's history changes. A permanent that is a copy gets none: in the graveyard
+/// it is its own card again. Of permanents that leave in one batch, each is judged
+/// before the first one moves.
+///
+/// Force of Vigor and the cost of Bolas's Citadel move theirs one by one. If an
+/// Aura went first, nothing tells any more whether the land had lost its types to
+/// it (Swift Reconfiguration). Then there is no note, and the land doesn't count,
+/// as before.
+pub(crate) fn note_land_side(state: &mut GameState, object: ObjectId) -> ChargeV1 {
+    let Some(live) = state.objects.try_get(object) else {
+        return Ok(());
+    };
+    let Some(def) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return Ok(());
+    };
+    if live.zone != Zone::Battlefield
+        || live.v4.face_index != 1
+        || def.has_type(CardType::Land)
+        || !def.types_for_face(1).contains(&CardType::Land)
+        || crate::standard_cards_v1::records_departure_face(def)
+        || !crate::engine::object_has_type(state, object, CardType::Land)
+        || crate::standard_cards_v1::is_a_copy(state, object)
+        || an_aura_left(state)
+        || !titania_sees_departures(state, live.controller)
+    {
+        return Ok(());
+    }
+    let marker = CommittedEvent::LeftBattlefieldFaceV1 {
+        object,
+        zone_change_count: live.zone_change_count,
+        face_index: live.v4.face_index,
+    };
+    state.engine.event_log.push(marker.clone());
+    state.engine.event_history.push(marker)
+}
+
+/// Whether an Aura left the battlefield since the game last looked for triggers.
+fn an_aura_left(state: &GameState) -> bool {
+    state.engine.event_log.iter().any(|event| {
+        matches!(*event, CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Battlefield,
+            ..
+        } if definition(state, object)
+            .is_some_and(|def| def.subtypes.contains(&Subtype::Aura)))
+    })
+}
+
+/// Whether `player` has a Titania on the battlefield, or one that left it since
+/// the game last looked for triggers and still sees what leaves with her.
+fn titania_sees_departures(state: &GameState, player: PlayerId) -> bool {
+    let events = &state.engine.event_log;
+    crate::eternal_e5a_v1::active_permanents(state, TITANIA, Some(player))
+        .next()
+        .is_some()
+        || events.iter().any(|event| {
+            matches!(*event, CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Battlefield,
+                ..
+            } if definition(state, object).is_some_and(|def| def.name == TITANIA)
+                && state.objects.get(object).zone != Zone::Battlefield
+                && departed_titania(state, events, object) == Some(player))
+        })
 }
 
 // ---- Engine hooks -------------------------------------------------------------------
