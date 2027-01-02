@@ -2193,6 +2193,114 @@ mod departed {
         }
     }
 
+    /// `actor` aims `changer` at `spell` and turns it to the other player.
+    fn turn(state: &mut GameState, actor: PlayerId, changer: &str, spell: ObjectId) {
+        let generic = if changer == "Commandeer" { 5 } else { 3 };
+        let mana = [(ManaColor::U, 2), (ManaColor::C, generic)];
+        cast(state, actor, changer, &mana, Target::Object(spell));
+        pass(state, 2);
+        let face = Target::Player(actor.opponent());
+        act(state, Action::ChooseEffectTarget(face)).unwrap();
+        advance_until_decision(state);
+        let row = state.stack.iter().find(|row| row.source == spell);
+        assert_eq!(row.unwrap().targets, [face]);
+    }
+
+    /// `payer` is asked for {2} next. Every export plays on to that question
+    /// and past it, for both viewers, as the game itself does. Lightning Bolt
+    /// hits `face` if they pay.
+    fn check_two_mana(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        payer: PlayerId,
+        face: PlayerId,
+        label: &str,
+    ) {
+        for pay in [true, false] {
+            let label = format!("{label}, pay {pay}");
+            check(state, lists, &label, Next::Ward { pay });
+            let mut state = state.clone();
+            pass(&mut state, 2);
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::ChooseEffectBoolean { player, .. } if player == payer),
+                "{label}: {decision:?}"
+            );
+            act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+            pass_until_stack_empty(&mut state);
+            let life = state.players[face.index()].life;
+            assert_eq!(life, if pay { 17 } else { 20 }, "{label}");
+        }
+    }
+
+    /// The ward of Patchwork Automaton waits above `me`'s Lightning Bolt, which
+    /// Misdirection or Commandeer then turns to a player. `me` is asked to pay.
+    #[test]
+    fn issue1346_a_ward_whose_spell_was_changed_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for changer in ["Misdirection", "Commandeer"] {
+                let opponent = me.opponent();
+                let (mut state, lists) = game(
+                    me,
+                    &["Lightning Bolt", "Misdirection", "Island"],
+                    &["Patchwork Automaton", "Commandeer", "Counterspell"],
+                );
+                let automaton = card_id_by_name("Patchwork Automaton").unwrap();
+                let automaton = hand_card(&state, opponent, automaton);
+                put(&mut state, automaton, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                // The opponent keeps a response, so that no pass is forced.
+                let response = [(ManaColor::U, 2)];
+                float(&mut state, opponent, &response);
+                let red = [(ManaColor::R, 1)];
+                let aim = Target::Object(automaton);
+                let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+                let actor = if changer == "Commandeer" {
+                    pass(&mut state, 1);
+                    opponent
+                } else {
+                    me
+                };
+                turn(&mut state, actor, changer, bolt);
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+                assert_eq!(waiting, [bolt, automaton]);
+                float(&mut state, opponent, &response);
+                float(&mut state, me, &[(ManaColor::C, 2)]);
+                let label = format!("ward, {changer}, {me:?}");
+                check_two_mana(&state, &lists, me, actor.opponent(), &label);
+            }
+        }
+    }
+
+    /// The opponent aims Spell Pierce at `me`'s Lightning Bolt and then takes
+    /// the Bolt with Commandeer, so they are asked to pay for it.
+    #[test]
+    fn issue1346_a_commandeered_spell_that_must_be_paid_for_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Mountain", "Island"],
+                &["Spell Pierce", "Commandeer", "Counterspell"],
+            );
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Player(opponent);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            pass(&mut state, 1);
+            let blue = [(ManaColor::U, 1)];
+            let aim = Target::Object(bolt);
+            let pierce = cast(&mut state, opponent, "Spell Pierce", &blue, aim);
+            turn(&mut state, opponent, "Commandeer", bolt);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, pierce]);
+            // {2} for Spell Pierce and a response.
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+            float(&mut state, opponent, &mana);
+            let label = format!("Spell Pierce, {me:?}");
+            check_two_mana(&state, &lists, opponent, me, &label);
+        }
+    }
+
     /// Squelcher goes into its owner's library, and the hidden cards are dealt
     /// again as a search does. The ward is still accepted, and the player who
     /// searches sees the same position whatever was dealt.

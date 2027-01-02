@@ -426,6 +426,8 @@ mod chandra_copy;
 mod gone_targets;
 #[path = "eternal_legacy_e3_v1/mutual_targets.rs"]
 mod mutual_targets;
+#[path = "eternal_legacy_e3_v1/unless_paid.rs"]
+mod unless_paid;
 
 #[test]
 fn misdirection_pitches_a_blue_card_and_redirects_a_single_target_spell() {

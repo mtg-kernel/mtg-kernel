@@ -8629,6 +8629,9 @@ mod storm_history;
 #[path = "flat_v9_stolen_map_tests.rs"]
 mod stolen_map;
 
+#[path = "flat_v9_ward_payment_tests.rs"]
+mod ward_payments;
+
 #[path = "flat_v9_brainstorm_draw_count_tests.rs"]
 mod brainstorm_draw_count;
 
