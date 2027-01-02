@@ -1471,7 +1471,7 @@ fn issue1750_a_later_withdrawal_does_not_hide_an_earlier_bolt() {
     }
 }
 
-fn check_bolt_histories(
+fn check_withdrawn_histories(
     games: &[GameState; 2],
     lists: &[Vec<u16>; 2],
     viewer: PlayerId,
@@ -1484,6 +1484,61 @@ fn check_bolt_histories(
             let at = format!("{viewer:?}, {mode}");
             let out = export(&token_input(state, viewer, lists));
             assert_export_refused(out, RefusalCodeV1::R2, detail, &at);
+        }
+    }
+}
+
+/// Sanctuary makes the top card public. The withdrawn copy has two extra
+/// zone changes, but the viewer cannot tell which Push went on top.
+#[test]
+fn issue1750_mystic_sanctuary_does_not_identify_the_withdrawn_fatal_push() {
+    let push = "Fatal Push";
+    let land = "Mystic Sanctuary";
+    let black = [(ManaColor::B, 1)];
+    for me in BOTH {
+        let viewer = me.opponent();
+        let mine = [push, push, land, "Island", "Island", "Island", push, push];
+        let (mut game, lists) = deal(me, &mine, &[ELVES, ELVES]);
+        propose_and_commit(&mut game, ProposedEvent::draw(me));
+        for _ in 0..3 {
+            enter(&mut game, me, "Island");
+        }
+        let target = enter(&mut game, viewer, ELVES);
+        enter(&mut game, viewer, ELVES);
+        let pushes = all_in_hand(&game, me, push);
+        let sanctuary = in_hand(&game, me, land);
+        float(&mut game, me, &black);
+        act(&mut game, Action::CastSpell(pushes[0])).unwrap();
+        let choice = advance_until_decision(&mut game);
+        assert!(matches!(choice, Decision::ChooseTargets { .. }));
+        game.players[me.index()].mana_pool.fill(0);
+        act(&mut game, Action::ChooseTarget(Target::Object(target))).unwrap();
+        settle(&mut game, &[]);
+        assert_eq!(game.objects.get(pushes[0]).zone, Zone::Hand);
+        let games = [pushes[0], pushes[1]].map(|spell| {
+            let mut state = game.clone();
+            cast(&mut state, me, spell, &black, &[target]);
+            assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+            act(&mut state, Action::PlayLand(sanctuary)).unwrap();
+            assert!(!state.objects.get(sanctuary).tapped);
+            settle(&mut state, &[spell]);
+            assert_eq!(state.players[me.index()].library.first(), Some(&spell));
+            let seen = state.known_library_cards(viewer, me);
+            let top = seen.iter().find(|row| row.position == 0).unwrap();
+            assert_eq!(top.object, spell);
+            state
+        });
+        check_withdrawn_histories(&games, &lists, viewer, WITHDRAWN_DETAIL);
+        // Without a transcript the base's generation check still applies.
+        let mut legacy = games[0].clone();
+        legacy.reveal_meaning_v3 = Default::default();
+        for &(mode, export) in &EXPORT_MODES[..3] {
+            let out = export(&token_input(&legacy, viewer, &lists));
+            assert!(
+                matches!(out, Err(ExportErrorV1::Refused { code: RefusalCodeV1::R5, .. })),
+                "{me:?}, {mode}"
+            );
         }
     }
 }
@@ -1508,7 +1563,7 @@ fn issue1750_withdrawing_only_bolts_does_not_identify_the_copies_cast_later() {
                 assert_eq!(game.players[viewer.index()].life, 17);
                 game
             });
-            check_bolt_histories(&games, &lists, viewer, WITHDRAWN_DETAIL);
+            check_withdrawn_histories(&games, &lists, viewer, WITHDRAWN_DETAIL);
         }
         // Take back the same Bolt twice or each Bolt once, then pay for both.
         let games = [0, 1].map(|which| {
@@ -1521,7 +1576,7 @@ fn issue1750_withdrawing_only_bolts_does_not_identify_the_copies_cast_later() {
             game
         });
         let order = crate::infoset_v1::export::R2_ORDER_DETAIL_V1;
-        check_bolt_histories(&games, &lists, viewer, order);
+        check_withdrawn_histories(&games, &lists, viewer, order);
     }
 }
 
@@ -1538,7 +1593,7 @@ fn check_bolt_after_failure(mut game: GameState, lists: &[Vec<u16>; 2], me: Play
         assert_eq!(state.players[viewer.index()].life, 17);
         state
     });
-    check_bolt_histories(&games, lists, viewer, WITHDRAWN_DETAIL);
+    check_withdrawn_histories(&games, lists, viewer, WITHDRAWN_DETAIL);
 }
 
 #[test]
