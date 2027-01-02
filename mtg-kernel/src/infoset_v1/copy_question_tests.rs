@@ -1,5 +1,7 @@
 //! Export before Phyrexian Metamorph enters, including the copy question itself.
-use super::copied_permanent::{deal, pass_turns, put, reply, settle, shown, BOTH, NAMED};
+use super::copied_permanent::{
+    check_hidden_land_swap, deal, pass_turns, put, reply, settle, shown, BOTH, NAMED,
+};
 use super::life_payment::in_hand;
 use super::*;
 
@@ -85,7 +87,8 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
     for me in BOTH {
         for (picks, donor) in [(false, true), (true, true), (false, false)] {
             let theirs = ["Lightning Bolt", ELVES, BIRDS, WELDER];
-            let (mut game, lists) = deal(me, &[EXHUME, COPY, BIRDS], &theirs);
+            let mine = [EXHUME, COPY, BIRDS];
+            let (mut game, lists) = deal(me, &mine, &theirs);
             wait_for_exhume(&mut game, me, picks, donor);
             let play = |mut state: GameState| {
                 let card = resolve_exhume(&mut state, me, picks, donor);
@@ -112,6 +115,9 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
                     play(super::super::timestamps::imported(&out, viewer, &at));
                 }
             }
+            check_hidden_land_swap(me, &mine, &theirs, |game| {
+                wait_for_exhume(game, me, picks, donor);
+            });
         }
     }
 }
@@ -129,7 +135,9 @@ fn question(
     picks: bool,
     swap: Option<PlayerId>,
 ) -> (GameState, [Vec<u16>; 2]) {
-    let mut mine = [route, COPY, BIRDS, MOX, "Plains", "Forest", "Forest", "Swamp"];
+    let mut mine = [
+        route, COPY, BIRDS, MOX, "Plains", "Forest", "Forest", "Swamp",
+    ];
     if route == OATH {
         mine.swap(1, 6);
     }
@@ -187,7 +195,9 @@ fn question(
                 return (game, lists);
             }
             Decision::ChooseEffectOption { .. } if route == OATH => Action::ChooseEffectOption(0),
-            Decision::ChooseCostTargets { candidates, .. } => Action::ChooseCostTarget(candidates[0]),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                Action::ChooseCostTarget(candidates[0])
+            }
             _ => reply(&decision, &targets),
         };
         act(&mut game, action).unwrap();
@@ -210,6 +220,12 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
     };
     assert_eq!(player, me);
     assert_eq!(shown(&game, source), COPY);
+    let from = if route == OATH {
+        Zone::Library
+    } else {
+        Zone::Graveyard
+    };
+    assert_eq!(game.objects.get(source).zone, from);
     let mut menu: Vec<_> = legal_targets
         .iter()
         .map(|target| match target {
@@ -229,6 +245,7 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
     if route == OATH {
         for viewer in BOTH {
             let top = game.known_library_cards(viewer, me);
+            assert_eq!(top.len(), 2);
             assert_eq!(shown(&game, top[0].object), "Forest");
             assert_eq!(top[1].object, source);
         }
@@ -256,7 +273,11 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
             assert_eq!(link.object, source);
         }
         AURA => assert!(buried(AURA)),
-        WELDER => assert!(buried(MOX)),
+        WELDER => {
+            assert!(buried(MOX));
+            let welder = mine.battlefield.iter().find(|&&id| shown(&game, id) == WELDER);
+            assert!(game.objects.get(*welder.unwrap()).tapped);
+        }
         NIGHTMARE => {
             assert!(buried(BIRDS));
             assert!(mine.hand.iter().any(|&id| shown(&game, id) == NIGHTMARE));
