@@ -1754,7 +1754,7 @@ fn issue1750_duress_does_not_identify_the_needle_cast_again() {
     for me in BOTH {
         let viewer = me.opponent();
         let hand = [needle, needle, chain, "Lotus Petal", BOLT];
-        let (mut game, lists) = deal(viewer, &["Duress"], &hand);
+        let (mut game, lists) = deal(viewer, &["Duress", "Lotus Petal"], &hand);
         let duress = in_hand(&game, viewer, "Duress");
         let bolt = in_hand(&game, me, BOLT);
         float(&mut game, viewer, &[(ManaColor::B, 1)]);
@@ -1781,7 +1781,7 @@ fn issue1750_duress_does_not_identify_the_needle_cast_again() {
             let bounce = in_hand(&game, me, chain);
             cast(&mut game, me, bounce, &[(ManaColor::U, 1)], &[cards[0]]);
             assert_eq!(game.objects.get(cards[0]).zone, Zone::Hand);
-            let games = [0, 1].map(|index| {
+            let mut games = [0, 1].map(|index| {
                 let mut game = game.clone();
                 cast(&mut game, me, cards[index], &ONE, &[]);
                 assert_eq!(rows_at(&game, "/eternal_v1/lurrus/needle_names"), index + 1);
@@ -1789,6 +1789,24 @@ fn issue1750_duress_does_not_identify_the_needle_cast_again() {
                 game
             });
             let label = format!("Duress, {me:?}, withdrawn {withdrawn}");
+            for (index, game) in games.iter_mut().enumerate() {
+                // Duress showed the Petal too. Its payment still names
+                // the spell on the stack after it entered play.
+                if !withdrawn {
+                    for (mode, export) in EXPORT_MODES {
+                        assert_export_refused(
+                            export(&token_input(game, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &format!("{label}, Needle {index}, {mode}"),
+                        );
+                    }
+                }
+                // The viewer's own Petal replaces that payment, so only
+                // the Needle histories can account for a refusal below.
+                pass_turns(game, 1, &[]);
+                cast_free(game, viewer, "Lotus Petal");
+            }
             if withdrawn {
                 for game in &games {
                     let mut legacy = game.clone();
