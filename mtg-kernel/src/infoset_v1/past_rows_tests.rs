@@ -1413,7 +1413,7 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
             games[1].reveal_meaning_v3.transcript(viewer)
         );
         for (mode, export) in EXPORT_MODES {
-            for game in &games {
+            for (index, game) in games.iter().enumerate() {
                 let at = format!("{me:?}, {mode}");
                 let refuse = |state| {
                     let result = export(&token_input(state, viewer, &lists));
@@ -1421,15 +1421,85 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
                     assert_export_refused(result, RefusalCodeV1::R2, detail, &at);
                 };
                 refuse(game);
-                // Older saves still have the observation notes, but no
-                // separate reveal transcript. V4 always needs the latter.
+                // Without a transcript the old ambiguity remains. Only
+                // the withdrawn Bolt ties with Incinerate in tracked_order.
                 if mode != "reveal_v4" {
                     let mut legacy = game.clone();
                     legacy.reveal_meaning_v3 = Default::default();
-                    refuse(&legacy);
+                    if index == 0 {
+                        refuse(&legacy);
+                    } else {
+                        export(&token_input(&legacy, viewer, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    }
                 }
             }
         }
+    }
+}
+
+fn check_public_reveals(game: &GameState, lists: &[Vec<u16>; 2]) {
+    let mut legacy = game.clone();
+    legacy.reveal_meaning_v3 = Default::default();
+    for viewer in BOTH {
+        for (mode, export) in EXPORT_MODES {
+            let read = |state| {
+                export(&token_input(state, viewer, lists))
+                    .unwrap_or_else(|error| panic!("{viewer:?}, {mode}: {error:?}"))
+                    .bytes
+            };
+            let bytes = read(game);
+            if mode != "reveal_v4" {
+                assert!(read(&legacy) == bytes, "{viewer:?}, {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        // The rest of the hand is Islands. Duress can discard nothing.
+        let (mut game, lists) = deal(viewer, &["Duress"], &[ELVES]);
+        let duress = in_hand(&game, viewer, "Duress");
+        let land = in_hand(&game, me, "Island");
+        let elves = in_hand(&game, me, ELVES);
+        float(&mut game, viewer, &[(ManaColor::B, 1)]);
+        act(&mut game, Action::CastSpell(duress)).unwrap();
+        let choice = advance_until_decision(&mut game);
+        assert!(matches!(choice, Decision::ChooseTargets { .. }));
+        act(&mut game, Action::ChooseTarget(Target::Player(me))).unwrap();
+        resolve(&mut game, &[]);
+        let seen = game.known_hand_cards(viewer, me);
+        for card in [land, elves] {
+            assert!(seen.iter().any(|row| row.object == card));
+        }
+        pass_turns(&mut game, 1, &[]);
+        act(&mut game, Action::PlayLand(land)).unwrap();
+        settle(&mut game, &[]);
+        cast(&mut game, me, elves, &[(ManaColor::G, 1)], &[]);
+        check_public_reveals(&game, &lists);
+    }
+}
+
+#[test]
+fn issue1750_recasting_two_returned_creatures_still_exports_without_a_transcript() {
+    for me in BOTH {
+        let birds = "Birds of Paradise";
+        let (mut game, lists) = deal(me, &[ELVES, ELVES, birds], &[]);
+        let creatures = [in_hand(&game, me, ELVES), in_hand(&game, me, birds)];
+        for zone in [Zone::Battlefield, Zone::Hand] {
+            for card in creatures {
+                put(&mut game, card, zone);
+            }
+            settle(&mut game, &[]);
+        }
+        for card in creatures {
+            cast(&mut game, me, card, &[(ManaColor::G, 1)], &[]);
+            assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
+        }
+        check_public_reveals(&game, &lists);
     }
 }
 
