@@ -4836,18 +4836,27 @@ pub(crate) fn batch_twin_v1(
             let batch = projection.batch_of(bounds, end.item);
             // A card can leave the same zone twice with a hidden move in
             // between. If its owner has two copies, the viewer cannot tell
-            // that the earlier departure was this card's. Treat it just like
-            // the departure of the other copy. A public split alone doesn't
-            // break tracking, and a decision separates the batches.
-            if track.spans.iter().any(|earlier| {
-                earlier.end.is_some_and(|e| {
-                    e.item < span.start_item
-                        && e.from == end.from
-                        && projection.batch_of(bounds, e.item) == batch
-                        && projection
-                            .lapse_after(object, earlier)
-                            .is_some_and(|lost| lost.item < span.start_item)
-                })
+            // whether both departures were this card's. The reference can
+            // name either departure. A public split alone doesn't break
+            // tracking, and a decision separates the batches.
+            if track.spans.iter().any(|other| {
+                let Some(e) = other.end else {
+                    return false;
+                };
+                if e.item == end.item
+                    || e.from != end.from
+                    || projection.batch_of(bounds, e.item) != batch
+                {
+                    return false;
+                }
+                let (earlier, later) = if e.item < end.item {
+                    (other, span)
+                } else {
+                    (span, other)
+                };
+                projection
+                    .lapse_after(object, earlier)
+                    .is_some_and(|lost| lost.item < later.start_item)
             }) && decklists[o.owner.index()]
                 .iter()
                 .filter(|&&d| card_name(d) == name)
