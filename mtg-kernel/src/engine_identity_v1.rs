@@ -25,10 +25,13 @@ use serde_json::{json, Value};
 /// Phantasmal Image since 102. Before, Saheeli did nothing, Nantuko made an
 /// Insect, and the game stopped with the other four. In the Standard build
 /// Reflection of Kiki-Jiki and Blue Sun's Twilight also copy a disguised
-/// creature, and the copy has its ward {2}. Otherwise a disguised creature
+/// creature, and the copy has its ward {2}. If Doubling Season makes more than
+/// one such token, not all of them have it. Otherwise a disguised creature
 /// still can't be copied. Three Steps Ahead, Mockingbird and a Metamorph that
 /// Metamorphosis Fanatic returns still can't copy a creature that is face down
-/// (#1676, #1677).
+/// (#1676, #1677). Builds with the card Nameless Metamorph Copy are as before:
+/// there both kinds of Metamorph copy any face-down creature, and the copy of a
+/// disguised one has no ward.
 ///
 /// 104 corrects borrowed mana abilities, copies and permanents that enter
 /// together. If a creature is tapped for mana with an ability that it has from
