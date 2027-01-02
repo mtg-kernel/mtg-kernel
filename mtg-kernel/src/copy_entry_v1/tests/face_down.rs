@@ -127,20 +127,40 @@ fn issue1676_name_menus_leave_out_a_face_up_copy() {
     }
 }
 
+/// The graph refuses a face-down creature of the opponent, whose card the actor may not look at,
+/// and accepts a face-up copy of one. The actor can play a land, so the session stops in the main
+/// phase. The view has no row for the hidden card, because such a row is a refusal of its own.
 #[test]
 fn issue1676_actor_graph_accepts_a_face_up_copy_only() {
     use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
-    let (mut state, [copy]) = board([FACE_DOWN_FORM]);
-    for (face, refusal) in [
-        (None, None),
-        (Some(FACE_DOWN), Some(GraphErrorV1::UnsupportedObservation)),
-    ] {
-        state.objects.get_mut(copy).v4.face_down_v1 = face;
-        let session = FastActorSessionV1::from_v3_fixture_state(state.clone());
-        let FastActorResponseV1::Decision(decision) = session.current_response() else {
-            panic!("priority expected");
-        };
-        assert_eq!(session.actor_graph_v1(decision).err(), refusal);
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for (name, refusal) in [
+            (FACE_DOWN_FORM, None),
+            ("Llanowar Elves", Some(GraphErrorV1::UnsupportedObservation)),
+        ] {
+            let holder = actor.opponent();
+            let mut state = ready_state_for(actor);
+            put(&mut state, actor, "Island", Zone::Hand);
+            let object = put(&mut state, holder, name, Zone::Battlefield);
+            state.objects.get_mut(object).v4.is_token = false;
+            if refusal.is_some() {
+                hide(&mut state, holder, object);
+            }
+            assert_eq!(is_face_up_form(&state, object), refusal.is_none());
+
+            let session = FastActorSessionV1::from_v3_fixture_state(state);
+            assert_eq!(session.game_state().step, Step::Main1);
+            let FastActorResponseV1::Decision(decision) = session.current_response() else {
+                panic!("priority expected");
+            };
+            assert_eq!(decision.acting_player, actor.into());
+            let (view, _) = session.actor_visible_decision_v4(decision).unwrap();
+            assert!(view.known_face_down_cards.is_empty());
+            let shown = &view.projection.surface.battlefield[holder.index()];
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].stable.card_db_id, id(FACE_DOWN_FORM));
+            assert_eq!(session.actor_graph_v1(decision).err(), refusal, "{name}");
+        }
     }
 }
 

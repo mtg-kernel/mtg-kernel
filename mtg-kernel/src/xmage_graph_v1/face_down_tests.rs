@@ -935,10 +935,11 @@ fn issue1724_a_face_down_creature_that_dies_is_named_for_both_players() {
     });
 }
 
-/// A face-up copy of a face-down creature has no name (CR 707.2, 708.2a), as a
-/// permanent and as the target that a spell has lost. The player who may look
-/// at the original sees its card, so for that player nothing is left that the
-/// graph could call a face-down creature.
+/// A face-up copy of a face-down creature has no name (CR 707.2, 708.2a): as a
+/// permanent, as the target that a spell has lost, and as the source of an
+/// ability that waits after the copy has left (CR 113.7a). The player who may
+/// look at the original sees its card, so for that player nothing is left that
+/// the graph could call a face-down creature.
 #[test]
 fn issue1676_a_face_up_copy_of_a_face_down_creature_has_no_name() {
     for blind in SEATS {
@@ -966,16 +967,26 @@ fn issue1676_a_face_up_copy_of_a_face_down_creature_has_no_name() {
         assert!(crate::copy_entry_v1::is_face_up_form(&play.state, image));
         play.look("a face-up copy", looker, true);
 
-        let swords = play.put(looker, "Swords to Plowshares", Zone::Hand);
-        play.mana(looker, &[(ManaColor::W, 1)]);
-        play.act(Action::CastSpell(swords));
-        play.aim(Target::Object(image));
-        // The copy is sacrificed when it becomes the target.
+        // Each spell makes the copy trigger. The later trigger resolves first
+        // and sacrifices the copy. Then both spells and the other trigger wait.
+        let swords = [(); 2].map(|()| play.put(looker, "Swords to Plowshares", Zone::Hand));
+        play.mana(looker, &[(ManaColor::W, 2)]);
+        for spell in swords {
+            play.act(Action::CastSpell(spell));
+            play.aim(Target::Object(image));
+            assert!(has_priority(&play.next(), looker));
+        }
         play.run(|state, decision| {
             state.objects.get(image).zone == Zone::Graveyard && has_priority(decision, looker)
         });
-        assert_eq!(play.state.stack.len(), 1);
-        play.look("a spell that lost the copy", looker, true);
+        let stack = &play.state.stack;
+        let sources: Vec<_> = stack.iter().map(|item| item.source).collect();
+        assert_eq!(sources, [swords[0], image, swords[1]]);
+        for viewer in SEATS {
+            assert_eq!(seen_source_name(&play.state, viewer, &stack[1]), "");
+            assert_eq!(stack_rule_sub(&play.state, viewer, &stack[1]), "#triggered");
+        }
+        play.look("the copy is gone", looker, true);
 
         for moment in &play.seen {
             for reload in [false, true] {
@@ -985,6 +996,8 @@ fn issue1676_a_face_up_copy_of_a_face_down_creature_has_no_name() {
                 let place = format!("{}, {looker:?}, reload: {reload}", moment.what);
                 assert!(wrong.is_empty(), "{place}: {wrong:?}");
                 assert!(names.iter().any(|name| name.is_empty()), "{place}");
+                let waits = names.iter().any(|name| name == "#triggered");
+                assert_eq!(waits, !moment.state.stack.is_empty(), "{place}");
             }
         }
     }
