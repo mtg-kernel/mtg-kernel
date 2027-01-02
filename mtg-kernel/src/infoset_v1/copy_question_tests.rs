@@ -70,9 +70,9 @@ fn resolve_exhume(game: &mut GameState, me: PlayerId, picks: bool, donor: bool) 
                 assert_eq!(owner, player);
                 assert_eq!(legal_targets.len(), 2);
                 answered += 1;
-                let pick = legal_targets.into_iter().find(|target| {
-                    matches!(target, Target::Object(id) if shown(game, *id) == name)
-                });
+                let pick = legal_targets.into_iter().find(
+                    |target| matches!(target, Target::Object(id) if shown(game, *id) == name),
+                );
                 Action::ChooseEffectTarget(pick.unwrap())
             }
             other => panic!("unexpected Exhume decision {other:?}"),
@@ -95,7 +95,11 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
                 if donor {
                     let elves = state.players[me.opponent().index()].battlefield[0];
                     assert_eq!(shown(&state, elves), ELVES);
-                    act(&mut state, Action::ChooseEffectTarget(Target::Object(elves))).unwrap();
+                    act(
+                        &mut state,
+                        Action::ChooseEffectTarget(Target::Object(elves)),
+                    )
+                    .unwrap();
                     settle(&mut state, &[]);
                     assert_eq!(shown(&state, card), ELVES);
                     assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
@@ -271,14 +275,20 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
     }
     match route {
         AURA if copy => {
-            let aura = mine.battlefield.iter().find(|&&id| shown(&game, id) == AURA);
+            let aura = mine
+                .battlefield
+                .iter()
+                .find(|&&id| shown(&game, id) == AURA);
             let link = game.objects.get(*aura.unwrap()).v4.attached_to.unwrap();
             assert_eq!(link.object, source);
         }
         AURA => assert!(buried(AURA)),
         WELDER => {
             assert!(buried(MOX));
-            let welder = mine.battlefield.iter().find(|&&id| shown(&game, id) == WELDER);
+            let welder = mine
+                .battlefield
+                .iter()
+                .find(|&&id| shown(&game, id) == WELDER);
             assert!(game.objects.get(*welder.unwrap()).tapped);
         }
         NIGHTMARE => {
@@ -291,8 +301,14 @@ fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) 
         }
         EXHUME if picks => {
             let theirs = &game.players[me.opponent().index()];
-            assert!(theirs.battlefield.iter().any(|&id| shown(&game, id) == BIRDS));
-            assert!(theirs.graveyard.iter().any(|&id| shown(&game, id) == WELDER));
+            assert!(theirs
+                .battlefield
+                .iter()
+                .any(|&id| shown(&game, id) == BIRDS));
+            assert!(theirs
+                .graveyard
+                .iter()
+                .any(|&id| shown(&game, id) == WELDER));
         }
         _ => {}
     }
