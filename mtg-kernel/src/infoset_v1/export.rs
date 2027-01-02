@@ -869,12 +869,12 @@ fn uncertain_returns_v1(
         let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
         departures.retain(|&name, _| withdrawn(name));
         names.retain(|name| departures.contains_key(name));
-    }
-    // Two withdrawn spells can start unordered spans together. Checking
-    // the actual tie would reveal which copy left the opponent's hand.
-    // Decide by public names before looking at any of their saved rows.
-    if !names.is_empty() && departures.len() > 1 {
-        return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
+        // Two withdrawn spells can start unordered spans together. Checking
+        // the actual tie would reveal which copy left the opponent's hand.
+        // Only the transcript distinguishes withdrawals from ordinary reveals.
+        if !names.is_empty() && departures.len() > 1 {
+            return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
+        }
     }
     names.retain(|&name| {
         let left = departures[name];
