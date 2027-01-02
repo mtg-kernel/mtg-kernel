@@ -7393,6 +7393,99 @@ mod copied_permanent {
         check_copy(By::Metamorph, 1);
     }
 
+    /// Absorbing Man copied a Thespian's Stage that is a copy of Great Furnace, so
+    /// he has the ability that Stage keeps, and his saved copy says so. Every
+    /// export has that mark, and the loaded game can use the ability. The mark
+    /// is the only new thing in it, and a game without it has nothing new. It
+    /// tells a player nothing about the hidden cards of the other one.
+    #[test]
+    fn issue1557_absorbing_man_keeps_his_copied_ability_in_every_export() {
+        const MARK: &str = "copied_stage_ability";
+        fn saved_copy(state: &GameState) -> serde_json::Value {
+            let saved = serde_json::to_value(state).unwrap();
+            let copies = &saved["eternal_v1"]["c8c"]["absorbing_copies"];
+            assert_eq!(copies.as_array().unwrap().len(), 1);
+            copies[0].clone()
+        }
+        let man = By::AbsorbingMan.cards()[0];
+        let [stage, furnace] = By::Stage.cards();
+        let mine = [man, stage, "Swamp", "Mountain", "Plains"];
+        let my_others = [man, stage, "Plains", "Forest", "Swamp", "Mountain"];
+        let theirs = ["Lightning Bolt", furnace, "Swamp", "Mountain", "Plains"];
+        let their_others = [
+            "Island",
+            furnace,
+            "Swamp",
+            "Island",
+            "Mountain",
+            "Lightning Bolt",
+            "Plains",
+        ];
+        for me in BOTH {
+            let opponent = me.opponent();
+            let world = |mine: &[&str], theirs: &[&str]| {
+                let (mut state, lists) = deal(me, mine, theirs);
+                let [man, stage] = [man, stage].map(|name| in_hand(&state, me, name));
+                let [donor, swamp] = [furnace, "Swamp"].map(|name| in_hand(&state, opponent, name));
+                for card in [donor, swamp, stage, man] {
+                    put(&mut state, card, Zone::Battlefield);
+                }
+                reply_until(&mut state, &[], |state| state.priority_player == me);
+                activate(&mut state, me, stage, &TWO, &[donor]);
+                assert_eq!(shown(&state, stage), furnace);
+                pass_turns(&mut state, 1, &[stage]);
+                assert_eq!(state.active_player, me);
+                assert_eq!(shown(&state, man), furnace);
+                assert_eq!(saved_copy(&state)[MARK], true);
+                // The opponent keeps a response, so that no pass is forced.
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                (state, lists, [man, swamp])
+            };
+            let (state, lists, objects) = world(&mine, &theirs);
+            let label = format!("owner {me:?}");
+            check(&state, &lists, &label, Next::Turns(2));
+            let (other, ..) = world(&mine, &their_others);
+            check_alike(&[&state, &other], &lists, me, &label);
+            let (other, ..) = world(&my_others, &theirs);
+            check_alike(&[&state, &other], &lists, opponent, &label);
+
+            let mut unmarked = state.clone();
+            let eternal = unmarked.eternal_v1.as_mut().unwrap();
+            eternal.c8c.absorbing_copies[0].copied_stage_ability = false;
+            for &(mode, export) in modes(&state, &lists, &label) {
+                for viewer in BOTH {
+                    let at = format!("{label}, {mode}, {viewer:?}");
+                    let [with, without] = [&state, &unmarked]
+                        .map(|state| export(&token_input(state, viewer, &lists)).unwrap());
+                    let copy = saved_copy(&with.state);
+                    let host = number(&with, objects[0]).unwrap();
+                    assert_eq!(copy["host"]["object"], host.0, "{at}");
+                    assert_eq!(copy[MARK], true, "{at}");
+                    let named = [&with, &without]
+                        .map(|out| String::from_utf8_lossy(&out.bytes).matches(MARK).count());
+                    assert_eq!(named, [1, 0], "{at}");
+                    let mut cleared = with.state.clone();
+                    let eternal = cleared.eternal_v1.as_mut().unwrap();
+                    eternal.c8c.absorbing_copies[0].copied_stage_ability = false;
+                    assert_eq!(
+                        serde_json::to_value(&cleared).unwrap(),
+                        serde_json::to_value(&without.state).unwrap(),
+                        "{at}"
+                    );
+                }
+            }
+
+            let own = &CARD_DEFS[usize::from(def(furnace))].activated_abilities;
+            let kept = u8::try_from(own.len()).unwrap();
+            for (at, mut game, [man, swamp]) in with_loaded_games(&state, &lists, &label, objects) {
+                float(&mut game, me, &TWO);
+                act(&mut game, Action::ActivateAbility(man, kept)).unwrap();
+                settle(&mut game, &[swamp]);
+                assert_eq!(shown(&game, man), "Swamp", "{at}");
+            }
+        }
+    }
+
     /// `source` triggers when the next main phase of its controller begins. An
     /// export shows its earlier casts with placeholders of the same name in the
     /// command zone. They have no ability there, so every loaded game has that
@@ -8222,11 +8315,13 @@ mod copied_permanent {
     /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
     /// its controller has to choose what it copies. The engine finds this
     /// choice, and what triggers on an entry, in the events it hasn't read
-    /// yet. Show and Tell puts the opponent's Inspector in at the same time.
+    /// yet. Show and Tell puts the opponent's Elves in at the same time, while
+    /// Inspector is already on the battlefield so Image can copy it (614.12a).
     #[test]
     fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
         let [stage, furnace] = By::Stage.cards();
         let inspector = "Thraben Inspector";
+        let elves = "Llanowar Elves";
         let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
         let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
         for me in BOTH {
@@ -8235,19 +8330,21 @@ mod copied_permanent {
                 (image, show, &THREE[..], Zone::Hand),
                 (man, man, four, Zone::Graveyard),
             ] {
-                let theirs = ["Lightning Bolt", furnace, inspector];
+                let theirs = ["Lightning Bolt", furnace, inspector, elves];
                 let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
                 let [first, copy, spell] =
                     [stage, own, spell].map(|name| in_hand(&state, me, name));
-                let [furnace, donor] =
-                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                let [furnace, donor, entrant] =
+                    [furnace, inspector, elves].map(|name| in_hand(&state, me.opponent(), name));
                 put(&mut state, furnace, Zone::Battlefield);
                 play_copy(&mut state, me, first, furnace);
-                if from != Zone::Hand {
-                    put(&mut state, donor, from);
-                    settle(&mut state, &[]);
-                }
-                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                let (place, pick) = match from {
+                    Zone::Hand => (Zone::Battlefield, entrant),
+                    other => (other, donor),
+                };
+                put(&mut state, donor, place);
+                settle(&mut state, &[]);
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, pick]);
                 assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
                 let label = format!("{own} waits for its choice, Inspector from {from:?}");
                 check(&state, &lists, &label, Next::Turns(2));

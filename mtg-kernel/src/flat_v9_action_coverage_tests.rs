@@ -783,6 +783,7 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
         }
         return;
     }
+    let mut digest_mismatches = Vec::new();
     for run in runs {
         let expected = b3_base_matrix_v1()["runs"]
             .get(&run.label)
@@ -821,14 +822,15 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             if wanted.first().is_some_and(|outcome| outcome == "Encodes") {
                 // A base success keeps its FlatV9 tensors and pairing byte
                 // for byte, at the live decision.
-                assert_eq!(
-                    visit.digest.as_deref(),
-                    entry["v9_digest"].as_str(),
-                    "{} step {}: a base success's FlatV9 tensors changed\n{}",
-                    run.label,
-                    visit.step,
-                    run.text()
-                );
+                if visit.digest.as_deref() != entry["v9_digest"].as_str() {
+                    digest_mismatches.push(format!(
+                        "{} step {}: got {:?}, expected {:?}",
+                        run.label,
+                        visit.step,
+                        visit.digest.as_deref(),
+                        entry["v9_digest"].as_str()
+                    ));
+                }
                 // Design v8 A4 and B24: the new transport fields appear only
                 // where the base refuses.
                 let extensions = visit
@@ -879,6 +881,11 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             );
         }
     }
+    assert!(
+        digest_mismatches.is_empty(),
+        "a base success's FlatV9 tensors changed:\n{}",
+        digest_mismatches.join("\n")
+    );
 }
 
 /// The predecessor outcome of the live decision: the shared
@@ -8646,3 +8653,6 @@ mod echo_tap;
 
 #[path = "flat_v9_rules_99_tests.rs"]
 mod rules_99;
+
+#[path = "flat_v9_kept_stage_ability_tests.rs"]
+mod kept_stage_ability;

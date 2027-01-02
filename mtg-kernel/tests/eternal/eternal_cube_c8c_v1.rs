@@ -3758,6 +3758,9 @@ fn cube_copies_absorbing_man_as_stage_stays_the_land() {
     }
 }
 
+#[path = "eternal_cube_c8c_v1/kept_stage_ability.rs"]
+mod kept_stage_ability;
+
 /// Absorbing Man, as the opponent's Shifting Woodland, uses its ability. He is
 /// a plain Baleful Strix until cleanup, then his own copy shows again until
 /// his next turn.

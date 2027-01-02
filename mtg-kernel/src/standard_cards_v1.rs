@@ -7007,6 +7007,9 @@ pub(crate) fn activate_cauldron_mana(
     crate::engine::pay_creature_tap(state, player, source, ability.cost, colors.first().copied())?;
     event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
     event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
+    // Badgermole Cub and the other triggers on this tap (106.12a, 605.4a).
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::observe_payment_tap(state, player, source, false)?;
     note_cauldron_activation(state, grant);
     state.engine.priority_passes = [false, false];
     state.engine.mana_ability_activations += 1;

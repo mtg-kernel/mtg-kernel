@@ -3458,8 +3458,9 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield. No other copy has that
-/// exception, so while a newer one covers Stage's the ability is gone.
+/// `object` is a Stage copy on the battlefield. Of the other copies only
+/// Absorbing Man's takes that exception over, from a permanent that has it.
+/// While any other newer copy covers Stage's the ability is gone.
 /// The permanent need not be a Stage card: a Woodland that was a copy of
 /// Stage keeps the ability in the same way once it has used it. A Stage card
 /// that became a copy through Curie's ability does not have it.
@@ -3467,18 +3468,46 @@ pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let e7a = read_state(state)?;
-    let record = &e7a.copies[copy_index(state, object)?];
-    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
-        || crate::copy_order_v1::top(state, object).is_some()
-    {
-        return None;
-    }
-    if !e7a.stage_hosts.contains(&record.host) {
-        return None;
+    if !crate::eternal_cube_c8c_v1::absorbing_copy_has_stage_ability(state, object) {
+        let e7a = read_state(state)?;
+        let record = &e7a.copies[copy_index(state, object)?];
+        if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
+            || crate::copy_order_v1::top(state, object).is_some()
+            || !e7a.stage_hosts.contains(&record.host)
+        {
+            return None;
+        }
     }
     let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
     stage.activated_abilities.first().copied()
+}
+
+/// `host` has just copied the ability that a Stage copy keeps, with the land that
+/// the Stage showed. It never showed Stage itself, but it has that card's ability
+/// now. The entry lets the ability resolve after `host` has left or changed, and
+/// a load accept what it did to `host`.
+pub(crate) fn note_copied_stage_ability(state: &mut GameState, host: ObjectLinkV4) {
+    if let Some(stage) = card_id_by_name(THESPIANS_STAGE) {
+        let generation = host.zone_change_count;
+        crate::standard_cards_v1::note_copied_definitions(state, host.object, generation, &[stage]);
+    }
+}
+
+/// The load check for a saved copy on `host` that has Stage's ability: without the
+/// entry of `note_copied_stage_ability` the ability couldn't resolve. It says
+/// nothing about a copy from an earlier stay, which does nothing.
+pub(crate) fn check_copied_stage_ability(
+    state: &GameState,
+    host: ObjectLinkV4,
+) -> Result<(), String> {
+    let generation = host.zone_change_count;
+    let noted = card_id_by_name(THESPIANS_STAGE).is_some_and(|stage| {
+        crate::standard_cards_v1::had_card_def(state, host.object, generation, stage)
+    });
+    if noted || !crate::state::battlefield_incarnation_holds(state, host) {
+        return Ok(());
+    }
+    Err("saved copy has Thespian's Stage's ability without the entry it needs".into())
 }
 
 /// The host is no longer a Stage copy: another copy with no end replaced
@@ -3492,9 +3521,10 @@ pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
 /// copied definition's own. The source may have become another copy since.
-/// It then was both Stage and the copied card during this stay. If the copied
-/// card is a planeswalker, Avatar of Burgeoning Echoes can give it an ability
-/// at the same index.
+/// It then was both Stage and the copied card during this stay, or it copied
+/// that ability (`note_copied_stage_ability`). If the copied card is a
+/// planeswalker, Avatar of Burgeoning Echoes can give it an ability at the
+/// same index.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,

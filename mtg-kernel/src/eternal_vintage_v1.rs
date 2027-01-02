@@ -2459,10 +2459,16 @@ pub(crate) fn cast_prohibited(state: &GameState, player: PlayerId) -> bool {
 
 /// Archon of Emeria: "Nonbasic lands your opponents control enter tapped."
 /// Called once `object` is on the battlefield under `controller`: its
-/// current types and supertypes decide (614.12).
-pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, controller: PlayerId) -> bool {
+/// current types and supertypes decide (614.12). `before` has who applied before
+/// a batch, if `object` enters in one.
+pub(crate) fn enters_tapped(
+    state: &GameState,
+    object: ObjectId,
+    controller: PlayerId,
+    before: Option<&crate::event::EntryTapSourcesV1>,
+) -> bool {
     // Root Maze (Premodern wave P2a).
-    if crate::eternal_premodern_p2a_v1::statics::enters_tapped(state, object, controller) {
+    if crate::eternal_premodern_p2a_v1::statics::enters_tapped(state, object, before) {
         return true;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -2472,9 +2478,17 @@ pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, controller: Pla
     let supertypes = crate::engine::effective_supertypes(state, object);
     crate::engine::object_has_type(state, object, CardType::Land)
         && !(face == 0 && supertypes.contains(&Supertype::Basic))
-        && active_permanents(state, ARCHON_OF_EMERIA, Some(controller.opponent()))
-            .next()
-            .is_some()
+        && before.map_or_else(
+            || archon_taps_lands_of(state, controller),
+            |before| before.nonbasic_lands_of[controller.index()],
+        )
+}
+
+/// Whether an opponent of `player` controls an Archon of Emeria now.
+pub(crate) fn archon_taps_lands_of(state: &GameState, player: PlayerId) -> bool {
+    active_permanents(state, ARCHON_OF_EMERIA, Some(player.opponent()))
+        .next()
+        .is_some()
 }
 
 /// Clarion Conqueror: "Activated abilities of artifacts, creatures, and
