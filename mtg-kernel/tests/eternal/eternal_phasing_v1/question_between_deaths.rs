@@ -16,15 +16,20 @@ fn naming(decision: &Decision) -> bool {
     matches!(decision, Decision::ChooseMeddlingMageNameV1 { .. })
 }
 
-/// The owner of `cloak` casts it from their hand in their main phase and exiles
-/// `held`, a creature of the opponent.
+/// The owner of `cloak` casts it and exiles `held`, a creature of the opponent.
 fn cloak_exiles(state: &mut GameState, cloak: ObjectId, held: ObjectId) {
-    let holder = state.objects.get(cloak).owner;
+    exiles(state, cloak, (&[ManaColor::W, ManaColor::B], 1), held);
+}
+
+/// The owner of `source` casts it from their hand for `mana` in their main phase,
+/// and it exiles `held`, a creature of the opponent.
+fn exiles(state: &mut GameState, source: ObjectId, mana: (&[ManaColor], u8), held: ObjectId) {
+    let holder = state.objects.get(source).owner;
     let opponent = Target::Player(holder.opponent());
     let wanted = Target::Object(held);
     run_until(state, priority_for(holder));
-    pool(state, holder, &[ManaColor::W, ManaColor::B], 1);
-    act(state, Action::CastSpell(cloak));
+    pool(state, holder, mana.0, mana.1);
+    act(state, Action::CastSpell(source));
     for _ in 0..60 {
         let action = match next(state) {
             Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&opponent) => {
@@ -40,7 +45,7 @@ fn cloak_exiles(state: &mut GameState, cloak: ObjectId, held: ObjectId) {
             } if legal_targets.contains(&wanted) => Action::ChooseEffectTarget(wanted),
             _ if zone(state, held) == Zone::Exile => {
                 settle(state);
-                assert_eq!(zone(state, cloak), Zone::Battlefield);
+                assert_eq!(zone(state, source), Zone::Battlefield);
                 return;
             }
             other => routine(other),
@@ -75,11 +80,22 @@ fn board(
 /// `attacker` attacks in the next combat that allows it, and `blocker` blocks it.
 /// The damage is still to come.
 fn fight(state: &mut GameState, attacker: ObjectId, blocker: ObjectId) {
+    fight_beside(state, attacker, blocker, None);
+}
+
+/// The same, while `unblocked` attacks too.
+fn fight_beside(
+    state: &mut GameState,
+    attacker: ObjectId,
+    blocker: ObjectId,
+    unblocked: Option<ObjectId>,
+) {
     run_until(state, |_, decision| {
         matches!(decision, Decision::DeclareAttackers { eligible, .. }
             if eligible.contains(&attacker))
     });
-    act(state, Action::DeclareAttackers(vec![attacker]));
+    let attackers = [attacker].into_iter().chain(unblocked).collect();
+    act(state, Action::DeclareAttackers(attackers));
     run_until(state, |_, decision| {
         matches!(decision, Decision::DeclareBlockers { .. })
     });
@@ -208,6 +224,137 @@ fn issue1945_cloak_and_dagger_dies_alone_in_combat() {
             assert_died_once(&state, &[cloak], &case);
             assert_eq!(zone(&state, colossus), Zone::Battlefield, "{case}");
             assert_goes_on(&mut state, mage, &case);
+        }
+    }
+}
+
+/// The same with two other creatures that hold a card until they leave. They block
+/// Tishana's Tidebinder (3/2) in the turn after they exiled the Mage, while it is
+/// still day and Brutal Cathar has its front face.
+#[test]
+fn issue1945_brutal_cathar_and_lagrella_die_in_combat() {
+    let cards: [(&str, (&[ManaColor], u8)); 2] = [
+        ("Brutal Cathar", (&[ManaColor::W], 2)),
+        (
+            "Lagrella, the Magpie",
+            (&[ManaColor::G, ManaColor::W, ManaColor::U], 0),
+        ),
+    ];
+    for (name, mana) in cards {
+        for holder in SEATS {
+            for holder_first in [true, false] {
+                let other = holder.opponent();
+                let mut state = main_of(holder);
+                let mage = put(&mut state, other, MEDDLING, Zone::Battlefield);
+                let early = holder_first.then(|| put(&mut state, holder, name, Zone::Hand));
+                let attacker = put(&mut state, other, TIDEBINDER, Zone::Battlefield);
+                let source = early.unwrap_or_else(|| put(&mut state, holder, name, Zone::Hand));
+                assert_eq!(source < attacker, holder_first);
+                exiles(&mut state, source, mana, mage);
+                fight(&mut state, attacker, source);
+                for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                    let case =
+                        format!("{name} {holder:?} first={holder_first} restored={restored}");
+                    name_bolt(&mut state, mage, restored);
+                    assert_died_once(&state, &[source, attacker], &case);
+                    assert_goes_on(&mut state, mage, &case);
+                }
+            }
+        }
+    }
+}
+
+/// Plays on until `winner` has won. Nobody is asked for a name on the way, `dead`
+/// died once, and `mage` stays in exile.
+fn assert_won_without_a_name(
+    state: &mut GameState,
+    winner: PlayerId,
+    dead: &[ObjectId],
+    mage: ObjectId,
+    case: &str,
+) {
+    let end = run_until(state, |_, decision| {
+        assert!(!naming(decision), "{case}: {decision:?}");
+        matches!(decision, Decision::GameOver { .. })
+    });
+    assert!(
+        matches!(end, Decision::GameOver { winner: Some(player) } if player == winner),
+        "{case}: {end:?}"
+    );
+    assert_died_once(state, dead, case);
+    assert_eq!(zone(state, mage), Zone::Exile, "{case}");
+    let mut history = state.engine.event_history.iter();
+    assert!(
+        !history.any(|event| matches!(event, CommittedEvent::MeddlingMageEntryV1 { .. })),
+        "{case}"
+    );
+}
+
+/// Cloak and Dagger blocks the Tidebinder and both die, while an unblocked
+/// Blightsteel Colossus gives its controller 11 poison counters. All of that is one
+/// check (704.3), and the game is over.
+#[test]
+fn issue1945_no_name_is_asked_when_combat_ends_the_game() {
+    for holder in SEATS {
+        for cloak_first in [true, false] {
+            let other = holder.opponent();
+            let (mut state, [cloak, tidebinder, mage]) =
+                board(holder, cloak_first, TIDEBINDER, MEDDLING);
+            let colossus = put(&mut state, other, COLOSSUS, Zone::Battlefield);
+            fight_beside(&mut state, tidebinder, cloak, Some(colossus));
+            for (mut state, restored) in [(reload(&state), true), (state, false)] {
+                let case = format!("{holder:?} cloak_first={cloak_first} restored={restored}");
+                assert_won_without_a_name(&mut state, other, &[cloak, tidebinder], mage, &case);
+            }
+        }
+    }
+}
+
+/// The same under a spell. The controller of Cloak and Dagger has no library.
+/// Traumatic Critique for X = 2 kills Cloak and Dagger, and its caster has to draw.
+#[test]
+fn issue1945_no_name_is_asked_when_a_spell_ends_the_game() {
+    for holder in SEATS {
+        let other = holder.opponent();
+        let mut libraries = [(); 2].map(|()| vec![id("Island"); 30]);
+        libraries[holder.index()].clear();
+        let mut state = GameState::new_from_libraries(
+            &libraries[0],
+            &libraries[1],
+            |id| CARD_DEFS[id as usize].object_name.into(),
+            0x1945,
+        );
+        state.active_player = holder;
+        state.priority_player = holder;
+        state.step = Step::Main1;
+        let mage = put(&mut state, other, MEDDLING, Zone::Battlefield);
+        let cloak = put(&mut state, holder, CLOAK, Zone::Hand);
+        cloak_exiles(&mut state, cloak, mage);
+
+        let critique = put(&mut state, holder, "Traumatic Critique", Zone::Hand);
+        run_until(&mut state, priority_for(holder));
+        pool(&mut state, holder, &[ManaColor::U, ManaColor::R], 2);
+        act(&mut state, Action::CastSpell(critique));
+        let wanted = Target::Object(cloak);
+        while state.stack.is_empty()
+            || !matches!(next(&mut state), Decision::CastSpellOrPass { .. })
+        {
+            let action = match next(&mut state) {
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    assert_eq!(option_count, 3, "X is 0, 1 or 2");
+                    Action::ChooseEffectOption(2)
+                }
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&wanted), "{legal_targets:?}");
+                    Action::ChooseTarget(wanted)
+                }
+                other => panic!("X and the target: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        for (mut state, restored) in [(reload(&state), true), (state, false)] {
+            let case = format!("{holder:?} restored={restored}");
+            assert_won_without_a_name(&mut state, other, &[cloak], mage, &case);
         }
     }
 }
