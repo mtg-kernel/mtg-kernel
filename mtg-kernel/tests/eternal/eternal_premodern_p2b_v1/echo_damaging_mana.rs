@@ -794,6 +794,86 @@ fn a_painland_that_cannot_make_its_color_now_is_not_offered() {
     }
 }
 
+/// A Magus of the Moon that Oko made an Elk has no abilities but still makes
+/// nonbasic lands Mountains (613.1d, 613.6, #1451). Yavimaya Coast then has no
+/// damaging green tap to offer. Dress Down can't stand in for Oko here: it
+/// would take echo from the creature too. Without the Magus the Coast is asked
+/// for as always.
+#[test]
+fn a_painland_under_a_magus_without_abilities_offers_no_damaging_tap() {
+    let (g, r) = (ManaColor::G, ManaColor::R);
+    let lands = ["Forest", "Yavimaya Coast"];
+    for seat in SEATS {
+        for reload in RELOADS {
+            for with_magus in [true, false] {
+                let prepare = |state: &mut GameState, _: &[ObjectId]| {
+                    if with_magus {
+                        elk_magus(state, seat);
+                    }
+                };
+                let mut game = Echo::new(start(seat), seat, "Multani's Acolyte", &lands, prepare)
+                    .with_reload(reload);
+                let coast = game.permanents[1];
+                let types = engine::effective_subtype_ids(&game.state, coast);
+                let tap = |color| {
+                    let mut trial = game.state.clone();
+                    next(&mut trial);
+                    let action = Action::ActivateManaAbilityChoice(coast, color);
+                    engine::step(&mut trial, action).is_ok()
+                };
+                assert_eq!(tap(g), !with_magus);
+                if with_magus {
+                    assert_eq!(types, [Subtype::Mountain.stable_id()]);
+                    game.assert_resolved(Zone::Graveyard);
+                    game.assert_untouched();
+                } else {
+                    assert!(types.is_empty());
+                    assert!(!tap(r));
+                    assert_eq!(game.question(), Some(vec![(coast, g)]));
+                    game.assert_untouched();
+                    game.answer(0);
+                    assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                    game.answer(0);
+                    game.assert_resolved(Zone::Battlefield);
+                    assert_eq!((game.life(), game.pool()), (19, [0; 6]));
+                }
+            }
+        }
+    }
+}
+
+/// The Coast that is a Mountain pays the {R} of an echo cost without damage,
+/// and the engine makes that tap by itself.
+#[test]
+fn a_painland_under_a_magus_without_abilities_pays_red_without_damage() {
+    let lands = ["Forest", "Forest", "Forest", "Yavimaya Coast"];
+    for seat in SEATS {
+        for reload in RELOADS {
+            let prepare = |state: &mut GameState, _: &[ObjectId]| elk_magus(state, seat);
+            let mut game = Echo::new(start(seat), seat, "Avalanche Riders", &lands, prepare)
+                .with_reload(reload);
+            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+            game.answer(0);
+            game.assert_resolved(Zone::Battlefield);
+            assert_eq!((game.life(), game.pool()), (20, [0; 6]));
+            assert_eq!(game.tapped(), game.permanents);
+        }
+    }
+}
+
+/// The opponent's Magus of the Moon, which `seat`'s Oko made an Elk.
+fn elk_magus(state: &mut GameState, seat: PlayerId) {
+    let magus = put(state, seat.opponent(), "Magus of the Moon", Zone::Hand);
+    enter(state, magus);
+    let oko = put(state, seat, "Oko, Thief of Crowns", Zone::Hand);
+    enter(state, oko);
+    settled(state);
+    activate(state, oko, 1, &[Target::Object(magus)]);
+    settled(state);
+    let elk = [Subtype::Elk.stable_id()];
+    assert_eq!(engine::effective_subtype_ids(state, magus), elk);
+}
+
 // ---- What each player sees -----------------------------------------------------
 
 /// A game in which `seat` holds `hidden`. `other` is at the bottom of their
