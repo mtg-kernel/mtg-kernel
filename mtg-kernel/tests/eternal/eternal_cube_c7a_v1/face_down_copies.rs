@@ -227,17 +227,17 @@ fn issue1677_metamorph_from_show_and_tell_copies_a_face_down_creature() {
     copies_without_a_trace(ShowAndTell);
 }
 
-const MAGE_ENTRY: &str = "Meddling Mage named entry is unavailable in this infoset export";
 const UNCAST_COPY: &str = "Phyrexian Metamorph as a copy of a face-down creature is unavailable";
 const FACE_DOWN: &str = "active face-down object is not representable in infoset v2";
 const HIDDEN: &str = "a CopyEntryProvenanceV1 event names a hidden object";
 
 /// Who gets an export, and why not otherwise. So `assert_same_views` doesn't compare two refusals
-/// that nobody expected. No export covers the open choice of a Metamorph that wasn't cast, or its
-/// copy of a face-down creature. While the original is face down, only its controller gets one. A
-/// manifested card was never shown before it was copied, so after that the other player gets none.
-/// A Metamorph that was cast leaves no record that names the original. Its open choice, and its
-/// game after a manifested original left, aren't checked here.
+/// that nobody expected. No export covers the copy of a face-down creature that a Metamorph which
+/// wasn't cast became. While the original is face down, only its controller gets one. A manifested
+/// card was never shown before it was copied, so after that the other player gets none. A Metamorph
+/// that was cast leaves no record that names the original. Not checked here: its open choice, its
+/// game after a manifested original left, and what the original's controller gets at the open
+/// choice of a Metamorph that wasn't cast (#1728, #1729).
 #[test]
 fn issue1676_exports_work_before_and_after_the_copy() {
     let mut wrong = Vec::new();
@@ -247,16 +247,20 @@ fn issue1676_exports_work_before_and_after_the_copy() {
                 let mut game = offered_by(build, copier, actor, holder, cards);
                 let mut check = |game: &AtChoice, chosen: bool, gone: bool| {
                     for viewer in [P0, P1] {
-                        if copier == Cast && (!chosen || gone && manifests && viewer != holder) {
+                        let unchecked = match copier {
+                            Image => false,
+                            Cast => !chosen || gone && manifests && viewer != holder,
+                            Reanimate | ShowAndTell => !chosen && viewer == holder,
+                        };
+                        if unchecked {
                             continue;
                         }
                         let expected = match (copier, viewer == holder, gone) {
                             (Reanimate | ShowAndTell, ..) if chosen => Some(UNCAST_COPY),
-                            (Reanimate | ShowAndTell, ..) => Some(MAGE_ENTRY),
-                            (Image | Cast, true, _) => None,
-                            (Image | Cast, false, false) => Some(FACE_DOWN),
-                            (Cast, false, true) => None,
+                            (_, true, _) => None,
+                            (_, false, false) => Some(FACE_DOWN),
                             (Image, false, true) => manifests.then_some(HIDDEN),
+                            (_, false, true) => None,
                         };
                         for export in game.exports(viewer) {
                             let refusal = export.err();

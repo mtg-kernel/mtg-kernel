@@ -102,13 +102,14 @@ fn assert_disguised(state: &GameState, creature: ObjectId, controller: PlayerId)
     assert_eq!(live.v4.ward_generic, 2);
 }
 
-/// Runs `copy` and returns the only token that it made for `player`.
+/// Runs `copy` and returns the only token that it made for `player`. A token that `player` only
+/// took control of was there before.
 fn new_token(
     state: &mut GameState,
     player: PlayerId,
     copy: impl FnOnce(&mut GameState),
 ) -> ObjectId {
-    let before = state.players[player.index()].battlefield.clone();
+    let before: Vec<ObjectId> = state.objects.iter().map(|(id, _)| id).collect();
     copy(state);
     let side = &state.players[player.index()].battlefield;
     let mut tokens = side
@@ -242,14 +243,14 @@ fn issue1677_reflection_of_kiki_jiki_copies_the_ward_of_a_disguised_creature() {
         let original = disguised(&mut state, player);
         let fable = reflection(&mut state, player);
 
-        // The opponent sees the same game if another card is face down.
+        let token = reflect(&mut state, player, fable, original);
+
+        // The opponent would see the same with another card face down. Nobody plays on with it:
+        // the catalog has no second card with disguise.
         let mut other = state.clone();
         let card = other.objects.get_mut(original);
         card.card_def = card_id_by_name("Axebane Ferox").unwrap();
         card.name = "Axebane Ferox".into();
-        reflect(&mut other, player, fable, original);
-
-        let token = reflect(&mut state, player, fable, original);
         let opponent = player.opponent();
         let seen =
             |game: &GameState| rl::observe_v2(game, &HarnessSurfaceV2::new(), opponent, 0).unwrap();
