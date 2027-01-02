@@ -7404,6 +7404,13 @@ fn materialize_event_v1(
             ))]
             if from == Zone::Battlefield {
                 crate::eternal_cube_c8b_v1::end_permanent_copy_before_departure(state, z.object);
+                if state
+                    .eternal_v1
+                    .as_ref()
+                    .is_some_and(|e| e.c8b.is_empty() && *e == Default::default())
+                {
+                    state.eternal_v1 = None;
+                }
             }
             materialize_zone_change_v1(
                 state,
