@@ -49,7 +49,7 @@ pub(super) fn label(
                 Bool::StandardSacrificePileV1 { .. }
                 | Bool::ExilePlay { .. }
                 | Bool::StandardMayBecomeEverflameV1 { .. } => {
-                    labels::named_boolean(state, action, observation, handles)
+                    labels::named_boolean(state, action, observation, handles, false)
                 }
                 Bool::LookAtTopMayRevealThen { top, .. } => {
                     // The player looks at this card, so their own view has it.

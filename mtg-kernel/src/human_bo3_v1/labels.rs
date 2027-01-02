@@ -1124,11 +1124,13 @@ pub(super) fn cube_fetchland(
 
 /// These questions share the generic OptionalEffect action. The pending
 /// effect identifies the objects. Only the chooser's view supplies names.
+/// Cube sorts the final wording and keeps the old No, Yes display indexes.
 pub(super) fn named_boolean(
     state: &crate::state::GameState,
     action: &A,
     observation: &ObservationV6,
     handles: &Handles,
+    cube: bool,
 ) -> Result<Option<String>, Error> {
     use crate::effect::{EffectBooleanChoicePurpose as Purpose, PendingEffectChoice};
     let A::ChooseEffectBoolean {
@@ -1183,6 +1185,8 @@ pub(super) fn named_boolean(
                 let name = handles.name(card)?;
                 if *value {
                     format!("Cast {name} without paying its mana cost")
+                } else if cube {
+                    format!("Add {name} to your hand")
                 } else {
                     format!("Put {name} into your hand")
                 }
@@ -1225,10 +1229,10 @@ pub(super) fn named_boolean(
         } if player == chooser => (pile_a, pile_b),
         _ => return Err(Error::UnsupportedPrompt),
     };
-    let (which, pile) = if *value {
-        ("first", pile_a)
+    let (which, kept, pile) = if *value {
+        ("first", "second", pile_a)
     } else {
-        ("second", pile_b)
+        ("second", "first", pile_b)
     };
     let mut names = Vec::with_capacity(pile.len());
     for binding in pile {
@@ -1244,10 +1248,15 @@ pub(super) fn named_boolean(
         names.push(handles.name(card)?);
     }
     names.sort_unstable();
-    Ok(Some(if names.is_empty() {
+    let sacrifice = if names.is_empty() {
         format!("Sacrifice the {which} pile, which is empty")
     } else {
         format!("Sacrifice the {which} pile: {}", names.join(", "))
+    };
+    Ok(Some(if cube {
+        format!("Keep the {kept} pile. {sacrifice}")
+    } else {
+        sacrifice
     }))
 }
 
