@@ -1221,6 +1221,21 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+/// A decision that separates two departures from the caster's hand.
+#[cfg(feature = "eternal-fixtures")]
+fn cast_mark(state: &mut GameState, me: PlayerId, spell: ObjectId) -> [(usize, usize); 1] {
+    let decision = advance_until_decision(state);
+    assert!(matches!(
+        decision,
+        Decision::CastSpellOrPass { player, castable_spells, .. }
+            if player == me && castable_spells.contains(&spell)
+    ));
+    [(
+        state.engine.event_history.len(),
+        state.observation_journal.notes().len(),
+    )]
+}
+
 #[cfg(feature = "eternal-fixtures")]
 #[path = "producer_receipt_tests.rs"]
 mod producer_receipts;
@@ -6724,24 +6739,23 @@ mod copied_permanent {
     }
 
     /// `state` as it is, and every export of it in [`modes`] as a loaded game.
-    /// Each comes with the numbers that `objects` have there.
+    /// Each comes with the numbers that `objects` have there. Start at the
+    /// exported position, before the session can pass for both players.
     pub(super) fn with_loaded_games<const N: usize>(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
         objects: [ObjectId; N],
     ) -> Vec<(String, GameState, [ObjectId; N])> {
-        let template = import_template();
         let mut games = vec![(label.to_string(), state.clone(), objects)];
         for &(mode, export) in modes(state, lists, label) {
             for viewer in BOTH {
                 let at = format!("{label}, {mode}, {viewer:?}");
                 let out = export(&token_input(state, viewer, lists))
                     .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                let payload = PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
-                let loaded = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                let game = super::super::timestamps::imported(&out, viewer, &at);
                 let numbers = objects.map(|object| number(&out, object).unwrap());
-                games.push((at, loaded.game_state().clone(), numbers));
+                games.push((at, game, numbers));
             }
         }
         games

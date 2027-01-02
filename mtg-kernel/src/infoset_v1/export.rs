@@ -838,6 +838,53 @@ fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut Projectio
     });
 }
 
+/// An aborted cast advances the native generation twice without a committed
+/// move. If a card of that name returns to hand and a copy leaves it again,
+/// the opponent cannot tell which copy's generations are ahead of the walk.
+/// Keep old rows of that name for the reveal rule in both games.
+fn uncertain_returns_v1(
+    input: &ExportInputV1<'_>,
+    projection: &ProjectionV1,
+    evidence: Option<&RevealEvidenceV4>,
+) -> BTreeSet<&'static str> {
+    let deck = input.decklists[input.viewer.opponent().index()];
+    let mut names = BTreeSet::new();
+    for &def in &projection.revealed {
+        let name = card_name(def);
+        let same = |&&(_, d): &&(usize, u16)| card_name(d) == name;
+        let Some(&(entered, _)) = projection.entries.iter().find(same) else {
+            continue;
+        };
+        if projection
+            .departures
+            .iter()
+            .rev()
+            .find(same)
+            .is_some_and(|&(left, _)| left > entered)
+            && deck
+                .iter()
+                .filter(|&&d| card_name(d) == name)
+                .nth(1)
+                .is_some()
+        {
+            names.insert(name);
+        }
+    }
+    // V4 already narrowed the reveals to possible eventless moves. Older
+    // modes can exclude an ordinary bounce when the transcript proves it.
+    if evidence.is_none() && !names.is_empty() {
+        if let Ok(proof) = reveal_evidence_v4(input, RevealSourceV4::State) {
+            names.retain(|&name| {
+                proof
+                    .possible_eventless_moves
+                    .iter()
+                    .any(|&d| card_name(d) == name)
+            });
+        }
+    }
+    names
+}
+
 /// The public return of a waiting source supplies one name in hand.
 /// A later unidentified put-back or same-name departure breaks this
 /// proof. Never consult the actual occupants of the hidden hand.
@@ -2439,6 +2486,34 @@ fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     links
 }
 
+/// Keep the released Pauper encoding when no waiting permanent needs a
+/// link. For example, draws before Brainstorm's choice and a creature
+/// returned by Snap without a leave trigger need no new handles. The larger
+/// catalogs also have copies and abilities that watch other permanents leave.
+fn needs_unread_links_v1(state: &GameState) -> bool {
+    use crate::event::CommittedEvent as E;
+    use crate::trigger::{battlefield_entry_object, triggers_for, TriggerCondition};
+
+    cfg!(feature = "standard-magezero-fixtures")
+        || state.engine.event_log.iter().any(|event| match event {
+            E::ZoneChange {
+                from: Zone::Battlefield,
+                to: Zone::Hand,
+                object,
+                ..
+            } if (object.0 as usize) < state.objects.len() => {
+                triggers_for(state.objects.get(*object).card_def)
+                    .iter()
+                    .any(|ability| ability.condition == TriggerCondition::LeftBattlefield)
+            }
+            E::ZoneChange {
+                from: Zone::Battlefield,
+                ..
+            } => true,
+            _ => battlefield_entry_object(event).is_some(),
+        })
+}
+
 /// Where each event of `event_log` stands in the history. The engine hasn't
 /// read these events yet: triggers wait in them, and Phantasmal Image's choice
 /// what to copy. It writes them to both lists in the same order, and the
@@ -2992,18 +3067,18 @@ fn export_canonical(
         } else {
             Vec::new()
         };
-        // The unread events come back at the end, from the finished history.
-        // Version 1 keeps placeholders in all of them.
-        let unread = if visibility_v2 {
-            let places = unread_rows_v1(state)?;
+        // Check the history even when the released placeholders suffice.
+        // Only linked events come back at the end from the finished history.
+        let unread = visibility_v2
+            .then(|| unread_rows_v1(state))
+            .transpose()?
+            .filter(|_| needs_unread_links_v1(state));
+        if let Some(places) = &unread {
             if let Some(events) = tagged["engine"]["event_log"].as_array_mut() {
                 let mut place = places.iter();
                 events.retain(|_| matches!(place.next(), Some(None)));
             }
-            Some(places)
-        } else {
-            None
-        };
+        }
         Ok((tagged, live_offer, detached_receipts, discards, unread))
     };
     let prepared = prepared();
@@ -3204,7 +3279,12 @@ fn export_canonical(
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
-    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
+    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref());
+    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged, |id| {
+        !uncertain.is_empty()
+            && state.objects.get(id).owner == opp
+            && uncertain.contains(card_name(own_card_v1(state, id)))
+    });
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -4771,18 +4851,27 @@ pub(crate) fn batch_twin_v1(
             let batch = projection.batch_of(bounds, end.item);
             // A card can leave the same zone twice with a hidden move in
             // between. If its owner has two copies, the viewer cannot tell
-            // that the earlier departure was this card's. Treat it just like
-            // the departure of the other copy. A public split alone doesn't
-            // break tracking, and a decision separates the batches.
-            if track.spans.iter().any(|earlier| {
-                earlier.end.is_some_and(|e| {
-                    e.item < span.start_item
-                        && e.from == end.from
-                        && projection.batch_of(bounds, e.item) == batch
-                        && projection
-                            .lapse_after(object, earlier)
-                            .is_some_and(|lost| lost.item < span.start_item)
-                })
+            // whether both departures were this card's. The reference can
+            // name either departure. A public split alone doesn't break
+            // tracking, and a decision separates the batches.
+            if track.spans.iter().any(|other| {
+                let Some(e) = other.end else {
+                    return false;
+                };
+                if e.item == end.item
+                    || e.from != end.from
+                    || projection.batch_of(bounds, e.item) != batch
+                {
+                    return false;
+                }
+                let (earlier, later) = if e.item < end.item {
+                    (other, span)
+                } else {
+                    (span, other)
+                };
+                projection
+                    .lapse_after(object, earlier)
+                    .is_some_and(|lost| lost.item < later.start_item)
             }) && decklists[o.owner.index()]
                 .iter()
                 .filter(|&&d| card_name(d) == name)

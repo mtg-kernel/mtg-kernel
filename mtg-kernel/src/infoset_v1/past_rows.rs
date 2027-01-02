@@ -235,6 +235,7 @@ pub(super) fn drop_lost_rows(
     projection: &ProjectionV1,
     copied: bool,
     tagged: &mut Value,
+    keep_for_reveal: impl Fn(ObjectId) -> bool,
 ) {
     // A waiting ability may read its source's row. A later cast of the
     // same physical card must not keep that earlier incarnation's choice.
@@ -243,6 +244,11 @@ pub(super) fn drop_lost_rows(
         let Some((card, count)) = link(value).filter(|entry| !pins.contains(entry)) else {
             return false;
         };
+        // Never let a hidden choice of copy decide whether the reveal
+        // rule gets to see a row. This includes members of a crew.
+        if keep_for_reveal(card) {
+            return false;
+        }
         if !projection.tracked(card) {
             // A cast that was taken back leaves no event, so the count of a
             // hidden card may be ahead of what the viewer saw.

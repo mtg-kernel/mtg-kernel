@@ -721,3 +721,77 @@ fn issue1731_version_1_keeps_its_placeholders() {
         }
     }
 }
+
+/// The first entry trigger waits through both returns to hand. Each player
+/// casts one Chain of Vapor, so the Chains cannot cause a batch refusal.
+#[test]
+fn issue1750_a_waiting_bowmasters_trigger_hides_which_copy_left_again() {
+    let bow = "Orcish Bowmasters";
+    let chain = "Chain of Vapor";
+    let black = [(ManaColor::B, 1), (ManaColor::C, 1)];
+    let blue = [(ManaColor::U, 1)];
+    for me in BOTH {
+        let viewer = me.opponent();
+        let mut earlier = None;
+        for again in [true, false] {
+            let mut mine = ["Forest"; 12];
+            mine[..2].copy_from_slice(&[bow, chain]);
+            mine[if again { 11 } else { 2 }] = bow;
+            let (mut game, lists) = deal(me, &mine, &[chain]);
+            let first = in_hand(&game, me, bow);
+            float(&mut game, me, &black);
+            act(&mut game, Action::CastSpell(first)).unwrap();
+            float(&mut game, viewer, &blue);
+            play_to(&mut game, &[], 0, |g| {
+                g.objects.get(first).zone == Zone::Battlefield
+                    && g.stack.len() == 1
+                    && g.priority_player == viewer
+            });
+            let bounce = in_hand(&game, viewer, chain);
+            act(&mut game, Action::CastSpell(bounce)).unwrap();
+            play_to(&mut game, &[first], 0, |g| {
+                g.objects.get(first).zone == Zone::Hand && g.stack.len() == 1
+            });
+            let second = game.players[me.index()]
+                .hand
+                .iter()
+                .copied()
+                .find(|&id| shown(&game, id) == bow && (id == first) == again)
+                .unwrap();
+            float(&mut game, me, &black);
+            act(&mut game, Action::CastSpell(second)).unwrap();
+            play_to(&mut game, &[], 0, |g| {
+                g.objects.get(second).zone == Zone::Battlefield && g.stack.len() == 2
+            });
+            play_to(&mut game, &[], 0, |g| g.stack.len() == 1);
+            assert_eq!(count(&game, me, "Orc Army Token"), 1);
+            let bounce = in_hand(&game, me, chain);
+            float(&mut game, me, &blue);
+            act(&mut game, Action::CastSpell(bounce)).unwrap();
+            play_to(&mut game, &[second], 0, |g| {
+                g.objects.get(second).zone == Zone::Hand && g.stack.len() == 1
+            });
+            assert_eq!(game.stack[0].source, first);
+            let at = format!("{me:?}, cast first again {again}");
+            let input = token_input(&game, viewer, &lists);
+            assert_export_refused(
+                export_reveal_v4(&input),
+                RefusalCodeV1::R1,
+                crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL,
+                &at,
+            );
+            // Older versions already refuse a revealed return to hand.
+            let refusals: Vec<_> = EXPORT_MODES[..3]
+                .iter()
+                .map(|(mode, export)| match export(&input) {
+                    Err(ExportErrorV1::Refused { code, detail }) => (code, detail),
+                    _ => panic!("{at}: expected a refusal for {mode}"),
+                })
+                .collect();
+            if let Some(other) = &earlier {
+                assert_eq!(other, &refusals, "{at}");
+            }
+            earlier = Some(refusals);
+        }
+    }
+}

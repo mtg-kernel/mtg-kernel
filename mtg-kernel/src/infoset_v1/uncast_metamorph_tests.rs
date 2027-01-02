@@ -879,3 +879,72 @@ fn issue1731_a_destroyed_uncast_metamorph_triggers_as_its_copy() {
         check(&state, &lists, &label, Next::Through(None));
     }
 }
+
+/// The Metamorph's record names the first Forest. After it goes to hand,
+/// the opponent sees a Forest played and sacrificed, but cannot tell which.
+#[test]
+fn issue1729_an_animated_forest_and_its_twin_leave_together() {
+    let nissa = "Nissa, Who Shakes the World";
+    for owner in BOTH {
+        let viewer = owner.opponent();
+        let mine = [nissa, "Forest", "Forest"];
+        let (mut state, lists) = deal(owner, &mine, &[METAMORPH, "Reanimate", PETAL]);
+        let hand = &state.players[owner.index()].hand;
+        let [first, other] = [hand[1], hand[2]];
+        let walker = in_hand(&state, owner, nissa);
+        act(&mut state, Action::PlayLand(first)).unwrap();
+        settle(&mut state, &[]);
+        let mana = [(ManaColor::G, 2), (ManaColor::C, 3)];
+        cast(&mut state, owner, walker, &mana, &[]);
+        activate(&mut state, owner, walker, &[], &[first]);
+        assert_eq!(state.objects.get(first).counters.plus1_plus1, 3);
+        pass_turns(&mut state, 1, &[]);
+        let card = in_hand(&state, viewer, METAMORPH);
+        let spell = in_hand(&state, viewer, "Reanimate");
+        put(&mut state, card, Zone::Graveyard);
+        cast(
+            &mut state,
+            viewer,
+            spell,
+            &[(ManaColor::B, 1)],
+            &[card, first],
+        );
+        assert_eq!(shown(&state, card), "Forest");
+        cast_free(&mut state, viewer, PETAL);
+        put(&mut state, first, Zone::Hand);
+        settle(&mut state, &[]);
+        // The viewer can still play a land. Keep this decision as a control.
+        assert_eq!(state.priority_player, viewer);
+        let marks = [(
+            state.engine.event_history.len(),
+            state.observation_journal.notes().len(),
+        )];
+        pass_turns(&mut state, 1, &[]);
+        let games = [first, other].map(|land| {
+            let mut game = state.clone();
+            act(&mut game, Action::PlayLand(land)).unwrap();
+            settle(&mut game, &[]);
+            crate::event::log_sacrifice(&mut game, land);
+            put(&mut game, land, Zone::Graveyard);
+            settle(&mut game, &[]);
+            game
+        });
+        for (mode, export) in &EXPORT_MODES[1..] {
+            let at = format!("{owner:?}, {mode}");
+            let [a, b] = games.each_ref().map(|game| {
+                let mut input = token_input(game, viewer, &lists);
+                assert_export_refused(
+                    export(&input),
+                    RefusalCodeV1::R1,
+                    crate::infoset_v1::export::R1_SAME_NAME_BATCH_DETAIL,
+                    &at,
+                );
+                input.marks = Some(&marks);
+                export(&input)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"))
+                    .bytes
+            });
+            assert!(a == b, "{at}: unequal exports across decisions");
+        }
+    }
+}
