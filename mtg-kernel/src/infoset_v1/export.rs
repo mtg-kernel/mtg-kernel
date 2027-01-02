@@ -846,45 +846,62 @@ fn uncertain_returns_v1(
     input: &ExportInputV1<'_>,
     projection: &ProjectionV1,
     evidence: Option<&RevealEvidenceV4>,
-) -> BTreeSet<&'static str> {
+) -> Result<BTreeSet<&'static str>, ExportErrorV1> {
     let deck = input.decklists[input.viewer.opponent().index()];
     let mut names = BTreeSet::new();
+    let mut departures = BTreeMap::new();
     for &def in &projection.revealed {
         let name = card_name(def);
         let same = |&&(_, d): &&(usize, u16)| card_name(d) == name;
-        let Some(&(entered, _)) = projection.entries.iter().find(same) else {
+        let Some(&(left, _)) = projection.departures.iter().rev().find(same) else {
             continue;
         };
-        if projection
-            .departures
-            .iter()
-            .rev()
-            .find(same)
-            .is_some_and(|&(left, _)| left > entered)
-            && deck
-                .iter()
-                .filter(|&&d| card_name(d) == name)
-                .nth(1)
-                .is_some()
-        {
+        departures.insert(name, left);
+        let mut equal = deck.iter().filter(|&&d| card_name(d) == name);
+        if equal.nth(1).is_some() {
             names.insert(name);
         }
     }
     if names.is_empty() {
-        return names;
+        return Ok(names);
     }
+    if let Some(returns) = unmatched_returns_v1(input, projection, evidence) {
+        let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
+        departures.retain(|&name, _| withdrawn(name));
+        names.retain(|name| departures.contains_key(name));
+    }
+    // Two withdrawn spells can start unordered spans together. Checking
+    // the actual tie would reveal which copy left the opponent's hand.
+    // Decide by public names before looking at any of their saved rows.
+    if !names.is_empty() && departures.len() > 1 {
+        return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
+    }
+    names.retain(|&name| {
+        let left = departures[name];
+        projection
+            .entries
+            .iter()
+            .any(|&(entered, d)| left > entered && card_name(d) == name)
+    });
+    Ok(names)
+}
+
+fn unmatched_returns_v1(
+    input: &ExportInputV1<'_>,
+    projection: &ProjectionV1,
+    evidence: Option<&RevealEvidenceV4>,
+) -> Option<BTreeMap<u16, usize>> {
     // Compare the viewer's stack returns with the committed ones by name,
     // never by hidden object. Remand has a move, a withdrawn cast has none.
     // Without a transcript we cannot rule out a withdrawal.
     let mut returns = match evidence {
         Some(proof) => proof.stack_returns.clone(),
-        None => match reveal_evidence_v4(input, RevealSourceV4::State) {
-            Ok(proof) => proof.stack_returns,
-            Err(_) => return names,
-        },
+        None => reveal_evidence_v4(input, RevealSourceV4::State)
+            .ok()?
+            .stack_returns,
     };
     if returns.is_empty() {
-        return BTreeSet::new();
+        return Some(returns);
     }
     let history = &input.state.engine.event_history;
     for (at, event) in history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange]) {
@@ -909,8 +926,7 @@ fn uncertain_returns_v1(
             *count = count.saturating_sub(1);
         }
     }
-    names.retain(|&name| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name));
-    names
+    Some(returns)
 }
 
 /// The public return of a waiting source supplies one name in hand.
@@ -3337,7 +3353,7 @@ fn export_canonical(
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
-    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref());
+    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref())?;
     // The choice row may be replaced on a second cast. Refuse an
     // unresolved rollback even when only the replacement row survives:
     // its extra span would otherwise identify the copy in the history.
