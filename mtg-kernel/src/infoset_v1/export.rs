@@ -841,7 +841,7 @@ fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut Projectio
 /// An aborted cast advances the native generation twice without a committed
 /// move. If a card of that name returns to hand and a copy leaves it again,
 /// the opponent cannot tell which copy's generations are ahead of the walk.
-/// Keep old rows of that name for the reveal rule in both games.
+/// A hand reveal alone (Duress) does not move a card.
 fn uncertain_returns_v1(
     input: &ExportInputV1<'_>,
     projection: &ProjectionV1,
@@ -870,18 +870,46 @@ fn uncertain_returns_v1(
             names.insert(name);
         }
     }
-    // V4 already narrowed the reveals to possible eventless moves. Older
-    // modes can exclude an ordinary bounce when the transcript proves it.
-    if evidence.is_none() && !names.is_empty() {
-        if let Ok(proof) = reveal_evidence_v4(input, RevealSourceV4::State) {
-            names.retain(|&name| {
-                proof
-                    .possible_eventless_moves
-                    .iter()
-                    .any(|&d| card_name(d) == name)
-            });
+    if names.is_empty() {
+        return names;
+    }
+    // Compare the viewer's stack returns with the committed ones by name,
+    // never by hidden object. Remand has a move, a withdrawn cast has none.
+    // Without a transcript we cannot rule out a withdrawal.
+    let mut returns = match evidence {
+        Some(proof) => proof.stack_returns.clone(),
+        None => match reveal_evidence_v4(input, RevealSourceV4::State) {
+            Ok(proof) => proof.stack_returns,
+            Err(_) => return names,
+        },
+    };
+    if returns.is_empty() {
+        return BTreeSet::new();
+    }
+    let history = &input.state.engine.event_history;
+    for (at, event) in history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::ZoneChange]) {
+        let crate::event::CommittedEvent::ZoneChange {
+            object,
+            from: Zone::Stack,
+            to: Zone::Hand,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !projection.event_observed[at].contains(object) {
+            continue;
+        }
+        // The reveal journal never counts tokens or returned spell copies.
+        let card = input.state.objects.get(*object);
+        if card.owner != input.viewer.opponent() || !card.is_physical_card() {
+            continue;
+        }
+        if let Some(count) = returns.get_mut(&own_card_v1(input.state, *object)) {
+            *count = count.saturating_sub(1);
         }
     }
+    names.retain(|&name| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name));
     names
 }
 
@@ -1480,6 +1508,7 @@ enum RevealSourceV4<'a> {
 struct RevealEvidenceV4 {
     knowledge: crate::reveal_meaning_v3::RevealKnowledgeV3,
     possible_eventless_moves: Vec<u16>,
+    stack_returns: BTreeMap<u16, usize>,
 }
 
 fn require_curator_legacy_absence(state: &GameState) -> Result<(), ExportErrorV1> {
@@ -1522,6 +1551,7 @@ fn reveal_evidence_v4(
         .map_err(|detail| refuse(RefusalCodeV1::R8, detail))?;
     let possible_eventless_moves = reducer.possible_eventless_moves(input.viewer.opponent());
     Ok(RevealEvidenceV4 {
+        stack_returns: reducer.stack_returns(input.viewer.opponent()).clone(),
         knowledge: reducer.opponent_knowledge(input.viewer),
         possible_eventless_moves,
     })
@@ -2474,7 +2504,22 @@ fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     use crate::event::CommittedEvent as E;
     let kinds = [crate::event_history_v1::EventKindV1::PowerBeforeLeavingBattlefield];
     let mut links = Vec::new();
-    for source in waiting_rows_v1(state).filter_map(|row| row.v4.ability_source_contract) {
+    // Halana and Alena read the marker on resolution, even if they left
+    // before placement. Heartfire Hero already captured the amount.
+    let queued = crate::engine::queued_triggers_v1(state)
+        .filter(|t| {
+            matches!(
+                t.effect,
+                crate::effect::EffectOp::StandardLegendV1(
+                    crate::standard_legends_v1::LegendEffectV1::SourcePowerCountersAndHaste
+                )
+            )
+        })
+        .filter_map(|t| t.source_contract);
+    for source in waiting_rows_v1(state)
+        .filter_map(|row| row.v4.ability_source_contract)
+        .chain(queued)
+    {
         for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
             if matches!(event, E::PowerBeforeLeavingBattlefield { object, zone_change_count, .. }
                 if *object == source.source && *zone_change_count == source.zone_change_count)
@@ -3280,10 +3325,18 @@ fn export_canonical(
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
     let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref());
+    // The choice row may be replaced on a second cast. Refuse an
+    // unresolved rollback even when only the replacement row survives:
+    // its extra span would otherwise identify the copy in the history.
+    let reveal_used = std::cell::Cell::new(false);
     past_rows::drop_lost_rows(state, &projection, copied, &mut tagged, |id| {
-        !uncertain.is_empty()
+        let rollback = !uncertain.is_empty()
             && state.objects.get(id).owner == opp
-            && uncertain.contains(card_name(own_card_v1(state, id)))
+            && uncertain.contains(card_name(own_card_v1(state, id)));
+        if rollback {
+            reveal_used.set(true);
+        }
+        rollback
     });
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
@@ -3391,7 +3444,6 @@ fn export_canonical(
     // recorded, and any use makes the export refuse with the reveal
     // subclass at its end, never deliver (Sol code review on lead ruling
     // 19, finding 2).
-    let reveal_used = std::cell::Cell::new(false);
     let reveal_placeholder = |r: &RefV1| -> bool {
         let hit = r.class == ClassV1::Live
             && (hand.reveal_refuses(r)

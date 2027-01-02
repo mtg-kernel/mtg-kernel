@@ -453,6 +453,44 @@ fn issue1732_a_row_does_not_tell_which_of_two_equal_cards_it_means() {
     }
 }
 
+fn retrace_petal(state: &mut GameState, me: PlayerId) -> ObjectId {
+    enter(state, me, "Six");
+    let petal = in_hand(state, me, "Lotus Petal");
+    put(state, petal, Zone::Graveyard);
+    let land = in_hand(state, me, "Forest");
+    act(state, Action::CastSpell(petal)).unwrap();
+    loop {
+        let decision = advance_until_decision(state);
+        match &decision {
+            Decision::CastSpellOrPass { .. } => break,
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&land), "{candidates:?}");
+                act(state, Action::ChooseCostTarget(land)).unwrap();
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(state.objects.get(petal).zone, Zone::Stack);
+    assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+    assert_eq!(rows_at(state, "/eternal_v1/c6b/six_casts"), 1);
+    petal
+}
+
+#[test]
+fn issue1732_the_cast_with_six_hides_the_land_not_discarded() {
+    for me in BOTH {
+        super::copied_permanent::check_hidden_land_swap(
+            me,
+            &["Six", "Lotus Petal", "Mox Ruby", "Forest"],
+            &[BOLT],
+            |state| {
+                retrace_petal(state, me);
+                float(state, me.opponent(), &RED);
+            },
+        );
+    }
+}
+
 /// `me` casts Lotus Petal from the graveyard with the retrace that Six gives
 /// it, and discards a land for that. The game keeps a row about the cast.
 #[test]
@@ -461,26 +499,8 @@ fn issue1732_a_card_cast_with_the_retrace_of_six_exports() {
     let mine = ["Six", "Lotus Petal", "Mox Ruby", "Forest"];
     for me in BOTH {
         let (mut state, lists) = deal(me, &mine, &[BOLT]);
-        enter(&mut state, me, "Six");
-        let petal = in_hand(&state, me, "Lotus Petal");
-        put(&mut state, petal, Zone::Graveyard);
-        let land = in_hand(&state, me, "Forest");
-        act(&mut state, Action::CastSpell(petal)).unwrap();
-        loop {
-            let decision = advance_until_decision(&mut state);
-            match &decision {
-                Decision::CastSpellOrPass { .. } => break,
-                Decision::ChooseCostTargets { candidates, .. } => {
-                    assert!(candidates.contains(&land), "{candidates:?}");
-                    act(&mut state, Action::ChooseCostTarget(land)).unwrap();
-                }
-                other => panic!("{other:?}"),
-            }
-        }
+        let petal = retrace_petal(&mut state, me);
         let label = format!("{me:?}, the Petal waits");
-        assert_eq!(state.objects.get(petal).zone, Zone::Stack);
-        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
-        assert_eq!(rows_at(&state, path), 1, "{label}");
         // The opponent keeps a response, so that no pass is forced.
         let mut waiting = state.clone();
         float(&mut waiting, me.opponent(), &RED);
@@ -1081,6 +1101,52 @@ fn check_looting_resolution(state: &GameState, lists: &[Vec<u16>; 2], me: Player
     }
 }
 
+fn flashback_question(state: &mut GameState, me: PlayerId, name: &str) -> (ObjectId, ObjectId) {
+    let ring = enter(state, me.opponent(), RING);
+    let spell = in_hand(state, me, name);
+    put(state, spell, Zone::Graveyard);
+    let mage = in_hand(state, me, "Snapcaster Mage");
+    put(state, mage, Zone::Battlefield);
+    settle(state, &[spell]);
+    // Enough for either cost.
+    let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
+    float(state, me, &mana);
+    // The opponent keeps a response, so that no pass is forced.
+    float(state, me.opponent(), &RED);
+    act(state, Action::CastSpell(spell)).unwrap();
+    let menu = advance_until_decision(state);
+    assert!(
+        matches!(
+            menu,
+            Decision::ChooseEffectOption {
+                option_count: 2,
+                ..
+            }
+        ),
+        "{menu:?}"
+    );
+    (spell, ring)
+}
+
+#[test]
+fn issue1734_neither_flashback_cost_reveals_a_hidden_land() {
+    for me in BOTH {
+        for cost in [0, 1] {
+            super::copied_permanent::check_hidden_land_swap(
+                me,
+                &[LOOTING, "Snapcaster Mage"],
+                &[RING, BOLT],
+                |state| {
+                    let (spell, _) = flashback_question(state, me, LOOTING);
+                    act(state, Action::ChooseEffectOption(cost)).unwrap();
+                    reply_until(state, &[], |_| true);
+                    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+                },
+            );
+        }
+    }
+}
+
 /// Faithless Looting and Ancient Grudge have a flashback cost of their own, and
 /// Snapcaster Mage gives them a second one. The game checks the choice between
 /// the two while `me` chooses and while the spell waits. Every export after
@@ -1091,29 +1157,7 @@ fn issue1734_a_spell_with_two_flashback_costs_exports() {
     for me in BOTH {
         for name in [LOOTING, "Ancient Grudge"] {
             let (mut state, lists) = deal(me, &[name, "Snapcaster Mage"], &[RING, BOLT]);
-            let ring = enter(&mut state, me.opponent(), RING);
-            let spell = in_hand(&state, me, name);
-            put(&mut state, spell, Zone::Graveyard);
-            let mage = in_hand(&state, me, "Snapcaster Mage");
-            put(&mut state, mage, Zone::Battlefield);
-            settle(&mut state, &[spell]);
-            // Enough for either cost.
-            let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
-            float(&mut state, me, &mana);
-            // The opponent keeps a response, so that no pass is forced.
-            float(&mut state, me.opponent(), &RED);
-            act(&mut state, Action::CastSpell(spell)).unwrap();
-            let menu = advance_until_decision(&mut state);
-            assert!(
-                matches!(
-                    menu,
-                    Decision::ChooseEffectOption {
-                        option_count: 2,
-                        ..
-                    }
-                ),
-                "{menu:?}"
-            );
+            let (spell, ring) = flashback_question(&mut state, me, name);
             for &(mode, export) in &EXPORT_MODES[1..] {
                 for viewer in BOTH {
                     let at = format!("{name}, {me:?} chooses, {mode}, {viewer:?}");
@@ -1319,6 +1363,80 @@ fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
     }
 }
 
+/// Remove the mana between announcement and payment so the engine
+/// takes back the cast and publishes a stack return without a move.
+fn withdraw(game: &mut GameState, me: PlayerId, first: ObjectId, mana: &[(ManaColor, u8)]) {
+    float(game, me, mana);
+    let before = game.objects.get(first).zone_change_count;
+    act(game, Action::CastSpell(first)).unwrap();
+    assert_eq!(game.objects.get(first).zone, Zone::Stack);
+    assert!(game.engine.pending_cast.is_some());
+    game.players[me.index()].mana_pool.fill(0);
+    settle(game, &[]);
+    assert_eq!(game.objects.get(first).zone, Zone::Hand);
+    assert_eq!(game.objects.get(first).zone_change_count, before + 2);
+}
+
+#[test]
+fn issue1750_duress_does_not_identify_the_needle_cast_again() {
+    let needle = "Pithing Needle";
+    let chain = "Chain of Vapor";
+    for me in BOTH {
+        let viewer = me.opponent();
+        let hand = [needle, needle, chain, "Lotus Petal", BOLT];
+        let (mut game, lists) = deal(viewer, &["Duress"], &hand);
+        let duress = in_hand(&game, viewer, "Duress");
+        let bolt = in_hand(&game, me, BOLT);
+        float(&mut game, viewer, &[(ManaColor::B, 1)]);
+        act(&mut game, Action::CastSpell(duress)).unwrap();
+        let target = advance_until_decision(&mut game);
+        assert!(
+            matches!(target, Decision::ChooseTargets { .. }),
+            "{target:?}"
+        );
+        act(&mut game, Action::ChooseTarget(Target::Player(me))).unwrap();
+        resolve(&mut game, &[bolt]);
+        assert_eq!(game.objects.get(bolt).zone, Zone::Graveyard);
+        pass_turns(&mut game, 1, &[]);
+        assert!(discard_rows(&game).is_empty());
+
+        let cards = all_in_hand(&game, me, needle);
+        assert_eq!(cards.len(), 2);
+        for withdrawn in [false, true] {
+            let mut game = game.clone();
+            if withdrawn {
+                withdraw(&mut game, me, cards[0], &ONE);
+            }
+            cast(&mut game, me, cards[0], &ONE, &[]);
+            let bounce = in_hand(&game, me, chain);
+            cast(&mut game, me, bounce, &[(ManaColor::U, 1)], &[cards[0]]);
+            assert_eq!(game.objects.get(cards[0]).zone, Zone::Hand);
+            let games = [0, 1].map(|index| {
+                let mut game = game.clone();
+                cast(&mut game, me, cards[index], &ONE, &[]);
+                assert_eq!(rows_at(&game, "/eternal_v1/lurrus/needle_names"), index + 1);
+                cast_free(&mut game, me, "Lotus Petal");
+                game
+            });
+            let label = format!("Duress, {me:?}, withdrawn {withdrawn}");
+            if withdrawn {
+                for game in &games {
+                    for (_, export) in EXPORT_MODES {
+                        assert_export_refused(
+                            export(&token_input(game, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &label,
+                        );
+                    }
+                }
+            } else {
+                check_alike(&games.each_ref(), &lists, viewer, &label);
+            }
+        }
+    }
+}
+
 /// A failed payment returns the first copy without a committed move. Cast
 /// it, bounce it, then discard it or the other copy at cleanup.
 fn withdrawn_cleanup(
@@ -1335,17 +1453,9 @@ fn withdrawn_cleanup(
     theirs[if other_hand { 4 } else { 11 }] = "Mountain";
     let (mut game, lists) = deal(me, &mine, &theirs);
     let first = in_hand(&game, me, name);
-    // Remove the mana between announcement and payment so that the
-    // engine takes back the cast and publishes the hand reveal itself.
     let blue = [(ManaColor::U, 1)];
     let mana = if name == TALENT { &blue } else { &ONE };
-    float(&mut game, me, mana);
-    let before = game.objects.get(first).zone_change_count;
-    act(&mut game, Action::CastSpell(first)).unwrap();
-    game.players[me.index()].mana_pool.fill(0);
-    settle(&mut game, &[]);
-    assert_eq!(game.objects.get(first).zone, Zone::Hand);
-    assert_eq!(game.objects.get(first).zone_change_count, before + 2);
+    withdraw(&mut game, me, first, mana);
     cast(&mut game, me, first, mana, &[]);
     let path = if name == TALENT {
         let bolt = in_hand(&game, me, BOLT);

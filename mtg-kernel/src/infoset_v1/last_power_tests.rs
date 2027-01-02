@@ -89,3 +89,52 @@ fn issue1770_the_last_power_shows_no_hidden_card() {
         check_worlds(&worlds, &lists, me.opponent(), &label);
     }
 }
+
+/// Isolate the queue from the stack. Script a departure at the target
+/// question, then drain the move so unread-event links cannot mask the bug.
+#[test]
+fn issue1770_a_queued_trigger_keeps_its_sources_last_power() {
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[HALANA, ELVES], &[BOLT]);
+        let partners = in_hand(&state, me, HALANA);
+        let elves = in_hand(&state, me, ELVES);
+        put(&mut state, elves, Zone::Battlefield);
+        put(&mut state, partners, Zone::Battlefield);
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if matches!(&decision, Decision::ChooseTargets { spell, legal_targets, .. }
+                if *spell == partners && legal_targets.contains(&Target::Object(elves)))
+            {
+                break;
+            }
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            act(&mut state, Action::Pass).unwrap();
+        }
+        put(&mut state, partners, Zone::Graveyard);
+        assert!(crate::trigger::capture_triggers_without_sba(&mut state).is_empty());
+        let play = |mut game: GameState, target, at: &str| {
+            assert!(game.stack.is_empty(), "{at}");
+            assert_eq!(crate::engine::queued_triggers_v1(&game).count(), 1, "{at}");
+            let decision = advance_until_decision(&mut game);
+            assert!(
+                matches!(decision, Decision::ChooseTargets { .. }),
+                "{at}: {decision:?}"
+            );
+            act(&mut game, Action::ChooseTarget(Target::Object(target))).unwrap();
+            check_bonus(game, target, at);
+        };
+        play(state.clone(), elves, "original");
+        for (mode, export) in &EXPORT_MODES[1..] {
+            for viewer in BOTH {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let game = super::super::super::timestamps::imported(&out, viewer, &at);
+                play(game, number(&out, elves).unwrap(), &at);
+            }
+        }
+    }
+}
