@@ -12784,14 +12784,19 @@ fn effect_mana_plan_with(
     } in damaging
     {
         match sources.iter_mut().find(|source| source.id == id) {
-            Some(source) if source.choices.contains(&color) => {}
             // What such a land (Ancient Tomb) can already be tapped for comes
             // from another card and stays at one mana (`granted_colors`).
             // Generic mana takes the first choice.
             Some(source) if amount > 1 => {
+                source.choices.retain(|&choice| choice != color);
                 source.choices.insert(0, color);
                 source.yield_per_tap = amount;
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    source.granted_colors &= !(1 << color.pool_index());
+                }
             }
+            Some(source) if source.choices.contains(&color) => {}
             Some(source) => source.choices.push(color),
             None => sources.push(mana::ManaSource {
                 id,
@@ -12949,13 +12954,16 @@ fn damaging_taps(player: PlayerId, state: &GameState) -> Vec<DamagingTap> {
             }
         }
         let choices = available_mana_ability_choices(player, source, state);
-        // A tap of the same color that another card gives deals no damage and
-        // is the one the activation would use.
-        let granted = payable_granted_mana_colors(state, source);
+        // Another card (Abundant Growth) can give the permanent a painless tap
+        // for the same color. The plan uses that one, so the damage would buy
+        // nothing. Only a printed tap for more than one mana is still offered,
+        // and only if the action of that color means the printed ability.
+        let (granted, separate) = crate::standard_legends_v1::mana_grants_v1(state, source);
         taps.extend(
             printed
                 .into_iter()
                 .filter(|(color, _)| choices.contains(color) && !granted.contains(color))
+                .filter(|&(color, amount)| amount > 1 || !separate.contains(color))
                 .map(|(color, amount)| DamagingTap {
                     source,
                     color,

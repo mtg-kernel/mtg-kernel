@@ -469,6 +469,34 @@ fn mana_that_a_damaging_tap_adds_through_wild_growth_counts() {
     }
 }
 
+/// Abundant Growth gives the Coast a painless tap for {G}, which the payment
+/// uses. So only the Karplusan Forest's {G} is offered, and not the Coast's.
+#[test]
+fn a_color_that_abundant_growth_gives_without_damage_is_not_offered() {
+    for seat in SEATS {
+        let mut game = Echo::new(
+            start(seat),
+            seat,
+            "Multani's Acolyte",
+            &["Yavimaya Coast", "Karplusan Forest"],
+            |state, lands| {
+                let growth = put(state, seat, "Abundant Growth", Zone::Hand);
+                pool(state, seat, &[ManaColor::G], 0);
+                cast(state, growth, &[Target::Object(lands[0])]);
+                settled(state);
+            },
+        );
+        let forest = game.permanents[1];
+        assert_eq!(game.question(), Some(vec![(forest, ManaColor::G)]));
+        game.answer(0);
+        assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+        game.answer(0);
+        game.assert_resolved(Zone::Battlefield);
+        assert_eq!((game.life(), game.pool()), (19, [0; 6]));
+        assert_eq!(game.tapped(), game.permanents);
+    }
+}
+
 #[test]
 fn a_player_at_one_life_is_asked_and_loses_only_if_they_choose_the_tap() {
     for seat in SEATS {
