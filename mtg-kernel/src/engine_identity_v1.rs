@@ -18,6 +18,40 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 103 corrects a dungeon room, chosen card names, payments after a spell was
+/// changed, echo, phasing and exported games. Mad Wizard's Lair counts its own
+/// ability as a target, so it offers a Stifle or Consign to Memory that was
+/// just drawn, and the game no longer stops if another drawn card can be cast
+/// too. A game that an older version saved at that question can still stop
+/// (#1801 in part). Disruptor Flute and Anointed Peacekeeper can also name the
+/// back of a double-faced card, such as Tamiyo, Seasoned Scholar. Petrified
+/// Hamlet can name a back that is a land, such as Soporific Springs, and
+/// Phyrexian Revoker a nonland back that Pithing Needle offers. A permanent
+/// that enters as a copy of one of them can still offer front names only. An
+/// older program refuses a save in which a back was named (#1828 in part). The
+/// number of answers at all these questions can differ from before, so recorded
+/// answers must not be used again. After Commandeer took a spell, its new
+/// controller is asked to pay for a Flusterstorm or Spell Pierce that targets
+/// it. A ward such as that of Kappa Cannoneer or Sedgemoor Witch still asks the
+/// player who cast the spell, also if Commandeer or Misdirection changed the
+/// spell while the ward waited. These games stopped before (#1346). Black Vise
+/// keeps its chosen player and Phyrexian Processor the life that was paid for
+/// it when they phase out and in again, for example through Vision Charm (#1573
+/// in part). Multani's Acolyte, Yavimaya Granger and Deranged Hermit owe echo
+/// at the next upkeep of a player who gained control of them, even if echo was
+/// paid before (#1607). Their echo can still be paid after the creature has
+/// left, for example to Wirewood Symbiote, and declining it doesn't touch the
+/// creature if it has come back since (#1679 in part). The rest is about
+/// exported games. If the casts of two different cards were taken back, more
+/// exports for the other player are refused, because they could show which of
+/// two equal cards was cast later (#1750 in part). In export versions 2 to 4,
+/// the waiting draw of Curie, Emergent Intelligence survives her removal, a
+/// Circle of Protection still prevents damage from the permanent that the
+/// chosen spell became (#1770 in part), Show and Tell and Reanimate can be
+/// exported while the first Phyrexian Metamorph asks what to copy (#1728 and
+/// #1729 in part), and so can games with seven more records of Standard cards,
+/// such as the last charge of Reckoner Bankbuster (#1732 in part).
+///
 /// 102 corrects land types, echo, copies of face-down creatures, deaths that
 /// happen together and exported games. Magus of the Moon and Harbinger of
 /// the Seas still set the types of nonbasic lands after they have lost their
@@ -617,7 +651,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 102;
+pub const ENGINE_RULES_VERSION_V1: u32 = 103;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
