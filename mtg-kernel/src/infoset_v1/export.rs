@@ -1500,10 +1500,11 @@ fn circle_links_v1(state: &GameState, projection: &ProjectionV1) -> Vec<(usize, 
     links
 }
 
-/// Show and Tell, Animate Dead and Reanimate targeting a Metamorph prove
-/// their own cast again during resolution or entry. The receipt comes just
-/// before the spell's span, so the usual rule doesn't link it. The waiting
-/// spell already shows everything this link shows.
+/// These spells can prove their cast again during entry. Reanimate has
+/// a fixed target. For spells that choose on resolution, the graveyard
+/// can still change and a hand or library choice is private.
+/// The receipt precedes the spell's span but names only the cast and
+/// generations the waiting spell already shows.
 fn live_cast_receipts_v1<'a>(
     state: &'a GameState,
     projection: &'a ProjectionV1,
@@ -1513,8 +1514,17 @@ fn live_cast_receipts_v1<'a>(
         .filter(|row| row.kind == StackItemKind::Spell && !row.is_copy)
         .filter(|row| {
             let name = card_name(state.objects.get(row.source).card_def);
-            matches!(name, "Show and Tell" | "Animate Dead")
-                || (name == "Reanimate" && resolving_copy_waiting(state, row))
+            matches!(
+                name,
+                "Show and Tell"
+                    | "Animate Dead"
+                    | "Exhume"
+                    | "Tinker"
+                    | "Flash"
+                    | "Through the Breach"
+                    | "Shallow Grave"
+                    | "Corpse Dance"
+            ) || (name == "Reanimate" && resolving_copy_waiting(state, row))
         })
         .filter_map(|row| {
             let item = row.v4.stack_item_id;
@@ -2984,7 +2994,21 @@ fn export_versioned(
                 if choice.physical.is_none())
         }),
         GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. } => {
-            pending.answers.is_empty() && card_name(choice.producer.card_def) == "Reanimate"
+            // Shallow Grave and Corpse Dance take the top creature from
+            // a public graveyard. Flash, Breach and Tinker still have a
+            // private hand or search selection at this checkpoint.
+            pending.answers.is_empty()
+                && matches!(
+                    card_name(choice.producer.card_def),
+                    "Reanimate"
+                        | "Animate Dead"
+                        | "Goblin Welder"
+                        | "Recurring Nightmare"
+                        | "Oath of Druids"
+                        | "Exhume"
+                        | "Shallow Grave"
+                        | "Corpse Dance"
+                )
         }
         _ => false,
     });
@@ -2993,9 +3017,11 @@ fn export_versioned(
         // Project the world before resolution. The live checkpoint
         // contains both hands, the earlier player's private answer
         // and a digest of the original world. None can be copied.
+        let revealed = oath_origin(state, pending, input.viewer).map_err(record_refusal_v1)?;
+        let original = revealed.as_deref().unwrap_or(&pending.original);
         let origin = ExportInputV1 {
-            state: &pending.original,
-            journal: pending.original.observation_journal.notes(),
+            state: original,
+            journal: original.observation_journal.notes(),
             viewer: input.viewer,
             decklists: input.decklists,
             marks: input.marks,
@@ -3008,6 +3034,37 @@ fn export_versioned(
         return Ok(out);
     }
     export_canonical(input, options, visibility_v2, recovery_v3, reveal_source)
+}
+
+/// The authenticated Oath question comes after both players saw the
+/// prefix. Project that prefix with the original trigger so the sorted
+/// refill cannot change which creature is found or which cards are milled.
+fn oath_origin(
+    state: &GameState,
+    pending: &crate::eternal_sideboard_s1b_v1::meddling_mage_entry::CheckpointV1,
+    viewer: PlayerId,
+) -> Result<Option<Box<GameState>>, String> {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. } = &pending.choice else {
+        return Ok(None);
+    };
+    if card_name(choice.producer.card_def) != "Oath of Druids" {
+        return Ok(None);
+    }
+    let owner = choice.physical.owner;
+    let library = &pending.original.players[owner.index()].library;
+    for (index, row) in state.known_library_cards(viewer, owner).iter().enumerate() {
+        if row.position as usize != index || library.get(index) != Some(&row.object) {
+            break;
+        }
+        if row.object == choice.physical.source {
+            let mut origin = pending.original.clone();
+            // spellbench-public-reveal: Oath revealed through this entrant.
+            origin.reveal_library_top(viewer, owner, index + 1);
+            return Ok(Some(origin));
+        }
+    }
+    Err("Oath lost the revealed prefix through the entering creature".into())
 }
 
 /// The choice itself proves an eligible card exists. If sorting the
@@ -3089,6 +3146,14 @@ fn replay_entry_choice(
     } else if let Some(shown) = selected(opponent).filter(|_| hand.is_none()) {
         ensure_show_menu(out, opponent, Some(shown.card_def))?;
     }
+    let tracked = |id| {
+        out.tracked_natives
+            .iter()
+            .position(|&native| native == id)
+            .map(|slot| ObjectId(slot as u32))
+    };
+    // The Exhume picks and Oath's yes answer already live in the projected
+    // effect frames. Advance consumes those frames exactly once.
     let state = &mut out.state;
     match &pending.operation {
         OperationV1::Advance => {}
@@ -3114,12 +3179,8 @@ fn replay_entry_choice(
         }
         let action = match selected(choice.player) {
             Some(own) if choice.player == viewer => {
-                let slot = out
-                    .tracked_natives
-                    .iter()
-                    .position(|&native| native == own.source)
-                    .ok_or("Show and Tell lost the viewer's card")?;
-                Action::ChooseEffectTarget(Target::Object(ObjectId(slot as u32)))
+                let card = tracked(own.source).ok_or("Show and Tell lost the viewer's card")?;
+                Action::ChooseEffectTarget(Target::Object(card))
             }
             Some(shown) if hand.is_none() => {
                 let card = choice
@@ -3147,7 +3208,16 @@ fn replay_entry_choice(
         (
             GeneralChoiceV36::ReanimateMetamorphV1 { choice: a, .. },
             Some(GeneralChoiceV36::ReanimateMetamorphV1 { choice: b, .. }),
-        ) => a.chooser() == b.chooser() && a.stack_item == b.stack_item,
+        ) => {
+            a.chooser() == b.chooser()
+                && a.stack_item == b.stack_item
+                && a.producer.card_def == b.producer.card_def
+                && tracked(a.physical.source) == Some(b.physical.source)
+                && a.candidates.len() == b.candidates.len()
+                && a.candidates.iter().zip(&b.candidates).all(|(old, new)| {
+                    tracked(old.source) == Some(new.source) && old.card_def == new.card_def
+                })
+        }
         _ => false,
     };
     if !same {

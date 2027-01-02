@@ -1772,6 +1772,10 @@ mod land_side_sacrifice_tests;
 mod uncast_metamorph;
 
 #[cfg(feature = "eternal-fixtures")]
+#[path = "copy_question_tests.rs"]
+mod copy_question;
+
+#[cfg(feature = "eternal-fixtures")]
 #[path = "land_side_departure_tests.rs"]
 mod land_side_departure_tests;
 
