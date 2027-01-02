@@ -675,7 +675,11 @@ class RustParityTests(unittest.TestCase):
                           "ninja-0-0-0", "ninja-0-0-1", "ninja-0-1-1", "ninja-0-0-2", "ninja-0-1-2",
                           "ninja-1-1-0", "ninja-1-1-1", "ninja-1-0-1", "ninja-1-1-2", "ninja-1-0-2",
                           "cauldron-menu-0", "cauldron-pending-0", "cauldron-stack-0",
-                          "cauldron-menu-1", "cauldron-pending-1", "cauldron-stack-1"])
+                          "cauldron-menu-1", "cauldron-pending-1", "cauldron-stack-1",
+                          "powder-first-0", "powder-again-0", "powder-declined-0",
+                          "powder-first-1", "powder-again-1", "powder-declined-1",
+                          "phased-group-own-0", "phased-group-other-0", "phased-source-0",
+                          "phased-group-own-1", "phased-group-other-1", "phased-source-1"])
         self.assert_rust_matches(fixture)
 
     def assert_rust_matches(self, fixture):

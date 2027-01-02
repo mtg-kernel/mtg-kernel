@@ -180,6 +180,8 @@ pub use trajectory_container_v1::TrajectoryRecordFormatV1;
 mod trajectory_parse_ahead_v1;
 pub mod v8_inclusion_conversion_v1;
 pub(crate) mod verified_bytes_cache_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod vintage_start_v1;
 pub mod weights_snapshot_v1;
 pub use crate::native_policy_train_step_v1::card_projection_e1::CardSemanticsConfigV1;
 use crate::native_policy_train_step_v1::card_projection_e1::{
@@ -1897,7 +1899,7 @@ impl ExpandedEpisodeV1 {
             ensure(
                 windows == [EngineWindowsV1; 2]
                     && self.deck_format == Some(crate::sideboard::DeckFormatV1::Limited40V1)
-                    && self.opening == Some(PauperOpeningV1::LondonV1),
+                    && self.opening.is_some(),
                 "engine-windows-v1 requires both seats, limited40-v1 and a London opening",
             )?;
         }
@@ -2030,7 +2032,10 @@ impl ExpandedEpisodeV1 {
             self.opponent_search.is_none() || self.decks_are_registered_60_15_v1(),
             SEARCH_OPPONENT_DECK_SIZE_REFUSAL_V1,
         )?;
-        Ok([configs.remove(0), configs.remove(0)])
+        let configs = [configs.remove(0), configs.remove(0)];
+        #[cfg(feature = "eternal-fixtures")]
+        self.vintage_start_v1(&configs)?;
+        Ok(configs)
     }
 
     /// Whether every registered and selected list has the exact registered
@@ -4035,6 +4040,10 @@ fn episode_session_v1(
     let (steps, physical) = episode.reset_offsets_v1();
     let game_seed = episode.reset.as_ref().map_or(episode.seed, |r| r.game_seed);
     let windows = episode.priority_windows_v1()?;
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(session) = episode.vintage_game_v1(configs)? {
+        return Ok(session);
+    }
     let mut session = if let Some(modes) = episode.mulligan_modes {
         // `opening` (London v1) with its refusals; never a reset start.
         episode.validate_opening_v1()?;
@@ -5511,6 +5520,8 @@ fn validate_opening_record_v1(
     episode: &ExpandedEpisodeV1,
     record: Option<&PauperOpeningRecordV1>,
 ) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    vintage_start_v1::check_powder_record_v1(record)?;
     match (episode.opening, episode.mulligan_modes, record) {
         (None, None, None) => Ok(()),
         (Some(opening), Some(modes), Some(record)) => ensure(
@@ -8106,6 +8117,20 @@ fn execute_update_inner_v1(
     // stay byte-identical (design section 2/6).
     let gae_targets = match &loss_selection {
         ExpandedLossSelectionV1::TerminalReinforceValueV3 => None,
+        #[cfg(feature = "eternal-fixtures")]
+        ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma,
+            lambda,
+            pregame_advantage: PregameAdvantageV1::TerminalV1,
+            ..
+        } if vintage_start_v1::vintage_update_v1(&episodes) => {
+            Some(vintage_start_v1::terminal_pregame_targets_v1(
+                &groups,
+                &episode_ordinals,
+                *gamma,
+                *lambda,
+            )?)
+        }
         ExpandedLossSelectionV1::GaeAdvantageValueV1 {
             gamma,
             lambda,
@@ -17642,5 +17667,11 @@ pub(crate) mod tests {
     mod reset_start_tests;
     mod uniform_selector_tests;
     mod v8_inclusion_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod vintage_london_bytes_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) mod vintage_phasing_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) mod vintage_start_tests;
     mod widening_b512_tests;
 }

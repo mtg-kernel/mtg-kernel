@@ -64,8 +64,12 @@ pub(crate) fn check_batch<'a>(
     episodes: impl IntoIterator<Item = &'a ExpandedEpisodeV1>,
 ) -> Result<(), String> {
     let mut mode = None;
+    #[cfg(feature = "eternal-fixtures")]
+    let mut vintage = None;
     for episode in episodes {
         episode.check_cube_hand_v2()?;
+        #[cfg(feature = "eternal-fixtures")]
+        episode.check_unmixed_vintage_v1(&mut vintage)?;
         let expected = mode.get_or_insert(episode.hand_knowledge_by_name_v2);
         ensure(
             *expected == episode.hand_knowledge_by_name_v2,

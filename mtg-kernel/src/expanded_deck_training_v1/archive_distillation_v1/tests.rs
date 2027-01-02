@@ -3367,6 +3367,8 @@ fn a_parent_trajectory_with_a_london_keep_offset_is_refused() {
     };
     trajectory.opening_record = Some(PauperOpeningRecordV1 {
         opening: PauperOpeningV1::LondonV1,
+        #[cfg(feature = "eternal-fixtures")]
+        serum_powders_used: None,
         seats: [seat.clone(), seat],
     });
     read(&trajectory, "london.json").unwrap();

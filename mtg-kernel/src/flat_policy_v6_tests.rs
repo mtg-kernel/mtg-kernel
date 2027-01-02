@@ -155,10 +155,7 @@ pub(crate) fn assert_staged_escape_refusal(game: &FastActorSessionV1) {
 
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn assert_phasing_refusal(game: &FastActorSessionV1) {
-    use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1 as Native;
-    use crate::rl_session::{
-        FlatActionDecisionSliceErrorV1 as Slice, V4SearchStateErrorV1 as Search,
-    };
+    use crate::rl_session::FlatActionDecisionSliceErrorV1 as Slice;
     let d = decision_v1(game);
     let before = game.diagnostic_state_hash();
     let mut owned = OwnedV1::default();
@@ -189,6 +186,17 @@ pub(crate) fn assert_phasing_refusal(game: &FastActorSessionV1) {
             && owned.context_path_elements.is_empty()
             && owned.action_refs.is_empty()
     );
+    assert_phasing_refusal_outside_scoring(game);
+    assert_eq!(game.diagnostic_state_hash(), before);
+}
+
+/// The entity graph and the search refuse the game's phased-out permanent.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn assert_phasing_refusal_outside_scoring(game: &FastActorSessionV1) {
+    use crate::kernel_native_search_opponent_v1::KernelNativeSearchErrorV1 as Native;
+    use crate::rl_session::V4SearchStateErrorV1 as Search;
+    let d = decision_v1(game);
+    let before = game.diagnostic_state_hash();
     assert!(matches!(
         game.actor_graph_v1(d),
         Err(crate::actor_graph_v1::GraphErrorV1::UnsupportedPhasing)
@@ -1020,6 +1028,13 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
 
     live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
     live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
+    {
+        use crate::expanded_deck_training_v1::tests::{vintage_phasing_tests, vintage_start_tests};
+        vintage_start_tests::parity_cases_v1(|session, label| cases.push(case(session, label).1));
+        vintage_phasing_tests::parity_cases_v1(|session, label| {
+            cases.push(case(session, label).1);
+        });
+    }
 
     if let Ok(path) = std::env::var("MTG_KERNEL_FLAT_V9_CUBE_PARITY_OUT") {
         std::fs::write(
