@@ -838,6 +838,12 @@ fn public_producer_returns(input: &ExportInputV1<'_>, projection: &mut Projectio
     });
 }
 
+#[derive(Default)]
+struct UncertainReturnsV1 {
+    saved_rows: BTreeSet<&'static str>,
+    ambiguous_history: bool,
+}
+
 /// An aborted cast advances the native generation twice without a committed
 /// move. If a card of that name returns to hand and a copy leaves it again,
 /// the opponent cannot tell which copy's generations are ahead of the walk.
@@ -846,7 +852,7 @@ fn uncertain_returns_v1(
     input: &ExportInputV1<'_>,
     projection: &ProjectionV1,
     evidence: Option<&RevealEvidenceV4>,
-) -> Result<BTreeSet<&'static str>, ExportErrorV1> {
+) -> Result<UncertainReturnsV1, ExportErrorV1> {
     let deck = input.decklists[input.viewer.opponent().index()];
     let mut names = BTreeSet::new();
     let mut departures = BTreeMap::new();
@@ -863,8 +869,9 @@ fn uncertain_returns_v1(
         }
     }
     if names.is_empty() {
-        return Ok(names);
+        return Ok(UncertainReturnsV1::default());
     }
+    let mut ambiguous_history = false;
     if let Some(returns) = unmatched_returns_v1(input, projection, evidence) {
         let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
         departures.retain(|&name, _| withdrawn(name));
@@ -872,7 +879,14 @@ fn uncertain_returns_v1(
         // Two withdrawn spells can start unordered spans together. Checking
         // the actual tie would reveal which copy left the opponent's hand.
         // Only the transcript distinguishes withdrawals from ordinary reveals.
-        if !names.is_empty() && departures.len() > 1 {
+        ambiguous_history = !names.is_empty();
+        let repeated = returns.iter().any(|(&def, &count)| {
+            let name = card_name(def);
+            let same = |&&(_, d): &&(usize, u16)| card_name(d) == name;
+            let mut left = projection.departures.iter().filter(same);
+            count > 1 && names.contains(name) && left.nth(1).is_some()
+        });
+        if ambiguous_history && (departures.len() > 1 || repeated) {
             return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
         }
     }
@@ -883,7 +897,10 @@ fn uncertain_returns_v1(
             .iter()
             .any(|&(entered, d)| left > entered && card_name(d) == name)
     });
-    Ok(names)
+    Ok(UncertainReturnsV1 {
+        saved_rows: names,
+        ambiguous_history,
+    })
 }
 
 fn unmatched_returns_v1(
@@ -3503,9 +3520,9 @@ fn export_canonical(
     // its extra span would otherwise identify the copy in the history.
     let reveal_used = std::cell::Cell::new(false);
     past_rows::drop_lost_rows(state, &projection, copied, &mut tagged, |id| {
-        let rollback = !uncertain.is_empty()
+        let rollback = !uncertain.saved_rows.is_empty()
             && state.objects.get(id).owner == opp
-            && uncertain.contains(card_name(own_card_v1(state, id)));
+            && uncertain.saved_rows.contains(card_name(own_card_v1(state, id)));
         if rollback {
             reveal_used.set(true);
         }
@@ -4910,6 +4927,14 @@ fn export_canonical(
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL));
+    }
+    // Even after the last payment is replaced, the move off the stack
+    // would link to the current card only for a copy with no withdrawal.
+    if uncertain.ambiguous_history {
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            "a withdrawn cast makes the history of equal cards ambiguous",
+        ));
     }
     // Only bytes this export delivers need the import's continuation check.
     // A reveal refusal's state carries placeholder references, which that
