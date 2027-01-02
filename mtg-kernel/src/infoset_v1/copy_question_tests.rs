@@ -1,5 +1,5 @@
 //! Export before Phyrexian Metamorph enters, including the copy question itself.
-use super::copied_permanent::{deal, pass_turns, put, settle, shown, BOTH};
+use super::copied_permanent::{deal, pass_turns, put, reply, settle, shown, BOTH, NAMED};
 use super::life_payment::in_hand;
 use super::*;
 
@@ -114,4 +114,218 @@ fn issue1728_exhume_on_the_stack_reaches_the_copy_menu_or_finishes() {
             }
         }
     }
+}
+
+const AURA: &str = "Animate Dead";
+const NIGHTMARE: &str = "Recurring Nightmare";
+const OATH: &str = "Oath of Druids";
+const MOX: &str = "Mox Emerald";
+
+/// Oath reveals a land and then the creature. The fifth hand card can
+/// trade places with a land below that prefix without changing the play.
+fn question(
+    me: PlayerId,
+    route: &str,
+    picks: bool,
+    swap: Option<PlayerId>,
+) -> (GameState, [Vec<u16>; 2]) {
+    let mut mine = [route, COPY, BIRDS, MOX, "Plains", "Forest", "Forest", "Swamp"];
+    if route == OATH {
+        mine.swap(1, 6);
+    }
+    let mut theirs = [
+        "Lightning Bolt",
+        ELVES,
+        BIRDS,
+        WELDER,
+        "Plains",
+        "Island",
+        "Island",
+        "Swamp",
+    ];
+    if let Some(seat) = swap {
+        if seat == me {
+            mine.swap(4, 7);
+        } else {
+            theirs.swap(4, 7);
+        }
+    }
+    let (mut game, lists) = deal(me, &mine, &theirs);
+    if route == EXHUME {
+        wait_for_exhume(&mut game, me, picks, true);
+        resolve_exhume(&mut game, me, picks, true);
+        return (game, lists);
+    }
+    let source = in_hand(&game, me, route);
+    let donor = in_hand(&game, me.opponent(), ELVES);
+    put(&mut game, donor, Zone::Battlefield);
+    let mut targets = Vec::new();
+    if route != OATH {
+        let card = in_hand(&game, me, COPY);
+        put(&mut game, card, Zone::Graveyard);
+        targets.push(card);
+    }
+    if route == AURA {
+        float(&mut game, me, BLACK);
+        act(&mut game, Action::CastSpell(source)).unwrap();
+    } else {
+        put(&mut game, source, Zone::Battlefield);
+        if route != OATH {
+            let cost = in_hand(&game, me, if route == WELDER { MOX } else { BIRDS });
+            put(&mut game, cost, Zone::Battlefield);
+            if route == WELDER {
+                pass_turns(&mut game, 2, &[]);
+            }
+            targets.push(cost);
+            act(&mut game, Action::ActivateAbility(source, 0)).unwrap();
+        }
+    }
+    for _ in 0..160 {
+        let decision = advance_until_decision(&mut game);
+        let action = match &decision {
+            Decision::ChooseEffectTargets { source, .. } if shown(&game, *source) == COPY => {
+                return (game, lists);
+            }
+            Decision::ChooseEffectOption { .. } if route == OATH => Action::ChooseEffectOption(0),
+            Decision::ChooseCostTargets { candidates, .. } => Action::ChooseCostTarget(candidates[0]),
+            _ => reply(&decision, &targets),
+        };
+        act(&mut game, action).unwrap();
+    }
+    panic!("no copy question for {route}");
+}
+
+fn answer(game: &GameState, me: PlayerId, route: &str, picks: bool, copy: bool) {
+    let mut game = game.clone();
+    let decision = advance_until_decision(&mut game);
+    let Decision::ChooseEffectTargets {
+        source,
+        player,
+        legal_targets,
+        can_finish: true,
+        ..
+    } = decision
+    else {
+        panic!("{route}: {decision:?}");
+    };
+    assert_eq!(player, me);
+    assert_eq!(shown(&game, source), COPY);
+    let mut menu: Vec<_> = legal_targets
+        .iter()
+        .map(|target| match target {
+            Target::Object(id) => (shown(&game, *id), *target),
+            _ => panic!("unexpected donor"),
+        })
+        .collect();
+    menu.sort_by_key(|&(name, _)| name);
+    let names: Vec<_> = menu.iter().map(|&(name, _)| name).collect();
+    let donor = if route == WELDER {
+        assert_eq!(names, [WELDER, ELVES, MOX]);
+        MOX
+    } else {
+        assert_eq!(names, [ELVES]);
+        ELVES
+    };
+    if route == OATH {
+        for viewer in BOTH {
+            let top = game.known_library_cards(viewer, me);
+            assert_eq!(shown(&game, top[0].object), "Forest");
+            assert_eq!(top[1].object, source);
+        }
+    }
+    let pick = menu.iter().find(|(name, _)| *name == donor).unwrap().1;
+    let action = if copy {
+        Action::ChooseEffectTarget(pick)
+    } else {
+        Action::FinishEffectSelection
+    };
+    act(&mut game, action).unwrap();
+    settle(&mut game, &[]);
+    let mine = &game.players[me.index()];
+    let buried = |name| mine.graveyard.iter().any(|&id| shown(&game, id) == name);
+    if copy {
+        assert!(mine.battlefield.contains(&source));
+        assert_eq!(shown(&game, source), donor);
+    } else {
+        assert!(mine.graveyard.contains(&source));
+    }
+    match route {
+        AURA if copy => {
+            let aura = mine.battlefield.iter().find(|&&id| shown(&game, id) == AURA);
+            let link = game.objects.get(*aura.unwrap()).v4.attached_to.unwrap();
+            assert_eq!(link.object, source);
+        }
+        AURA => assert!(buried(AURA)),
+        WELDER => assert!(buried(MOX)),
+        NIGHTMARE => {
+            assert!(buried(BIRDS));
+            assert!(mine.hand.iter().any(|&id| shown(&game, id) == NIGHTMARE));
+        }
+        OATH => {
+            assert!(buried("Forest"));
+            assert_eq!(mine.graveyard.len(), if copy { 1 } else { 2 });
+        }
+        EXHUME if picks => {
+            let theirs = &game.players[me.opponent().index()];
+            assert!(theirs.battlefield.iter().any(|&id| shown(&game, id) == BIRDS));
+            assert!(theirs.graveyard.iter().any(|&id| shown(&game, id) == WELDER));
+        }
+        _ => {}
+    }
+    pass_turns(&mut game, 1, &[]);
+}
+
+fn check_question(route: &str, picks: bool) {
+    for me in BOTH {
+        let (game, lists) = question(me, route, picks, None);
+        for copy in [true, false] {
+            answer(&game, me, route, picks, copy);
+        }
+        for viewer in BOTH {
+            let hidden = viewer.opponent();
+            let (other, _) = question(me, route, picks, Some(hidden));
+            in_hand(&game, hidden, "Plains");
+            in_hand(&other, hidden, "Swamp");
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{route} {picks} {me:?} {viewer:?} {mode}");
+                let read = |state| export(&token_input(state, viewer, &lists));
+                if mode == "v1" {
+                    assert_export_refused(read(&game), RefusalCodeV1::R3, NAMED, &at);
+                    continue;
+                }
+                let out = read(&game).unwrap_or_else(|err| panic!("{at}: {err:?}"));
+                assert!(out.bytes == read(&other).unwrap().bytes, "{at}");
+                let loaded = super::super::timestamps::imported(&out, viewer, &at);
+                for copy in [true, false] {
+                    answer(&loaded, me, route, picks, copy);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1728_animate_dead_attaches_after_the_copy_question() {
+    check_question(AURA, false);
+}
+
+#[test]
+fn issue1728_welder_can_copy_the_outgoing_artifact() {
+    check_question(WELDER, false);
+}
+
+#[test]
+fn issue1728_nightmare_is_paid_once_at_the_copy_question() {
+    check_question(NIGHTMARE, false);
+}
+
+#[test]
+fn issue1728_oath_keeps_the_revealed_prefix_at_the_copy_question() {
+    check_question(OATH, false);
+}
+
+#[test]
+fn issue1728_exhume_keeps_the_graveyard_picks_at_the_copy_question() {
+    check_question(EXHUME, false);
+    check_question(EXHUME, true);
 }
