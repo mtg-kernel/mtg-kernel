@@ -18,6 +18,18 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 105 lets more cards copy a creature that is face down through manifest or
+/// morph: a Phyrexian Metamorph that was cast, Fractured Identity, Saheeli,
+/// Sublime Artificer, Springheart Nantuko, Reflection of Kiki-Jiki and Blue
+/// Sun's Twilight. The copy is a face-up 2/2 creature without a name, as with
+/// Phantasmal Image since 102. Before, Saheeli did nothing, Nantuko made an
+/// Insect, and the game stopped with the other four. In the Standard build
+/// Reflection of Kiki-Jiki and Blue Sun's Twilight also copy a disguised
+/// creature, and the copy has its ward {2}. Otherwise a disguised creature
+/// still can't be copied. Three Steps Ahead, Mockingbird and a Metamorph that
+/// Metamorphosis Fanatic returns still can't copy a creature that is face down
+/// (#1676, #1677).
+///
 /// 104 corrects borrowed mana abilities, copies and permanents that enter
 /// together. If a creature is tapped for mana with an ability that it has from
 /// Agatha's Soul Cauldron, whatever adds mana to that tap now does so, such as
@@ -678,7 +690,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 104;
+pub const ENGINE_RULES_VERSION_V1: u32 = 105;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
