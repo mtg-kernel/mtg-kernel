@@ -874,7 +874,16 @@ fn uncertain_returns_v1(
     let mut ambiguous_history = false;
     if let Some(returns) = unmatched_returns_v1(input, projection, evidence) {
         let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
-        departures.retain(|&name, _| withdrawn(name));
+        // A departure before the first reveal cannot be a recast of a
+        // withdrawn copy. The note and departure use the same stream clock.
+        let first_reveal = |name: &str| {
+            projection
+                .first_hand_reveals
+                .iter()
+                .find_map(|&(at, d)| (card_name(d) == name).then_some(at))
+                .unwrap_or(usize::MAX)
+        };
+        departures.retain(|&name, left| withdrawn(name) && first_reveal(name) < *left);
         names.retain(|name| departures.contains_key(name));
         // Two withdrawn spells can start unordered spans together. Checking
         // the actual tie would reveal which copy left the opponent's hand.
@@ -882,8 +891,11 @@ fn uncertain_returns_v1(
         ambiguous_history = !names.is_empty();
         let repeated = returns.iter().any(|(&def, &count)| {
             let name = card_name(def);
-            let same = |&&(_, d): &&(usize, u16)| card_name(d) == name;
-            let mut left = projection.departures.iter().filter(same);
+            let first = first_reveal(name);
+            let mut left = projection
+                .departures
+                .iter()
+                .filter(|&&(at, d)| first < at && card_name(d) == name);
             count > 1 && names.contains(name) && left.nth(1).is_some()
         });
         if ambiguous_history && (departures.len() > 1 || repeated) {

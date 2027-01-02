@@ -169,10 +169,12 @@ pub(crate) struct ProjectionV1 {
     /// provably not one: revision b; the export's moves-without-events
     /// rule).
     pub revealed: Vec<u16>,
+    /// First visible hand-reveal note for each opposing card definition,
+    /// in stream order. Reveal-v4 may replace the list of suspect names.
+    pub first_hand_reveals: Vec<(usize, u16)>,
     /// Amendment 43.8: the stream items at which turns began (upkeeps).
     pub turn_starts: Vec<usize>,
-    /// Harness only (the realizability proof): the departures from the
-    /// opponent's hand V saw, (stream item, card definition).
+    /// Named departures from the opponent's hand, (stream item, card definition).
     pub departures: Vec<(usize, u16)>,
     /// Harness only (the realizability proof): the cards V saw enter the
     /// opponent's hand, each once, (stream item, card definition). Seam
@@ -432,7 +434,7 @@ struct WalkV1<'a> {
     seams: Vec<(usize, u16)>,
     departures: Vec<(usize, u16)>,
     entries: Vec<(usize, u16)>,
-    revealed: Vec<u16>,
+    first_hand_reveals: Vec<(usize, u16)>,
     turn_starts: Vec<usize>,
     departure_known: Vec<(usize, Vec<u16>)>,
     removed: Vec<(PlayerId, Option<ObjectId>)>,
@@ -595,7 +597,7 @@ fn project_versioned(
         seams: Vec::new(),
         departures: Vec::new(),
         entries: Vec::new(),
-        revealed: Vec::new(),
+        first_hand_reveals: Vec::new(),
         turn_starts: Vec::new(),
         departure_known: Vec::new(),
         removed: Vec::new(),
@@ -807,7 +809,8 @@ fn project_versioned(
         seams: w.seams,
         departures: w.departures,
         entries: w.entries,
-        revealed: w.revealed,
+        revealed: w.first_hand_reveals.iter().map(|&(_, def)| def).collect(),
+        first_hand_reveals: w.first_hand_reveals,
         turn_starts: w.turn_starts,
         survivors: w.survivors,
         transfers: w.transfers,
@@ -1732,8 +1735,8 @@ impl WalkV1<'_> {
                 // Amendment 43.8 revision b (lead ruling 15): reveals are read
                 // by name only. No reveal is provably not an aborted cast's,
                 // so every one triggers the moves-without-events rule.
-                if !self.revealed.contains(&card_def) {
-                    self.revealed.push(card_def);
+                if !self.first_hand_reveals.iter().any(|&(_, d)| d == card_def) {
+                    self.first_hand_reveals.push((self.item, card_def));
                 }
                 if self.search_mark == Some(*owner) {
                     // In a search run the reveal may be a search outcome: it
