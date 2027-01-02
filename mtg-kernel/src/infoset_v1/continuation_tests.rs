@@ -10,6 +10,10 @@ use crate::mana::ManaColor;
 use crate::rl::{ActionSemanticV1 as Semantic, TargetRefV1};
 use crate::state::{GameState, Target, Zone};
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "x_target_tests.rs"]
+mod x_targets;
+
 // Give the opponent a genuine response. Otherwise HarnessV2 can force
 // both passes and skip the exact decision being checked.
 fn response_game(lists: &[Vec<u16>; 2], draws: &[PlayerId]) -> GameState {

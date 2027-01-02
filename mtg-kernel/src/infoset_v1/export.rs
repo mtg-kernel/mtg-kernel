@@ -1853,6 +1853,68 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
     links
 }
 
+/// An X-bounded spell checks both its announcement and the departure of
+/// that permanent at resolution. The live contract already names this
+/// incarnation and has passed the same-name batch and hidden-card checks.
+fn x_target_links_v1(state: &GameState, projection: &ProjectionV1) -> BTreeSet<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let history = &state.engine.event_history;
+    let witnesses = |item, object, g| {
+        let span = projection.tracked_at(object, g)?;
+        let end = span.end?;
+        if !end.split || end.last_gen != g || projection.lapse_after(object, span).is_some() {
+            return None;
+        }
+        // Use the end of the announced span even if the card moved again.
+        let left = projection.event_items.binary_search(&end.item).ok()?;
+        if !projection.event_observed[left].contains(&object)
+            || !matches!(&history[left],
+                E::ZoneChange { object: id, from: Zone::Battlefield, .. } if *id == object)
+        {
+            return None;
+        }
+        let mut targeted = history.of_kinds_v2(&[K::Targeted]);
+        let at = targeted.find_map(|(at, event)| {
+            matches!(event, E::Targeted {
+                target, target_zone_change_count, targeting_stack_item, ..
+            } if *targeting_stack_item == item
+                && *target == object && *target_zone_change_count == g)
+            .then_some(at)
+        })?;
+        (span.start_event..left).contains(&at).then_some([at, left])
+    };
+    let mut links = BTreeSet::new();
+    for row in waiting_rows_v1(state) {
+        if row.kind != StackItemKind::Spell || row.is_copy {
+            continue;
+        }
+        let Some(spec) = row.v4.target_spec else {
+            continue;
+        };
+        for (slot, &contract) in row.v4.target_contracts.iter().enumerate() {
+            let StackTargetContractV4::Object {
+                object,
+                zone: Zone::Battlefield,
+                zone_change_count: g,
+                ..
+            } = contract
+            else {
+                continue;
+            };
+            if row.targets.get(slot) != Some(&Target::Object(object))
+                || !crate::engine::is_x_bounded_creature_slot(state, row.source, spec, slot)
+            {
+                continue;
+            }
+            if let Some(rows) = witnesses(row.v4.stack_item_id, object, g) {
+                links.extend(rows.map(|at| (at, object)));
+            }
+        }
+    }
+    links
+}
+
 /// How versions 2 to 4 link the records that the engine compares with other
 /// history rows at every step. Each set names a card in a history row.
 #[derive(Default)]
@@ -1924,7 +1986,14 @@ impl RecordLinksV1 {
         let followed = span.filter(|span| {
             (from + 1..=card.last + 1).contains(&span.start_gen) && rows.contains(&span.start_event)
         });
-        if followed.is_some_and(|span| !export.left_with_a_twin(object, span.start_gen - 1)) {
+        // A waiting X spell still names the departure after another visible
+        // move. Keep its whole record together, including Fanatic's payment.
+        let targeted = rows
+            .iter()
+            .any(|&at| export.x_targets.contains(&(at, object)));
+        if targeted
+            || followed.is_some_and(|span| !export.left_with_a_twin(object, span.start_gen - 1))
+        {
             self.followed.extend(rows.iter().map(|&at| (at, object)));
             self.followed_copies
                 .extend(card.copy.map(|copy| (object, copy)));
@@ -1970,6 +2039,8 @@ struct RecordExportV1<'a> {
     decklists: [&'a [u16]; 2],
     /// The cards that have a handle.
     known: &'a HashMap<ObjectId, u32>,
+    /// Rows needed to validate a waiting X spell's departed target.
+    x_targets: &'a BTreeSet<(usize, ObjectId)>,
 }
 
 impl RecordExportV1<'_> {
@@ -2190,12 +2261,22 @@ fn uncast_metamorphs_v1(
         }
         let departure = departure
             .or_else(|| (entry + 1..history.len()).find(|&i| leaves(i, copied, Zone::Battlefield)));
-        if departure.is_some() {
+        if let Some(left) = departure {
             // The count would show which of two equal cards was copied.
             if export.left_with_a_twin(copied, c) {
                 return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
             }
-            original.rows.extend(departure);
+            original.rows.push(left);
+            // When the donor record shares the X target's departure,
+            // copied_incarnation_at_entry counts the intervening moves
+            // too. The current span already includes its own first move.
+            let current = export.projection.current_span(copied);
+            if let Some(now) = current.filter(|_| export.x_targets.contains(&(left, copied))) {
+                original.rows.extend((left + 1..now.start_event).filter(|&i| {
+                    export.projection.event_observed[i].contains(&copied)
+                        && matches!(&history[i], E::ZoneChange { object, .. } if *object == copied)
+                }));
+            }
             original.moves = 1;
         }
         if let Some(host) = copy.copied.attached_to {
@@ -4297,6 +4378,7 @@ fn export_canonical(
         }
     }
     continuation.extend(trigger_spells);
+    let x_targets = x_target_links_v1(state, &projection);
     let mut records = RecordLinksV1::default();
     if visibility_v2 {
         let export = RecordExportV1 {
@@ -4305,6 +4387,7 @@ fn export_canonical(
             bounds: &bounds,
             decklists: input.decklists,
             known: &new_id,
+            x_targets: &x_targets,
         };
         records
             .waiting
@@ -4327,6 +4410,7 @@ fn export_canonical(
         undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
+    continuation.extend(x_targets);
     let departures = unread.as_ref().map_or_else(Default::default, |places| {
         unread_departures_v1(state, &projection, &bounds, input.decklists, &refs, places)
     });
