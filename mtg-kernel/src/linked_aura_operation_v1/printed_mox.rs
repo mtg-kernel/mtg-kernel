@@ -138,6 +138,11 @@ pub(super) fn prepare(state: &mut GameState, events: &mut [ProposedEvent]) -> bo
     {
         return true;
     }
+    // Only a held Meddling Mage gives this step an owner (#1945).
+    let runner = state.engine.linked_aura_operation_v1.runtime.as_ref();
+    if runner.is_some_and(|runner| runner.mox_after_entry) {
+        return true;
+    }
     for event in events {
         let ProposedEvent::ZoneChange(change) = event else {
             continue;

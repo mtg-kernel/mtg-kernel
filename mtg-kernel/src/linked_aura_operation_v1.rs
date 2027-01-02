@@ -314,6 +314,10 @@ struct RunnerV1 {
         skip_serializing_if = "is_printed_mage_names_v2"
     )]
     mage_names_v2: bool,
+    /// [`owned_only_for_a_held_mage`]: Mox Diamond asks after entry, as it does
+    /// without an owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mox_after_entry: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metamorph_mage_copies: Vec<mage_entry::MetamorphCopyV1>,
     #[cfg(feature = "popular-202612-fixtures")]
@@ -762,6 +766,7 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         metamorph_mage_copies: Vec::new(),
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
@@ -1352,6 +1357,18 @@ pub(crate) fn prepare_hallow_batch(
 }
 
 fn potential_operation(state: &GameState) -> bool {
+    potential_operation_without_a_held_mage(state) || mage_entry::held_in_exile(state)
+}
+
+/// Whether `operation` has an owner only because a permanent holds a Meddling Mage
+/// (#1945). That owner is there for the Mage's question and changes no other one.
+fn owned_only_for_a_held_mage(original: &GameState, operation: &OperationV1) -> bool {
+    mage_entry::held_in_exile(original)
+        && !potential_operation_without_a_held_mage(original)
+        && !operation_has_color_entry(original, operation)
+}
+
+fn potential_operation_without_a_held_mage(state: &GameState) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w08_v1::starcage_links(state)
         || crate::copy_entry_v1::creature_observer_waiting(state)
@@ -1392,7 +1409,6 @@ fn potential_operation(state: &GameState) -> bool {
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
         || printed_mox::waiting(state)
-        || mage_entry::held_in_exile(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)
@@ -2038,6 +2054,7 @@ fn replay_general_input_v1(
         copy_resolution: None,
         held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
+        mox_after_entry: owned_only_for_a_held_mage(original, operation),
         mage_names_v2: mage_names_v2
             .or_else(|| {
                 answers.iter().find_map(|answer| match answer {
@@ -6376,6 +6393,7 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         original_stack: state.stack.clone(),
         original_history_len: state.engine.event_history.len(),
         batch_depth: 0,
@@ -6549,6 +6567,7 @@ mod runner_serde_tests {
             mage_start: None,
             mage_plans: Vec::new(),
             mage_names_v2,
+            mox_after_entry: false,
             metamorph_mage_copies: Vec::new(),
             #[cfg(feature = "popular-202612-fixtures")]
             creature_entries: Vec::new(),
