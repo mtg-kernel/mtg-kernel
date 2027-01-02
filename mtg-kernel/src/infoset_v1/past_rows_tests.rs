@@ -1512,6 +1512,27 @@ fn check_public_reveals(game: &GameState, lists: &[Vec<u16>; 2]) {
 }
 
 #[test]
+fn issue1750_remand_is_a_committed_return_even_with_two_copies() {
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut game, lists) = deal(me, &[RING, RING, "Lotus Petal"], &["Remand"]);
+        let ring = in_hand(&game, me, RING);
+        let remand = in_hand(&game, viewer, "Remand");
+        float(&mut game, me, &ONE);
+        act(&mut game, Action::CastSpell(ring)).unwrap();
+        advance_until_decision(&mut game);
+        act(&mut game, Action::Pass).unwrap();
+        advance_until_decision(&mut game);
+        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        cast(&mut game, viewer, remand, &mana, &[ring]);
+        assert_eq!(game.objects.get(ring).zone, Zone::Hand);
+        cast(&mut game, me, ring, &ONE, &[]);
+        cast_free(&mut game, me, "Lotus Petal");
+        check_public_reveals(&game, &lists);
+    }
+}
+
+#[test]
 fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript() {
     for me in BOTH {
         let viewer = me.opponent();
