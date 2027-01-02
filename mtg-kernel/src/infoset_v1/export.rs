@@ -1410,15 +1410,60 @@ fn live_cast_receipt_v1(
     spell: ObjectId,
     item: StackItemId,
 ) -> Option<usize> {
+    let cast_at = projection.current_span(spell)?.start_event;
+    cast_receipt_at_v1(state, spell, item, cast_at)
+}
+
+fn cast_receipt_at_v1(
+    state: &GameState,
+    spell: ObjectId,
+    item: StackItemId,
+    cast_at: usize,
+) -> Option<usize> {
     use crate::event::CommittedEvent as E;
     let history = &state.engine.event_history;
-    let cast_at = projection.current_span(spell)?.start_event;
     let receipt_at = cast_at.checked_sub(1)?;
     let same_cast = matches!(history.get(receipt_at),
         Some(E::PublishedCastIdentityV1 { receipt })
             if receipt.spell == spell && receipt.stack_item_id == item)
         && matches!(history.get(cast_at), Some(E::SpellCast { spell: cast, .. }) if *cast == spell);
     same_cast.then_some(receipt_at)
+}
+
+/// A Circle that chose a spell checks its cast again when the permanent
+/// enters and when it deals damage. Keep the cast and entry together only
+/// along the public path from the chosen spell, never across a hidden move.
+fn circle_links_v1(state: &GameState, projection: &ProjectionV1) -> Vec<(usize, ObjectId)> {
+    use crate::eternal_sideboard_s1d_v1::TurnV1;
+    let mut links = Vec::new();
+    let Some(eternal) = &state.eternal_v1 else {
+        return links;
+    };
+    for shield in &eternal.s1d.cop_shields {
+        let Some(spell) = shield.spell.filter(|_| shield.turn == TurnV1::now(state)) else {
+            continue;
+        };
+        let card = shield.source.object;
+        let Some(span) = projection.tracked_at(card, shield.source.zone_change_count) else {
+            continue;
+        };
+        if usize::try_from(spell.cast_history_index) != Ok(span.start_event) {
+            continue;
+        }
+        let Some(path) = projection.public_path_from_stack(state, card, span) else {
+            continue;
+        };
+        let Some(at) = cast_receipt_at_v1(state, card, spell.item, span.start_event) else {
+            continue;
+        };
+        links.extend([(at, card), (span.start_event, card)]);
+        if let Some(entry) = path.get(1) {
+            if spell.entry_history_index == u64::try_from(entry.start_event).ok() {
+                links.push((entry.start_event, card));
+            }
+        }
+    }
+    links
 }
 
 /// Show and Tell, Animate Dead and Reanimate targeting a Metamorph prove
@@ -4148,6 +4193,7 @@ fn export_canonical(
         records
             .waiting
             .extend(live_cast_receipts_v1(state, &projection));
+        records.followed.extend(circle_links_v1(state, &projection));
         let metamorphs = uncast_metamorphs_v1(&export)?;
         ability_record_links_v1(&export, &metamorphs, &mut records)?;
         uncast_metamorph_links_v1(&export, &metamorphs, &mut records);
