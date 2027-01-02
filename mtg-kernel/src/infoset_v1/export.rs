@@ -867,15 +867,44 @@ fn uncertain_returns_v1(
     }
     if let Some(returns) = unmatched_returns_v1(input, projection, evidence) {
         let withdrawn = |name: &str| returns.iter().any(|(&d, &n)| n > 0 && card_name(d) == name);
-        departures.retain(|&name, _| withdrawn(name));
+        // A departure before the first reveal cannot be a recast of a
+        // withdrawn copy. The note and departure use the same stream clock.
+        let first_reveal = |name: &str| {
+            projection
+                .first_hand_reveals
+                .iter()
+                .find_map(|&(at, d)| (card_name(d) == name).then_some(at))
+                .unwrap_or(usize::MAX)
+        };
+        departures.retain(|&name, left| withdrawn(name) && first_reveal(name) < *left);
         names.retain(|name| departures.contains_key(name));
+        if names.is_empty() {
+            return Ok(names);
+        }
+        // Two withdrawn spells can start unordered spans together. Checking
+        // the actual tie would reveal which copy left the opponent's hand.
+        // Only the transcript distinguishes withdrawals from ordinary reveals.
+        let repeated = returns.iter().any(|(&def, &count)| {
+            let name = card_name(def);
+            let first = first_reveal(name);
+            let mut left = projection
+                .departures
+                .iter()
+                .filter(|&&(at, d)| first < at && card_name(d) == name);
+            count > 1 && names.contains(name) && left.nth(1).is_some()
+        });
+        if departures.len() > 1 || repeated {
+            return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
+        }
+        // Even one withdrawal changes the history link of the copy used.
+        // Refuse before an unrelated failed cast can make just that copy
+        // tie in tracked_order and give the viewer a different reason.
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            "a withdrawn cast makes the history of equal cards ambiguous",
+        ));
     }
-    // Two withdrawn spells can start unordered spans together. Checking
-    // the actual tie would reveal which copy left the opponent's hand.
-    // Decide by public names before looking at any of their saved rows.
-    if !names.is_empty() && departures.len() > 1 {
-        return Err(refuse(RefusalCodeV1::R2, R2_ORDER_DETAIL_V1));
-    }
+    // Without a transcript keep the existing guard on saved rows.
     names.retain(|&name| {
         let left = departures[name];
         projection
@@ -896,9 +925,11 @@ fn unmatched_returns_v1(
     // Without a transcript we cannot rule out a withdrawal.
     let mut returns = match evidence {
         Some(proof) => proof.stack_returns.clone(),
-        None => reveal_evidence_v4(input, RevealSourceV4::State)
-            .ok()?
-            .stack_returns,
+        None => {
+            reveal_evidence_v4(input, RevealSourceV4::State)
+                .ok()?
+                .stack_returns
+        }
     };
     if returns.is_empty() {
         return Some(returns);
@@ -922,7 +953,10 @@ fn unmatched_returns_v1(
         if card.owner != input.viewer.opponent() || !card.is_physical_card() {
             continue;
         }
-        if let Some(count) = returns.get_mut(&own_card_v1(input.state, *object)) {
+        // The reducer uses the first definition with this exact public name.
+        let name = card_name(own_card_v1(input.state, *object));
+        let printing = crate::card_def::card_id_by_name(name);
+        if let Some(count) = printing.and_then(|def| returns.get_mut(&def)) {
             *count = count.saturating_sub(1);
         }
     }
@@ -2572,8 +2606,11 @@ fn curie_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     use crate::standard_cards_v1::StandardOpV1;
     let mut links = Vec::new();
     let history = &state.engine.event_history;
-    let stack = waiting_rows_v1(state)
-        .filter_map(|row| row.inline_effect.as_ref().zip(row.v4.ability_source_contract));
+    let stack = waiting_rows_v1(state).filter_map(|row| {
+        row.inline_effect
+            .as_ref()
+            .zip(row.v4.ability_source_contract)
+    });
     let queued = crate::engine::queued_triggers_v1(state)
         .filter_map(|t| t.source_contract.map(|source| (&t.effect, source)));
     for (effect, source) in stack.chain(queued) {
@@ -2593,7 +2630,10 @@ fn curie_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
             let E::EternalOwnedDrawV1 { journal } = event else {
                 continue;
             };
-            let JournalV1::CurieDeparture { at, source: old, .. } = **journal else {
+            let JournalV1::CurieDeparture {
+                at, source: old, ..
+            } = **journal
+            else {
                 continue;
             };
             if at > *combat_at
@@ -3060,7 +3100,10 @@ fn replay_entry_choice(
     }
     advance_until_decision(state);
     for _ in 0..2 {
-        let current = &state.engine.linked_aura_operation_v1.pending_meddling_mage_v1;
+        let current = &state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1;
         let Some(GeneralChoiceV36::ShowAndTellV1 { choice, .. }) =
             current.as_ref().map(|p| &p.choice)
         else {
@@ -3316,6 +3359,10 @@ fn export_canonical(
     } else if visibility_v2 {
         public_producer_returns(input, &mut projection);
     }
+    // Decide from public names before checking spans or generation counts.
+    // A withdrawn copy on top of the library can be two moves ahead of
+    // the walk. Reporting that discrepancy would identify the copy.
+    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref())?;
     // Version 1 refuses all these games, with or without equal cards.
     if visibility_v2
         && (copy_record_field_v1(state).is_some()
@@ -3497,7 +3544,6 @@ fn export_canonical(
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
-    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref())?;
     // The choice row may be replaced on a second cast. Refuse an
     // unresolved rollback even when only the replacement row survives:
     // its extra span would otherwise identify the copy in the history.

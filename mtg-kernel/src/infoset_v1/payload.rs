@@ -66,7 +66,11 @@ fn reveal_hand_v4(state: &GameState, viewer: PlayerId) -> Option<Vec<RevealHandM
 /// viewer's announced card, if any. No private menu supplies a hand fact.
 fn public_show_answer(state: &GameState, viewer: PlayerId) -> Result<Option<u16>, String> {
     use crate::linked_aura_operation_v1::{self as linked, GeneralAnswerV36, GeneralChoiceV36};
-    let Some(pending) = &state.engine.linked_aura_operation_v1.pending_meddling_mage_v1 else {
+    let Some(pending) = &state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+    else {
         return Ok(None);
     };
     if !matches!(&pending.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. }
