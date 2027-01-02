@@ -95,6 +95,106 @@ fn check_mana(state: &GameState, land: ObjectId, choices: &[ManaColor]) {
     }
 }
 
+const ACADEMY: &str = "Ni'Var Science Academy";
+
+fn academy_board(others: usize) -> GameState {
+    let mut state = ready();
+    for _ in 0..others {
+        put(&mut state, P0, "Island", Zone::Battlefield);
+    }
+    put(&mut state, P1, "Plains", Zone::Battlefield);
+    put(&mut state, P1, "Plains", Zone::Battlefield);
+    state
+}
+
+#[test]
+fn academy_counts_only_other_lands_you_control_and_skips_tapped_entries() {
+    for others in 0..2 {
+        let mut state = academy_board(others);
+        let land = play(&mut state, ACADEMY);
+        assert!(state.objects.get(land).tapped);
+        priority(&mut state);
+        assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
+        assert!(engine::step(&mut state, Action::ActivateManaAbility(land)).is_err());
+    }
+}
+
+#[test]
+fn academy_without_creatures_requires_surveil_and_offers_both_outcomes() {
+    for bin in [false, true] {
+        let mut state = academy_board(2);
+        let top = state.players[0].library[0];
+        let land = play(&mut state, ACADEMY);
+        assert!(!state.objects.get(land).tapped);
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseTriggerMode { player: P0, source, mode_count: 2, legal_modes }
+                if source == land && legal_modes == [1]
+        ));
+        assert!(engine::step(&mut state.clone(), Action::ChooseTriggerMode(0)).is_err());
+        engine::step(&mut state, Action::ChooseTriggerMode(1)).unwrap();
+        for _ in 0..2 {
+            priority(&mut state);
+            assert!(state.known_library_cards(P0, P0).is_empty());
+            engine::step(&mut state, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseEffectOption { player: P0, source, option_count: 2 } if source == land
+        ));
+        let seen = state.known_library_cards(P0, P0);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].object, top);
+        assert!(state.known_library_cards(P1, P0).is_empty());
+        engine::step(&mut state, Action::ChooseEffectOption(u16::from(bin))).unwrap();
+        resolve(&mut state);
+        assert_eq!(state.players[0].graveyard.contains(&top), bin);
+        assert_eq!(state.players[0].library[0] == top, !bin);
+        assert!(state.known_library_cards(P1, P0).is_empty());
+        check_mana(&state, land, &[U]);
+    }
+}
+
+#[test]
+fn academy_targets_either_players_creature_before_priority_and_grants_flying_for_one_turn() {
+    use mtg_kernel::card_def::Keywords;
+
+    for controller in [P0, P1] {
+        let mut state = academy_board(2);
+        let creature = put(
+            &mut state,
+            controller,
+            "Floodpits Drowner",
+            Zone::Battlefield,
+        );
+        let land = play(&mut state, ACADEMY);
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseTriggerMode { player: P0, source, legal_modes, .. }
+                if source == land && legal_modes == [0, 1]
+        ));
+        engine::step(&mut state, Action::ChooseTriggerMode(0)).unwrap();
+        assert!(matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::ChooseTargets { player: P0, legal_targets, can_finish: false, .. }
+                if legal_targets == [Target::Object(creature)]
+        ));
+        let target = |id| Action::ChooseTarget(Target::Object(id));
+        assert!(engine::step(&mut state.clone(), target(land)).is_err());
+        engine::step(&mut state, target(creature)).unwrap();
+        priority(&mut state);
+        assert_eq!(state.stack.last().map(|row| row.source), Some(land));
+        let flying = |s: &GameState| engine::has_effective_keyword(s, creature, Keywords::FLYING);
+        assert!(!flying(&state));
+        // The land only needs to be untapped when it enters.
+        engine::step(&mut state, Action::ActivateManaAbility(land)).unwrap();
+        resolve(&mut state);
+        assert!(flying(&state));
+        advance_to(&mut state, P1, Step::Main1);
+        assert!(!flying(&state));
+    }
+}
+
 fn slowland(name: &str, colors: [ManaColor; 2]) {
     for others in 0..=3 {
         let mut state = ready();

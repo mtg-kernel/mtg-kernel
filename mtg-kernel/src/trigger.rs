@@ -1272,6 +1272,10 @@ pub fn unselected_trigger_modes(
 ) -> Option<Vec<(TargetSpec, EffectOp)>> {
     let card = crate::card_def::CARD_DEFS.get(card_def as usize)?;
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(modes) = crate::popular_w05_v1::trigger_modes(card.name, effect) {
+        return Some(modes);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(modes) = crate::popular_w01_v1::trigger_modes(card.name, effect) {
         return Some(modes);
     }
@@ -4536,6 +4540,10 @@ pub fn trigger_effect_matches(card_def: u16, effect: &EffectOp) -> bool {
     if crate::eternal_cards_v1::replicate_cost(card.name).is_some()
         && crate::engine::own_spell_copy_snapshot(effect).is_some()
     {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w05_v1::academy_mode_spec(card.name, effect).is_some() {
         return true;
     }
     #[cfg(feature = "eternal-fixtures")]

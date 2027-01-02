@@ -340,3 +340,366 @@ fn popular_postboard_pioneer_casts_and_replays_a_boarded_in_card() {
     }
     panic!("no public session cast the boarded-in Ashiok");
 }
+
+// Two unchanged mainboards from jackmaiorino/spellbench at
+// d9219cf78b1373feaec6671668ae7816a5c144f7, benchmarks/standard-metagame-v1.
+// The original 18 Challenge fixtures and their sideboard rules stay separate.
+mod standard_pair {
+    use super::*;
+    use mtg_kernel::actor_graph_v1::GraphErrorV1;
+    use mtg_kernel::ids::PlayerId;
+    use mtg_kernel::rl_session::{
+        pauper_london_v1::PauperMulliganModeV1, FastActorResponseV1, FastActorSessionV1,
+        RlSessionErrorCode,
+    };
+    use sha2::{Digest, Sha256};
+
+    const SEED: u64 = 0x1886_2026_1227;
+    const DECK_IDS: [&str; 2] = [
+        "sha256:98e845867b868f33ca69944bd724caf3ae7120e837399e030957c093f2387c82",
+        "sha256:9e8c29b29675930b61727a01ad476da4d3c06c27438663a1b28c17f462b5cfc3",
+    ];
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Representative {
+        name: String,
+        decklist: Vec<CustomCardCountV1>,
+    }
+
+    fn pair() -> [CustomDeckV1; 2] {
+        let lists: [Representative; 2] =
+            serde_json::from_str(include_str!("popular_standard_pair_v1.json")).unwrap();
+        assert_eq!(lists[0].name, "4c Control");
+        assert_eq!(lists[1].name, "Dimir Midrange");
+        for (list, expected) in lists.iter().zip(DECK_IDS) {
+            // Spellbench deck_id hashes canonical count/name rows. Require the
+            // actual import order too, instead of sorting a modified fixture.
+            assert!(list.decklist.windows(2).all(|w| w[0].name < w[1].name));
+            let rows: Vec<_> = list
+                .decklist
+                .iter()
+                .map(|row| serde_json::json!({"count": row.count, "name": row.name}))
+                .collect();
+            let digest = Sha256::digest(serde_json::to_vec(&rows).unwrap());
+            assert_eq!(format!("sha256:{digest:x}"), expected, "{}", list.name);
+        }
+        lists.map(|list| CustomDeckV1 {
+            cards: list.decklist,
+            companion: None,
+        })
+    }
+
+    fn mainboards() -> [Vec<u16>; 2] {
+        pair().map(|deck| {
+            let ids = deck.resolve().unwrap();
+            assert_eq!(ids.len(), 60);
+            preflight_fully_supported_deck(&ids).unwrap();
+            let names = ids.iter().map(|&id| CARD_DEFS[id as usize].name);
+            let expected = deck
+                .cards
+                .iter()
+                .flat_map(|row| std::iter::repeat_n(row.name.as_str(), row.count as usize));
+            assert!(names.eq(expected));
+            ids
+        })
+    }
+
+    #[test]
+    fn exact_mainboards_import_without_substitutions() {
+        let academy = card_id_by_name("Ni'Var Science Academy").unwrap();
+        let [control, dimir] = mainboards();
+        assert!(!control.contains(&academy));
+        assert_eq!(dimir.iter().filter(|&&id| id == academy).count(), 1);
+    }
+
+    #[test]
+    fn both_seat_orders_finish_and_replay_in_public_sessions() {
+        let mut decks = pair();
+        for order in ["4c/Dimir", "Dimir/4c"] {
+            let play = || play_with_outside(decks.clone(), None, SEED, Policy::Ranked);
+            let game = play();
+            let replay = play();
+            assert_eq!(game.transcript_sha256, replay.transcript_sha256, "{order}");
+            assert_eq!(game.winner, replay.winner, "{order}");
+            println!(
+                "{order} seed={SEED} transcript_sha256={}",
+                game.transcript_sha256
+            );
+            decks.swap(0, 1);
+        }
+    }
+
+    // Probe just the ordinary opening priority menu. This does not qualify
+    // London choices or later triggers for the bounded direct graph profile.
+    #[test]
+    fn opening_graph_preserves_the_legal_menu_for_either_starter() {
+        for starter in [PlayerId::P0, PlayerId::P1] {
+            let mut actor = FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_v1(
+                1886,
+                SEED,
+                65536,
+                131072,
+                DECK_IDS.map(String::from),
+                mainboards(),
+                starter,
+            )
+            .unwrap();
+            let FastActorResponseV1::Decision(d) = actor.current_response() else {
+                panic!("missing opening decision for {starter:?}");
+            };
+            let before = actor.diagnostic_state_hash();
+            let graph = actor.actor_graph_v1(d).unwrap();
+            let actions = actor.diagnostic_current_action_semantics().unwrap();
+            assert!(!actions.is_empty());
+            assert_eq!(actions.len(), d.legal_action_count as usize);
+            assert_eq!(graph.live_rows.len(), actions.len());
+            let unique: BTreeSet<_> = graph.live_rows.iter().collect();
+            assert_eq!(unique.len(), actions.len());
+
+            let mut stale = d;
+            stale.step += 1;
+            assert_eq!(
+                actor.actor_graph_v1(stale),
+                Err(GraphErrorV1::InvalidDecision)
+            );
+            let error = actor
+                .step(d.episode_id, d.step, d.legal_action_count)
+                .unwrap_err();
+            assert_eq!(error.code, RlSessionErrorCode::SelectedIndexOutOfRange);
+            assert_eq!(actor.diagnostic_state_hash(), before);
+            assert_eq!(actor.actor_graph_v1(d).unwrap(), graph);
+            // The session takes original menu indices, never graph node IDs.
+            for index in 0..d.legal_action_count {
+                let mut probe = actor.clone();
+                let next = probe.step(d.episode_id, d.step, index).unwrap();
+                assert!(matches!(next, FastActorResponseV1::Decision(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_graph_refuses_the_live_london_menu_without_answering_it() {
+        use mtg_kernel::rl::{ActionSemanticV1, PlayerSeatV1};
+
+        for starter in [PlayerId::P0, PlayerId::P1] {
+            let actor = FastActorSessionV1::reset_pauper_london_v1(
+                1886,
+                SEED,
+                65536,
+                131072,
+                DECK_IDS.map(String::from),
+                mainboards(),
+                starter,
+                [PauperMulliganModeV1::Learned; 2],
+            )
+            .unwrap();
+            let response = actor.current_response();
+            let FastActorResponseV1::Decision(d) = response else {
+                panic!("missing London decision for {starter:?}");
+            };
+            assert!(actor.pauper_london_pending_v1());
+            let actions = actor.diagnostic_current_action_semantics().unwrap();
+            assert_eq!(actions.len(), 2);
+            assert_eq!(d.acting_player, PlayerSeatV1::from(starter));
+            for mulligan in [false, true] {
+                assert!(actions.contains(&ActionSemanticV1::ChooseLondonMulligan {
+                    actor: d.acting_player,
+                    mulligan_count: 0,
+                    mulligan,
+                }));
+            }
+            let before = actor.diagnostic_state_hash();
+            assert_eq!(
+                actor.actor_graph_v1(d),
+                Err(GraphErrorV1::UnsupportedObservation)
+            );
+            assert_eq!(actor.current_response(), response);
+            assert_eq!(actor.diagnostic_state_hash(), before);
+        }
+    }
+
+    // Original sideboards accompany the Spellbench mainboards only at
+    // registration. The ordinary expanded game-one reset uses the registered
+    // mainboards in canonical card-ID order, without an outside-the-game pool.
+    const SIDEBOARDS: [&[(&str, usize)]; 2] = [
+        // 4c Control (game one, no substitutions), https://www.mtggoldfish.com/deck/download/8081953
+        &[
+            ("Ancient Vendetta", 1),
+            ("Day of Judgment", 2),
+            ("Emeritus of Ideation", 2),
+            ("Flashfreeze", 2),
+            ("Negate", 2),
+            ("Outrageous Robbery", 1),
+            ("Spell Snare", 2),
+            ("Strategic Betrayal", 2),
+            ("Thor, God of Thunder", 1),
+        ],
+        // Dimir Midrange (game one, no substitutions), https://www.mtggoldfish.com/deck/download/8072943
+        &[
+            ("Annul", 2),
+            ("Day of Black Sun", 2),
+            ("Disdainful Stroke", 2),
+            ("Duress", 3),
+            ("Flashfreeze", 1),
+            ("Requiting Hex", 1),
+            ("Shoot the Sheriff", 1),
+            ("Spell Snare", 1),
+            ("Strategic Betrayal", 1),
+            ("Tishana's Tidebinder", 1),
+        ],
+    ];
+
+    fn registered_mains() -> [Vec<u16>; 2] {
+        use mtg_kernel::sideboard::RegisteredDeckV1;
+
+        let mut mains = mainboards().into_iter();
+        std::array::from_fn(|i| {
+            let side = SIDEBOARDS[i]
+                .iter()
+                .flat_map(|&(name, count)| {
+                    let id = card_id_by_name(name).unwrap_or_else(|| panic!("missing {name}"));
+                    assert_eq!(CARD_DEFS[id as usize].name, name);
+                    std::iter::repeat_n(id, count)
+                })
+                .collect();
+            let deck =
+                RegisteredDeckV1::new_executable_v1(DECK_IDS[i], mains.next().unwrap(), side)
+                    .unwrap();
+            let registered = deck.registered_configuration();
+            assert_eq!(registered.sideboard().len(), 15);
+            registered.mainboard().to_vec()
+        })
+    }
+
+    // Deterministic menu policy for exercising the live interface. Choose
+    // one mulligan per seat so every replay includes real bottom decisions.
+    fn rank(action: &mtg_kernel::rl::ActionSemanticV1) -> u8 {
+        use mtg_kernel::rl::ActionSemanticV1 as A;
+
+        match action {
+            A::ChooseLondonMulligan {
+                mulligan,
+                mulligan_count,
+                ..
+            } => u8::from(*mulligan != (*mulligan_count == 0)),
+            A::ChooseLondonBottom { .. } | A::PlayLand { .. } => 0,
+            A::CastSpell { .. } => 1,
+            A::ChooseAttackerInclusion { include: true, .. }
+            | A::ChooseBlockerInclusion { include: true, .. } => 2,
+            A::ChooseCombatDamageRange {
+                upper_half: false, ..
+            } => 3,
+            A::Pass { .. } => 10,
+            A::ActivateManaAbility { .. } | A::ActivateAbility { .. } => 11,
+            _ => 5,
+        }
+    }
+
+    #[test]
+    fn game_one_replays_london_and_every_live_menu_in_both_seat_orders() {
+        use mtg_kernel::rl::{ActionSemanticV1, TerminalSafeCodeV2};
+
+        let mut boards = registered_mains();
+        let mut ids = DECK_IDS;
+        for order in ["4c/Dimir", "Dimir/4c"] {
+            let start = || {
+                FastActorSessionV1::reset_pauper_london_v1(
+                    1,
+                    SEED,
+                    65536,
+                    131072,
+                    ids.map(String::from),
+                    boards.clone(),
+                    PlayerId::P0,
+                    [PauperMulliganModeV1::Learned; 2],
+                )
+                .unwrap()
+            };
+            let (mut live, mut replay) = (start(), start());
+            let mut transcript = Sha256::new();
+            let mut steps = 0;
+            let mut casts = [0; 2];
+            let mut first_restricted = None;
+            let mut first_emblem = None;
+            let terminal = loop {
+                let response = live.current_response();
+                assert_eq!(response, replay.current_response(), "{order} step {steps}");
+                assert_eq!(
+                    live.diagnostic_state_hash(),
+                    replay.diagnostic_state_hash(),
+                    "{order} step {steps}"
+                );
+                let d = match response {
+                    FastActorResponseV1::Terminal(end) => break end,
+                    FastActorResponseV1::Decision(d) => d,
+                };
+                assert_eq!(d.step, steps);
+                let actions = live.diagnostic_current_action_semantics().unwrap();
+                assert_eq!(actions.len(), d.legal_action_count as usize);
+                assert_eq!(
+                    actions,
+                    replay.diagnostic_current_action_semantics().unwrap()
+                );
+                let index = actions
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, a)| rank(a))
+                    .unwrap()
+                    .0;
+                if let ActionSemanticV1::CastSpell { actor, .. } = &actions[index] {
+                    casts[*actor as usize] += 1;
+                }
+                // Record possible scorer incompatibilities for diagnosis only.
+                // Neither marker participates in selecting a menu index.
+                let state = live.game_state();
+                if state
+                    .players
+                    .iter()
+                    .any(|p| !p.restricted_mana_pool.is_empty())
+                {
+                    first_restricted.get_or_insert(steps);
+                }
+                if first_emblem.is_none()
+                    && state.standard_v1.as_ref().is_some_and(|s| {
+                        serde_json::to_value(s)
+                            .unwrap()
+                            .get("ninja_emblems")
+                            .is_some()
+                    })
+                {
+                    first_emblem = Some(steps);
+                }
+                transcript.update(
+                    serde_json::to_vec(&(steps, d.acting_player, &actions, index)).unwrap(),
+                );
+                for session in [&mut live, &mut replay] {
+                    session.step(d.episode_id, steps, index as u32).unwrap();
+                }
+                steps += 1;
+            };
+            assert_eq!(
+                terminal.terminal_code,
+                TerminalSafeCodeV2::NaturalGameOver,
+                "{order}: {terminal:?}"
+            );
+            assert_eq!(terminal.policy_step_count, steps);
+            assert!(casts.iter().all(|&n| n > 0), "{order}: {casts:?}");
+            let opening = live.pauper_opening_record_v1().unwrap();
+            assert_eq!(Some(opening), replay.pauper_opening_record_v1());
+            for seat in &opening.seats {
+                assert_eq!(seat.mode, PauperMulliganModeV1::Learned);
+                assert_eq!(seat.mulligans_taken, 1);
+                assert_eq!(seat.kept_hand_size, 6);
+                assert_eq!(seat.exposed_pregame_decisions, 3);
+                assert!(!seat.forced_zero_card_keep);
+            }
+            println!(
+                "{order} London seed={SEED} steps={steps} casts={casts:?} first_restricted={first_restricted:?} first_emblem={first_emblem:?} menu_sha256={:x}",
+                transcript.finalize()
+            );
+            boards.swap(0, 1);
+            ids.swap(0, 1);
+        }
+    }
+}
