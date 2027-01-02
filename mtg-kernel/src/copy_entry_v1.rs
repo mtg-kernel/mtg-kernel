@@ -1336,6 +1336,13 @@ pub(crate) fn face_down_copy_values(
     Some(CopiableValuesV1::plain(face_down_form()?))
 }
 
+/// What a copy of the battlefield permanent `object` is, face down or face up.
+/// `None` for a disguised one, unless the catalog has a form for it.
+pub(crate) fn copied_values(state: &GameState, object: ObjectId) -> Option<CopiableValuesV1> {
+    face_down_copy_values(state, object)
+        .or_else(|| capture_battlefield_copiable_values(state, object))
+}
+
 /// The public contract of a permanent that can be copied. It doesn't disclose
 /// the card of a face-down one (CR 708.2).
 pub(crate) fn donor_contract(state: &GameState, object: ObjectId) -> AbilitySourceContractV4 {
@@ -1360,6 +1367,8 @@ pub(crate) fn form_was_copied_from(state: &GameState, link: ObjectLinkV4) -> boo
             CommittedEvent::CopyEntryProvenanceV1 { journal } => matches!(
                 journal.as_ref(),
                 ProvenanceV1::EntryCopyApplied { donor, values, .. }
+                | ProvenanceV1::SaheeliApplied { model: donor, values, .. }
+                | ProvenanceV1::TokenCopyCreated { donor, values, .. }
                     if *donor == link && is_face_down_form(values.card_def)
             ),
             CommittedEvent::MeddlingMageEntryV1 { journal } => matches!(

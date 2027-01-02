@@ -1042,9 +1042,7 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         EntryCopyKind::FrozenCreature => unreachable!("frozen offer already consumed"),
         EntryCopyKind::PhantasmalImage => {
             let chosen_link = live_link(state, chosen);
-            let Some(values) = crate::copy_entry_v1::face_down_copy_values(state, chosen)
-                .or_else(|| capture_battlefield_copiable_values(state, chosen))
-            else {
+            let Some(values) = crate::copy_entry_v1::copied_values(state, chosen) else {
                 return Ok(true);
             };
             let mut mods = values.mods;
@@ -1875,7 +1873,7 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     if !t0_legal || !t1_legal {
         return;
     }
-    let Some(values) = capture_battlefield_copiable_values(state, copied_perm) else {
+    let Some(values) = crate::copy_entry_v1::copied_values(state, copied_perm) else {
         return;
     };
     let host_link = live_link(state, target_artifact);
@@ -2024,7 +2022,7 @@ fn try_execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         C8bOpV1::SpringheartPayAndCopyV1 { host } => {
             let paid = crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::G], 1, state)?;
             let created = if paid && link_live_in(state, *host, Zone::Battlefield) {
-                if let Some(values) = capture_battlefield_copiable_values(state, host.object) {
+                if let Some(values) = crate::copy_entry_v1::copied_values(state, host.object) {
                     let producer = ctx
                         .ability_source_contract
                         .unwrap_or_else(|| AbilitySourceContractV4::capture(state, ctx.source));
