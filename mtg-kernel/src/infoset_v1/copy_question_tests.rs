@@ -216,6 +216,7 @@ fn wait_for_spell(game: &mut GameState, me: PlayerId, route: &str) {
         FLASH => &BLUE,
         BREACH => &[(ManaColor::R, 1), (ManaColor::C, 4)],
         TINKER => {
+            // Tinker's only artifact is sacrificed automatically.
             let mox = in_hand(game, me, MOX);
             put(game, mox, Zone::Battlefield);
             &THREE
@@ -225,10 +226,6 @@ fn wait_for_spell(game: &mut GameState, me: PlayerId, route: &str) {
     float(game, me, mana);
     float(game, me.opponent(), &[(ManaColor::R, 1)]);
     act(game, Action::CastSpell(spell)).unwrap();
-    if route == TINKER {
-        let mox = game.players[me.index()].battlefield[0];
-        act(game, Action::ChooseCostTarget(mox)).unwrap();
-    }
     if route == FLASH {
         // Pay for the Elves after copying them.
         float(game, me, &[(ManaColor::G, 1)]);
