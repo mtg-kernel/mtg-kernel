@@ -381,6 +381,19 @@ fn check_mox_discard_exports(
         for viewer in [actor, actor.opponent()] {
             let input = token_input(&answered, viewer, lists);
             for (mode, export) in EXPORT_MODES {
+                // The entry refusal is gone. As with other effect discards,
+                // v1 cannot export the paid land's row until the next turn.
+                if mode == "v1" && index != 0 {
+                    assert_eq!(
+                        export(&input).unwrap_err(),
+                        ExportErrorV1::refuse(
+                            RefusalCodeV1::R2,
+                            "an unregistered tuple holds an object and numbers under `resolution_effect_discards`",
+                        ),
+                        "{mode} {actor:?} {viewer:?} answer {index}"
+                    );
+                    continue;
+                }
                 export(&input).unwrap_or_else(|e| {
                     panic!("{mode} {actor:?} {viewer:?} answer {index}: {e:?}")
                 });
