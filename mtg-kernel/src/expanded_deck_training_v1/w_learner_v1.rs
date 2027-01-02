@@ -661,6 +661,7 @@ fn prepare_w_update_groups_v1<'a>(
                     max_groups,
                     training_math,
                     ordered_update_preparation::replay_other_seat_rows_cached_v1(),
+                    &[],
                 )
             {
                 if !prepared.groups.is_empty() {

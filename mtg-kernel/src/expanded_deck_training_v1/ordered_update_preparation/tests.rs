@@ -75,7 +75,7 @@ fn paired_substeps(t: &mut ExpandedTrajectoryV1) {
     validate_trajectory(t).unwrap();
 }
 
-fn group_bytes(groups: &[LearnerTensorGroupV1<'_>]) -> Vec<u8> {
+pub(super) fn group_bytes(groups: &[LearnerTensorGroupV1<'_>]) -> Vec<u8> {
     let rows: Vec<_> = groups
         .iter()
         .map(|(reward, episode_ordinal, rows)| {
@@ -342,6 +342,7 @@ fn deferring_preparation_replays_and_counts_only_the_other_rows() {
                 other_forwards: Some(&other_forwards),
                 other_row_cache: false,
             },
+            &[],
             |_| panic!("the current source reuses the learner"),
         )
         .map(|prepared| (group_bytes(&prepared.groups), prepared.telemetry));
@@ -1032,6 +1033,7 @@ fn seat_row_caches_lru_and_deferred_cached_replay_match_reference() {
                 other_forwards: None,
                 other_row_cache,
             },
+            &[],
             |_| panic!("the current source reuses the learner"),
         )
         .unwrap();

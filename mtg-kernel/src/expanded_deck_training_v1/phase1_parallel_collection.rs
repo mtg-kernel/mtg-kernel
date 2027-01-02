@@ -3,11 +3,12 @@
 //! state. Only work indices are shared. Published trajectories and the learner
 //! update keep the original schedule order, regardless of completion order.
 
+use super::ordered_update_preparation::FinishedGamesV1;
 use super::*;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -67,9 +68,12 @@ where
     I: Fn() + Sync,
 {
     let schedule: Vec<usize> = (0..job_count).collect();
-    ordered_parallel_jobs_scheduled_v1(contexts, &schedule, work, on_idle)
+    ordered_parallel_jobs_scheduled_v1(contexts, &schedule, work, |_, _| on_idle())
 }
 
+/// [`ordered_parallel_jobs_v1`] in `schedule`'s order. `on_idle` also gets the
+/// worker's context and whether a job of another worker still runs: once none
+/// does, only the idle work itself would keep the caller waiting.
 pub(super) fn ordered_parallel_jobs_scheduled_v1<W, T, F, I>(
     contexts: Vec<W>,
     schedule: &[usize],
@@ -80,7 +84,7 @@ where
     W: Send,
     T: Send,
     F: Fn(&mut W, usize) -> Result<T, String> + Sync,
-    I: Fn() + Sync,
+    I: Fn(&mut W, &dyn Fn() -> bool) + Sync,
 {
     let job_count = schedule.len();
     ensure(
@@ -88,12 +92,14 @@ where
         "invalid parallel job dimensions",
     )?;
     let next = AtomicUsize::new(0);
+    let unfinished = AtomicUsize::new(job_count);
     let cancelled = AtomicBool::new(false);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(contexts.len());
         let mut failure = None;
         for (worker, context) in contexts.into_iter().enumerate() {
             let next = &next;
+            let unfinished = &unfinished;
             let cancelled = &cancelled;
             let work = &work;
             let on_idle = &on_idle;
@@ -111,21 +117,28 @@ where
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]
-                    let _gpu = crate::gpu_exact_v1::service::enter_collector_v1();
+                    let gpu = crate::gpu_exact_v1::service::enter_collector_v1();
                     let mut results = Vec::new();
                     let mut busy_seconds = 0.0;
                     let mut episode_seconds = Vec::new();
                     while !cancelled.load(Ordering::Acquire) {
                         let slot = next.fetch_add(1, Ordering::Relaxed);
                         if slot >= job_count || cancelled.load(Ordering::Acquire) {
+                            // Idle work is no policy forward of a game.
+                            #[cfg(feature = "gpu-exact-v1")]
+                            drop(gpu);
                             if slot >= job_count {
-                                on_idle();
+                                on_idle(&mut context, &|| {
+                                    unfinished.load(Ordering::Acquire) > 0
+                                        && !cancelled.load(Ordering::Acquire)
+                                });
                             }
                             break;
                         }
                         let index = schedule[slot];
                         let started = Instant::now();
                         let result = catch_unwind(AssertUnwindSafe(|| work(&mut context, index)));
+                        unfinished.fetch_sub(1, Ordering::Release);
                         let seconds = started.elapsed().as_secs_f64();
                         busy_seconds += seconds;
                         episode_seconds.push((index, seconds));
@@ -360,6 +373,7 @@ pub(super) fn collect_parallel_v1(
         });
     }
     let ledger: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
+    let finished = FinishedGamesV1::new_v1(&learner);
     let collection_result = ordered_parallel_jobs_scheduled_v1(
         contexts,
         &schedule,
@@ -430,7 +444,13 @@ pub(super) fn collect_parallel_v1(
             let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
             let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
             let pin = publish_json_shared_v1(&output_directory, &name, &bytes)?;
-            trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+            let trajectory = Arc::new(trajectory);
+            trajectory_parse_ahead_v1::offer_serialized_v1(
+                &pin.sha256,
+                bytes,
+                Arc::clone(&trajectory),
+            )?;
+            finished.add_v1(&pin.sha256, &trajectory);
             let ex1_pin = ex1_record
                 .map(|record| {
                     let ex1_name = format!("ex1-{index:04}.json");
@@ -442,7 +462,10 @@ pub(super) fn collect_parallel_v1(
                 .transpose()?;
             Ok((pin, ex1_pin, uniform))
         },
-        trajectory_parse_ahead_v1::start_helper_v1,
+        |collector, playing| {
+            trajectory_parse_ahead_v1::start_helper_v1();
+            finished.check_while_v1(&collector.policy, &collector.opponent_cache, playing);
+        },
     );
     let mut ledger_entries = ledger
         .into_inner()
@@ -610,6 +633,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
     let non_natural: Mutex<Vec<NonNaturalLedgerEntryV1>> = Mutex::new(Vec::new());
     let void_entries = Mutex::new(Vec::new());
     let failures: Mutex<BTreeMap<usize, SlotFailureV1>> = Mutex::new(BTreeMap::new());
+    let finished = FinishedGamesV1::new_v1(learner);
     // Each worker keeps a pristine fork to replace its policies after a panic.
     let workers_state = contexts
         .into_iter()
@@ -744,7 +768,13 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     let raw_bytes = serialize_trajectory_v1(&name, &trajectory, trajectory_format)?;
                     let bytes = std::sync::Arc::new(record_envelope.seal_owned_v1(raw_bytes)?);
                     let pin = publish_json_shared_v1(output_directory, &name, &bytes)?;
-                    trajectory_parse_ahead_v1::offer_serialized_v1(&pin.sha256, bytes, trajectory)?;
+                    let trajectory = Arc::new(trajectory);
+                    trajectory_parse_ahead_v1::offer_serialized_v1(
+                        &pin.sha256,
+                        bytes,
+                        Arc::clone(&trajectory),
+                    )?;
+                    finished.add_v1(&pin.sha256, &trajectory);
                     Ok(pin)
                 };
                 publish().map_err(fatal)
@@ -772,7 +802,11 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 }
             }
         },
-        trajectory_parse_ahead_v1::start_helper_v1,
+        |worker, playing| {
+            trajectory_parse_ahead_v1::start_helper_v1();
+            let collector = &worker.collector;
+            finished.check_while_v1(&collector.policy, &collector.opponent_cache, playing);
+        },
     );
     let mut non_natural = non_natural
         .into_inner()
@@ -936,6 +970,37 @@ mod tests {
             40
         );
         assert!(timings.iter().all(|t| t.completed_episodes >= 1));
+    }
+
+    /// Idle work learns whether another worker's job still runs: true while
+    /// one does, false once the last has ended or the run is cancelled.
+    #[test]
+    fn idle_work_sees_whether_a_job_still_runs() {
+        for fails in [false, true] {
+            let idle_started = AtomicBool::new(false);
+            let seen = Mutex::new(Vec::new());
+            let result = ordered_parallel_jobs_scheduled_v1(
+                vec![(); 2],
+                &[0, 1],
+                |_, index| {
+                    // The second job ends only after the other worker went idle.
+                    while index == 1 && !idle_started.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                    ensure(!(fails && index == 1), "deliberate failure")
+                },
+                |_, playing| {
+                    seen.lock().unwrap().push(playing());
+                    idle_started.store(true, Ordering::SeqCst);
+                    while playing() {
+                        thread::yield_now();
+                    }
+                },
+            );
+            assert_eq!(result.is_err(), fails);
+            let seen = seen.into_inner().unwrap();
+            assert_eq!(seen, if fails { vec![true] } else { vec![true, false] });
+        }
     }
 
     #[test]
@@ -1176,6 +1241,152 @@ mod tests {
             trajectory_parse_ahead_v1::served_for_test_v1(&pins[1].sha256),
             [false, true]
         );
+    }
+
+    /// A parallel collection checks its finished games on idle workers, and an
+    /// update over checked games writes the checkpoint and the receipt, apart
+    /// from its times, of an update that replays every decision itself. Which
+    /// decisions the update left out shows on changed stored bits.
+    #[test]
+    fn games_checked_while_others_play_give_the_update_of_unchecked_games() {
+        let run = thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(checked_games_update_body_v1)
+            .unwrap();
+        if let Err(payload) = run.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn checked_games_update_body_v1() {
+        use super::super::ordered_update_preparation::{
+            take_passed_games_v1, PassedGameV1, DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
+            DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
+        };
+        const NOT_REPRODUCED: &str = "stored tensor does not reproduce rollout outputs";
+        // The worker with the last game waits until the other, which has none
+        // left, has checked the finished ones.
+        FinishedGamesV1::hold_next_for_test_v1(5);
+        let (root, pins) = collect_parallel_for_parse_ahead_test_v1("checked-games");
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(root.join("collect/collection.json")).unwrap())
+                .unwrap();
+        let source: ExpandedModelSourceV1 =
+            serde_json::from_value(receipt["source"].clone()).unwrap();
+        let state = receipt["behavior_state_sha256"].as_str().unwrap();
+        let games: Vec<Arc<ExpandedTrajectoryV1>> = pins
+            .iter()
+            .map(|pin| Arc::new(serde_json::from_slice(&fs::read(&pin.path).unwrap()).unwrap()))
+            .collect();
+        let whole = take_passed_games_v1(&pins, state)
+            .iter()
+            .zip(&games)
+            .filter(|(passed, game)| **passed == [game.decisions.len(); 2])
+            .count();
+        assert!(whole >= 4, "the idle worker checked {whole} whole games");
+
+        let (policy, identity, _) =
+            super::super::load_collection_policy_and_identity_v1(&source, None).unwrap();
+        let learner = ExpandedSeatBehaviorV1 {
+            source: source.clone(),
+            identity,
+        };
+        // Keeps the passes of `games` as those of `files`.
+        let check = |files: &[PinnedFileV1]| {
+            let finished = FinishedGamesV1::new_v1(&learner);
+            for (file, game) in files.iter().zip(&games) {
+                finished.add_v1(&file.sha256, game);
+            }
+            finished.check_while_v1(&policy, &OpponentCacheV1::default(), &|| true);
+        };
+        let update = |name: &str, files: &[PinnedFileV1], loss: ExpandedLossSelectionV1| {
+            let updated = execute_v1(ExpandedTrainingCommandV1::UpdatePrepared {
+                source: source.clone(),
+                trajectories: files.to_vec(),
+                learning_rate: 1e-4,
+                value_coefficient: 0.5,
+                preparation_workers: 2,
+                max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
+                max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
+                output_directory: root.join(format!("update-{name}")),
+                update_backend: ExpandedUpdateBackendV1::Cpu,
+                update_backward_execution: UpdateBackwardExecutionV1::Sequential,
+                line_b: None,
+                training_math: TrainingMathV1::PlatformLibm,
+                loss_selection: loss,
+                record_format: CheckpointRecordFormatV1::default(),
+                record_envelope: RecordEnvelopeV1::None,
+                card_semantics: None,
+            });
+            // The update took the passes out, whether it used them or not.
+            assert!(take_passed_games_v1(files, state)
+                .iter()
+                .all(|game| *game == PassedGameV1::default()));
+            updated
+        };
+        let untimed = |mut receipt: Value| {
+            let strip = |value: &mut Value| {
+                value.as_object_mut().unwrap().retain(|name, _| {
+                    !name.ends_with("_seconds")
+                        && name != "worker_timings"
+                        && name != "gae_phase_profile"
+                });
+            };
+            strip(&mut receipt);
+            strip(&mut receipt["update_preparation"]);
+            // Its hash stays; only the directory differs.
+            receipt["checkpoint"]["path"] = Value::Null;
+            receipt
+        };
+        let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+            gamma: 1.0,
+            lambda: 0.9,
+            entropy_coefficient: 0.0,
+            pregame_advantage: Default::default(),
+        };
+        let terminal = ExpandedLossSelectionV1::TerminalReinforceValueV3;
+        for (name, loss) in [("terminal", terminal), ("gae", gae)] {
+            let unchecked = update(&format!("{name}-unchecked"), &pins, loss).unwrap();
+            check(&pins);
+            let checked = update(&format!("{name}-checked"), &pins, loss).unwrap();
+            assert_eq!(untimed(checked), untimed(unchecked), "{name}");
+        }
+
+        // The equal receipts alone would also fit an update that ignores the
+        // passes. In a file with one changed stored value, the preparation
+        // reports that decision unless a pass covers it. The GAE update leaves
+        // the learner's decisions to its learner step with or without passes.
+        for (name, loss, learner_row) in [
+            ("terminal-other", terminal, false),
+            ("terminal-learner", terminal, true),
+            ("gae-other", gae, false),
+        ] {
+            let mut game = ExpandedTrajectoryV1::clone(&games[0]);
+            let seat = game.episode.learner_seat;
+            let row = game
+                .decisions
+                .iter_mut()
+                .find(|row| (row.actor == seat) == learner_row)
+                .unwrap();
+            row.value ^= 1;
+            let changed = [publish_json(&root, &format!("{name}.json"), &game).unwrap()];
+            let error = update(&format!("{name}-unchecked"), &changed, loss).unwrap_err();
+            assert!(error.contains(NOT_REPRODUCED), "{name}: {error}");
+            check(&changed);
+            match update(&format!("{name}-checked"), &changed, loss) {
+                Ok(receipt) => {
+                    assert!(!learner_row, "the learner step checks its own rows");
+                    // The GAE update's own preparation used the pass, not the
+                    // reference one that takes over when that preparation fails.
+                    let deferred = receipt["update_preparation"]["deferred_learner_rows"].is_u64();
+                    assert_eq!(deferred, name == "gae-other", "{name}");
+                }
+                Err(error) => assert!(
+                    learner_row && !error.contains(NOT_REPRODUCED),
+                    "{name}: {error}"
+                ),
+            }
+        }
     }
 
     /// Current-self episodes on two workers under collection caches that keep

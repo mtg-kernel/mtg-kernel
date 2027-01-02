@@ -4,13 +4,16 @@
 
 use super::*;
 use crate::s_transformer_v1::update_profile_v1 as s_update_profile;
-use crate::sideboard_play_policy_v1::ReplayForwardRowsV1;
+use crate::sideboard_play_policy_v1::{FrozenPlayDecisionScoresV1, ReplayForwardRowsV1};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Instant;
+
+mod finished_games_v1;
+pub(super) use finished_games_v1::{take_passed_games_v1, FinishedGamesV1, PassedGameV1};
 
 const MAX_WORKERS: usize = 32;
 const MAX_OPPONENTS: usize = 32;
@@ -1216,11 +1219,14 @@ pub(super) fn prepare_v1<'a>(
         max_groups,
         training_math,
         ReplayRowCacheV1::Off,
+        &[],
     )
 }
 
 /// [`prepare_v1`] with `row_cache`'s rows replayed through each worker's
-/// exact row cache: the same groups, telemetry and errors.
+/// exact row cache: the same groups, telemetry and errors. Decisions that
+/// `passed` covers (one entry for each game, or none at all) are not replayed
+/// again (`finished_games_v1`).
 #[allow(
     clippy::too_many_arguments,
     reason = "prepare_v1's inputs, the group bound and the row cache choice"
@@ -1234,6 +1240,7 @@ pub(super) fn prepare_with_row_cache_v1<'a>(
     max_groups: usize,
     training_math: TrainingMathV1,
     row_cache: ReplayRowCacheV1,
+    passed: &[PassedGameV1],
 ) -> Result<PreparedGroupsV1<'a>, String> {
     prepare_loading_v1(
         episodes,
@@ -1244,6 +1251,7 @@ pub(super) fn prepare_with_row_cache_v1<'a>(
         max_groups,
         training_math,
         LearnerRowsV1::Replay(row_cache),
+        passed,
     )
 }
 
@@ -1280,6 +1288,7 @@ pub(super) fn prepare_deferring_learner_rows_v1<'a>(
             other_forwards: Some(other_forwards),
             other_row_cache: false,
         },
+        &[],
     )
 }
 
@@ -1289,7 +1298,7 @@ pub(super) fn prepare_deferring_learner_rows_v1<'a>(
 /// When `other_row_cache` is true, opponent rows replay through each worker's
 /// bounded per-opponent exact row cache. On any failure, the caller falls back
 /// to [`prepare_with_row_cache_v1`] so error text and earliest-group precedence
-/// stay identical to the reference.
+/// stay identical to the reference. `passed` as there.
 #[allow(
     clippy::too_many_arguments,
     reason = "prepare_v1's inputs, the group bound, and opponent row caching"
@@ -1303,6 +1312,7 @@ pub(super) fn prepare_deferring_learner_rows_with_cache_v1<'a>(
     max_groups: usize,
     training_math: TrainingMathV1,
     other_row_cache: bool,
+    passed: &[PassedGameV1],
 ) -> Result<PreparedGroupsV1<'a>, String> {
     prepare_loading_v1(
         episodes,
@@ -1316,6 +1326,7 @@ pub(super) fn prepare_deferring_learner_rows_with_cache_v1<'a>(
             other_forwards: None,
             other_row_cache,
         },
+        passed,
     )
 }
 
@@ -1346,6 +1357,7 @@ fn prepare_loading_v1<'a>(
     max_groups: usize,
     training_math: TrainingMathV1,
     learner_rows: LearnerRowsV1<'_>,
+    passed: &[PassedGameV1],
 ) -> Result<PreparedGroupsV1<'a>, String> {
     let mut hits = 0;
     let mut prepared = prepare_counting_v1(
@@ -1356,6 +1368,7 @@ fn prepare_loading_v1<'a>(
         max_prepared_tensor_mebibytes,
         max_groups,
         learner_rows,
+        passed,
         |source| {
             let (mut loaded, hit) = load_opponent_cached_v1(source, true)?;
             hits += usize::from(hit);
@@ -1388,13 +1401,25 @@ where
         max_prepared_tensor_mebibytes,
         MAX_GROUPS,
         LearnerRowsV1::Replay(row_cache),
+        &[],
         load,
+    )
+}
+
+/// A replayed row's outputs must be the rollout's, bit for bit.
+fn require_rollout_bits_v1(
+    output: &FrozenPlayDecisionScoresV1,
+    row: &DecisionRecordV1,
+) -> Result<(), String> {
+    ensure(
+        bits(&output.logits) == row.logits && output.value.to_bits() == row.value,
+        "stored tensor does not reproduce rollout outputs",
     )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "prepare_v1's inputs, the group bound, learner-row mode and opponent loader"
+    reason = "prepare_v1's inputs, the group bound, learner-row mode, passes and opponent loader"
 )]
 fn prepare_counting_v1<'a, F>(
     episodes: &'a [ExpandedTrajectoryV1],
@@ -1404,6 +1429,7 @@ fn prepare_counting_v1<'a, F>(
     max_prepared_tensor_mebibytes: usize,
     max_groups: usize,
     learner_replay: LearnerRowsV1<'_>,
+    passed: &[PassedGameV1],
     mut load: F,
 ) -> Result<PreparedGroupsV1<'a>, String>
 where
@@ -1518,6 +1544,13 @@ where
                 }
             })
         };
+        // Checked while other games still ran, a learner row through the row
+        // cache: only a replay that would use the cache as well takes that.
+        let passed = passed
+            .get(job.episode)
+            .is_some_and(|game| job.end <= game[usize::from(learner_rows)])
+            && (!learner_rows || row_cache.caches_v1(true))
+            && crate::deterministic_math_v1::verify_pinned_mxcsr_state_v1().is_ok();
         let mut rows = Vec::new();
         for row in &trajectory.decisions[job.start..job.end] {
             if trajectory.opponent_tensors_omitted && !learner_rows {
@@ -1527,8 +1560,11 @@ where
                 )?;
                 continue;
             }
+            if passed && !learner_rows {
+                continue;
+            }
             let common = row.tensor.tensor();
-            if learner_rows && defer_learner {
+            if learner_rows && (defer_learner || passed) {
                 rows.push((row, common));
                 continue;
             }
@@ -1543,10 +1579,7 @@ where
             if let Some(other_forwards) = other_forwards {
                 other_forwards.fetch_add(1, Ordering::Relaxed);
             }
-            ensure(
-                bits(&output.logits) == row.logits && output.value.to_bits() == row.value,
-                "stored tensor does not reproduce rollout outputs",
-            )?;
+            require_rollout_bits_v1(&output, row)?;
             if learner_rows {
                 rows.push((row, common));
             }
