@@ -995,6 +995,31 @@ fn issue1519_a_multiversal_passage_has_no_mana_as_a_vehicle() {
     }
 }
 
+/// Passage sets its own type in layer 4. It stays an Island while Dress Down
+/// removes its intrinsic mana ability in layer 6 (305.6, 613.1d, 613.1f).
+#[test]
+fn issue1451_passage_under_dress_down() {
+    for actor in [P0, P1] {
+        let (mut state, passage) = animated_passage(actor);
+        let island = &[Subtype::Island];
+        let blue = &[ManaColor::U];
+        check_land(&mut state, passage, island, blue, "before Dress Down");
+        let dress = cast_dress_down(&mut state, actor);
+        for mut game in [state.clone(), reload_mana_game(&state)] {
+            assert!(engine::object_has_type(&game, passage, CardType::Creature));
+            assert!(!game.objects.get(passage).summoning_sick);
+            assert!(!game.objects.get(passage).tapped);
+            check_land(&mut game, passage, island, &[], "under Dress Down");
+            reject_tap(&game, Action::ActivateManaAbility(passage));
+            assert!(planned(&game, actor, passage).is_none());
+
+            to_next_own_main(&mut game, actor);
+            assert_eq!(game.objects.get(dress).zone, Zone::Graveyard);
+            check_land(&mut game, passage, island, blue, "after Dress Down");
+        }
+    }
+}
+
 /// Gush can return two Islands instead of its mana cost. That Passage is one
 /// of them only while it is a land.
 #[test]
