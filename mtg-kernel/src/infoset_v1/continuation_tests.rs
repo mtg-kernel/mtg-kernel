@@ -5319,7 +5319,18 @@ mod row_hashes {
                 settle(&mut state);
                 (state, lists)
             });
-            check_same_refusal(games, me, &format!("{me:?}"), after_a_reveal);
+            // A save without the reveal transcript still reaches the due trigger.
+            for (state, lists) in &games {
+                let mut legacy = state.clone();
+                legacy.reveal_meaning_v3 = Default::default();
+                for &(mode, export) in &EXPORT_MODES[..3] {
+                    let (code, detail) = after_a_reveal(mode);
+                    let out = export(&token_input(&legacy, me, lists));
+                    assert_export_refused(out, code, detail, &format!("{me:?}, {mode}"));
+                }
+            }
+            let withdrawn = |_: &str| (RefusalCodeV1::R2, super::past_rows::WITHDRAWN_DETAIL);
+            check_same_refusal(games, me, &format!("{me:?}"), withdrawn);
         }
     }
 
