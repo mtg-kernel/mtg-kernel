@@ -469,31 +469,44 @@ fn mana_that_a_damaging_tap_adds_through_wild_growth_counts() {
     }
 }
 
-/// Abundant Growth gives the Coast a painless tap for {G}, which the payment
-/// uses. So only the Karplusan Forest's {G} is offered, and not the Coast's.
+/// Abundant Growth gives the only Coast a painless tap for {G}, and with Wild
+/// Growth either tap for {G} pays {G}{G}. The automatic payment doesn't count
+/// Wild Growth, so the Coast's own tap is offered. It deals its damage once.
 #[test]
-fn a_color_that_abundant_growth_gives_without_damage_is_not_offered() {
+fn a_damaging_tap_is_offered_beside_a_painless_one_of_the_same_color() {
     for seat in SEATS {
-        let mut game = Echo::new(
-            start(seat),
-            seat,
-            "Multani's Acolyte",
-            &["Yavimaya Coast", "Karplusan Forest"],
-            |state, lands| {
-                let growth = put(state, seat, "Abundant Growth", Zone::Hand);
-                pool(state, seat, &[ManaColor::G], 0);
-                cast(state, growth, &[Target::Object(lands[0])]);
-                settled(state);
-            },
-        );
-        let forest = game.permanents[1];
-        assert_eq!(game.question(), Some(vec![(forest, ManaColor::G)]));
-        game.answer(0);
-        assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
-        game.answer(0);
-        game.assert_resolved(Zone::Battlefield);
-        assert_eq!((game.life(), game.pool()), (19, [0; 6]));
-        assert_eq!(game.tapped(), game.permanents);
+        for reload in RELOADS {
+            let mut game = Echo::new(
+                start(seat),
+                seat,
+                "Multani's Acolyte",
+                &["Yavimaya Coast"],
+                |state, lands| {
+                    for name in ["Abundant Growth", "Wild Growth"] {
+                        let growth = put(state, seat, name, Zone::Hand);
+                        pool(state, seat, &[ManaColor::G], 0);
+                        cast(state, growth, &[Target::Object(lands[0])]);
+                        settled(state);
+                    }
+                },
+            )
+            .with_reload(reload);
+            let coast = game.permanents[0];
+            let start = game.state.engine.event_history.len();
+            assert_eq!(game.question(), Some(vec![(coast, ManaColor::G)]));
+            game.assert_untouched();
+            game.answer(0);
+            assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+            assert_eq!(mana(&game.state, seat, ManaColor::G), 2);
+            game.answer(0);
+            game.assert_resolved(Zone::Battlefield);
+            assert_eq!((game.life(), game.pool()), (19, [0; 6]));
+            let damage = payment_events(&game.state, start)
+                .into_iter()
+                .filter(|event| matches!(event, CommittedEvent::Damage { .. }))
+                .count();
+            assert_eq!(damage, 1);
+        }
     }
 }
 

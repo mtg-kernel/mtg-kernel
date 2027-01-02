@@ -12954,16 +12954,13 @@ fn damaging_taps(player: PlayerId, state: &GameState) -> Vec<DamagingTap> {
             }
         }
         let choices = available_mana_ability_choices(player, source, state);
-        // Another card (Abundant Growth) can give the permanent a painless tap
-        // for the same color. The plan uses that one, so the damage would buy
-        // nothing. Only a printed tap for more than one mana is still offered,
-        // and only if the action of that color means the printed ability.
-        let (granted, separate) = crate::standard_legends_v1::mana_grants_v1(state, source);
+        // If the action of a color uses an ability that another card gives the
+        // permanent, it is not this one and deals no damage.
+        let granted = payable_granted_mana_colors(state, source);
         taps.extend(
             printed
                 .into_iter()
                 .filter(|(color, _)| choices.contains(color) && !granted.contains(color))
-                .filter(|&(color, amount)| amount > 1 || !separate.contains(color))
                 .map(|(color, amount)| DamagingTap {
                     source,
                     color,
