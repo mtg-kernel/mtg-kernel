@@ -4428,6 +4428,475 @@ mod skipped_untap_steps {
     }
 }
 
+/// #1582. No player gets priority in the untap step (502.4), so whatever
+/// triggers there is put on the stack in the upkeep, together with what
+/// triggers as the upkeep begins (503.1a, 603.3b). Winter Orb's choice is part
+/// of untapping, so it is still made in the untap step.
+mod triggers_from_the_untap_step {
+    use super::day_and_night_as_a_turn_begins::{land_choice, two_tapped_lands};
+    use super::skipped_untap_steps::{in_step, to_end_step, turn_of, upkeep_of, SEATS};
+    use super::*;
+
+    /// `player` taps an Undiscovered Paradise for mana, so that it returns to
+    /// their hand in their next untap step.
+    fn tapped_paradise(state: &mut GameState, player: PlayerId) -> ObjectId {
+        let paradise = put(state, player, "Undiscovered Paradise", Zone::Battlefield);
+        run_until(state, priority_for(player));
+        act(
+            state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+        );
+        paradise
+    }
+
+    /// Goes on from the opponent's turn to the first time in `player`'s turn
+    /// that somebody orders triggers or has priority. That must be in the
+    /// upkeep. Without the fix it is in the untap step.
+    fn first_in_the_upkeep(state: &mut GameState, player: PlayerId) -> Decision {
+        let decision = run_until(state, |state, decision| {
+            state.active_player == player
+                && matches!(
+                    decision,
+                    Decision::OrderTriggers { .. } | Decision::CastSpellOrPass { .. }
+                )
+        });
+        assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+        decision
+    }
+
+    pub(super) fn on_the_stack(state: &GameState) -> Vec<ObjectId> {
+        state.stack.iter().map(|item| item.source).collect()
+    }
+
+    /// `player` is asked to order the triggers of exactly these `sources`.
+    /// Returns them as they are listed.
+    pub(super) fn orders(
+        decision: Decision,
+        player: PlayerId,
+        sources: &[ObjectId],
+    ) -> Vec<ObjectId> {
+        let Decision::OrderTriggers {
+            player: asked,
+            pending,
+        } = decision
+        else {
+            panic!("expected {sources:?} to be ordered, got {decision:?}");
+        };
+        assert_eq!(asked, player);
+        let listed = pending
+            .iter()
+            .map(|trigger| trigger.source)
+            .collect::<Vec<_>>();
+        let mut found = listed.clone();
+        let mut expected = sources.to_vec();
+        found.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        listed
+    }
+
+    /// Goes on to `player`'s first main phase. By then every trigger has
+    /// resolved.
+    fn to_the_main_phase(state: &mut GameState, player: PlayerId) {
+        run_until(state, |state, decision| {
+            priority_for(player)(state, decision)
+                && state.active_player == player
+                && state.step == Step::Main1
+                && state.stack.is_empty()
+        });
+    }
+
+    /// Both players have Super Shredder ("Whenever another permanent leaves
+    /// the battlefield, put a +1/+1 counter on Super Shredder"), and `player`
+    /// has Delver of Secrets as well. When `player`'s Undiscovered Paradise
+    /// returns to hand, they put their own two triggers in either order, and
+    /// the opponent's goes on the stack above them. Each Shredder gets one
+    /// counter.
+    #[test]
+    fn super_shredders_of_both_players_wait_for_the_upkeep() {
+        for player in SEATS {
+            for order in [[0, 1], [1, 0]] {
+                let other = player.opponent();
+                let mut state = turn_of(other);
+                let [mine, theirs] = [player, other]
+                    .map(|seat| put(&mut state, seat, "Super Shredder", Zone::Battlefield));
+                let delver = put(&mut state, player, "Delver of Secrets", Zone::Battlefield);
+                let paradise = tapped_paradise(&mut state, player);
+                to_end_step(&mut state, other);
+                let counters = |state: &GameState| {
+                    [mine, theirs].map(|object| state.objects.get(object).counters.plus1_plus1)
+                };
+                assert_eq!(counters(&state), [0, 0]);
+
+                in_step(&mut state, |game| {
+                    let decision = first_in_the_upkeep(game, player);
+                    assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                    orders(decision, player, &[mine, delver]);
+                    assert!(game.stack.is_empty());
+                });
+                in_step(&mut state, |game| {
+                    let listed = orders(next(game), player, &[mine, delver]);
+                    act(game, Action::OrderTriggers(order.to_vec()));
+                    let decision = next(game);
+                    assert!(priority_for(player)(game, &decision), "{decision:?}");
+                    let [first, second] = order.map(|index| listed[index]);
+                    assert_eq!(on_the_stack(game), [first, second, theirs]);
+                    to_the_main_phase(game, player);
+                    assert_eq!(counters(game), [1, 1]);
+                });
+            }
+        }
+    }
+
+    // CR 503.1a, 117.3b, 117.3d, 117.4. Resolve just the top ability and
+    // stop at the next priority, even when the stack is now empty.
+    fn resolve_one(state: &mut GameState, active: PlayerId, sources: &[ObjectId]) {
+        for player in [active, active.opponent()] {
+            let decision = next(state);
+            assert_eq!((state.active_player, state.step), (active, Step::Upkeep));
+            assert!(priority_for(player)(state, &decision), "{decision:?}");
+            assert_eq!(on_the_stack(state), sources);
+            assert!(state.engine.pending_triggers.is_empty());
+            act(state, Action::Pass);
+        }
+        let decision = next(state);
+        assert_eq!((state.active_player, state.step), (active, Step::Upkeep));
+        assert!(priority_for(active)(state, &decision), "{decision:?}");
+        assert_eq!(on_the_stack(state), sources[..sources.len() - 1]);
+    }
+
+    // CR 603.3d, 601.2c. The controller chooses one mandatory target
+    // when placing the ability. Check the whole offer before answering.
+    pub(super) fn choose_in_upkeep(
+        game: &mut GameState,
+        active: PlayerId,
+        source: ObjectId,
+        chosen: ObjectId,
+        alternative: ObjectId,
+    ) {
+        let decision = next(game);
+        assert_eq!(game.step, Step::Upkeep, "{decision:?}");
+        let Decision::ChooseTargets {
+            player,
+            spell,
+            remaining: 1,
+            can_finish: false,
+            legal_targets,
+        } = decision
+        else {
+            panic!("expected a target for {source:?}, got {decision:?}");
+        };
+        assert_eq!((player, spell), (active, source));
+        assert_eq!(legal_targets.len(), 2);
+        for card in [chosen, alternative] {
+            assert!(legal_targets.contains(&Target::Object(card)));
+        }
+        act(game, Action::ChooseTarget(Target::Object(chosen)));
+    }
+
+    /// CR 502.4, 503.1a, 603.3b, 101.4. Both players order a departure
+    /// trigger with an upkeep trigger. Genesis needs a target during the
+    /// active player's placement, before the opponent chooses their order.
+    #[test]
+    fn both_players_order_shredder_with_their_upkeep_trigger() {
+        for active in SEATS {
+            let other = active.opponent();
+            let mut state = turn_of(other);
+            let [mine, theirs] = [active, other]
+                .map(|seat| put(&mut state, seat, "Super Shredder", Zone::Battlefield));
+            let vortex = put(&mut state, other, "Sulfuric Vortex", Zone::Battlefield);
+            let genesis = put(&mut state, active, "Genesis", Zone::Graveyard);
+            let rats = put(&mut state, active, "Ravenous Rats", Zone::Graveyard);
+            let paradise = tapped_paradise(&mut state, active);
+            to_end_step(&mut state, other);
+            let life = state.players[active.index()].life;
+
+            in_step(&mut state, |game| {
+                let first = run_until(game, |s, _| s.active_player == active);
+                assert_eq!(game.step, Step::Upkeep, "{first:?}");
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                assert!(game.stack.is_empty());
+                orders(first, active, &[mine, genesis]);
+            });
+
+            for ap in [[0, 1], [1, 0]] {
+                let mut placing = state.clone();
+                let listed = orders(next(&mut placing), active, &[mine, genesis]);
+                let bottom = ap.map(|i| listed[i]);
+                let slot = usize::from(bottom[0] != genesis);
+                act(&mut placing, Action::OrderTriggers(ap.to_vec()));
+                in_step(&mut placing, |game| {
+                    // Only the earlier ability, if any, is on the stack.
+                    assert_eq!(on_the_stack(game), bottom[..slot]);
+                    choose_in_upkeep(game, active, genesis, rats, genesis);
+                    orders(next(game), other, &[theirs, vortex]);
+                    assert_eq!(on_the_stack(game), bottom);
+                    assert_eq!(game.stack[slot].targets, [Target::Object(rats)]);
+                });
+
+                for nap in [[0, 1], [1, 0]] {
+                    let mut ordered = placing.clone();
+                    in_step(&mut ordered, |game| {
+                        let listed = orders(next(game), other, &[theirs, vortex]);
+                        let [third, fourth] = nap.map(|i| listed[i]);
+                        act(game, Action::OrderTriggers(nap.to_vec()));
+                        let stack = [bottom[0], bottom[1], third, fourth];
+                        // CR 603.2c. One departure, one counter per Shredder.
+                        // There is no mana for Genesis's optional payment.
+                        for left in (1..=stack.len()).rev() {
+                            resolve_one(game, active, &stack[..left]);
+                        }
+                        for source in [mine, theirs] {
+                            assert_eq!(game.objects.get(source).counters.plus1_plus1, 1);
+                        }
+                        assert_eq!(game.players[active.index()].life, life - 2);
+                        assert_eq!(game.objects.get(rats).zone, Zone::Graveyard);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Only the opponent's Shredder triggers. `player` doesn't order anything,
+    /// and Delver's trigger is below it on the stack.
+    #[test]
+    fn the_nonactive_players_trigger_goes_on_the_stack_last() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            let shredder = put(&mut state, other, "Super Shredder", Zone::Battlefield);
+            let delver = put(&mut state, player, "Delver of Secrets", Zone::Battlefield);
+            tapped_paradise(&mut state, player);
+            to_end_step(&mut state, other);
+
+            in_step(&mut state, |game| {
+                let decision = first_in_the_upkeep(game, player);
+                assert!(priority_for(player)(game, &decision), "{decision:?}");
+                assert_eq!(on_the_stack(game), [delver, shredder]);
+            });
+            in_step(&mut state, |game| {
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 1);
+            });
+        }
+    }
+
+    /// Winter Orb asks for a land in the untap step, with nothing on the
+    /// stack. The game is reloaded there. Paradise has left by then, and
+    /// Super Shredder's trigger still waits for the upkeep after the answer.
+    #[test]
+    fn a_land_is_chosen_in_the_untap_step_before_anything_triggers() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            let shredder = put(&mut state, player, "Super Shredder", Zone::Battlefield);
+            let lands = two_tapped_lands(&mut state, player);
+            let paradise = tapped_paradise(&mut state, player);
+            to_end_step(&mut state, other);
+
+            in_step(&mut state, |game| {
+                land_choice(game, player, orb);
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::ChooseEffectOption(1));
+                let decision = first_in_the_upkeep(game, player);
+                assert!(priority_for(player)(game, &decision), "{decision:?}");
+                assert_eq!(on_the_stack(game), [shredder]);
+                let tapped = lands.map(|land| game.objects.get(land).tapped);
+                assert_eq!(tapped, [true, false], "the chosen land");
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 1);
+            });
+        }
+    }
+
+    /// Stasis skips the untap step, so Undiscovered Paradise stays and nothing
+    /// triggers. The opponent can't pay for Stasis in their own upkeep. In the
+    /// untap step after that Paradise returns, and Super Shredder triggers once
+    /// for it.
+    #[test]
+    fn nothing_triggers_from_a_skipped_untap_step() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            let stasis = put(&mut state, other, "Stasis", Zone::Battlefield);
+            let shredder = put(&mut state, player, "Super Shredder", Zone::Battlefield);
+            let paradise = tapped_paradise(&mut state, player);
+            to_end_step(&mut state, other);
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, _| state.active_player == player);
+                assert!(upkeep_of(player)(game, &decision), "{decision:?}");
+                assert_eq!(game.objects.get(paradise).zone, Zone::Battlefield);
+                assert!(game.objects.get(paradise).tapped);
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 0);
+            });
+            // Stasis leaves in the opponent's upkeep, and Shredder sees that.
+            to_main_of(&mut state, other);
+            assert_eq!(state.objects.get(stasis).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(shredder).counters.plus1_plus1, 1);
+            to_end_step(&mut state, other);
+            in_step(&mut state, |game| {
+                let decision = first_in_the_upkeep(game, player);
+                assert!(priority_for(player)(game, &decision), "{decision:?}");
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                assert_eq!(on_the_stack(game), [shredder]);
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 2);
+            });
+        }
+    }
+
+    /// CR 614.10a, 502.2, 502.3, 502.4. Stasis skips the land choice, the return and
+    /// the change to day. In the next real untap, Winter Orb asks even if
+    /// the change to day also triggers Brutal Cathar.
+    #[test]
+    fn after_stasis_only_the_land_choice_belongs_in_untap() {
+        use super::day_and_night_as_a_turn_begins::{cast_rings, make_it, shows};
+        use mtg_kernel::state::DayNightV1::{Day, Night};
+
+        for active in SEATS {
+            let other = active.opponent();
+            let mut state = turn_of(other);
+            let stasis = put(&mut state, other, "Stasis", Zone::Battlefield);
+            let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            let shredder = put(&mut state, other, "Super Shredder", Zone::Battlefield);
+            let elves = put(&mut state, other, "Llanowar Elves", Zone::Battlefield);
+            let cathar = put(&mut state, active, "Brutal Cathar", Zone::Battlefield);
+            let lands = two_tapped_lands(&mut state, active);
+            make_it(&mut state, Night);
+            cast_rings(&mut state, other, 2);
+            let paradise = tapped_paradise(&mut state, active);
+            to_end_step(&mut state, other);
+
+            in_step(&mut state, |game| {
+                let first = run_until(game, |s, _| s.active_player == active);
+                assert!(upkeep_of(active)(game, &first), "{first:?}");
+                assert!(priority_for(active)(game, &first));
+                shows(game, cathar, Night);
+                assert_eq!(game.objects.get(paradise).zone, Zone::Battlefield);
+                assert!(game.objects.get(paradise).tapped);
+                assert!(lands.iter().all(|&id| game.objects.get(id).tapped));
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 0);
+            });
+            // The opponent has no blue mana for Stasis. Its departure is
+            // separate from Paradise's and gives Shredder its first counter.
+            to_main_of(&mut state, other);
+            assert_eq!(state.objects.get(stasis).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(shredder).counters.plus1_plus1, 1);
+
+            for (spells, time) in [(0, Night), (2, Day)] {
+                let mut turn = state.clone();
+                cast_rings(&mut turn, other, spells);
+                to_end_step(&mut turn, other);
+                in_step(&mut turn, |game| {
+                    let first = run_until(game, |s, _| s.active_player == active);
+                    assert_eq!(game.step, Step::Untap);
+                    assert!(
+                        matches!(
+                            first,
+                            Decision::ChooseEffectOption { player, source, option_count: 2 }
+                                if player == active && source == orb
+                        ),
+                        "{first:?}"
+                    );
+                    assert!(game.stack.is_empty());
+                    let waiting = &game.engine.pending_triggers;
+                    assert!(waiting.iter().all(|t| t.targets.is_empty()));
+                    shows(game, cathar, time);
+                });
+                for choice in [0, 1] {
+                    let mut pending = turn.clone();
+                    in_step(&mut pending, |game| {
+                        act(game, Action::ChooseEffectOption(choice));
+                        let first = next(game);
+                        assert_eq!(game.step, Step::Upkeep, "{first:?}");
+                        assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                        let tapped = lands.map(|id| game.objects.get(id).tapped);
+                        assert_eq!(tapped, [choice != 0, choice != 1]);
+                        // CR 503.1a, 603.3b, 101.4. The active player
+                        // targets before the opponent places Shredder.
+                        if time == Day {
+                            assert!(game.stack.is_empty());
+                            choose_in_upkeep(game, active, cathar, shredder, elves);
+                            resolve_one(game, active, &[cathar, shredder]);
+                            assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 2);
+                            resolve_one(game, active, &[cathar]);
+                            assert_eq!(game.objects.get(shredder).zone, Zone::Exile);
+                        } else {
+                            resolve_one(game, active, &[shredder]);
+                            assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 2);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// A save from before this rule, with one ability left on the stack in the
+    /// untap step. Reflection of Kiki-Jiki copies a second one, and the token
+    /// turns over to its back face as it is made. After that nothing was put on
+    /// the stack in the untap step before either (#1559). So Staff of the
+    /// Storyteller's trigger waits, and `player` orders it with Delver's.
+    ///
+    /// The position is made by hand: the ability is activated in the main
+    /// phase, and the step is set back.
+    #[test]
+    fn an_old_save_that_makes_a_transformed_token_waits_for_the_upkeep() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let [staff, delver] = ["Staff of the Storyteller", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let [first, second] = [(); 2].map(|()| {
+                let fable = put(
+                    &mut state,
+                    player,
+                    "Fable of the Mirror-Breaker",
+                    Zone::Battlefield,
+                );
+                propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+                fable
+            });
+            settle(&mut state);
+            run_until(&mut state, priority_for(player));
+            pool(&mut state, player, &[ManaColor::R], 0);
+            act(&mut state, Action::ActivateAbility(first, 0));
+            let target = Target::Object(second);
+            match next(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    act(&mut state, Action::ChooseTarget(target));
+                }
+                other => panic!("expected a creature to copy, got {other:?}"),
+            }
+            next(&mut state);
+            assert_eq!(on_the_stack(&state), [first]);
+            state.step = Step::Untap;
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, decision| match decision {
+                    Decision::OrderTriggers { .. } => true,
+                    Decision::CastSpellOrPass { .. } => on_the_stack(state) != [first],
+                    _ => false,
+                });
+                // Without the fix the Staff's trigger is on the stack in the
+                // untap step.
+                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
+                orders(decision, player, &[staff, delver]);
+                assert!(game.stack.is_empty());
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(staff).counters.charge, 1);
+            });
+        }
+    }
+}
+
 /// #1559. Whether it becomes day or night as a turn begins depends on the
 /// spells cast by the player whose turn it was before (502.2). A turn that was
 /// skipped is not a turn. Permanents with daybound or nightbound turn over at
@@ -4440,12 +4909,12 @@ mod day_and_night_as_a_turn_begins {
     use mtg_kernel::state::DayNightV1::{self, Day, Night};
 
     /// It is `time`, and every daybound permanent shows the face for it.
-    fn make_it(state: &mut GameState, time: DayNightV1) {
+    pub(super) fn make_it(state: &mut GameState, time: DayNightV1) {
         state.day_night_v1 = Some(time);
         mtg_kernel::trigger::sba_fixed_point(state);
     }
 
-    fn shows(state: &GameState, werewolf: ObjectId, time: DayNightV1) {
+    pub(super) fn shows(state: &GameState, werewolf: ObjectId, time: DayNightV1) {
         assert_eq!(state.day_night_v1, Some(time));
         let face = u8::from(time == Night);
         assert_eq!(state.objects.get(werewolf).v4.face_index, face, "{time:?}");
@@ -4464,7 +4933,7 @@ mod day_and_night_as_a_turn_begins {
     }
 
     /// `player` casts `spells` Sol Rings, one after the other.
-    fn cast_rings(state: &mut GameState, player: PlayerId, spells: u16) {
+    pub(super) fn cast_rings(state: &mut GameState, player: PlayerId, spells: u16) {
         for _ in 0..spells {
             let ring = put(state, player, "Sol Ring", Zone::Hand);
             run_until(state, priority_for(player));
@@ -4680,7 +5149,7 @@ mod day_and_night_as_a_turn_begins {
 
     /// Goes on to the choice of the one land that untaps for `player`, asked
     /// by `lock` in their untap step, with nothing waiting on the stack.
-    fn land_choice(state: &mut GameState, player: PlayerId, lock: ObjectId) {
+    pub(super) fn land_choice(state: &mut GameState, player: PlayerId, lock: ObjectId) {
         let decision = run_until(state, |_, decision| {
             matches!(decision, Decision::ChooseEffectOption { .. })
         });
@@ -4698,7 +5167,7 @@ mod day_and_night_as_a_turn_begins {
     }
 
     /// Two tapped nonbasic lands, so that both locks ask about them.
-    fn two_tapped_lands(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
+    pub(super) fn two_tapped_lands(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
         ["Ancient Tomb", "Wasteland"].map(|name| {
             let land = put(state, player, name, Zone::Battlefield);
             state.objects.get_mut(land).tapped = true;
@@ -4954,6 +5423,105 @@ mod day_and_night_as_a_turn_begins {
     #[test]
     fn brutal_cathar_waits_when_paradise_returns_after_a_skipped_turn() {
         cathar_and_delver_wait_together(true);
+    }
+
+    /// Dress Down suppressed Painter's Servant's choice as it entered.
+    /// Phasing in is no new entry (614.12a, 702.26d). Only Winter Orb asks
+    /// a question during untap. Cathar and Delver wait together (502.4, 503.1a).
+    #[test]
+    fn painter_phases_in_without_a_color_and_cathar_waits_for_upkeep() {
+        use super::triggers_from_the_untap_step::{choose_in_upkeep, on_the_stack, orders};
+
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            let lands = two_tapped_lands(&mut state, player);
+            let [cathar, delver] = ["Brutal Cathar", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let victims = two_victims(&mut state, player);
+            make_it(&mut state, Night);
+            let dress = put(&mut state, other, "Dress Down", Zone::Hand);
+            run_until(&mut state, priority_for(other));
+            pool(&mut state, other, &[ManaColor::U], 1);
+            act(&mut state, Action::CastSpell(dress));
+            settle(&mut state);
+            assert_eq!(state.objects.get(dress).zone, Zone::Battlefield);
+            let painter = put(&mut state, player, "Painter's Servant", Zone::Hand);
+            run_until(&mut state, priority_for(player));
+            pool(&mut state, player, &[], 2);
+            act(&mut state, Action::CastSpell(painter));
+            settle(&mut state);
+            assert_eq!(state.objects.get(painter).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(painter).v4.chosen_color, None);
+            let incarnation = state.objects.get(painter).zone_change_count;
+            phase_out_with_gates(&mut state, player, painter);
+            to_end_step(&mut state, player);
+            assert_eq!(state.objects.get(dress).zone, Zone::Graveyard);
+
+            run_until(&mut state, |state, decision| {
+                priority_for(other)(state, decision)
+                    && state.active_player == other
+                    && state.step == Step::Main1
+            });
+            shows(&state, cathar, Night);
+            cast_rings(&mut state, other, 2);
+            to_end_step(&mut state, other);
+            assert!(phased_out(&state, painter));
+
+            let orb_choice = Decision::ChooseEffectOption {
+                player,
+                source: orb,
+                option_count: 2,
+            };
+            in_step(&mut state, |game| {
+                // Stop at the first decision, even a target or priority.
+                let decision = run_until(game, |s, _| s.active_player == player);
+                assert_eq!(game.step, Step::Untap, "{decision:?}");
+                assert_eq!(decision, orb_choice, "only Winter Orb may ask during untap");
+                assert!(game.stack.is_empty());
+                let waiting = &game.engine.pending_triggers;
+                assert!(waiting.iter().all(|t| t.targets.is_empty()));
+                assert!(!phased_out(game, painter));
+                let live = game.objects.get(painter);
+                assert_eq!(live.zone, Zone::Battlefield);
+                assert_eq!(live.zone_change_count, incarnation);
+                assert_eq!(live.v4.chosen_color, None);
+                shows(game, cathar, Day);
+            });
+            in_step(&mut state, |game| {
+                assert_eq!(next(game), orb_choice);
+                act(game, Action::ChooseEffectOption(1));
+                let decision = next(game);
+                assert_eq!(game.step, Step::Upkeep, "{decision:?}");
+                assert_eq!(lands.map(|id| game.objects.get(id).tapped), [true, false]);
+                assert_eq!(game.objects.get(painter).v4.chosen_color, None);
+                assert!(game.stack.is_empty());
+                let listed = orders(decision, player, &[cathar, delver]);
+                let waiting = &game.engine.pending_triggers;
+                assert!(waiting.iter().all(|t| t.targets.is_empty()));
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                choose_in_upkeep(game, player, cathar, victims[0], victims[1]);
+                let first = next(game);
+                assert!(priority_for(player)(game, &first), "{first:?}");
+                assert_eq!(game.step, Step::Upkeep);
+                assert_eq!(on_the_stack(game), [listed[1], listed[0]]);
+
+                // Delver may offer a reveal. Never answer a late color choice.
+                run_until(game, |s, decision| {
+                    assert_eq!(s.objects.get(painter).v4.chosen_color, None);
+                    assert!(
+                        !matches!(decision, Decision::ChooseEffectOption { source, .. }
+                            if *source == painter),
+                        "Painter asked for a color after phasing in"
+                    );
+                    assert!(!matches!(decision, Decision::ChooseTargets { .. }));
+                    s.step == Step::Main1 && priority_for(player)(s, decision)
+                });
+                assert_eq!(game.objects.get(victims[0]).zone, Zone::Exile);
+                assert_eq!(game.objects.get(victims[1]).zone, Zone::Battlefield);
+            });
+        }
     }
 
     /// It is `time` when `player`'s Brutal Cathar phases out. While it is away
