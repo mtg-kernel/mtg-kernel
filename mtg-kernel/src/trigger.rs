@@ -6218,6 +6218,7 @@ fn triggers_from_events(
             // definition with no triggered ability) can never match; skip them
             // without touching their large `CardDef` entry.
             if !may_trigger[obj.card_def as usize]
+                && !crate::copy_entry_v1::has_disguise_ward(obj)
                 && (obj.attachments.is_empty()
                     || crate::standard_cards_v1::granted_wards(state, id).is_empty())
             {
@@ -6705,6 +6706,9 @@ fn triggers_from_events(
                         && (crate::eternal_legacy_e7a_v1::manifested(state, id)
                             || has_morph(state, id));
                     (!unwarded).then_some(crate::card_def::WardCostDef::Generic(2))
+                } else if crate::copy_entry_v1::has_disguise_ward(obj) {
+                    // A face-up copy of a disguised creature.
+                    Some(crate::card_def::WardCostDef::Generic(2))
                 } else {
                     card.ward_cost.filter(|cost| match cost {
                         crate::card_def::WardCostDef::BackFacePayLife(_) => obj.v4.face_index == 1,
