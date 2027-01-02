@@ -245,7 +245,7 @@ pub(super) fn check_worlds(
 ) {
     for (position, (when, _)) in worlds[0].iter().enumerate() {
         let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
-        check_alike(&games, lists, viewer, &format!("{label}, {when}"));
+        check_alike(&games, lists, viewer, &format!("{label}, {when}"), None);
     }
 }
 
