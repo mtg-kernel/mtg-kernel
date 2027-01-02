@@ -1,6 +1,7 @@
 //! Echo paid with mana that deals damage to its controller (#1793): the
-//! colors of a painland or a Talisman. The player is asked and chooses each
-//! such tap (CR 608.2g, 605.3a). The engine never makes one by itself.
+//! colors of a painland or a Talisman, or the only mana ability of a land such
+//! as Barbarian Ring. The player is asked and chooses each such tap (CR
+//! 608.2g, 605.3a). The engine never makes one by itself.
 
 use super::*;
 use mtg_kernel::engine::UnsupportedMechanic;
@@ -8,8 +9,8 @@ use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
 use mtg_kernel::policy_surface_v5::PolicyDecisionV5;
 use mtg_kernel::rl::{
-    enable_public_shroud_v1, policy_legal_action_candidates_v5, ObservationV5,
-    PendingEffectChoiceSemanticV4,
+    enable_public_shroud_v1, legal_action_candidates_v5, policy_legal_action_candidates_v5,
+    ObservationV5, PendingEffectChoiceSemanticV4,
 };
 use serde_json::Value;
 
@@ -29,7 +30,7 @@ const RELOADS: [Reload; 3] = [Reload::Never, Reload::BeforePayment, Reload::AtEa
 /// permanents that can pay, and the color the last of them has to add.
 type Row = (&'static str, &'static [&'static str], ManaColor);
 
-const PAYABLE: [Row; 7] = [
+const PAYABLE: [Row; 10] = [
     // The two positions of the report.
     (
         "Multani's Acolyte",
@@ -74,6 +75,24 @@ const PAYABLE: [Row; 7] = [
         "Multani's Acolyte",
         &["Forest", "Talisman of Curiosity"],
         ManaColor::G,
+    ),
+    // The supported Survival list plays these two together.
+    (
+        "Yavimaya Granger",
+        &["Mountain", "Mountain", "Karplusan Forest"],
+        ManaColor::G,
+    ),
+    // The supported Mono-Red Control list plays these two together. The
+    // Ring's only mana ability deals the damage, so it has no painless tap.
+    (
+        "Avalanche Riders",
+        &["Mountain", "Mountain", "Mountain", "Barbarian Ring"],
+        ManaColor::R,
+    ),
+    (
+        "Avalanche Riders",
+        &["Mountain", "Mountain", "Mountain", "Cephalid Coliseum"],
+        ManaColor::U,
     ),
 ];
 
@@ -372,6 +391,58 @@ fn each_damaging_tap_is_a_choice_of_its_own() {
     }
 }
 
+/// Ancient Tomb's tap adds {C}{C} and deals 2 damage. Both mana count, also
+/// while another damaging tap is asked for.
+#[test]
+fn ancient_tomb_pays_echo_with_two_mana_for_two_damage() {
+    let c = ManaColor::C;
+    for seat in SEATS {
+        for reload in RELOADS {
+            let game = |lands: &[&str]| {
+                Echo::new(start(seat), seat, "Avalanche Riders", lands, |_, _| {})
+                    .with_reload(reload)
+            };
+            for pay in [true, false] {
+                let mut game = game(&["Mountain", "Forest", "Ancient Tomb"]);
+                let tomb = game.permanents[2];
+                assert_eq!(game.question(), Some(vec![(tomb, c)]));
+                game.assert_untouched();
+                game.answer(0);
+                assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                assert_eq!((game.life(), game.tapped()), (18, vec![tomb]));
+                assert_eq!(mana(&game.state, seat, c), 2);
+                game.answer(u16::from(!pay));
+                game.assert_resolved(if pay {
+                    Zone::Battlefield
+                } else {
+                    Zone::Graveyard
+                });
+                assert_eq!(game.life(), 18);
+                assert_eq!(game.pool().iter().sum::<u8>(), if pay { 0 } else { 2 });
+            }
+
+            // {R} has to come from the Karplusan Forest and two of the other
+            // three mana from the Tomb, in either order.
+            for tomb_first in [true, false] {
+                let mut game = game(&["Plains", "Karplusan Forest", "Ancient Tomb"]);
+                let forest = (game.permanents[1], ManaColor::R);
+                let tomb = (game.permanents[2], c);
+                assert_eq!(game.question(), Some(vec![forest, tomb]));
+                game.answer(u16::from(tomb_first));
+                let second = if tomb_first { forest } else { tomb };
+                assert_eq!(game.question(), Some(vec![second]));
+                assert_eq!(game.life(), if tomb_first { 18 } else { 19 });
+                game.answer(0);
+                assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                assert_eq!(game.life(), 17);
+                game.answer(0);
+                game.assert_resolved(Zone::Battlefield);
+                assert_eq!((game.life(), game.pool()), (17, [0; 6]));
+            }
+        }
+    }
+}
+
 #[test]
 fn mana_that_a_damaging_tap_adds_through_wild_growth_counts() {
     for seat in SEATS {
@@ -585,8 +656,33 @@ fn echo_payments_without_damage_make_the_same_taps_in_the_same_order() {
 
 #[test]
 fn echo_that_needs_no_damage_never_offers_or_deals_it() {
-    let boards: [(&'static str, &[&str]); 3] = [
+    let boards: [(&'static str, &[&str]); 6] = [
         ("Multani's Acolyte", &["Forest", "Forest", "Yavimaya Coast"]),
+        (
+            "Yavimaya Granger",
+            &["Mountain", "Mountain", "Forest", "Karplusan Forest"],
+        ),
+        // Four Mountains pay, with a Ring or a Tomb first on the battlefield.
+        (
+            "Avalanche Riders",
+            &[
+                "Barbarian Ring",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+            ],
+        ),
+        (
+            "Avalanche Riders",
+            &[
+                "Ancient Tomb",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+                "Mountain",
+            ],
+        ),
         // The Forge pays generic mana with its painless {C}.
         (
             "Ghitu Slinger",
@@ -606,6 +702,11 @@ fn echo_that_needs_no_damage_never_offers_or_deals_it() {
                 game.answer(0);
                 game.assert_resolved(Zone::Battlefield);
                 assert_eq!((game.life(), game.pool()), (20, [0; 6]), "{creature}");
+                for (name, land) in lands.iter().zip(&game.permanents) {
+                    if ["Barbarian Ring", "Ancient Tomb"].contains(name) {
+                        assert!(!game.tapped().contains(land), "{name}");
+                    }
+                }
             }
         }
     }
@@ -744,10 +845,23 @@ fn with_and_without_guide(
     lands: &[&str],
     guide: &str,
 ) -> [Echo; 2] {
-    let board = [&[creature][..], lands].concat();
+    // Multani's Acolyte draws the next card as it enters, this Island. If it
+    // drew the first land instead, the board would get a new card in its place
+    // that never was in a library, and the export would be refused.
+    let drawn: &[&str] = if creature == "Multani's Acolyte" {
+        &["Island"]
+    } else {
+        &[]
+    };
+    let board = [&[creature][..], drawn, lands].concat();
     [[guide, "Llanowar Elves"], ["Llanowar Elves", guide]].map(|cards| {
         let state = with_hidden_card(seat, &board, cards);
-        Echo::new(state, seat, creature, lands, |_, _| {})
+        let dealt = state.objects.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let game = Echo::new(state, seat, creature, lands, |_, _| {});
+        for card in game.permanents.iter().chain([&game.creature]) {
+            assert!(dealt.contains(card), "{creature}: {card:?} from a library");
+        }
+        game
     })
 }
 
@@ -1000,7 +1114,7 @@ type Menu = (
     &'static [(Tap, &'static [Tap])],
 );
 
-const MENUS: [Menu; 7] = [
+const MENUS: [Menu; 8] = [
     (
         "Multani's Acolyte",
         &["Forest", "Yavimaya Coast"],
@@ -1047,6 +1161,17 @@ const MENUS: [Menu; 7] = [
             ((2, ManaColor::R), &[]),
             ((2, ManaColor::W), &[(3, ManaColor::R)]),
             ((3, ManaColor::R), &[]),
+            ((3, ManaColor::G), &[(2, ManaColor::R)]),
+        ],
+    ),
+    // The Ring has only its damaging {R}, the Karplusan Forest also {C}. So
+    // after the Ring nothing else is needed, and after the Forest the Ring is.
+    (
+        "Avalanche Riders",
+        &["Forest", "Forest", "Barbarian Ring", "Karplusan Forest"],
+        &[
+            ((2, ManaColor::R), &[]),
+            ((3, ManaColor::R), &[(2, ManaColor::R)]),
             ((3, ManaColor::G), &[(2, ManaColor::R)]),
         ],
     ),
@@ -1232,10 +1357,11 @@ fn slinger_asks_for_the_tap_at_once_and_to_pay_only_where_no_tap_helps() {
 // ---- Saves ---------------------------------------------------------------------
 
 /// Only a game saved at the new question holds something new, the option to
-/// take a damaging tap. This program refuses an invented option. What an
-/// older program does with the real one is not shown here.
+/// take a damaging tap, and one saved right after that option was chosen,
+/// before the game goes on (the next test). This program refuses an invented
+/// option. What an older program does with the real one is not shown here.
 #[test]
-fn only_the_new_question_saves_the_new_option() {
+fn only_the_new_question_and_its_open_answer_save_the_new_option() {
     for seat in SEATS {
         let lands = ["Forest", "Yavimaya Coast"];
         let mut game = Echo::new(start(seat), seat, "Multani's Acolyte", &lands, |_, _| {});
@@ -1255,6 +1381,50 @@ fn only_the_new_question_saves_the_new_option() {
     }
 }
 
+/// A game saved between choosing a damaging tap and making it: the save holds
+/// the chosen tap, and a game that goes on from it makes it exactly once.
+#[test]
+fn a_save_right_after_the_chosen_tap_makes_it_exactly_once() {
+    for (creature, lands, color) in PAYABLE {
+        for seat in SEATS {
+            for reload in [false, true] {
+                let mut game = Echo::new(start(seat), seat, creature, lands, |_, _| {});
+                let source = *game.permanents.last().unwrap();
+                assert_eq!(game.question(), Some(vec![(source, color)]));
+                let start = game.state.engine.event_history.len();
+                game.answer(0);
+                let pending = game.state.engine.pending_effect.as_ref().unwrap();
+                assert!(pending.choice.is_none(), "answered, and not gone on");
+                game.assert_untouched();
+                let saved = serde_json::to_string(&game.state).unwrap();
+                assert!(saved.contains("EchoTapV1"));
+                if reload {
+                    game.state = reloaded(&game.state);
+                }
+
+                assert_eq!(game.question(), Some(vec![]), "pay or sacrifice");
+                let expected = [
+                    CommittedEvent::Tap { object: source },
+                    CommittedEvent::ManaAdded {
+                        player: seat,
+                        colors: vec![color],
+                    },
+                ];
+                let events = payment_events(&game.state, start);
+                let [tap @ .., damage] = events.as_slice() else {
+                    panic!("no tap");
+                };
+                assert_eq!(tap, expected, "{creature}");
+                assert!(matches!(damage, CommittedEvent::Damage { .. }));
+                assert_eq!((game.life(), game.tapped()), (19, vec![source]));
+                game.answer(0);
+                game.assert_resolved(Zone::Battlefield);
+                assert_eq!((game.life(), game.pool()), (19, [0; 6]));
+            }
+        }
+    }
+}
+
 /// What a waiting question from an older program is refused with.
 const NEEDS_TAP: &str = "EchoQuestionNeedsDamagingTapV1: ";
 
@@ -1262,7 +1432,7 @@ const NEEDS_TAP: &str = "EchoQuestionNeedsDamagingTapV1: ";
 /// that land is tapped. With the last column tapped too, nothing can pay.
 type OldBoard = (&'static str, &'static [&'static str], usize);
 
-const OLD_BOARDS: [OldBoard; 3] = [
+const OLD_BOARDS: [OldBoard; 4] = [
     (
         "Ghitu Slinger",
         &["Plains", "Plains", "Battlefield Forge", "Mountain"],
@@ -1271,6 +1441,17 @@ const OLD_BOARDS: [OldBoard; 3] = [
     (
         "Avalanche Riders",
         &["Forest", "Forest", "Forest", "Karplusan Forest", "Mountain"],
+        3,
+    ),
+    (
+        "Avalanche Riders",
+        &[
+            "Mountain",
+            "Mountain",
+            "Mountain",
+            "Barbarian Ring",
+            "Mountain",
+        ],
         3,
     ),
     (
@@ -1300,7 +1481,10 @@ fn waiting_at_the_old_question(seat: PlayerId, (creature, lands, _): OldBoard) -
 }
 
 /// The same waiting question of a donated echo trigger, which carries the
-/// cost in its payment. Also made by hand; `feb_tests` has a real one.
+/// cost in its payment. Also made by hand; `feb_tests` has a real one. Only
+/// Full English Breakfast plays a card that gets one (Volrath's Shapeshifter),
+/// with Karmic Guide and Ghitu Slinger to take it from. Avalanche Riders'
+/// donated form is in no supported list: a guard for the shared payment only.
 fn as_donated(game: &Echo) -> Echo {
     let payment = if game.name == "Karmic Guide" {
         "\"DonatedGuideEchoPayV1\"".to_owned()
@@ -1356,6 +1540,41 @@ fn assert_refused_unchanged(game: &Echo) {
         }
     }
     assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
+}
+
+/// Who builds the rows of answers straight from a decision, without the
+/// surface that would refuse the game first, gets the same refusal and no rows.
+#[test]
+fn an_old_echo_question_gives_no_answer_rows() {
+    for board in OLD_BOARDS {
+        for seat in SEATS {
+            let old = waiting_at_the_old_question(seat, board);
+            let asked = SurfaceDecision::Decision(Decision::ChooseEffectOption {
+                player: seat,
+                source: old.creature,
+                option_count: 2,
+            });
+            let policy = PolicyDecisionV5::Surface(asked.clone());
+            let refusals = |state: &GameState| {
+                [
+                    legal_action_candidates_v1(&asked, state).map(|rows| rows.len()),
+                    legal_action_candidates_v5(&policy, state).map(|rows| rows.len()),
+                ]
+                .map(|rows| rows.map_err(|refusal| refusal.to_string()))
+            };
+            for state in [old.state.clone(), reloaded(&old.state)] {
+                for rows in refusals(&state) {
+                    let refusal = rows.unwrap_err();
+                    assert!(refusal.starts_with(NEEDS_TAP), "{refusal}");
+                }
+            }
+            // The same question with a payable cost has its two rows.
+            let mut payable = old.state.clone();
+            let last = *old.permanents.last().unwrap();
+            payable.objects.get_mut(last).tapped = false;
+            assert_eq!(refusals(&payable), [Ok(2), Ok(2)]);
+        }
+    }
 }
 
 /// An old waiting "pay or sacrifice" is refused by name where this program

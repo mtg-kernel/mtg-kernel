@@ -130,7 +130,8 @@ pub enum P2dOpV1 {
     /// A donated echo trigger retains the captured donor's cost after text changes.
     DonatedEchoPayV1 { donor_card_def: u16 },
     /// Echo: tap `source` for `color` and take its damage, as the player
-    /// chose when asked to pay. Only the options of that question hold it.
+    /// chose when asked to pay. Only that question's options hold it, and the
+    /// chosen option until the game goes on.
     EchoTapV1 {
         source: ObjectLinkV4,
         color: ManaColor,
