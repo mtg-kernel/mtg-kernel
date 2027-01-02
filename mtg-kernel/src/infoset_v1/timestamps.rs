@@ -96,7 +96,7 @@ fn cast(
     spell
 }
 
-fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
+pub(super) fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
     ObjectLinkV4 {
         object,
         zone_change_count: state.objects.get(object).zone_change_count,

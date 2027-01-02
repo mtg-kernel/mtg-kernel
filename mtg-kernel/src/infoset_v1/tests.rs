@@ -3121,7 +3121,7 @@ mod redirected_storm {
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
     use super::continuation_tests::{check_exports, Next};
-    use super::timestamps::{each_export, imported, FIRST};
+    use super::timestamps::{each_export, imported, link, FIRST};
     use super::{assert_export_refused, copy_game, copy_game_starting, hand_card};
     use super::{token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
@@ -3646,14 +3646,23 @@ mod phased_out_tidebinder {
         check_record_after_an_export(OKO);
     }
 
-    /// Who took the abilities of `host`, by the records of the game.
-    fn removers(state: &GameState, host: ObjectId) -> Vec<&'static str> {
-        let upgrade = state.objects.get(host).v4.creature_upgrade.as_ref();
-        let bound = upgrade.map_or(0, |upgrade| upgrade.suppressed_by.len());
-        let eternal = state.eternal_v1.as_ref();
-        let stung = eternal.map_or(0, |eternal| eternal.c7c.wasp_stings.len());
-        let elks = eternal.map_or(0, |eternal| eternal.e5a.elks.len());
-        [vec![TIDEBINDER; bound], vec![WASP; stung], vec![OKO; elks]].concat()
+    /// Every record that takes the abilities of a creature: the card that did
+    /// it, that permanent, and the creature. The record of an Elk has no source.
+    fn removals(
+        state: &GameState,
+        host: ObjectId,
+    ) -> Vec<(&'static str, Option<ObjectLinkV4>, ObjectLinkV4)> {
+        let mut all = Vec::new();
+        if let Some(upgrade) = &state.objects.get(host).v4.creature_upgrade {
+            let bound = upgrade.suppressed_by.iter();
+            all.extend(bound.map(|by| (TIDEBINDER, Some(by.source), link(state, host))));
+        }
+        if let Some(eternal) = &state.eternal_v1 {
+            let stings = eternal.c7c.wasp_stings.iter();
+            all.extend(stings.map(|sting| (WASP, Some(sting.wasp), sting.target)));
+            all.extend(eternal.e5a.elks.iter().map(|(elk, _)| (OKO, None, *elk)));
+        }
+        all
     }
 
     /// Recruitment Officer loses its abilities to `remover`. A Hexing Squelcher
@@ -3667,7 +3676,10 @@ mod phased_out_tidebinder {
                 let (state, lists) = game_with_record(owner, remover, older, newer);
                 let meets = |state: GameState, at: &str| {
                     let officer = in_play(&state, owner, "Recruitment Officer");
-                    assert_eq!(removers(&state, officer), [remover], "{at}");
+                    let source = (remover != OKO)
+                        .then(|| link(&state, in_play(&state, owner.opponent(), remover)));
+                    let removal = (remover, source, link(&state, officer));
+                    assert_eq!(removals(&state, officer), [removal], "{at}");
                     let asked = wards_of_a_bolted(state, owner.opponent(), officer);
                     assert_eq!(asked, newer, "{at}");
                 };
