@@ -3348,6 +3348,10 @@ fn export_canonical(
     } else if visibility_v2 {
         public_producer_returns(input, &mut projection);
     }
+    // Decide from public names before checking spans or generation counts.
+    // A withdrawn copy on top of the library can be two moves ahead of
+    // the walk. Reporting that discrepancy would identify the copy.
+    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref())?;
     // Version 1 refuses all these games, with or without equal cards.
     if visibility_v2
         && (copy_record_field_v1(state).is_some()
@@ -3529,7 +3533,6 @@ fn export_canonical(
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
-    let uncertain = uncertain_returns_v1(input, &projection, reveal_evidence_v4.as_ref())?;
     // The choice row may be replaced on a second cast. Refuse an
     // unresolved rollback even when only the replacement row survives:
     // its extra span would otherwise identify the copy in the history.
