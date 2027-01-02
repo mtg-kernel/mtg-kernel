@@ -1503,6 +1503,24 @@ fn export_versioned(
         return Err(refuse(RefusalCodeV1::R2, R2_LIMITED_CATALOG_DETAIL));
     }
     let state = input.state;
+    // The printed Mox checkpoint retains the original game and its digest.
+    // Only the menu shape is needed: the card uses its own entry text and
+    // decline is always first. Never inspect a hidden name or the land choices.
+    let entry = &state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1;
+    if matches!(
+        entry.as_ref().map(|p| &p.choice),
+        Some(crate::linked_aura_operation_v1::GeneralChoiceV36::CopyEntryOptionV1 { choice, .. })
+            if choice.physical.source == choice.copied.source
+                && choice.options.first() == Some(&crate::copy_entry_v1::EntryAnswer::Discard(None))
+    ) {
+        return Err(refuse(
+            RefusalCodeV1::R3,
+            "Pending entry discard is unavailable in this infoset export",
+        ));
+    }
     require_curator_legacy_absence(state)?;
     let reveal_evidence_v4 = reveal_source
         .map(|source| reveal_evidence_v4(input, source))

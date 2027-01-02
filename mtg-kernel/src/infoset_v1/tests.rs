@@ -265,6 +265,85 @@ const EXPORT_MODES: [(&str, ExportModeV1); 4] = [
     ("reveal_v4", export_reveal_v4),
 ];
 
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_printed_mox_refuses_export_only_while_the_discard_is_pending() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::state::Zone;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let expected = ExportErrorV1::refuse(
+        RefusalCodeV1::R3,
+        "Pending entry discard is unavailable in this infoset export",
+    );
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        // Same public lists, with one or two lands in the chooser's hand.
+        let lists = [PlayerId::P0, PlayerId::P1].map(|seat| {
+            if seat == actor {
+                vec![id("Mox Diamond"), id("Forest"), id("Island"), id("Snap")]
+            } else {
+                vec![id("Mountain"), id("Swamp")]
+            }
+        });
+        for options in [3, 2] {
+            let mut dealt = lists.clone();
+            if options == 2 {
+                dealt[actor.index()].swap(2, 3);
+            }
+            let mut game =
+                copy_game_starting(&dealt, &[actor, actor, actor, actor.opponent()], actor);
+            let mox = hand_card(&game, actor, id("Mox Diamond"));
+            issue_and_step_for_test(&mut game, Action::CastSpell(mox)).unwrap();
+            for _ in 0..2 {
+                issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+            }
+            assert!(matches!(
+                advance_until_decision(&mut game),
+                Decision::ChooseEffectOption { player, source, option_count }
+                    if player == actor && source == mox && option_count == options
+            ));
+            assert_eq!(game.objects.get(mox).zone, Zone::Stack);
+            for viewer in [actor, actor.opponent()] {
+                let input = token_input(&game, viewer, &lists);
+                for (mode, export) in EXPORT_MODES {
+                    assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+                }
+                // The bridge can supply its own journal. Refuse before reading it.
+                assert_eq!(
+                    export_reveal_v4_from_journal(&input, &Default::default()).unwrap_err(),
+                    expected
+                );
+            }
+            for index in 0..options {
+                let mut answered = game.clone();
+                issue_and_step_for_test(&mut answered, Action::ChooseEffectOption(index)).unwrap();
+                assert!(matches!(
+                    advance_until_decision(&mut answered),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                assert_eq!(
+                    answered.objects.get(mox).zone,
+                    if index == 0 {
+                        Zone::Graveyard
+                    } else {
+                        Zone::Battlefield
+                    }
+                );
+                for viewer in [actor, actor.opponent()] {
+                    let input = token_input(&answered, viewer, &lists);
+                    for (mode, export) in EXPORT_MODES {
+                        export(&input).unwrap_or_else(|e| {
+                            panic!("{mode} {actor:?} {viewer:?} answer {index}: {e:?}")
+                        });
+                    }
+                    export_reveal_v4_from_journal(&input, &answered.reveal_meaning_v3).unwrap();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
