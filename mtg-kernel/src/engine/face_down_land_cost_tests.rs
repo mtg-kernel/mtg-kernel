@@ -939,8 +939,8 @@ fn free_cast(
 
 /// If the land side of Shatterskull Smashing is the only land, `name` doesn't
 /// offer Crop Rotation (a limit, see `needs_a_land_side_to_cast_v1`), and the
-/// cards stay in `zone`. Etali offers Stifle alone, because it can target
-/// Etali's own ability (#1801), and the game goes on after either answer.
+/// cards stay in `zone`. It offers Stifle alone, because Stifle can target the
+/// resolving ability itself (#1801), and the game goes on after either answer.
 /// Otherwise nobody is asked, and the trigger finishes.
 fn crop_rotation_is_not_offered(name: &str, beside: Beside, zone: Zone) {
     for (me, saved) in SEATS
@@ -950,15 +950,16 @@ fn crop_rotation_is_not_offered(name: &str, beside: Beside, zone: Zone) {
         for other in ["Stifle", "Island"] {
             let label = format!("{name}, {me:?}, {beside:?}, {other}, saved: {saved}");
             let (state, cards, asked) = free_cast(name, me, LAND_SIDE, beside, other, saved);
-            let stifle = (name == CONQUEROR && other == "Stifle").then(|| vec![cards[1]]);
+            let stifle = (other == "Stifle").then(|| vec![cards[1]]);
             assert_eq!(asked, stifle, "{label}");
+            let completes = name == LAIR && stifle.is_none();
             if let Some(stifle) = stifle {
                 goes_on(&state, &stifle, &label);
             }
             let zones = cards.map(|card| state.objects.get(card).zone);
             assert_eq!(zones, [zone, zone, Zone::Battlefield], "{label}");
             let completed = &state.players[me.index()].dungeon.completed_dungeons;
-            assert_eq!(completed.len(), usize::from(name == LAIR), "{label}");
+            assert_eq!(completed.len(), usize::from(completes), "{label}");
         }
     }
 }
@@ -990,8 +991,7 @@ fn issue1738_mad_wizards_lair_finishes_with_only_a_land_side() {
 }
 
 /// A face-down card is no land, whatever it is. If a Forest counted there, the
-/// question would show that it is one, and with Stifle the game would stop at
-/// Mad Wizard's Lair.
+/// question would show that it is one.
 #[test]
 fn issue1738_a_face_down_card_beside_a_land_side_changes_no_question() {
     for (name, zone) in [(CONQUEROR, Zone::Exile), (LAIR, Zone::Hand)] {

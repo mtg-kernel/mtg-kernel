@@ -578,14 +578,22 @@ pub(crate) fn stage(
             return Err("resolution graveyard cast has no payable legal form".into());
         }
     } else {
-        // Etali's batch counts its own ability in the offer, so the check of
-        // the chosen card does too. Other instructions offer without theirs.
+        use crate::eternal_cards_v1::e3::E3ChoiceKindV1;
+        // Etali's batch and Mad Wizard's Lair count their own ability in the
+        // offer, so the check of the chosen card does too. Other instructions
+        // offer without theirs.
         let state: &GameState = state;
-        let scene = match answer {
-            effect::EffectFrame::ExileBatchSelect { .. } => {
-                with_resolving_parent(state, &continuation.resolving_item)
+        let counts_parent = match &answer {
+            effect::EffectFrame::ExileBatchSelect { .. } => true,
+            effect::EffectFrame::EternalSelectionV1 { choice, .. } => {
+                matches!(choice.kind, E3ChoiceKindV1::MadWizardV1 { .. })
             }
-            _ => std::borrow::Cow::Borrowed(state),
+            _ => false,
+        };
+        let scene = if counts_parent {
+            with_resolving_parent(state, &continuation.resolving_item)
+        } else {
+            std::borrow::Cow::Borrowed(state)
         };
         if !can_cast_exiled_in(scene, controller, card, maximum_mana_value) {
             return Err("resolution cast has no payable legal form".into());
