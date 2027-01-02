@@ -2,8 +2,8 @@
 //! Metamorph becomes the 2/2 without a name, never the hidden card (CR 707.2, 708.2a).
 
 use super::{
-    act, cast, first_answer, id, keyword, next, pool, power_toughness, put, run_until,
-    settle_first, settle_with, zone, P0, P1,
+    act, cast, cast_mode, first_answer, id, keyword, named, next, pool, power_toughness, put,
+    run_until, settle_first, settle_with, zone, P0, P1,
 };
 use mtg_kernel::card_def::{CardType, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
