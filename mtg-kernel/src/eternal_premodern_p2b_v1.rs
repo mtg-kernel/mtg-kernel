@@ -237,6 +237,24 @@ fn live_ability_source(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId> {
         .then_some(contract.source)
 }
 
+/// The payment is still optional when there is nothing left to sacrifice
+/// (118.12a). Use the trigger's source in that case, never a later incarnation.
+fn echo_payment_cost(ctx: &ExecCtx, state: &GameState) -> Option<(&'static [ManaColor], u8)> {
+    if let Some(source) = live_ability_source(ctx, state) {
+        return statics::echo_cost(definition_name(state, source)?);
+    }
+    let source = ctx.ability_source_contract?;
+    if source.source != ctx.source
+        || source.controller != ctx.controller
+        || source.zone != Zone::Battlefield
+    {
+        return None;
+    }
+    crate::engine::validate_historical_ability_source_contract(state, source).ok()?;
+    let definition = crate::card_def::CARD_DEFS.get(usize::from(source.card_def))?;
+    statics::echo_cost(definition.name)
+}
+
 /// Target `index`, if it is an object still legal for the resolving spell
 /// or ability under `spec`.
 fn legal_object_target(
@@ -525,12 +543,7 @@ pub(crate) fn execute(op: &P2bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             create_tokens(ctx, state, BEAR_TOKEN, count);
         }
         P2bOpV1::EchoPayV1 => {
-            let Some(source) = live_ability_source(ctx, state) else {
-                return;
-            };
-            let Some((colors, generic)) =
-                definition_name(state, source).and_then(statics::echo_cost)
-            else {
+            let Some((colors, generic)) = echo_payment_cost(ctx, state) else {
                 return;
             };
             // A crossing in the payment stays latched for the dispatcher.
@@ -601,13 +614,7 @@ pub(crate) fn drive(
             Ok(false)
         }
         P2bOpV1::EchoUpkeepV1 => {
-            let ctx = continuation.ctx.clone();
-            let Some(source) = live_ability_source(&ctx, state) else {
-                return Ok(false);
-            };
-            let Some((colors, generic)) =
-                definition_name(state, source).and_then(statics::echo_cost)
-            else {
+            let Some((colors, generic)) = echo_payment_cost(&continuation.ctx, state) else {
                 return Ok(false);
             };
             if !crate::engine::can_pay_effect_mana(controller, colors, generic, state) {
@@ -622,7 +629,9 @@ pub(crate) fn drive(
                 ) {
                     Some(menu) => push_frame(continuation, menu, &path),
                     None => {
-                        sacrifice(state, source, controller);
+                        if let Some(source) = live_ability_source(&continuation.ctx, state) {
+                            sacrifice(state, source, controller);
+                        }
                     }
                 }
                 return Ok(false);
