@@ -50,9 +50,13 @@ use serde_json::{json, Value};
 /// Moon, Magus of the Moon, Harbinger of the Seas and Alpine Moon (#1752).
 /// Ajani, Nacatl Pariah no longer asks for a Cat card that died without being a
 /// creature, and Titania, Protector of Argoth makes an Elemental for a land
-/// side that dies (#1823 in part). Mox Diamond asks for a land before it
-/// enters, and without one it goes straight to the graveyard (#1764). A human
-/// player gets a text for Liliana of the Veil's piles, discover, hideaway and
+/// side that dies (#1823 in part). Mox Diamond asks for a land before entry.
+/// Without a discard it goes straight to the graveyard (#1764 in part).
+/// Token copies can still ask after entry, as can a Mox that became a
+/// creature and returns from Palace Jailer or Parallax Wave. Returns from
+/// Banishing Light or Pinnacle Starcage also ask after entry, including when
+/// several permanents leave together. A human player gets a text for Liliana
+/// of the Veil's piles, discover, hideaway and
 /// The Irencrag (#1790, #1803). At a question in the middle of a spell's
 /// payment, builds with the December cards show both players its targets, mode,
 /// X and kicker (#1837 in part). Etali, Primal Conqueror offers a card such as
@@ -80,8 +84,9 @@ use serde_json::{json, Value};
 /// survive a load (#1731). It also works after Recurring Nightmare or Oath of
 /// Druids returned to a hand while its ability waits, at Show and Tell's choice
 /// of a card from the hand (#1728 in part), and after Absorbing Man was
-/// sacrificed for his own damage as a copy of Goblin Bombardment (#1733). No
-/// export is possible while Mox Diamond waits for its land (#1764).
+/// sacrificed for his own damage as a copy of Goblin Bombardment (#1733).
+/// Player exports refuse while Mox Diamond waits for a land discard before
+/// entry (#1764 in part).
 ///
 /// 100 corrects payments, copies, lost abilities and exported games. The
 /// corrections that pull request #1918 brought were on main under 99 for a

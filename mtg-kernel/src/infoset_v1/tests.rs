@@ -272,6 +272,78 @@ const EXPORT_MODES: [(&str, ExportModeV1); 4] = [
 ];
 
 #[cfg(feature = "eternal-fixtures")]
+fn check_mox_export_refusal(game: &crate::state::GameState, lists: &[Vec<u16>; 2]) {
+    let expected = ExportErrorV1::refuse(
+        RefusalCodeV1::R3,
+        "Pending entry discard is unavailable in this infoset export",
+    );
+    for viewer in [PlayerId::P0, PlayerId::P1] {
+        let input = token_input(game, viewer, lists);
+        for (mode, export) in EXPORT_MODES {
+            assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
+        }
+        // The bridge can supply its own journal. Refuse before reading it.
+        assert_eq!(
+            export_reveal_v4_from_journal(&input, &Default::default()).unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1764_mox_export_refusal_follows_the_question_across_entry_checkpoints() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+
+    let mox = card_id_by_name("Mox Diamond").unwrap();
+    let lists = [(); 2].map(|_| vec![mox, card_id_by_name("Island").unwrap()]);
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut game = copy_game_starting(&lists, &[actor], actor);
+        let card = hand_card(&game, actor, mox);
+        issue_and_step_for_test(&mut game, Action::CastSpell(card)).unwrap();
+        for _ in 0..2 {
+            issue_and_step_for_test(&mut game, Action::Pass).unwrap();
+        }
+        assert!(matches!(
+            advance_until_decision(&mut game),
+            Decision::ChooseEffectOption { player, source, option_count: 1 }
+                if player == actor && source == card
+        ));
+        check_mox_export_refusal(&game, &lists);
+
+        // Banner of Kinship's entry rule is Limited-only. Move the actual
+        // question to the two other slots for the export check alone.
+        let owner = &mut game.engine.linked_aura_operation_v1;
+        let pending = owner.pending_meddling_mage_v1.take().unwrap();
+        owner.pending_kinship_v1 =
+            Some(Box::new(crate::banner_of_kinship_v1::entry::CheckpointV1 {
+                original: pending.original,
+                operation: pending.operation,
+                answers: pending.answers,
+                choice: pending.choice,
+                operation_history_index: 0,
+                used_banner: pending.used_banner,
+            }));
+        check_mox_export_refusal(&game, &lists);
+
+        let owner = &mut game.engine.linked_aura_operation_v1;
+        let pending = owner.pending_kinship_v1.take().unwrap();
+        owner.pending_token_attachment_v48 = Some(Box::new(
+            crate::season_token_attachment_v48::CheckpointV48 {
+                original: pending.original,
+                operation: pending.operation,
+                answers: pending.answers,
+                choice: pending.choice,
+                input: 0,
+                used_banner: pending.used_banner,
+            },
+        ));
+        check_mox_export_refusal(&game, &lists);
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
 fn check_mox_discard_exports(
     game: &mut crate::state::GameState,
     lists: &[Vec<u16>; 2],
@@ -283,27 +355,13 @@ fn check_mox_discard_exports(
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::state::Zone;
 
-    let expected = ExportErrorV1::refuse(
-        RefusalCodeV1::R3,
-        "Pending entry discard is unavailable in this infoset export",
-    );
     assert!(matches!(
         advance_until_decision(game),
         Decision::ChooseEffectOption { player, source, option_count }
             if player == actor && source == mox && option_count == options
     ));
     assert_eq!(game.objects.get(mox).zone, source_zone);
-    for viewer in [actor, actor.opponent()] {
-        let input = token_input(game, viewer, lists);
-        for (mode, export) in EXPORT_MODES {
-            assert_eq!(export(&input).unwrap_err(), expected, "{mode} {viewer:?}");
-        }
-        // The bridge can supply its own journal. Refuse before reading it.
-        assert_eq!(
-            export_reveal_v4_from_journal(&input, &Default::default()).unwrap_err(),
-            expected
-        );
-    }
+    check_mox_export_refusal(game, lists);
     for index in 0..options {
         let mut answered = game.clone();
         issue_and_step_for_test(&mut answered, Action::ChooseEffectOption(index)).unwrap();
@@ -323,6 +381,19 @@ fn check_mox_discard_exports(
         for viewer in [actor, actor.opponent()] {
             let input = token_input(&answered, viewer, lists);
             for (mode, export) in EXPORT_MODES {
+                // The entry refusal is gone. As with other effect discards,
+                // v1 cannot export the paid land's row until the next turn.
+                if mode == "v1" && index != 0 {
+                    assert_eq!(
+                        export(&input).unwrap_err(),
+                        ExportErrorV1::refuse(
+                            RefusalCodeV1::R2,
+                            "an unregistered tuple holds an object and numbers under `resolution_effect_discards`",
+                        ),
+                        "{mode} {actor:?} {viewer:?} answer {index}"
+                    );
+                    continue;
+                }
                 export(&input).unwrap_or_else(|e| {
                     panic!("{mode} {actor:?} {viewer:?} answer {index}: {e:?}")
                 });

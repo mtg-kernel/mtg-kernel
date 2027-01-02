@@ -83,6 +83,11 @@ impl Table {
     /// of the menu. The opponent only learns that it isn't their turn.
     fn asks(&mut self, texts: [&str; 2]) {
         let prompt = self.prompt();
+        assert!(prompt.actions.windows(2).all(|w| w[0].label < w[1].label));
+        for row in &prompt.actions {
+            assert!(!row.label.contains(" [choice "));
+            assert!(!row.label.contains(": choice ") && !row.label.contains(": option "));
+        }
         let shown: Vec<String> = prompt.actions.iter().map(|a| plain(&a.label)).collect();
         assert_eq!(shown, texts);
         let decision = self.decision();
@@ -459,6 +464,7 @@ fn cube_views(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
 fn issue1790_discover_asks_whether_to_cast_the_card() {
     const CAST: &str = "Cast Novice Inspector without paying its mana cost";
     const TAKE: &str = "Put Novice Inspector into your hand";
+    const CUBE_TAKE: &str = "Add Novice Inspector to your hand";
     for me in SEATS {
         let mut state = game(me, me, &["Mountain", "Novice Inspector", HIDDEN]);
         let inspector = state.players[me.index()].library[1];
@@ -475,13 +481,15 @@ fn issue1790_discover_asks_whether_to_cast_the_card() {
         settle(&mut state, no_choice);
         named_views(&state, me, |mut table, yes| {
             assert_eq!(table.zone(inspector), Zone::Exile);
-            if table.session.is_cube_v1() {
-                table.asks([TAKE, CAST]);
+            let take = if table.session.is_cube_v1() {
+                table.asks([CUBE_TAKE, CAST]);
+                CUBE_TAKE
             } else {
                 table.asks([CAST, TAKE]);
-            }
+                TAKE
+            };
             assert!(table.opponent_sees("Novice Inspector"));
-            table.answer_boolean(yes, CAST, TAKE);
+            table.answer_boolean(yes, CAST, take);
             let zone = if yes { Zone::Stack } else { Zone::Hand };
             assert_eq!(table.zone(inspector), zone);
             table.goes_on();
@@ -628,19 +636,34 @@ fn check_piles(cube: bool) {
     for me in SEATS {
         for (count, first, second) in [
             (0, "", all),
+            (1, "Mountain", "Mountain"),
             (2, "Forest, Llanowar Elves", rest),
             (5, all, ""),
         ] {
+            let equal_names = first == second;
             let (first, second) = (text("first", first), text("second", second));
+            let (first, second) = if cube {
+                (
+                    format!("Keep the second pile. {first}"),
+                    format!("Keep the first pile. {second}"),
+                )
+            } else {
+                (first, second)
+            };
             let them = me.opponent();
             let mut state = game(them, me, &[HIDDEN]);
-            for name in ["Llanowar Elves", "Forest", "Tolarian Terror", "Forest"] {
+            let extra: &[&str] = if equal_names {
+                &["Mountain"]
+            } else {
+                &["Llanowar Elves", "Forest", "Tolarian Terror", "Forest"]
+            };
+            for &name in extra {
                 put(&mut state, me, name, Zone::Battlefield);
             }
             // The first pile gets the first `count` of them.
             let mut cards = state.players[me.index()].battlefield.clone();
             cards.rotate_left(1);
-            if cube {
+            if cube && !equal_names {
                 state.objects.get_mut(cards[2]).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
                     disguised: true,
                     lookers: 0,
@@ -681,9 +704,11 @@ fn check_piles(cube: bool) {
                     .collect();
                 numbers.sort_unstable();
                 numbers.dedup();
-                assert_eq!(numbers.len(), 5);
+                assert_eq!(numbers.len(), cards.len());
                 let shown = serde_json::to_string(&prompt.actions).unwrap();
-                assert!(shown.contains(last));
+                if !equal_names {
+                    assert!(shown.contains(last));
+                }
                 if cube {
                     assert!(!shown.contains("Tolarian Terror"));
                 }

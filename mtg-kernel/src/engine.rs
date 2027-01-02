@@ -12027,15 +12027,15 @@ fn has_its_land_side_up_v1(state: &GameState, id: ObjectId) -> bool {
     })
 }
 
-/// A limit of #1738: Etali and Mad Wizard's Lair don't offer a card whose cost
-/// takes a land that only the land side of a double-faced card could pay. They
-/// make their list before the resolving ability is back on the stack and check
-/// it afterwards. A card like Stifle is castable only then, so a list that is
-/// no longer empty would stop the game where the trigger used to finish. The
-/// repair in #1801 takes this function out.
+/// Etali and Mad Wizard's Lair still omit a spell whose land cost only the
+/// land side of a double-faced card could pay (#1738). Etali now builds its
+/// list with the resolving ability on the stack (#1801 in part). Mad Wizard's
+/// Lair still builds the list before restoring that ability and checks it
+/// afterwards. A spell like Stifle can become castable between those steps.
+/// The Etali change left both callers using this land filter.
 ///
-/// It counts what can pay as a land now, and not what a card prints. Otherwise
-/// the question would show what a face-down card is.
+/// Count lands that can pay now. Reading the printed face could reveal a
+/// face-down card through the offer.
 pub(crate) fn needs_a_land_side_to_cast_v1(
     state: &GameState,
     player: PlayerId,

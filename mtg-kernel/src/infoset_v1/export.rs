@@ -2646,6 +2646,33 @@ fn trigger_reads_v1(
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
+// A copy-entry question retains the whole original game and its digest.
+// Kinship and token attachment can own the enclosing replay. Identify a
+// printed Mox by its own source and the fixed decline option alone, without
+// reading a hidden card name or the lands available to discard.
+fn pending_printed_mox_discard(state: &GameState) -> bool {
+    use crate::copy_entry_v1::EntryAnswer;
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let owner = &state.engine.linked_aura_operation_v1;
+    [
+        owner.pending_meddling_mage_v1.as_ref().map(|p| &p.choice),
+        owner.pending_kinship_v1.as_ref().map(|p| &p.choice),
+        owner
+            .pending_token_attachment_v48
+            .as_ref()
+            .map(|p| &p.choice),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|menu| {
+        let GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } = menu else {
+            return false;
+        };
+        choice.physical.source == choice.copied.source
+            && choice.options.first() == Some(&EntryAnswer::Discard(None))
+    })
+}
+
 fn export_versioned(
     input: &ExportInputV1<'_>,
     options: ExportOptionsV1,
@@ -2662,19 +2689,7 @@ fn export_versioned(
         return Err(refuse(RefusalCodeV1::R2, R2_LIMITED_CATALOG_DETAIL));
     }
     let state = input.state;
-    // The printed Mox checkpoint retains the original game and its digest.
-    // Only the menu shape is needed: the card uses its own entry text and
-    // decline is always first. Never inspect a hidden name or the land choices.
-    let entry = &state
-        .engine
-        .linked_aura_operation_v1
-        .pending_meddling_mage_v1;
-    if matches!(
-        entry.as_ref().map(|p| &p.choice),
-        Some(crate::linked_aura_operation_v1::GeneralChoiceV36::CopyEntryOptionV1 { choice, .. })
-            if choice.physical.source == choice.copied.source
-                && choice.options.first() == Some(&crate::copy_entry_v1::EntryAnswer::Discard(None))
-    ) {
+    if pending_printed_mox_discard(state) {
         return Err(refuse(
             RefusalCodeV1::R3,
             "Pending entry discard is unavailable in this infoset export",
