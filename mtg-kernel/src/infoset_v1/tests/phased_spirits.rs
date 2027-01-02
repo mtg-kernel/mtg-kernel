@@ -135,6 +135,53 @@ fn each_export(
 }
 
 #[test]
+fn issue1591_exports_keep_a_phased_out_submersible() {
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let mut lists = [vec![id("Island"); 6], vec![id("Island"); 6]];
+        let vehicle = id("Invasion Submersible");
+        let gates = id("Talon Gates of Madara");
+        lists[me.index()][..2].copy_from_slice(&[vehicle, gates]);
+        let mut state = copy_game_starting(&lists, &[me; 2], me);
+        let sub = hand_card(&state, me, vehicle);
+        let land = hand_card(&state, me, gates);
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(sub, Zone::Battlefield),
+        );
+        pass_until(&mut state, |_| true);
+        state.players[me.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+        act(&mut state, Action::ActivateAbility(sub, 0));
+        pass_until(&mut state, |_| true);
+        let before = state.clone();
+        act(&mut state, Action::PlayLand(land));
+        choose(&mut state, sub);
+        pass_until(&mut state, |_| true);
+        assert!(object_is_phased_out(&state, sub));
+        each_export(&state, &before, &lists, |mut game, at| {
+            to_next_main(&mut game, me);
+            let back = *game.players[me.index()]
+                .battlefield
+                .iter()
+                .find(|&&object| game.objects.get(object).card_def == vehicle)
+                .unwrap();
+            assert!(
+                engine::object_has_type(&game, back, crate::card_def::CardType::Creature),
+                "{at}"
+            );
+            game.players[me.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+            assert!(
+                matches!(
+                    advance_until_decision(&mut game),
+                    Decision::CastSpellOrPass { activatable_abilities, .. }
+                        if !activatable_abilities.contains(&(back, 0))
+                ),
+                "{at}"
+            );
+        });
+    }
+}
+
+#[test]
 fn issue1591_exports_keep_a_phased_out_spirit() {
     for me in [PlayerId::P0, PlayerId::P1] {
         let (mut state, lists, angler) = spirit_game(me);

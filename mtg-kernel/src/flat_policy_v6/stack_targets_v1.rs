@@ -73,13 +73,12 @@ pub(crate) fn same_incarnation_v1(
         && captured.zone == public.zone
         && captured.zone_change_count == public.zone_change_count
         && (captured.card_db_id == public.card_db_id
-            || (cfg!(feature = "eternal-fixtures")
-                && crate::standard_cards_v1::had_card_def(
-                    state,
-                    ObjectId(captured.arena_id),
-                    captured.zone_change_count,
-                    captured.card_db_id,
-                )))
+            || crate::standard_cards_v1::had_card_def(
+                state,
+                ObjectId(captured.arena_id),
+                captured.zone_change_count,
+                captured.card_db_id,
+            ))
 }
 
 /// B16: a StackItem row's semantic target equals a fresh

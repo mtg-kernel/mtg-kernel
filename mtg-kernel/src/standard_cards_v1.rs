@@ -2964,7 +2964,16 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 }
                 return created;
             }
-            if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
+            // In Standard the only copy modifier is haste, which Reflection
+            // already records with its delayed sacrifice below.
+            let created = if !cfg!(feature = "eternal-fixtures")
+                && crate::copy_entry_v1::copiable_haste(state, object)
+            {
+                create_staged_token_copy(state, object, ctx.controller, false)?
+            } else {
+                try_create_token_copy(state, object, ctx.controller)?
+            };
+            if let Some(token) = created {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
@@ -7118,6 +7127,19 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
                     .crewed_creatures
                     .contains(&(object, live.zone_change_count))
             })
+    })
+}
+/// Whether `object` was crewed this turn in its stay `zone_change_count` on the
+/// battlefield, also if it has left since.
+pub(crate) fn was_crewed_this_turn(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(object, zone_change_count))
     })
 }
 /// Only a resolved Crew effect on this battlefield incarnation can

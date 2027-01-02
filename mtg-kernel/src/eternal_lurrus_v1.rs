@@ -30,6 +30,7 @@ use crate::state::{
 use crate::step_bound_v1::{crossed_v1, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
 
 /// Per-game state for this module's cards, kept inside
 /// `eternal_cards_v1::EternalStateV1`. Default (and absent from snapshots)
@@ -67,9 +68,9 @@ pub struct LurrusStateV1 {
     /// the next trigger collection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_triggers: Vec<QueuedTriggerV1>,
-    /// Pithing Needles and the definition whose name each chose.
+    /// Pithing Needles and the card name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub needle_names: Vec<(ObjectLinkV4, u16)>,
+    pub needle_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
     /// How many colors of mana were spent to cast each Prismatic Ending
     /// still on the stack (converge).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +80,40 @@ pub struct LurrusStateV1 {
 impl LurrusStateV1 {
     pub(crate) fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// A chosen card name, as the definition it is printed on. The name of a
+/// front face is saved as the bare definition id, as it was before back faces
+/// could be named, so older saves load and keep their hashes. The name of a
+/// double-faced card's back face is saved as `{"back": id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ChosenCardNameV1 {
+    Front(u16),
+    Back { back: u16 },
+}
+
+impl Hash for ChosenCardNameV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Front(id) => id.hash(state),
+            // No definition has this id.
+            Self::Back { back } => (u16::MAX, back).hash(state),
+        }
+    }
+}
+
+impl ChosenCardNameV1 {
+    /// The name itself, if the registry has that definition and face.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Front(id) => Some(CARD_DEFS.get(usize::from(id))?.object_name),
+            Self::Back { back } => {
+                let face = CARD_DEFS.get(usize::from(back))?.transform_face.as_ref()?;
+                Some(face.name)
+            }
+        }
     }
 }
 
@@ -1388,11 +1423,26 @@ pub(crate) fn granted_life_wards(state: &GameState, object: ObjectId) -> usize {
         .count()
 }
 
-/// Whether any Hexing Squelcher could be granting life ward now.
+/// Whether a life ward waiting on the stack could come from a Hexing
+/// Squelcher. The ward doesn't need its Squelcher any more (113.7a), so one in
+/// any zone counts, and so does a permanent that was one before a copy effect
+/// changed it. A hidden zone can hold the only one, but in a real game the
+/// ward itself already shows that a Squelcher was on the battlefield.
 pub(crate) fn life_ward_grant_exists(state: &GameState) -> bool {
-    active_permanents(state, HEXING_SQUELCHER, None)
-        .next()
-        .is_some()
+    let is_squelcher = |card_def: u16| {
+        CARD_DEFS
+            .get(usize::from(card_def))
+            .is_some_and(|def| def.name == HEXING_SQUELCHER)
+    };
+    state
+        .objects
+        .iter()
+        .any(|(_, live)| is_squelcher(live.card_def))
+        || state.standard_v1.as_ref().is_some_and(|standard| {
+            standard
+                .saved_copy_printings_v1()
+                .any(|(_, _, printing)| is_squelcher(printing))
+        })
 }
 
 /// Null Rod: "Activated abilities of artifacts can't be activated."
@@ -1427,7 +1477,8 @@ pub(crate) fn activation_allowed(state: &GameState, source: ObjectId) -> bool {
     !lurrus.needle_names.iter().any(|(needle, named)| {
         link_live_in(state, *needle, Zone::Battlefield)
             && active_named(state, needle.object, PITHING_NEEDLE)
-            && CARD_DEFS[usize::from(*named)].object_name == name
+            // A saved name that no card has stops nothing.
+            && named.name() == Some(name)
     })
 }
 
@@ -1502,13 +1553,68 @@ fn colors_spent(state: &GameState, spell: ObjectId) -> u8 {
 
 // ---- Pithing Needle's name ------------------------------------------------------------
 
-/// The card names `player` may choose for a Pithing Needle: the names of
+/// The front names `player` may choose for a Pithing Needle: the names of
 /// the objects visible to them, as definition ids in ascending order, one
 /// per name. Visible objects are those on the battlefield, in graveyards,
 /// in exile, on the stack and in `player`'s hand. Naming a card nobody can
 /// see would have no effect this game, so the choice is limited to these
 /// (a documented simplification of "choose a card name").
 pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
+    let mut options: Vec<u16> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    for object in visible_objects(state, player) {
+        let name = CARD_DEFS[usize::from(object.card_def)].object_name;
+        if name.is_empty() || names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+        options.push(object.card_def);
+    }
+    options.sort_unstable();
+    options
+}
+
+/// Every name `player` may choose for a Pithing Needle, in menu order: the
+/// front names, then the back names of the double-faced cards among the same
+/// objects that are in a public zone, by ascending definition id. A player may
+/// choose the name of either face, and naming one doesn't name the other
+/// (201.4). The back names come last, so each front name keeps its place in
+/// the menu. A card in `player`'s hand adds no back name, because the length
+/// of the menu would then tell that the hand holds a double-faced card.
+pub fn needle_menu(state: &GameState, player: PlayerId) -> Vec<ChosenCardNameV1> {
+    let mut menu: Vec<ChosenCardNameV1> = needle_name_options(state, player)
+        .into_iter()
+        .map(ChosenCardNameV1::Front)
+        .collect();
+    let mut names: Vec<&str> = menu.iter().filter_map(|option| option.name()).collect();
+    let mut backs: Vec<u16> = visible_objects(state, player)
+        .into_iter()
+        .filter(|object| {
+            matches!(
+                object.zone,
+                Zone::Battlefield | Zone::Graveyard | Zone::Exile | Zone::Stack
+            )
+        })
+        .map(|object| object.card_def)
+        .collect();
+    backs.sort_unstable();
+    for back in backs {
+        // A token's name isn't a card name.
+        if CARD_DEFS[usize::from(back)].is_token {
+            continue;
+        }
+        let option = ChosenCardNameV1::Back { back };
+        if let Some(name) = option.name().filter(|name| !names.contains(name)) {
+            names.push(name);
+            menu.push(option);
+        }
+    }
+    menu
+}
+
+/// The objects `player` can see, as [`needle_name_options`] describes them,
+/// except those without a registered definition. An object can come twice.
+fn visible_objects(state: &GameState, player: PlayerId) -> Vec<&GameObject> {
     let mut objects: Vec<ObjectId> = Vec::new();
     for seat in [PlayerId::P0, PlayerId::P1] {
         objects.extend(state.players[seat.index()].battlefield.iter().copied());
@@ -1517,26 +1623,12 @@ pub fn needle_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
     objects.extend(state.exile.iter().copied());
     objects.extend(state.stack.iter().map(|item| item.source));
     objects.extend(state.players[player.index()].hand.iter().copied());
-    let mut options: Vec<u16> = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
-    for object in objects {
-        let Some(live) = state.objects.try_get(object) else {
-            continue;
-        };
-        if live.v4.face_down_v1.is_some() {
-            continue;
-        }
-        let Some(def) = CARD_DEFS.get(live.card_def as usize) else {
-            continue;
-        };
-        if def.object_name.is_empty() || names.contains(&def.object_name) {
-            continue;
-        }
-        names.push(def.object_name);
-        options.push(live.card_def);
-    }
-    options.sort_unstable();
-    options
+    objects
+        .into_iter()
+        .filter_map(|object| state.objects.try_get(object))
+        .filter(|live| live.v4.face_down_v1.is_none())
+        .filter(|live| usize::from(live.card_def) < CARD_DEFS.len())
+        .collect()
 }
 
 /// The Pithing Needle that just entered and has not chosen a name.
@@ -1559,14 +1651,14 @@ pub(crate) fn needle_needing_name(state: &GameState) -> Option<ObjectId> {
 }
 
 /// "As this artifact enters, choose a card name": the pending choice, as an
-/// option per visible name.
+/// option per name in [`needle_menu`].
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
     let needle = needle_needing_name(state)?;
     let player = state.objects.get(needle).controller;
     Some(crate::engine::Decision::ChooseEffectOption {
         player,
         source: needle,
-        option_count: u16::try_from(needle_name_options(state, player).len())
+        option_count: u16::try_from(needle_menu(state, player).len())
             .unwrap_or(u16::MAX)
             .max(1),
     })
@@ -1579,11 +1671,12 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         return Ok(false);
     };
     let player = state.objects.get(needle).controller;
-    let options = needle_name_options(state, player);
-    let named = options
+    let named = needle_menu(state, player)
         .get(usize::from(option))
         .copied()
-        .or_else(|| (option == 0).then(|| state.objects.get(needle).card_def))
+        .or_else(|| {
+            (option == 0).then(|| ChosenCardNameV1::Front(state.objects.get(needle).card_def))
+        })
         .ok_or("card name option is out of range")?;
     let link = live_link(state, needle);
     let names = &mut lurrus_state(state).needle_names;
@@ -1592,14 +1685,18 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
     Ok(true)
 }
 
-/// The definition whose name a Pithing Needle chose.
+/// The definition whose front name a Pithing Needle chose. `None` if it chose
+/// a back face's name.
 pub fn needle_name(state: &GameState, needle: ObjectId) -> Option<u16> {
     let link = live_link(state, needle);
     read_state(state)?
         .needle_names
         .iter()
         .find(|(host, _)| *host == link)
-        .map(|(_, named)| *named)
+        .and_then(|(_, named)| match named {
+            ChosenCardNameV1::Front(id) => Some(*id),
+            ChosenCardNameV1::Back { .. } => None,
+        })
 }
 
 // ---- Execution ----------------------------------------------------------------------
@@ -1811,4 +1908,38 @@ pub(crate) fn execute(op: &LurrusOpV1, ctx: &ExecCtx, state: &mut GameState) -> 
         LurrusOpV1::BecomeMonarchV1 => crate::effect::execute(&EffectOp::BecomeMonarch, ctx, state),
     }
     crossed_v1(state)
+}
+
+#[cfg(test)]
+mod chosen_card_name_tests {
+    use super::*;
+
+    fn hash(value: &impl Hash) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Saves from before back faces could be named hold a bare definition id.
+    #[test]
+    fn issue1828_a_front_name_keeps_its_saved_form_and_hash() {
+        let link = ObjectLinkV4 {
+            object: ObjectId(3),
+            zone_change_count: 1,
+        };
+        let old: Vec<(ObjectLinkV4, u16)> = vec![(link, 7)];
+        let front = vec![(link, ChosenCardNameV1::Front(7))];
+        let back = vec![(link, ChosenCardNameV1::Back { back: 7 })];
+        let saved = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::to_string(&front).unwrap(), saved);
+        let read = |text: &str| serde_json::from_str::<Vec<(ObjectLinkV4, ChosenCardNameV1)>>(text);
+        assert_eq!(read(&saved).unwrap(), front);
+        assert_eq!(hash(&front), hash(&old));
+
+        let saved = serde_json::to_string(&back).unwrap();
+        assert!(saved.contains(r#"{"back":7}"#), "{saved}");
+        assert_eq!(read(&saved).unwrap(), back);
+        assert_ne!(hash(&back), hash(&front));
+        assert!(read(&saved.replace(r#""back":7"#, r#""back":7,"side":1"#)).is_err());
+    }
 }

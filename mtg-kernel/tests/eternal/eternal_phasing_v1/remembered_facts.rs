@@ -1,10 +1,10 @@
 //! #1591. A permanent that phased out is still the same permanent (702.26d), so
 //! what an effect made of it lasts: a creature that Ghost Vacuum returned is
 //! still a 1/1 flying Spirit. A copy "for as long as" Assimilation Aegis remains
-//! attached is different: it ends when the Aegis phases out (702.26f). The cards
-//! that Ghost Vacuum and Unlicensed Hearse exiled, what an Invasion Submersible
-//! became and used, Eumidian Hatchery's counters and the ability Thief of
-//! Existence gained are still forgotten.
+//! attached is different: it ends when the Aegis phases out (702.26f). Ordinary
+//! Vehicles keep their exile count, animation and exhaust use. Ghost Vacuum's
+//! exiles, Eumidian Hatchery's counters and the ability Thief of Existence
+//! gained are still forgotten.
 use super::*;
 use mtg_kernel::card_def::{CardType, Keywords, Subtype};
 
@@ -317,6 +317,61 @@ fn spirit_of(owner: PlayerId, name: &str) -> (GameState, ObjectId) {
     assert_eq!(zone(&state, creature), Zone::Battlefield);
     assert_eq!(state.objects.get(creature).controller, owner);
     (state, creature)
+}
+
+#[test]
+fn issue1591_hearse_counts_its_exiles_after_phasing() {
+    for owner in SEATS {
+        let mut state = main_of(owner);
+        let hearse = put(&mut state, owner, "Unlicensed Hearse", Zone::Battlefield);
+        let driver = put(&mut state, owner, ANGLER, Zone::Battlefield);
+        let card = put(&mut state, owner.opponent(), "Island", Zone::Graveyard);
+        activate(&mut state, hearse, 0);
+        choose(&mut state, card);
+        settle(&mut state);
+        assert_eq!(zone(&state, card), Zone::Exile);
+        let crew = |game: &mut GameState| {
+            activate(game, hearse, 1);
+            choose(game, driver);
+            settle(game);
+            assert!(has_type(game, hearse, CardType::Creature));
+            assert_eq!(power_toughness(game, hearse), (1, 1));
+        };
+        crew(&mut state);
+        phase_out(&mut state, owner.opponent(), hearse);
+        live_and_reloaded(state, |game| {
+            to_main_of(game, owner.opponent());
+            assert!(phased_out(game, hearse));
+            phases_in(game, owner, hearse);
+            assert!(!has_type(game, hearse, CardType::Creature));
+            assert_eq!(power_toughness(game, hearse), (1, 1));
+            crew(game);
+            leaves_and_returns(game, hearse);
+            assert_eq!(zone(game, card), Zone::Exile);
+            assert_eq!(power_toughness(game, hearse), (0, 0));
+        });
+    }
+}
+
+#[test]
+fn issue1591_submersible_stays_animated_and_exhausted_after_phasing() {
+    for owner in SEATS {
+        let mut state = main_of(owner);
+        let sub = put(&mut state, owner, "Invasion Submersible", Zone::Battlefield);
+        pool(&mut state, owner, &[], 3);
+        activate(&mut state, sub, 0);
+        settle(&mut state);
+        assert!(has_type(&state, sub, CardType::Creature));
+        phased_in_each_turn(&state, owner, sub, |game| {
+            assert!(has_type(game, sub, CardType::Creature));
+            assert_eq!(power_toughness(game, sub), (3, 3));
+            pool(game, owner, &[], 3);
+            assert!(!activatable(game, sub, 0));
+            leaves_and_returns(game, sub);
+            assert!(!has_type(game, sub, CardType::Creature));
+            assert!(activatable(game, sub, 0));
+        });
+    }
 }
 
 // ---- Ghost Vacuum's Spirits ----

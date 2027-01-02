@@ -2295,6 +2295,89 @@ mod tests {
             }
         }
 
+        #[cfg(feature = "eternal-fixtures")]
+        #[test]
+        fn issue1764_urzas_saga_uses_the_battlefield_mox_outside_cube() {
+            use crate::engine::{advance_until_decision, step, Decision};
+            for actor in [PlayerId::P0, PlayerId::P1] {
+                let mut game = ready_state_for(actor);
+                game.step = crate::state::Step::Draw;
+                let saga = put(&mut game, actor, "Urza's Saga", Zone::Battlefield);
+                game.objects.get_mut(saga).counters.lore = 2;
+                let land = put(&mut game, actor, "Forest", Zone::Hand);
+                put(&mut game, actor, "Island", Zone::Library);
+                let mox = put(&mut game, actor, "Mox Diamond", Zone::Library);
+                for _ in 0..18 {
+                    let action = match advance_until_decision(&mut game) {
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        Decision::ChooseEffectTargets { legal_targets, .. }
+                            if legal_targets.contains(&Target::Object(mox)) =>
+                        {
+                            Action::ChooseEffectTarget(Target::Object(mox))
+                        }
+                        Decision::ChooseEffectTargets {
+                            can_finish: true, ..
+                        } => Action::FinishEffectSelection,
+                        Decision::ChooseEffectOption {
+                            source,
+                            option_count: 2,
+                            ..
+                        } if source == mox => break,
+                        other => panic!("unexpected chapter III decision {other:?}"),
+                    };
+                    step(&mut game, action).unwrap();
+                }
+                let loaded = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
+                for state in [game, loaded] {
+                    let session = FastActorSessionV1::from_v3_fixture_state(state);
+                    assert!(!session.is_cube_v1());
+                    let d = expected(&session);
+                    let (_, objects) = try_encoded_v4(&session).unwrap();
+                    assert_eq!(d.legal_action_count, 2);
+                    assert!(objects
+                        .iter()
+                        .any(|row| row.group == FlatActionObjectGroupV1::SelfBattlefield));
+                    let state = session.game_state();
+                    assert_eq!(state.objects.get(mox).zone, Zone::Battlefield);
+                    assert!(state.engine.pending_effect.is_none());
+                    let ext = crate::rl::policy_observation_extensions_v6(state, actor).unwrap();
+                    assert_eq!(
+                        session.flat_policy_observation_v4(d).unwrap().extensions,
+                        ext
+                    );
+                    assert!(ext.decision_local_library.is_none());
+                    assert!(
+                        crate::rl::policy_observation_extensions_v6(state, actor.opponent())
+                            .unwrap()
+                            .decision_local_library
+                            .is_none()
+                    );
+                    assert_eq!(scored_rows(&session).actions.len(), 2);
+                    for index in [0, 1] {
+                        let mut branch = session.clone();
+                        branch.step(d.episode_id, d.step, index).unwrap();
+                        let objects = &branch.game_state().objects;
+                        assert_eq!(
+                            objects.get(mox).zone,
+                            if index == 0 {
+                                Zone::Graveyard
+                            } else {
+                                Zone::Battlefield
+                            }
+                        );
+                        assert_eq!(
+                            objects.get(land).zone,
+                            if index == 0 {
+                                Zone::Hand
+                            } else {
+                                Zone::Graveyard
+                            }
+                        );
+                    }
+                }
+            }
+        }
+
         fn scored_rows(session: &FastActorSessionV1) -> CubeScoringRows {
             let mut rows = CubeScoringRows::default();
             session

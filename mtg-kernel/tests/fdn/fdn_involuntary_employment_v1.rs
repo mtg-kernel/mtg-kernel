@@ -888,3 +888,63 @@ fn employment_cast_during_real_madness_cleanup_priority_expires_before_turn_chan
         );
     }
 }
+
+/// The stolen creature goes to its owner's graveyard, and it was still the
+/// caster's sacrifice (#1645).
+#[test]
+fn issue1645_the_stolen_creature_pays_for_bargain() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let owner = actor.opponent();
+        let mut state = ready(actor);
+        let stolen = put(&mut state, owner, "Myr Enforcer", Zone::Battlefield);
+        let victim = put(&mut state, owner, "Myr Enforcer", Zone::Battlefield);
+        let mut surface = surface();
+        announce(&mut surface, &mut state, actor, stolen);
+        resolve(&mut surface, &mut state);
+        assert_eq!(state.objects.get(stolen).controller, actor);
+
+        let ouphe = put(&mut state, actor, "Troublemaker Ouphe", Zone::Hand);
+        state.players[actor.index()].mana_pool = [0; 6];
+        state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+        state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+        assert!(
+            matches!(next(&mut surface, &mut state), Decision::CastSpellOrPass { player, castable_spells, .. }
+            if player == actor && castable_spells.contains(&ouphe))
+        );
+        apply(&mut surface, &mut state, Action::CastSpell(ouphe));
+        for _ in 0..3 {
+            let action = match next(&mut surface, &mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&stolen) && !candidates.contains(&victim));
+                    Action::ChooseCostTarget(stolen)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected casting decision {other:?}"),
+            };
+            apply(&mut surface, &mut state, action);
+        }
+        assert_eq!(state.objects.get(ouphe).zone, Zone::Stack);
+        assert!(state.players[owner.index()].graveyard.contains(&stolen));
+
+        let mut restored = replay(&state);
+        for branch in [&mut state, &mut restored] {
+            let mut surface = self::surface();
+            for _ in 0..20 {
+                let decision = next(&mut surface, branch);
+                let action = match decision {
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert_eq!(legal_targets, vec![Target::Object(victim)]);
+                        Action::ChooseTarget(Target::Object(victim))
+                    }
+                    Decision::CastSpellOrPass { .. } if branch.stack.is_empty() => break,
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    other => panic!("unexpected resolving decision {other:?}"),
+                };
+                apply(&mut surface, branch, action);
+            }
+            assert_eq!(branch.objects.get(ouphe).zone, Zone::Battlefield);
+            assert_eq!(branch.objects.get(victim).zone, Zone::Exile);
+        }
+    }
+}

@@ -422,9 +422,9 @@ fn first_ability_offered(st: &mut GameState, source: ObjectId) -> bool {
 }
 
 /// Theorist's Sanctum is an Island with an ability of its own. As a Vehicle under
-/// Blood Moon it stays without it, as before #1519. Cursed Totem would not stop it:
-/// the engine misses that Karn's later +1 makes the Vehicle a creature. With a
-/// second Swift Reconfiguration after Karn it is none.
+/// Blood Moon it stays without it, as before #1519. Karn's later +1 makes the Vehicle
+/// a creature (#1821), which Cursed Totem stops as well. With a second Swift
+/// Reconfiguration after Karn it is none.
 #[test]
 fn issue1519_a_sanctum_that_is_a_vehicle_empowers_no_jace_under_blood_moon() {
     fn reload(st: &GameState) -> GameState {
