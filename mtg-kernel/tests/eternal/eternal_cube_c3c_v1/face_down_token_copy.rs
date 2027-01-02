@@ -1,10 +1,9 @@
-//! Reflection of Kiki-Jiki and Blue Sun's Twilight copy a face-down creature (#1672).
-//! The token is a 2/2 without a name, never the hidden card (CR 707.2, 708.2a). The Eternal
-//! catalogs don't have that token, so the game stops before one exists.
+//! Reflection of Kiki-Jiki and Blue Sun's Twilight copy a face-down creature (#1672, #1676).
+//! The token is a 2/2 without a name, never the hidden card (CR 707.2, 708.2a).
 
 use super::{
-    act, activate, cast, first_answer, id, next, pool, put, run_until, settle_first, settle_with,
-    settled, zone, P0, P1,
+    act, activate, cast, first_answer, id, next, pool, power_toughness, put, run_until,
+    settle_first, settle_with, settled, zone, P0, P1,
 };
 use mtg_kernel::card_def::CARD_DEFS;
 use mtg_kernel::engine::{self, Action, CastMode, Decision, UnsupportedMechanic};
@@ -16,6 +15,8 @@ use serde_json::Value;
 
 const REFLECTION: &str = "Fable of the Mirror-Breaker";
 const TWILIGHT: &str = "Blue Sun's Twilight";
+/// The public form of a face-down creature. The token is a face-up one.
+const FORM: &str = "Face-down creature";
 
 /// How the creature gets face down, and the cards that change places between two games.
 const GAMES: [(Build, [&str; 2]); 3] = [
@@ -231,10 +232,18 @@ fn compare(place: String, left: &Value, right: &Value, places: &mut Vec<String>)
     }
 }
 
-/// `card` stops every game before a token exists, and the save tells no more about the hidden
-/// card than before the copy. All games are played first, so a failure shows every seat.
-fn stops_before_a_token(
-    card: &str,
+fn assert_nameless(state: &GameState, token: ObjectId) {
+    assert!(state.objects.get(token).v4.face_down_v1.is_none());
+    assert!(engine::effective_name(state, token).is_empty());
+    assert_eq!(engine::object_mana_value(state, token), 0);
+    assert_eq!(engine::object_color_mask(state, token), 0);
+    assert_eq!(power_toughness(state, token), (2, 2));
+}
+
+/// The copy makes `count` nameless tokens in every game, and the save tells no more about the
+/// hidden card than before. All games are played first, so a failure shows every seat.
+fn makes_nameless_tokens(
+    count: usize,
     seats: &[(PlayerId, PlayerId)],
     copy: impl Fn(&mut GameState, PlayerId, ObjectId),
 ) {
@@ -248,10 +257,16 @@ fn stops_before_a_token(
             for (game, [hidden, _]) in games.iter_mut().zip(orders) {
                 copy(&mut game.state, actor, game.original);
                 let (tokens, stopped_by) = outcome(&mut game.state);
-                if !tokens.is_empty() || stopped_by != Some(card) {
+                if tokens != vec![FORM; count] || stopped_by.is_some() {
                     wrong.push(format!(
                         "{actor:?} copies {hidden} of {holder:?}: {tokens:?}, {stopped_by:?}"
                     ));
+                }
+                for (token, live) in game.state.objects.iter() {
+                    if live.v4.is_token {
+                        assert_eq!(live.controller, actor);
+                        assert_nameless(&game.state, token);
+                    }
                 }
             }
             let mut places = differences(&games);
@@ -265,12 +280,12 @@ fn stops_before_a_token(
 
 #[test]
 fn reflection_of_kiki_jiki_never_makes_the_hidden_card() {
-    stops_before_a_token(REFLECTION, &OWN, reflection);
+    makes_nameless_tokens(1, &OWN, reflection);
 }
 
 #[test]
 fn reflection_of_kiki_jiki_with_a_token_doubler_never_makes_the_hidden_card() {
-    stops_before_a_token(REFLECTION, &OWN, |state, actor, original| {
+    makes_nameless_tokens(2, &OWN, |state, actor, original| {
         elspeth(state, actor);
         reflection(state, actor, original);
     });
@@ -278,7 +293,7 @@ fn reflection_of_kiki_jiki_with_a_token_doubler_never_makes_the_hidden_card() {
 
 #[test]
 fn blue_suns_twilight_never_makes_the_hidden_card() {
-    stops_before_a_token(TWILIGHT, &ANY, twilight_for_five);
+    makes_nameless_tokens(1, &ANY, twilight_for_five);
 
     // With a smaller X there is no token, and the game goes on.
     for (build, cards) in GAMES {
@@ -295,7 +310,7 @@ fn blue_suns_twilight_never_makes_the_hidden_card() {
 
 #[test]
 fn blue_suns_twilight_with_a_token_doubler_never_makes_the_hidden_card() {
-    stops_before_a_token(TWILIGHT, &ANY, |state, actor, original| {
+    makes_nameless_tokens(2, &ANY, |state, actor, original| {
         elspeth(state, actor);
         twilight_for_five(state, actor, original);
     });

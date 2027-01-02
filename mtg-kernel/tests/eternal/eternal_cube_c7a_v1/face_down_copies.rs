@@ -561,6 +561,50 @@ fn issue1676_springheart_nantuko_makes_a_nameless_token() {
     }
 }
 
+/// Reflection of Kiki-Jiki, the back of Fable of the Mirror-Breaker, makes a nameless token with
+/// haste, which is gone after the end step. A Metamorph that copied it stays.
+#[test]
+fn issue1676_reflection_of_kiki_jiki_makes_a_nameless_token() {
+    for (build, [first, second]) in BUILDS {
+        for actor in OWN {
+            let mut games = [[first, second], [second, first]].map(|cards| {
+                let (mut state, original) = build(actor, actor, cards);
+                let fable = "Fable of the Mirror-Breaker";
+                let fable = put(&mut state, actor, fable, Zone::Battlefield);
+                event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+                assert_eq!(resolve(&mut state), None);
+                pool(&mut state, actor, &[], 1);
+                answer(&mut state, Action::ActivateAbility(fable, 0));
+                let target = Target::Object(original);
+                answer(&mut state, Action::ChooseTarget(target));
+                stopped(state, fable, original)
+            });
+            let known = differences(&games);
+            assert_same_views(&games);
+            let tokens = games.each_mut().map(|game| {
+                assert_eq!(resolve(&mut game.state), None);
+                let token = nameless_token(&game.state, actor);
+                assert!(keyword(&game.state, token, Keywords::HASTE));
+                token
+            });
+            assert_eq!(tokens[0], tokens[1]);
+            assert_same_saves(&games, &known);
+            assert_same_views(&games);
+
+            for game in games {
+                let (mut state, original, token) = (game.state, game.original, tokens[0]);
+                let metamorph = Reanimate.begin(&mut state, actor, token);
+                Reanimate.copy(&mut state, metamorph, token);
+                exile(&mut state, original);
+                play_a_round(&mut state, actor);
+                let side = &state.players[actor.index()].battlefield;
+                assert!(!side.contains(&token));
+                Reanimate.assert_copy(&state, metamorph);
+            }
+        }
+    }
+}
+
 /// A disguised permanent has ward {2}, which a copy has to have too. That is not part of this:
 /// Metamorph still stops the game before it enters, and Image still copies nothing and dies.
 #[test]
