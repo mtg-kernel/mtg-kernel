@@ -32,6 +32,13 @@ pub enum OperationV1 {
     Event(ProposedEvent),
     Batch(Vec<ProposedEvent>),
     Commit(ProposedEvent),
+    /// [`Self::Commit`] of a permanent that leaves in a simultaneous group, when
+    /// an earlier member has changed whether it has its printed abilities. The
+    /// answer from before the group moved counts (603.10a).
+    CommitLookingBackV1 {
+        event: ProposedEvent,
+        abilities_removed_before: bool,
+    },
     Effect {
         op: crate::effect::EffectOp,
         ctx: Box<crate::effect::ExecCtx>,
@@ -1131,7 +1138,18 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::Commit(event) => {
-            crate::event::commit_without_linked_aura_v1(state, event.clone());
+            crate::event::commit_without_linked_aura_v1(state, event.clone(), None);
+            Ok(None)
+        }
+        OperationV1::CommitLookingBackV1 {
+            event,
+            abilities_removed_before,
+        } => {
+            crate::event::commit_without_linked_aura_v1(
+                state,
+                event.clone(),
+                Some(*abilities_removed_before),
+            );
             Ok(None)
         }
     }
@@ -1374,6 +1392,7 @@ fn potential_operation(state: &GameState) -> bool {
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
         || printed_mox::waiting(state)
+        || mage_entry::held_in_exile(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)
@@ -1398,7 +1417,9 @@ fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool
             || mage_entry::choice(state, event, 0, true).is_some()
     };
     match operation {
-        OperationV1::Event(event) | OperationV1::Commit(event) => selected(event),
+        OperationV1::Event(event)
+        | OperationV1::Commit(event)
+        | OperationV1::CommitLookingBackV1 { event, .. } => selected(event),
         OperationV1::Batch(events) => events.iter().any(selected),
         _ => false,
     }
@@ -5192,6 +5213,15 @@ fn answer_mage_plan(state: &mut GameState, index: usize) -> Result<bool, String>
     Ok(true)
 }
 
+/// Whether a Meddling Mage would ask for a name although a player has lost. The
+/// game is over then (104.2a), so nobody is asked, and the Mage stays where it is.
+fn mage_asks_after_a_loss(state: &GameState, events: &[ProposedEvent]) -> bool {
+    state.players.iter().any(|player| player.has_lost)
+        && events.iter().any(|event| {
+            mage_entry::choice(state, event, 0, true).is_some_and(|choice| !choice.suppressed)
+        })
+}
+
 /// Capture the complete simultaneous roster before asking any owner.
 /// All choices share APNAP ordering and no entry commits mid-menu.
 pub(crate) fn prepare_entry_colors(
@@ -5221,6 +5251,9 @@ pub(crate) fn prepare_entry_colors(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if !prepare_creature_entries(state, events)? {
+        return Ok(false);
+    }
+    if mage_asks_after_a_loss(state, events) {
         return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
@@ -6377,6 +6410,9 @@ pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
 
 #[cfg(all(test, feature = "popular-202612-fixtures"))]
 mod popular_held_face_down_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod held_mage_tests;
 
 #[cfg(test)]
 mod runner_serde_tests {

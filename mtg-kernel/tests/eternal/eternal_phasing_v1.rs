@@ -251,6 +251,8 @@ fn relations(observation: &Value) -> &Vec<Value> {
 
 #[path = "eternal_phasing_v1/remembered_facts.rs"]
 mod remembered_facts;
+#[path = "eternal_phasing_v1/shared_deaths.rs"]
+mod shared_deaths;
 
 /// Census stop `ability source contract is structurally malformed`: Walking
 /// Ballista's "{4}: put a +1/+1 counter on this creature" waits while Talon
@@ -1080,9 +1082,9 @@ fn tidebinder_ballista_grows(state: &mut GameState, ballista: ObjectId) {
     );
 }
 
-/// `player` casts Lightning Bolt at `creature` at their next priority and it
-/// dies: an ordinary departure from the battlefield.
-fn tidebinder_bolted(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+/// `player` casts Lightning Bolt at `creature` at their next priority, and all
+/// that follows resolves.
+fn bolt(state: &mut GameState, player: PlayerId, creature: ObjectId) {
     let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
     run_until(state, priority_for(player));
     pool(state, player, &[ManaColor::R], 0);
@@ -1095,6 +1097,12 @@ fn tidebinder_bolted(state: &mut GameState, player: PlayerId, creature: ObjectId
         other => panic!("expected the Bolt's target, got {other:?}"),
     }
     settle(state);
+}
+
+/// [`bolt`], and `creature` is in the graveyard after it: an ordinary departure
+/// from the battlefield.
+fn tidebinder_bolted(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+    bolt(state, player, creature);
     assert_eq!(state.objects.get(creature).zone, Zone::Graveyard);
 }
 

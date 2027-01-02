@@ -806,6 +806,10 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
         });
     }
 }
+/// Lagrella keeps her records with the others, but returns the cards herself.
+pub(crate) fn is_lagrella(card_def: u16) -> bool {
+    CARD_DEFS[card_def as usize].name == "Lagrella, the Magpie"
+}
 /// The duration ends immediately, even if Lagrella's own abilities were lost.
 /// Both exiled cards return simultaneously, then counter triggers are queued.
 pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId, generation: u32) {
@@ -816,7 +820,7 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
     state.engine.linked_exile_records.retain(|record| {
         if record.source.source == source_id
             && record.source.zone_change_count == generation
-            && CARD_DEFS[record.source.card_def as usize].name == "Lagrella, the Magpie"
+            && is_lagrella(record.source.card_def)
         {
             records.push(*record);
             false
