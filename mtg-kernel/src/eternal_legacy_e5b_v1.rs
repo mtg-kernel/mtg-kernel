@@ -25,6 +25,7 @@ use crate::effect::{
 };
 use crate::engine::{can_pay_effect_cast_mana, pay_effect_cast_mana};
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
@@ -74,9 +75,9 @@ pub struct E5bStateV1 {
     /// Players with the city's blessing (ascend, 702.131).
     #[serde(default, skip_serializing_if = "no_blessing")]
     pub city_blessing: [bool; 2],
-    /// Petrified Hamlets and the land definition whose name each chose.
+    /// Petrified Hamlets and the land card name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hamlet_names: Vec<(ObjectLinkV4, u16)>,
+    pub hamlet_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
 }
 
 fn no_blessing(blessing: &[bool; 2]) -> bool {
@@ -231,8 +232,8 @@ pub enum E5bOpV1 {
     CreateSandWarriorV1,
     /// Petrified Hamlet: choose a land card name. A choice.
     HamletChooseNameV1,
-    /// Petrified Hamlet's answer: the chosen land definition.
-    HamletNameV1 { card_def: u16 },
+    /// Petrified Hamlet's answer: the chosen land card name.
+    HamletNameV1 { card_def: ChosenCardNameV1 },
     /// Lazotep Quarry: exile target 0 and create a 4/4 black Zombie copy.
     LazotepZombieV1,
     /// Eldrazi Confluence: the three chosen modes in printed order (0: +3/-3,
@@ -1711,7 +1712,7 @@ pub(crate) fn activation_allowed(state: &GameState, source: ObjectId) -> bool {
     !e5b.hamlet_names.iter().any(|(hamlet, named)| {
         link_live_in(state, *hamlet, Zone::Battlefield)
             && active_named(state, hamlet.object, PETRIFIED_HAMLET)
-            && CARD_DEFS[usize::from(*named)].object_name == name
+            && named.name() == Some(name)
     })
 }
 
@@ -1740,7 +1741,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         .filter(|(hamlet, named)| {
             link_live_in(state, *hamlet, Zone::Battlefield)
                 && active_named(state, hamlet.object, PETRIFIED_HAMLET)
-                && CARD_DEFS[usize::from(*named)].object_name == name
+                && named.name() == Some(name)
         })
         .map(|(hamlet, _)| {
             state
@@ -1766,8 +1767,8 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     }
 }
 
-/// The land card names a Petrified Hamlet may choose: every land
-/// definition's name, one per name, in definition order.
+/// The front names a Petrified Hamlet may choose: every land definition's
+/// name, one per name, in definition order.
 pub fn hamlet_name_options() -> &'static [u16] {
     static OPTIONS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     OPTIONS.get_or_init(|| {
@@ -1789,14 +1790,44 @@ pub fn hamlet_name_options() -> &'static [u16] {
     })
 }
 
-/// The definition whose name a Petrified Hamlet chose.
+/// Every land card name a Petrified Hamlet may choose, in menu order: the front
+/// names, then the names of back faces that are lands, such as Soporific
+/// Springs (201.4). The registry alone decides, as for the front names.
+pub fn hamlet_menu() -> &'static [ChosenCardNameV1] {
+    static MENU: std::sync::OnceLock<Vec<ChosenCardNameV1>> = std::sync::OnceLock::new();
+    MENU.get_or_init(|| {
+        let mut menu: Vec<ChosenCardNameV1> = hamlet_name_options()
+            .iter()
+            .copied()
+            .map(ChosenCardNameV1::Front)
+            .collect();
+        for (back, def) in (0u16..).zip(CARD_DEFS.iter()) {
+            let is_land = def
+                .transform_face
+                .as_ref()
+                .is_some_and(|face| face.types.contains(&CardType::Land) && !face.name.is_empty());
+            let option = ChosenCardNameV1::Back { back };
+            if is_land
+                && !def.is_token
+                && def.has_full_support()
+                && !menu.iter().any(|other| other.name() == option.name())
+            {
+                menu.push(option);
+            }
+        }
+        menu
+    })
+}
+
+/// The definition whose front name a Petrified Hamlet chose. `None` if it chose
+/// a back face's name.
 pub fn hamlet_name(state: &GameState, hamlet: ObjectId) -> Option<u16> {
     let link = live_link(state, hamlet);
     read_state(state)?
         .hamlet_names
         .iter()
         .find(|(host, _)| *host == link)
-        .map(|(_, named)| *named)
+        .and_then(|(_, named)| named.front())
 }
 
 /// Quantum Riddler: "As long as you have one or fewer cards in hand, if you
@@ -2532,7 +2563,7 @@ pub(crate) fn drive(
         }
         E5bOpV1::HamletChooseNameV1 => {
             if live_ability_source(&continuation.ctx, state).is_some() {
-                let options = hamlet_name_options()
+                let options = hamlet_menu()
                     .iter()
                     .map(|&card_def| e5b(E5bOpV1::HamletNameV1 { card_def }))
                     .collect();

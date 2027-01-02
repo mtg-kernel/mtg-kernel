@@ -823,7 +823,8 @@ fn petrified_hamlet_names_a_land_whose_abilities_stop_and_which_taps_for_colorle
         .unwrap() as u16;
     settle_with(&mut state, |_, decision| match decision {
         Decision::ChooseEffectOption { option_count, .. } => {
-            assert_eq!(usize::from(option_count), options.len());
+            let menu = mtg_kernel::eternal_legacy_e5b_v1::hamlet_menu();
+            assert_eq!(usize::from(option_count), menu.len());
             Action::ChooseEffectOption(mesa_option)
         }
         other => first_answer(other),

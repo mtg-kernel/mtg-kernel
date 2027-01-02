@@ -47,6 +47,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::EternalOpV1;
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
@@ -93,9 +94,9 @@ pub struct E7bStateV1 {
     /// step (Prized Amalgam, dash).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_step_returns: Vec<EndStepReturnV1>,
-    /// Phyrexian Revokers and the definition each one's name chose.
+    /// Phyrexian Revokers and the name each chose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub revoker_names: Vec<(ObjectLinkV4, u16)>,
+    pub revoker_names: Vec<(ObjectLinkV4, ChosenCardNameV1)>,
     /// Regeneration shields: the creature incarnation and the turn the
     /// shield lasts through.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

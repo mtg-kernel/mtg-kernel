@@ -115,6 +115,14 @@ impl ChosenCardNameV1 {
             }
         }
     }
+
+    /// The definition, if this is the name of its front face.
+    pub(crate) fn front(self) -> Option<u16> {
+        match self {
+            Self::Front(id) => Some(id),
+            Self::Back { .. } => None,
+        }
+    }
 }
 
 /// A player's companion card.
@@ -1695,10 +1703,7 @@ pub fn needle_name(state: &GameState, needle: ObjectId) -> Option<u16> {
         .needle_names
         .iter()
         .find(|(host, _)| *host == link)
-        .and_then(|(_, named)| match named {
-            ChosenCardNameV1::Front(id) => Some(*id),
-            ChosenCardNameV1::Back { .. } => None,
-        })
+        .and_then(|(_, named)| named.front())
 }
 
 // ---- Execution ----------------------------------------------------------------------

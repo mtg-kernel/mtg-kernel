@@ -490,7 +490,10 @@ impl CreatureEntryPlanV1 {
                     .get_or_insert_with(Default::default)
                     .vintage
                     .chosen_names
-                    .push((host, named));
+                    .push((
+                        host,
+                        crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named),
+                    ));
             }
         }
         Ok(())
