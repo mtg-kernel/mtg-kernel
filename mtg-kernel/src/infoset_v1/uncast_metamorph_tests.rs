@@ -971,7 +971,10 @@ fn check_forest_twins(source: &str) {
                 }
             }
             if !animated && mode != "v1" {
-                assert!(bytes[0] == bytes[1], "{at}: unequal exports across decisions");
+                assert!(
+                    bytes[0] == bytes[1],
+                    "{at}: unequal exports across decisions"
+                );
             }
         }
     }
