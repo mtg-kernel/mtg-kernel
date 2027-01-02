@@ -5202,6 +5202,15 @@ fn answer_mage_plan(state: &mut GameState, index: usize) -> Result<bool, String>
     Ok(true)
 }
 
+/// Whether a Meddling Mage would ask for a name although a player has lost. The
+/// game is over then (104.2a), so nobody is asked, and the Mage stays where it is.
+fn mage_asks_after_a_loss(state: &GameState, events: &[ProposedEvent]) -> bool {
+    state.players.iter().any(|player| player.has_lost)
+        && events.iter().any(|event| {
+            mage_entry::choice(state, event, 0, true).is_some_and(|choice| !choice.suppressed)
+        })
+}
+
 /// Capture the complete simultaneous roster before asking any owner.
 /// All choices share APNAP ordering and no entry commits mid-menu.
 pub(crate) fn prepare_entry_colors(
@@ -5231,6 +5240,9 @@ pub(crate) fn prepare_entry_colors(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if !prepare_creature_entries(state, events)? {
+        return Ok(false);
+    }
+    if mage_asks_after_a_loss(state, events) {
         return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
