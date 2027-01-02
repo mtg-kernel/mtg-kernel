@@ -1378,6 +1378,62 @@ fn withdraw(game: &mut GameState, me: PlayerId, first: ObjectId, mana: &[(ManaCo
 }
 
 #[test]
+fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
+    let incinerate = "Incinerate";
+    let two = [(ManaColor::R, 1), (ManaColor::C, 1)];
+    for me in BOTH {
+        let viewer = me.opponent();
+        let (mut state, lists) = deal(me, &[BOLT, BOLT, incinerate], &[]);
+        let bolts = all_in_hand(&state, me, BOLT);
+        let burn = in_hand(&state, me, incinerate);
+        let cast_at_viewer = |game: &mut GameState, spell, mana: &[(ManaColor, u8)], pay: bool| {
+            float(game, me, mana);
+            act(game, Action::CastSpell(spell)).unwrap();
+            let choice = advance_until_decision(game);
+            assert!(matches!(choice, Decision::ChooseTargets { .. }));
+            if !pay {
+                game.players[me.index()].mana_pool.fill(0);
+            }
+            act(game, Action::ChooseTarget(Target::Player(viewer))).unwrap();
+            settle(game, &[]);
+            let zone = if pay { Zone::Graveyard } else { Zone::Hand };
+            assert_eq!(game.objects.get(spell).zone, zone);
+        };
+        cast_at_viewer(&mut state, bolts[0], &RED, false);
+        cast_at_viewer(&mut state, burn, &two, false);
+        cast_at_viewer(&mut state, burn, &two, true);
+        let games = [bolts[0], bolts[1]].map(|bolt| {
+            let mut game = state.clone();
+            cast_at_viewer(&mut game, bolt, &RED, true);
+            assert_eq!(game.players[viewer.index()].life, 14);
+            game
+        });
+        assert_eq!(
+            games[0].reveal_meaning_v3.transcript(viewer),
+            games[1].reveal_meaning_v3.transcript(viewer)
+        );
+        for (mode, export) in EXPORT_MODES {
+            for game in &games {
+                let at = format!("{me:?}, {mode}");
+                let refuse = |state| {
+                    let result = export(&token_input(state, viewer, &lists));
+                    let detail = crate::infoset_v1::export::R2_ORDER_DETAIL_V1;
+                    assert_export_refused(result, RefusalCodeV1::R2, detail, &at);
+                };
+                refuse(game);
+                // Older saves still have the observation notes, but no
+                // separate reveal transcript. V4 always needs the latter.
+                if mode != "reveal_v4" {
+                    let mut legacy = game.clone();
+                    legacy.reveal_meaning_v3 = Default::default();
+                    refuse(&legacy);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn issue1750_duress_does_not_identify_the_needle_cast_again() {
     let needle = "Pithing Needle";
     let chain = "Chain of Vapor";

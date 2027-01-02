@@ -66,14 +66,33 @@ pub(super) fn restore_discards(
 
 /// Lists of rows `[card, zone change count, ...]`. The walk needs names to know
 /// what the numbers are.
-const UNNAMED_V1: [&str; 6] = [
+const UNNAMED_V1: [&str; 12] = [
     "/standard_v1/class_levels",
     "/standard_v1/crewed_creatures",
     "/standard_v1/hasty_copies",
     "/standard_v1/end_step_sacrifices",
+    "/standard_v1/last_charge",
+    "/standard_v1/phyrexians",
+    "/standard_v1/everflames",
+    "/standard_v1/solved_cases",
+    "/standard_v1/graveyard_casts",
+    "/standard_v1/net_locks",
     "/eternal_v1/c6b/graveyard_entries",
     "/eternal_v1/c6b/six_casts",
 ];
+
+/// Chandra's +1 saves a list of pairs (exiled cards, already cast one).
+/// Only the cards inside each group need names.
+const EXILE_GROUPS_V1: &str = "/standard_v1/exile_cast_groups";
+
+fn exile_groups(tagged: &mut Value) -> impl Iterator<Item = &mut Vec<Value>> {
+    tagged
+        .pointer_mut(EXILE_GROUPS_V1)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group.get_mut(0)?.as_array_mut())
+}
 
 /// Rows `[[Vehicle, zone change count], creatures]`.
 const CREW_V1: &str = "/standard_v1/crew_members";
@@ -121,6 +140,11 @@ pub(super) fn name_rows(tagged: &mut Value) {
             rows.iter_mut().for_each(name);
         }
     }
+    for cards in exile_groups(tagged) {
+        if cards.iter().all(is_unnamed) {
+            cards.iter_mut().for_each(name);
+        }
+    }
     let vintage = tagged.pointer_mut(VINTAGE_V1);
     if let Some(vintage) = vintage.and_then(Value::as_object_mut) {
         let grants = vintage.get(SAGA_GRANTS_V1).and_then(Value::as_array);
@@ -155,6 +179,9 @@ pub(super) fn name_rows(tagged: &mut Value) {
 
 /// Gives the rows their saved shape again, after the last walk.
 pub(super) fn unname_rows(tagged: &mut Value) {
+    for cards in exile_groups(tagged) {
+        cards.iter_mut().for_each(unname);
+    }
     let vintage = tagged.pointer_mut(VINTAGE_V1);
     if let Some(vintage) = vintage.and_then(Value::as_object_mut) {
         if let Some(Value::Array(mut grants)) = vintage.remove(NAMED_SAGA_GRANTS_V1) {
@@ -182,17 +209,11 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 /// of the permanent whose ability waits even after it has left play. When
 /// the same card is played again, most lists replace its old row. A row that
 /// stayed would tell that it was the other one of two equal cards.
-const PAST_ROWS_V1: [&str; 26] = [
-    "/standard_v1/class_levels",
-    "/standard_v1/crewed_creatures",
-    "/standard_v1/hasty_copies",
-    "/standard_v1/end_step_sacrifices",
+const PAST_ROWS_V1: [&str; 20] = [
     "/standard_v1/reflection_delayed_bindings",
     "/standard_v1/crew_members",
     "/eternal_v1/delve_instants_and_sorceries",
     "/eternal_v1/c2a/passage_types",
-    "/eternal_v1/c6b/graveyard_entries",
-    "/eternal_v1/c6b/six_casts",
     "/eternal_v1/e3/cavern_types",
     "/eternal_v1/e3/imprints",
     "/eternal_v1/e5a/emissary_types",
@@ -253,7 +274,7 @@ pub(super) fn drop_lost_rows(
         span.is_some_and(|span| projection.lapse_after(card, span).is_some())
     };
     let colors = PAST_COLORS_V1.into_iter().filter(|_| !copied);
-    for path in PAST_ROWS_V1.into_iter().chain(colors) {
+    for path in PAST_ROWS_V1.into_iter().chain(UNNAMED_V1).chain(colors) {
         let Some(rows) = tagged.pointer_mut(path).and_then(Value::as_array_mut) else {
             continue;
         };
@@ -281,6 +302,15 @@ pub(super) fn drop_lost_rows(
             let mut parts = named.into_iter().chain(parts).flatten();
             !parts.any(lost)
         });
+    }
+    // The other members still share the same limit, even if the card
+    // that spent it is now hidden. Never forget the group's spent flag.
+    for cards in exile_groups(tagged) {
+        cards.retain(|card| !lost(card));
+    }
+    let groups = tagged.pointer_mut(EXILE_GROUPS_V1);
+    if let Some(groups) = groups.and_then(Value::as_array_mut) {
+        groups.retain(|group| !group[0].as_array().is_some_and(Vec::is_empty));
     }
     let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
     for row in crews.into_iter().flatten() {

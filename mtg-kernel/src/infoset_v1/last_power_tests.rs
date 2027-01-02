@@ -1,12 +1,82 @@
-//! Halana and Alena, Partners left while their combat trigger waits (#1770).
-//! The trigger then reads the power they had last from the game's history. An
-//! export that gives them another number there makes the bonus 0, without an
-//! error.
+//! Combat triggers that read their source's last power after it left (#1770).
 use super::fixed_damage::{after_a_redraw, check_worlds};
 use super::*;
 
 const HALANA: &str = "Halana and Alena, Partners";
 const BOLT: &str = "Lightning Bolt";
+const CURIE: &str = "Curie, Emergent Intelligence";
+
+/// Curie hits the other player, who kills her before the draw resolves.
+fn curie_draw(game: &mut GameState, me: PlayerId) {
+    let opponent = me.opponent();
+    let curie = in_hand(game, me, CURIE);
+    let bolt = in_hand(game, opponent, BOLT);
+    put(game, curie, Zone::Battlefield);
+    pass_turns(game, 2, &[]);
+    for _ in 0..40 {
+        let decision = advance_until_decision(game);
+        if matches!(decision, Decision::CastSpellOrPass { player, .. } if player == opponent)
+            && game.stack.len() == 1
+        {
+            break;
+        }
+        let action = match decision {
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![curie]),
+            _ => reply(&decision, &[]),
+        };
+        act(game, action).unwrap();
+    }
+    assert_eq!(game.players[opponent.index()].life, 19);
+    assert_eq!(game.stack[0].source, curie);
+    keep_a_response(game, me);
+    act(game, Action::CastSpell(bolt)).unwrap();
+    reply_until(game, &[curie], |g| {
+        g.objects.get(bolt).zone == Zone::Graveyard
+    });
+    assert_eq!(game.objects.get(curie).zone, Zone::Graveyard);
+    assert_eq!(game.stack.len(), 1);
+    assert_eq!(game.stack[0].source, curie);
+}
+
+#[test]
+fn issue1770_curie_draws_after_lightning_bolt_kills_her() {
+    for me in BOTH {
+        let play = |mut game: GameState, at: &str| {
+            let before = game.players[me.index()].hand.len();
+            settle(&mut game, &[]);
+            assert_eq!(game.players[me.index()].hand.len(), before + 1, "{at}");
+        };
+        let (mut state, lists) = deal(me, &[CURIE], &[BOLT]);
+        curie_draw(&mut state, me);
+        play(state.clone(), "original");
+        for viewer in BOTH {
+            // The sixth card has been drawn. Exchange the fifth and last.
+            let mut hidden = ["Forest"; 12];
+            hidden[0] = CURIE;
+            hidden[11] = "Island";
+            let mut theirs = ["Island"; 12];
+            theirs[0] = BOLT;
+            theirs[11] = "Forest";
+            let (mut one, public) = deal(me, &hidden, &theirs);
+            if viewer == me {
+                theirs.swap(4, 11);
+            } else {
+                hidden.swap(4, 11);
+            }
+            let (mut two, _) = deal(me, &hidden, &theirs);
+            curie_draw(&mut one, me);
+            curie_draw(&mut two, me);
+            check_alike(&[&one, &two], &public, viewer, "Curie's draw", None);
+            for (mode, export) in &EXPORT_MODES[1..] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let game = super::super::super::timestamps::imported(&out, viewer, &at);
+                play(game, &at);
+            }
+        }
+    }
+}
 
 /// The combat of `me` begins, and the trigger of `partners` waits. It is aimed
 /// at `elves`.
