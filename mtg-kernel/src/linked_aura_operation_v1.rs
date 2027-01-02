@@ -1389,6 +1389,7 @@ fn potential_operation(state: &GameState) -> bool {
         })
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
+        || mage_entry::held_in_exile(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)

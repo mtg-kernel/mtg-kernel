@@ -40,6 +40,31 @@ pub(crate) fn potentially_enters(state: &GameState) -> bool {
             .any(|(_, object)| owns_definition(object.card_def))
 }
 
+/// Whether a Meddling Mage waits in exile for a permanent to leave. It can return
+/// while the stack is empty, as when creatures die in combat, and then asks for a
+/// name (#1945). So the whole step needs an owner, not only the entry.
+pub(crate) fn held_in_exile(state: &GameState) -> bool {
+    let waits = |object: ObjectId, generation: u32| {
+        state.objects.try_get(object).is_some_and(|live| {
+            live.zone == Zone::Exile
+                && live.zone_change_count == generation
+                && owns_definition(live.card_def)
+        })
+    };
+    cfg!(feature = "eternal-fixtures")
+        && (state
+            .engine
+            .linked_exile_records
+            .iter()
+            .any(|record| waits(record.exiled, record.exiled_zone_change_count))
+            || crate::eternal_legacy_e8a_v1::read_state(state).is_some_and(|e8a| {
+                e8a.cloak_exiles.iter().any(|record| {
+                    record.to_battlefield
+                        && waits(record.card.object, record.card.zone_change_count)
+                })
+            }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChoiceV1 {

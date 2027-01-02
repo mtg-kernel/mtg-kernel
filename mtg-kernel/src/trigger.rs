@@ -5134,11 +5134,12 @@ pub(crate) fn invalid_sba_aura(
     !valid
 }
 
-// A replacement choice leaves the affected permanent on the battlefield.
+// A replacement choice leaves the affected permanent on the battlefield, and so
+// does a question from a card that an earlier departure of the sweep returns.
 // Stop before reporting a departure or starting another sweep. The linked
 // operation will replay this checkpoint once the player answers.
 fn sba_departure_suspended(state: &GameState) -> bool {
-    cfg!(feature = "popular-202612-fixtures")
+    cfg!(feature = "eternal-fixtures")
         && crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
 }
 
