@@ -10,14 +10,14 @@
 //! the drafts and of the seats. A line holds the 40 card names of one deck
 //! with a tab between them, a card with several copies once for each copy.
 //!
-//! The same files give the same bytes. So two builds of the kernel agree on
-//! packs, picks and decks if they print the same.
+//! Equal output shows that the built decks match in this order. Different
+//! packs or picks can still lead to the same decks.
 //!
 //! The text comes only after the last deck is built. Wrong arguments, an
 //! unusable file or a failed draft print one line on standard error instead,
 //! and the exit code is 2. The pickers and the deck rule are fixtures;
 //! nothing here plays or trains.
-use mtg_kernel::cube_b_census_v1::{seed, SeedPart};
+use mtg_kernel::cube_b_census_v1::draft_seed;
 use mtg_kernel::cube_draft_v1::{uniform_draft_and_build, CubePool};
 use std::io::Write;
 use std::path::PathBuf;
@@ -42,13 +42,8 @@ pub fn deck_lines(files: &[PathBuf], drafts: u64) -> Result<String, String> {
     .map_err(|error| error.to_string())?;
     let mut lines = String::new();
     for draft in 0..drafts {
-        let draft_seed = seed(&[
-            SeedPart::Str("golden"),
-            SeedPart::Str("draft"),
-            SeedPart::Int(draft),
-        ]);
         // The deck rule refuses every deck that does not have 40 cards.
-        let (_, decks) = uniform_draft_and_build(&pool, draft_seed)
+        let (_, decks) = uniform_draft_and_build(&pool, draft_seed("golden", draft))
             .map_err(|error| format!("draft {draft}: {error}"))?;
         for deck in decks {
             let names: Vec<&str> = deck

@@ -4,7 +4,9 @@
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
-use mtg_kernel::cube_draft_v1::{basic_land_ids, BASIC_LAND_NAMES};
+use mtg_kernel::cube_draft_v1::{
+    basic_land_ids, uniform_draft_and_build, CubePool, BASIC_LAND_NAMES,
+};
 use program::{deck_lines, USAGE};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -42,9 +44,13 @@ fn a_made_up_list_gives_eight_decks_of_forty_names_per_draft() {
         let card = |name: &&str| json!({"name": name, "reason": "made up"});
         names.iter().map(card).collect()
     };
-    let list = file("list.json", json!({"cards": cards(&names)}).to_string());
-    let gaps = file("gaps.json", json!({"missing": gaps}).to_string());
-    let fence = file("fence.json", json!({"cards": cards(fenced)}).to_string());
+    let list = json!({"cards": cards(&names)}).to_string();
+    let gaps = json!({"missing": gaps}).to_string();
+    let fence = json!({"cards": cards(fenced)}).to_string();
+    let pool = CubePool::from_json_texts(&list, &gaps, Some(&fence)).unwrap();
+    let list = file("list.json", list);
+    let gaps = file("gaps.json", gaps);
+    let fence = file("fence.json", fence);
     let absent = folder.join("absent.json");
 
     let files = [list.clone(), gaps.clone(), fence.clone()];
@@ -52,10 +58,24 @@ fn a_made_up_list_gives_eight_decks_of_forty_names_per_draft() {
     assert!(text.ends_with('\n'));
     assert_eq!(text.lines().count(), 16);
     let known: BTreeSet<&str> = open.iter().copied().chain(BASIC_LAND_NAMES).collect();
-    for line in text.lines() {
-        let deck: Vec<&str> = line.split('\t').collect();
-        assert_eq!(deck.len(), 40);
-        assert!(deck.iter().all(|name| known.contains(name)), "{line}");
+    // deal.py seed(["golden", "draft", i]) for i = 0, 1. Check each seat
+    // against its card ids. A repeated draft or swapped seats still give
+    // the right counts and can agree on the first eight lines of a rerun.
+    let mut lines = text.lines();
+    for seed in [0x208b_4bc3_9e26_9fa2, 0x7eb9_a5ed_7730_1802] {
+        let (_, decks) = uniform_draft_and_build(&pool, seed).unwrap();
+        for (seat, deck) in decks.iter().enumerate() {
+            let line = lines.next().unwrap();
+            let names: Vec<_> = line.split('\t').collect();
+            assert_eq!(names.len(), 40);
+            assert!(names.iter().all(|name| known.contains(name)), "{line}");
+            let expected: Vec<_> = deck
+                .card_ids()
+                .into_iter()
+                .map(|id| CARD_DEFS[usize::from(id)].name)
+                .collect();
+            assert_eq!(names, expected, "seed {seed}, seat {seat}");
+        }
     }
     // The first draft comes first, and a repeat gives the same bytes.
     let first = deck_lines(&files, 1).unwrap();
