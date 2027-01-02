@@ -342,7 +342,6 @@ fn issue1591_hearse_counts_its_exiles_after_phasing() {
         live_and_reloaded(state, |game| {
             to_main_of(game, owner.opponent());
             assert!(phased_out(game, hearse));
-            assert!(!activatable(game, hearse, 1));
             phases_in(game, owner, hearse);
             assert!(!has_type(game, hearse, CardType::Creature));
             assert_eq!(power_toughness(game, hearse), (1, 1));

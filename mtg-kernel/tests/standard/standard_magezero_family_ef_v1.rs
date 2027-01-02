@@ -894,6 +894,22 @@ fn issue1609_twilight_copies_reflection_haste_without_its_sacrifice() {
                 first,
                 Keywords::HASTE
             ));
+            #[cfg(not(feature = "eternal-fixtures"))]
+            if owner == player {
+                // A second Reflection activation already supplies its own haste.
+                let mut chain = state.clone();
+                chain.objects.get_mut(fable).tapped = false;
+                chain.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+                act(&mut chain, Action::ActivateAbility(fable, 0));
+                act(&mut chain, Action::ChooseTarget(Target::Object(first)));
+                resolve_stack(&mut chain);
+                let copy = battlefield_named(&chain, player, "Llanowar Elves")
+                    .into_iter()
+                    .find(|&id| id != elves && id != first)
+                    .unwrap();
+                assert!(engine::has_effective_keyword(&chain, copy, Keywords::HASTE));
+                assert!(chain.eternal_v1.is_none());
+            }
             state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 7;
             let saved = serde_json::to_vec(&state).unwrap();
             for mut game in [state, serde_json::from_slice(&saved).unwrap()] {
@@ -914,6 +930,14 @@ fn issue1609_twilight_copies_reflection_haste_without_its_sacrifice() {
                     assert_eq!(branch.objects.get(second).zone, Zone::Battlefield);
                     if owner == player {
                         assert_ne!(branch.objects.get(first).zone, Zone::Battlefield);
+                    }
+                    #[cfg(not(feature = "eternal-fixtures"))]
+                    {
+                        event::propose_and_commit(
+                            &mut branch,
+                            ProposedEvent::zone_change(second, Zone::Graveyard),
+                        );
+                        assert!(branch.eternal_v1.is_none());
                     }
                 }
             }
