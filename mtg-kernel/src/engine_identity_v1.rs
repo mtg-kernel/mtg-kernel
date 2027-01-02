@@ -18,6 +18,74 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 100 corrects payments, copies, lost abilities and exported games. The
+/// corrections that pull request #1918 brought were on main under 99 for a
+/// short time before this change. They come first. A correct life payment, such
+/// as the one for Fire Covenant, no longer stops the game because of how a
+/// Bloodletter of Aclazotz gained or lost its abilities before or after it
+/// (#1533). The Wondrous Wasp's effect ends for good when the Wasp phases out
+/// (#1502). If a payment made while something resolves uses a Treasure that
+/// another source counts, such as Tolarian Academy or Mox Opal, that source is
+/// tapped before the Treasure is sacrificed (#1516 in part). Craft and the
+/// abilities that exile a permanent in the same way can tap that permanent for
+/// mana first, and offer only what leaves the cost payable (#1556). Ramosian
+/// Rally and other spells that tap creatures as a cost no longer offer a
+/// creature whose mana the rest of the cost needs (#1555). The ability of
+/// Bonder's Ornament resolves after the Ornament phased out or became a copy of
+/// something else (#1872). A Phyrexian Metamorph that is cast, or that
+/// Metamorphosis Fanatic returns, has what an earlier copy effect added to the
+/// permanent it copies (#1669). So does a Thespian's Stage that copies such a
+/// land (#1858). Stage and the Metamorph that Fanatic returns now also get the
+/// haste of Reflection of Kiki-Jiki's token (#1609). The last chapter of a Saga
+/// that is a copy leaves a card without a back face in exile, and a token
+/// doesn't come back (#1652). A Painter's Servant that was turned face up, or
+/// that entered when a Dress Down that was cast was already there, is no longer
+/// asked for a color later, and a face-down Dress Down that stays on the
+/// battlefield or phased out is no reason to ask either, which would show the
+/// hidden card (#1449 in part). Dress Down takes
+/// the granted abilities of a face-down creature whatever card it hides
+/// (#1506). A creature that can't be blocked this turn stays so when it loses
+/// its abilities (#1506). The record of a Viridian Longbow shot no longer shows
+/// how many abilities the hidden card of a face-down creature has (#1506).
+/// Builds with only the Standard cards also take the keywords of an animated
+/// land, such as Restless Reef's deathtouch, after Tishana's Tidebinder
+/// (#1840). A later loss of all abilities takes the haste that Anger gives, if
+/// the game's history shows the order (#1749 in part). The monarch's creatures
+/// can block an Azure Fleet Admiral that is face down or has lost its abilities
+/// (#1761). An Aura that Portable Hole, Leyline Binding, Aang's Iceberg or
+/// Temporary Lockdown exiled returns attached if there is exactly one thing it
+/// can enchant and no color to choose, and stays in exile if there is none
+/// (#1864 in part). A creature that Ghost Vacuum returned stays a 1/1 Spirit
+/// with flying through phasing (#1591 in part). A manifested Aura card stays on
+/// the battlefield face down (#1716 in part). Monstrous Emergence and its copy
+/// no longer stop the game when the creature chosen on the battlefield is an
+/// animated land (#1699). An exported game no longer stops when Show and Tell
+/// or Animate Dead resolves, or after an ability of Recurring Nightmare or
+/// Goblin Welder (#1728 in part). Nor does one that was exported while the
+/// damage of Minsc & Boo or Goblin Bombardment for a sacrificed creature was
+/// waiting (#1769). If the draw after Boo's sacrifice asks about dredge, an
+/// export keeps that draw linked to its source, also when Minsc has left
+/// (#1769). A game can be exported after Mogg Fanatic was sacrificed for its
+/// own damage or Standstill for its trigger (#1733 in part). The other
+/// corrections are new with 100. A permanent that was sacrificed face up counts
+/// as it last was on the battlefield for Broadside Bombardiers, Oswald
+/// Fiddlebender, Repurposing Bay and Reckoner's Bargain: a copy has the mana
+/// value that it had as a copy, and Oswald also searches for one that another
+/// effect made an artifact (#1622 in part). A token that is a copy of a Saga
+/// enters with its first lore counter, so its first chapter triggers (#1725).
+/// An animated permanent that Saheeli, Sublime Artificer turns into a copy
+/// keeps its animation, and one that Zoetic Glyph enchants keeps the abilities
+/// and creature types that the animation gave it (#1663). If a permanent that
+/// Saheeli made a copy of Iron Man Armor until end of turn, such as a Sol Ring,
+/// animates itself, the animation ends with the turn. Before, it was a creature
+/// again without paying when it became such a copy on a later turn (#1663). An
+/// animated Iron Man Armor, even one that no copy effect touched, now keeps its
+/// bonus for artifacts beside a loss of all abilities that is older than the
+/// animation, such as an earlier Dress Down's. It already kept flying (#1663).
+/// A face-up creature that loses all abilities to Tishana's Tidebinder, The
+/// Wondrous Wasp or Oko, Thief of Crowns also loses ward from an older Hexing
+/// Squelcher or Coppercoat Vanguard (#1600 in part).
+///
 /// 99 corrects eight separate faults. A permanent that was sacrificed face down
 /// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
 /// Repurposing Bay and Reckoner's Bargain. Face up, the card itself still
@@ -440,7 +508,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 99;
+pub const ENGINE_RULES_VERSION_V1: u32 = 100;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

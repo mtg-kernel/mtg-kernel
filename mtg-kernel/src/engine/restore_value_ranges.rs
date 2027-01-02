@@ -276,9 +276,16 @@ impl CheckRanges for PaidCostRefV4 {
         self.controller.check(ranges, field)?;
         ranges.printing(self.card_def, field)?;
         // Only where the payment put the card counts, not where it is now.
-        if !self.face_down_v1.is_empty() && !matches!(self.zone, Zone::Graveyard | Zone::Exile) {
+        let left = matches!(self.zone, Zone::Graveyard | Zone::Exile);
+        if !self.face_down_v1.is_empty() && !left {
             return Err(format!(
                 "{field} marks a payment as face down outside the graveyard and exile"
+            ));
+        }
+        let face_up_sacrifice = left && self.face_down_v1.is_empty();
+        if !self.permanent_v1.is_empty() && !face_up_sacrifice {
+            return Err(format!(
+                "{field} describes a permanent that wasn't sacrificed face up"
             ));
         }
         Ok(())
@@ -1006,6 +1013,14 @@ pub(super) fn validate(state: &GameState) -> RestoreCheck {
     };
     for (id, object) in state.objects.iter() {
         ranges.at(id, object.check(&ranges, "saved card"))?;
+        if let Some(source) = object.v4.animation_source_v1 {
+            ranges.at(id, ranges.printing(source, "animation source"))?;
+            if object.v4.animation_timestamp.is_none()
+                || CARD_DEFS[usize::from(source)].animation.is_none()
+            {
+                return Err((id, "saved animation has no timestamp or definition".into()));
+            }
+        }
     }
     for item in state.stack.iter().rev() {
         ranges.at(item.source, item.check(&ranges, "saved stack row"))?;
