@@ -18,6 +18,36 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 102 corrects land types, echo, copies of face-down creatures, deaths that
+/// happen together and exported games. Magus of the Moon and Harbinger of
+/// the Seas still set the types of nonbasic lands after they have lost their
+/// own abilities, for example to Dress Down or as an Elk of Oko, Thief of
+/// Crowns. A land that loses all abilities keeps a type that was set but
+/// can't tap for its mana, such as Dryad Arbor under a Moon or an animated
+/// Multiversal Passage, both beside Dress Down (#1451 in part). If echo can
+/// be paid only with mana that deals damage to the player, the player is
+/// asked which permanent to tap for it, with sacrificing as the last answer,
+/// and can still decline after each tap. Multani's Acolyte with a Forest and
+/// a Yavimaya Coast is an example. Where that question is asked, the first
+/// answer now means a tap and not "pay", so recorded answers must not be
+/// used again. A game saved at the old question on such a board is refused
+/// (#1793 in part). Phantasmal Image can copy a creature that is face down
+/// through manifest or morph, and so can a Phyrexian Metamorph that wasn't
+/// cast. The copy is a face-up 2/2 creature without a name (#1676 in part,
+/// #1677 in part). If permanents leave together because of state-based
+/// actions, it is settled before the first one leaves which of them still
+/// have their abilities: a creature that Tishana's Tidebinder had stripped of
+/// its abilities doesn't trigger if both die together (#1796). If Cloak and
+/// Dagger, Entwined, Brutal Cathar or Lagrella, the Magpie dies while it holds
+/// Meddling Mage in exile, the other creatures that die with it still die,
+/// and the game goes on after the name is chosen. If a player loses in the
+/// same check, the game ends without that question (#1945 in part). The rest
+/// is about exported games. A cast that was taken back is no longer confused
+/// with a card that the opponent only revealed, for example to Duress, so
+/// two Pithing Needles stay alike in more exports, and where they can't, the
+/// export is refused (#1750 in part). A trigger of Halana and Alena that isn't
+/// on the stack yet also keeps their last power (#1770 in part).
+///
 /// 101 corrects costs, targets, double-faced cards, Mox Diamond and exported
 /// games. Casualty, bargain and blight accept each payment that the game
 /// offers, such as an animated land, a crewed Vehicle, a face-down permanent,
@@ -578,7 +608,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 101;
+pub const ENGINE_RULES_VERSION_V1: u32 = 102;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
