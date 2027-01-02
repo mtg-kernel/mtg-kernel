@@ -1031,10 +1031,18 @@ class Mutex:
         """The release failed for good. It must not raise: what the mutex protected is done."""
         if sys.stderr is None:             # print would take the standard output instead
             return
+        said = (f"host_slots: cannot release {self.path} ({error}). Every launcher waits for it until process "
+                f"{os.getpid()} ends; the next one then removes it. Do not delete anything in it by hand while any "
+                "launcher is running: it can belong to the next holder by then.\n")
         try:
-            print(f"host_slots: cannot release {self.path} ({error}). Every launcher waits for it until process "
-                  f"{os.getpid()} ends; the next one then removes it. Do not delete anything in it by hand while any "
-                  "launcher is running: it can belong to the next holder by then.", file=sys.stderr, flush=True)
+            try:
+                target = sys.stderr.fileno()
+            except (AttributeError, OSError, ValueError):  # not a file
+                print(said, end="", file=sys.stderr, flush=True)
+            else:
+                # Unbuffered: if nobody reads it any more, Python would try a buffered line again as it ends, and
+                # then end with 120 instead of the command's exit code.
+                os.write(target, said.encode("utf-8", "backslashreplace"))
         except (OSError, ValueError):
             pass
 
