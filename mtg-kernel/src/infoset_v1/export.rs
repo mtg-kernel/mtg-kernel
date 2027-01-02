@@ -1500,10 +1500,11 @@ fn circle_links_v1(state: &GameState, projection: &ProjectionV1) -> Vec<(usize, 
     links
 }
 
-/// These spells can prove their cast again during entry. Exhume chooses
-/// only on resolution, so a Metamorph can reach the graveyard in response.
-/// Reanimate already has its target. The receipt precedes the spell's span
-/// but names only the cast and generations the waiting spell already shows.
+/// These spells can prove their cast again during entry. Reanimate has
+/// a fixed target. For spells that choose on resolution, the graveyard
+/// can still change and a hand or library choice is private.
+/// The receipt precedes the spell's span but names only the cast and
+/// generations the waiting spell already shows.
 fn live_cast_receipts_v1<'a>(
     state: &'a GameState,
     projection: &'a ProjectionV1,
@@ -1513,8 +1514,17 @@ fn live_cast_receipts_v1<'a>(
         .filter(|row| row.kind == StackItemKind::Spell && !row.is_copy)
         .filter(|row| {
             let name = card_name(state.objects.get(row.source).card_def);
-            matches!(name, "Show and Tell" | "Animate Dead" | "Exhume")
-                || (name == "Reanimate" && resolving_copy_waiting(state, row))
+            matches!(
+                name,
+                "Show and Tell"
+                    | "Animate Dead"
+                    | "Exhume"
+                    | "Tinker"
+                    | "Flash"
+                    | "Through the Breach"
+                    | "Shallow Grave"
+                    | "Corpse Dance"
+            ) || (name == "Reanimate" && resolving_copy_waiting(state, row))
         })
         .filter_map(|row| {
             let item = row.v4.stack_item_id;
