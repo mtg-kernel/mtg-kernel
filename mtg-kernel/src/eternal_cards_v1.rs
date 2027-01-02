@@ -2817,6 +2817,65 @@ pub(crate) fn delayed_trigger(
     }
 }
 
+/// What `events` tell about `object` from `index` on, up to its next departure
+/// from the battlefield. Several permanents can be sacrificed before the first
+/// of them moves, so the events of others can lie between.
+pub(crate) fn until_departure(
+    events: &[CommittedEvent],
+    index: usize,
+    object: ObjectId,
+) -> impl Iterator<Item = &CommittedEvent> {
+    events[index..].iter().take_while(move |event| {
+        !matches!(event, CommittedEvent::ZoneChange {
+            object: moved,
+            from: Zone::Battlefield,
+            ..
+        } if *moved == object)
+    })
+}
+
+/// Which of `events` are sacrifices of a permanent that was face down, by
+/// index. It was a 2/2 creature without a name, abilities or other types
+/// (708.2a), whatever the card is, and a sacrifice looks back at that
+/// (603.10a).
+///
+/// Each sacrifice is matched with the same permanent's next departure. The note
+/// that it left without its abilities names the exact stay on the battlefield,
+/// and the manifested record says whether it was face down in that stay. That
+/// record is enough here: only manifesting can turn a land or Heaped Harvest
+/// face down.
+fn face_down_sacrifices(state: &GameState, events: &[CommittedEvent]) -> Vec<usize> {
+    let Some(eternal) = state.eternal_v1.as_ref() else {
+        return Vec::new();
+    };
+    let manifested = &eternal.e7a.manifested;
+    if manifested.is_empty() {
+        return Vec::new();
+    }
+    let was_face_down = |index: usize, sacrificed: ObjectId| {
+        until_departure(events, index, sacrificed).any(|event| {
+            matches!(event, CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                object,
+                zone_change_count,
+            } if *object == sacrificed
+                && manifested.contains(&ObjectLinkV4 {
+                    object: sacrificed,
+                    zone_change_count: *zone_change_count,
+                }))
+        })
+    };
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            CommittedEvent::Sacrificed { object, .. } if was_face_down(index, *object) => {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The delayed triggers this collection sets off (603.7): the Baubles'
 /// draws at the beginning of an upkeep and Tamiyo's attack shrinks.
 pub(crate) fn delayed_triggers(
@@ -2826,6 +2885,8 @@ pub(crate) fn delayed_triggers(
     if step_bound_v1::crossed_v1(state).is_err() {
         return Vec::new();
     }
+    // Read first: wave E7a below drops the record of a permanent that left.
+    let face_down = face_down_sacrifices(state, events);
     let mut triggers = legacy_delayed_triggers(state, events);
     let vintage = crate::eternal_vintage_v1::delayed_triggers(state, events);
     if step_bound_v1::crossed_v1(state).is_err() {
@@ -2854,7 +2915,7 @@ pub(crate) fn delayed_triggers(
     }
     triggers.extend(e7b);
     triggers.extend(crate::eternal_pauper_e8b_v1::delayed_triggers(
-        state, events,
+        state, events, &face_down,
     ));
     triggers.extend(crate::eternal_legacy_e8a_v1::delayed_triggers(
         state, events,
@@ -2934,7 +2995,9 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::eternal_cube_c4b_v1::delayed_triggers(state, events));
     // Ginger's upkeep triggers and Baloth Prime's land sacrifice triggers
     // (Vintage Cube wave C5a).
-    triggers.extend(crate::eternal_cube_c5a_v1::delayed_triggers(state, events));
+    triggers.extend(crate::eternal_cube_c5a_v1::delayed_triggers(
+        state, events, &face_down,
+    ));
     // Memory Jar's end step action and the influence ledger's upkeep (Vintage
     // Cube wave C5d).
     triggers.extend(crate::eternal_cube_c5d_v1::delayed_triggers(state, events));

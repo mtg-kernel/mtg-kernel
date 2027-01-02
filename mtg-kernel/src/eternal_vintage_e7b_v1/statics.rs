@@ -493,15 +493,19 @@ fn avatar_ability() -> Option<crate::card_def::ActivatedAbilityDef> {
 /// The granted ability of a stack item activated through Avatar of
 /// Burgeoning Echoes: one index past a planeswalker host's printed
 /// abilities. The ability exists on the stack whatever happened to the
-/// Avatar since.
+/// Avatar since. The host may have been a planeswalker with either face up
+/// (Jace, Vryn's Prodigy after it turned over).
 pub(crate) fn granted_avatar_ability_on_stack(
     host: AbilitySourceContractV4,
     ability_index: u8,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
     let def = CARD_DEFS.get(usize::from(host.card_def))?;
-    if usize::from(ability_index) != def.activated_abilities.len()
-        || !def.has_type(CardType::Planeswalker)
-    {
+    let is_planeswalker_def = def.has_type(CardType::Planeswalker)
+        || def
+            .transform_face
+            .as_ref()
+            .is_some_and(|back| back.types.contains(&CardType::Planeswalker));
+    if usize::from(ability_index) != def.activated_abilities.len() || !is_planeswalker_def {
         return None;
     }
     avatar_ability()

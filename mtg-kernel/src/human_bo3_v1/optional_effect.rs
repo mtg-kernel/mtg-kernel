@@ -1,5 +1,6 @@
 //! What a player reads when a card asks about something optional: Delver of
-//! Secrets' reveal, Cleansing Wildfire's search and miracle. The question is
+//! Secrets' reveal, Cleansing Wildfire's search, miracle, exile plays,
+//! Liliana's piles and The Irencrag. The question is
 //! read from the game, because the observation doesn't say what it is about.
 //! Every card reference must resolve through the player's visible inventory.
 
@@ -45,6 +46,11 @@ pub(super) fn label(
                 return Ok(None);
             }
             match purpose {
+                Bool::StandardSacrificePileV1 { .. }
+                | Bool::ExilePlay { .. }
+                | Bool::StandardMayBecomeEverflameV1 { .. } => {
+                    labels::named_boolean(state, action, observation, handles)
+                }
                 Bool::LookAtTopMayRevealThen { top, .. } => {
                     // The player looks at this card, so their own view has it.
                     let card = observation.known_library_cards[player.index()]

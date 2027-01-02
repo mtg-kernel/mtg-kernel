@@ -730,6 +730,27 @@ pub struct CopiableValuesV1 {
     pub(crate) prototyped: bool,
 }
 
+impl CopiableValuesV1 {
+    /// Only the front face of a card, with nothing added.
+    pub(crate) fn plain(card_def: u16) -> Self {
+        Self {
+            card_def,
+            face_index: 0,
+            mods: C8bCopyModsV1::default(),
+            copied_end_step_sacrifices_v1: 0,
+            copied_nightmare_v1: false,
+            prototyped: false,
+        }
+    }
+
+    /// Whether a copy has the printed rule that it enters tapped, which only a
+    /// front face can have.
+    pub(crate) fn enter_tapped(&self) -> bool {
+        self.face_index == 0
+            && crate::card_def::CARD_DEFS[usize::from(self.card_def)].enters_battlefield_tapped
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CounteredAbilityKindV1 {
@@ -1453,14 +1474,7 @@ pub(crate) fn capture_battlefield_copiable_values(
     if live.v4.face_down_v1.is_some() {
         let anonymous = card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
             .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))?;
-        return Some(CopiableValuesV1 {
-            card_def: anonymous,
-            face_index: 0,
-            mods: C8bCopyModsV1::default(),
-            copied_end_step_sacrifices_v1: 0,
-            copied_nightmare_v1: false,
-            prototyped: false,
-        });
+        return Some(CopiableValuesV1::plain(anonymous));
     }
     let mods = if crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
         let mut absorbing = C8bCopyModsV1 {
@@ -1597,6 +1611,9 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
         .as_ref()?;
+    if printed_mox_menu(state).is_some() {
+        return None;
+    }
     if let Choice::CopyEntryOptionV1 { choice, .. } = &checkpoint.choice {
         let (step, can_decline) = match choice.options.first()? {
             EntryAnswer::Color(_) => (PublicStepV1::Color, false),
@@ -1675,11 +1692,12 @@ pub(crate) fn flat_requires_successor(state: &GameState) -> bool {
     flat_pending_requires_successor(state) || flat_history_requires_successor(state)
 }
 
-/// The pending part of [`flat_requires_successor`]: an entry checkpoint other
-/// than Show and Tell's private hand stage.
+/// Show and Tell's private hand stage and a printed Mox both have their
+/// own ordinary menus. Neither offers a copy or a choice of name.
 pub(crate) fn flat_pending_requires_successor(state: &GameState) -> bool {
     use crate::linked_aura_operation_v1::GeneralChoiceV36;
-    state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
+    printed_mox_menu(state).is_none()
+        && state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
         |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
 }
 
@@ -1717,6 +1735,39 @@ pub struct Requirement {
     pub(crate) copied: AbilitySourceContractV4,
     pub(crate) player: PlayerId,
     pub(crate) options: Vec<EntryAnswer>,
+}
+
+pub(crate) fn mox_options(state: &GameState, player: PlayerId) -> Vec<EntryAnswer> {
+    std::iter::once(EntryAnswer::Discard(None))
+        .chain(
+            crate::eternal_legacy_e7a_v1::hand_land_cards(state, player)
+                .into_iter()
+                .map(|land| {
+                    EntryAnswer::Discard(Some(AbilitySourceContractV4::capture(state, land)))
+                }),
+        )
+        .collect()
+}
+
+/// A printed Mox uses its own entry text, so both contracts name the same
+/// physical card. A Metamorph's donor is a different object on the battlefield.
+pub(crate) fn printed_mox_menu(state: &GameState) -> Option<&Requirement> {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let pending = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_ref()?;
+    let GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } = &pending.choice else {
+        return None;
+    };
+    (choice.physical == choice.copied
+        && choice.physical.zone != crate::state::Zone::Battlefield
+        && crate::card_def::CARD_DEFS
+            .get(usize::from(choice.physical.card_def))
+            .is_some_and(|def| def.name == crate::eternal_legacy_e7a_v1::MOX_DIAMOND)
+        && choice.options.first() == Some(&EntryAnswer::Discard(None)))
+    .then_some(choice.as_ref())
 }
 
 fn unsupported_copy_face(
@@ -1801,15 +1852,7 @@ pub(crate) fn requirement(
             .into_iter()
             .map(|ty| EntryAnswer::CreatureType(ty.stable_id()))
             .collect(),
-        "Mox Diamond" => std::iter::once(EntryAnswer::Discard(None))
-            .chain(
-                crate::eternal_legacy_e7a_v1::hand_land_cards(state, player)
-                    .into_iter()
-                    .map(|land| {
-                        EntryAnswer::Discard(Some(AbilitySourceContractV4::capture(state, land)))
-                    }),
-            )
-            .collect(),
+        "Mox Diamond" => mox_options(state, player),
         _ => return Ok(None),
     };
     Ok(Some(Requirement {
@@ -1830,7 +1873,10 @@ pub(crate) fn install_answer(state: &mut GameState, host: ObjectLinkV4, answer: 
             .push((host, index)),
         EntryAnswer::NeedleName(named) => crate::eternal_lurrus_v1::lurrus_state(state)
             .needle_names
-            .push((host, named)),
+            .push((
+                host,
+                crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named),
+            )),
         EntryAnswer::RevokerName(named) => crate::eternal_vintage_e7b_v1::e7b_state(state)
             .revoker_names
             .push((host, named)),
@@ -2290,7 +2336,8 @@ fn recorded_entry_card(state: &GameState, link: ObjectLinkV4, before: usize) -> 
 ///
 /// - What the receipts of `link` give.
 /// - None at all, if a copy without a receipt can have covered that one
-///   (`unrecorded_copy_possible`).
+///   (`unrecorded_copy_possible`). If that can have been Thespian's Stage's, also
+///   what it copied from a land: its ability leaves no receipt either.
 /// - Only none, if in that case `link` left a receipt as an entry copy or a
 ///   token copy that names another card. This doesn't count while Saheeli's or
 ///   Absorbing Man's copy is on `link`: those name the card themselves.
@@ -2319,6 +2366,9 @@ fn copied_additions(
         && recorded_entry_card(state, link, before).is_some_and(|entered_as| entered_as != card_def)
     {
         return Some(vec![covered]);
+    }
+    if link_had_name(state, link, "Thespian's Stage") {
+        possible.extend(exceptions_in_game(state));
     }
     possible.push(covered);
     Some(possible)
@@ -3126,19 +3176,28 @@ const UNRECORDED_TOKEN_COPIERS: [&str; 8] = [
 /// adds each exception. All sets have the haste of Reflection of Kiki-Jiki's
 /// token if she made one: `mods_match` also accepts a copy without it.
 fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
+    // Any other token was not made as a copy, or it has a receipt.
+    if !UNRECORDED_TOKEN_COPIERS
+        .iter()
+        .any(|name| any_object_is(state, name))
+    {
+        return vec![C8bCopyModsV1 {
+            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
+            ..Default::default()
+        }];
+    }
+    exceptions_in_game(state)
+}
+
+/// Every set of exceptions that the cards which are or were in the game can give
+/// a permanent.
+fn exceptions_in_game(state: &GameState) -> Vec<C8bCopyModsV1> {
     use crate::eternal_cube_c8b_v1 as c8b;
     let haste = crate::standard_cards_v1::has_had_reflection_token(state);
     let mut all = vec![C8bCopyModsV1 {
         added_haste: haste,
         ..Default::default()
     }];
-    // Any other token was not made as a copy, or it has a receipt.
-    if !UNRECORDED_TOKEN_COPIERS
-        .iter()
-        .any(|name| any_object_is(state, name))
-    {
-        return all;
-    }
     if any_object_is(state, crate::eternal_cube_c8c_v1::ABSORBING_MAN) {
         all.push(absorbing_mods(false));
     }
@@ -3262,7 +3321,7 @@ fn authenticated_mods_for_link(
             return None;
         }
         let mut mods = absorbing_mods(*added_artifact);
-        mods.added_haste = authenticated_mods_for_link(state, *donor, at, depth + 1)
+        mods.added_haste = copied_additions(state, *donor, *card_def, at, depth + 1)
             .is_some_and(|copied| copied.iter().any(|mods| mods.added_haste));
         return Some(vec![mods]);
     }
@@ -3776,7 +3835,7 @@ fn authenticated_mods_for_link(
         return Some(vec![expected]);
     }
 
-    // Cast Phyrexian Metamorph donor: only `added_artifact: true` when copying.
+    // Phyrexian Metamorph that was cast, or that Metamorphosis Fanatic returned.
     if link_had_name(state, link, "Phyrexian Metamorph") {
         let same_incarnation = live.zone == crate::state::Zone::Battlefield
             && live.zone_change_count == link.zone_change_count;
@@ -3785,17 +3844,13 @@ fn authenticated_mods_for_link(
         if is_uncopied {
             return Some(vec![C8bCopyModsV1::default()]);
         }
-        // It has no receipt of what it copied: it can have the haste, and also
-        // what Mockingbird's copy adds.
-        let copied = C8bCopyModsV1 {
-            added_artifact: true,
-            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
-            ..Default::default()
-        };
-        #[cfg(feature = "popular-202612-fixtures")]
-        return Some(with_creature_grants(state, vec![copied]));
-        #[cfg(not(feature = "popular-202612-fixtures"))]
-        return Some(vec![copied]);
+        // It has no receipt of what it copied, so it can have every set. In an
+        // older save it has none, which is one of them.
+        let mut all = exceptions_in_game(state);
+        for mods in &mut all {
+            mods.added_artifact = true;
+        }
+        return Some(all);
     }
 
     #[cfg(feature = "popular-202612-fixtures")]
@@ -4826,10 +4881,10 @@ pub(crate) fn installed_values_match(
             .eternal_v1
             .as_ref()
             .is_some_and(|et| et.e5a.emissary_types.contains(&(host, index))),
-        Some(EntryAnswer::NeedleName(name)) => state
-            .eternal_v1
-            .as_ref()
-            .is_some_and(|et| et.lurrus.needle_names.contains(&(host, name))),
+        Some(EntryAnswer::NeedleName(name)) => state.eternal_v1.as_ref().is_some_and(|et| {
+            let name = crate::eternal_lurrus_v1::ChosenCardNameV1::Front(name);
+            et.lurrus.needle_names.contains(&(host, name))
+        }),
         Some(EntryAnswer::RevokerName(name)) => state
             .eternal_v1
             .as_ref()

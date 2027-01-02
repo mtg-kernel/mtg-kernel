@@ -701,7 +701,7 @@ fn issue1600_a_woodland_copied_after_the_removal_gives_ward() {
     }
 }
 
-// ---- Removals that don't count ----------------------------------------------------------
+// ---- Removals from resolved abilities ---------------------------------------------------
 
 /// `player` puts Talon Gates of Madara onto the battlefield from hand, and it
 /// phases `target` out.
@@ -719,10 +719,9 @@ fn in_play(state: &GameState, object: ObjectId) -> bool {
         .any(|seat| state.players[seat.index()].battlefield.contains(&object))
 }
 
-/// A game saved under rules 91 can still hold the effect of a Tidebinder that
-/// phased out, which ended it (702.26f, #1214), so it takes no ward yet.
+/// Phasing out ends the suppression for good (702.26f).
 #[test]
-fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
+fn issue1600_tishanas_tidebinder_takes_ward_until_it_phases_out() {
     for me in SEATS {
         for grant in GRANTS {
             let mut state = main_phase(me);
@@ -737,7 +736,7 @@ fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
             pool(&mut state, me, &[ManaColor::U], 2);
             cast(&mut state, tidebinder, &[]);
             settle_onto(&mut state, Target::StackItem(ability));
-            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
+            assert_eq!(bolt(&state, officer), NO_WARD, "{me:?} {grant:?}");
             phase_out(&mut state, me, tidebinder);
             assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
             play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
@@ -748,10 +747,8 @@ fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
     }
 }
 
-/// The game can keep The Wondrous Wasp's effect after it ended (#1502), so it
-/// takes no ward yet.
 #[test]
-fn issue1600_the_wondrous_wasp_leaves_the_granted_ward() {
+fn issue1600_the_wondrous_wasp_takes_ward_until_it_phases_out() {
     for me in SEATS {
         for grant in GRANTS {
             let them = me.opponent();
@@ -764,28 +761,23 @@ fn issue1600_the_wondrous_wasp_leaves_the_granted_ward() {
             cast(&mut state, wasp, &[]);
             settle_onto(&mut state, Target::Object(creature));
             assert!(state.objects.get(creature).tapped, "the Wasp's trigger");
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+            phase_out(&mut state, them, wasp);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }
 
-/// An older export can have changed the order of Oko's effect and a source
-/// (#1711), so it takes no ward yet, neither of an older source nor of a newer
-/// one.
 #[test]
-fn issue1600_okos_elk_keeps_the_granted_ward() {
+fn issue1600_okos_elk_keeps_only_the_newer_granted_ward() {
     for me in SEATS {
         let mut state = main_phase(me);
         let elves = put(&mut state, me, SQUELCHER.creature, Zone::Battlefield);
         enter_source(&mut state, me, SQUELCHER);
         elk(&mut state, me, elves);
-        assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
+        assert_eq!(bolt(&state, elves), NO_WARD, "{me:?}");
         enter_source(&mut state, me, SQUELCHER);
-        let both = Met {
-            wards: 2,
-            life_paid: 2 * SQUELCHER.life,
-        };
-        assert_eq!(bolt(&state, elves), both, "{me:?}");
+        assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
     }
 }
 

@@ -318,6 +318,30 @@ impl ProjectionV1 {
             && (path.len() > 1 || o.zone == Some(Zone::Stack));
         (followed && still_there).then_some(path)
     }
+    /// Whether V followed `id` from generation `from` to generation `to`, with
+    /// every move in between from a public zone.
+    pub(crate) fn followed_in_public(&self, id: ObjectId, from: u32, to: u32) -> bool {
+        let Some(o) = self.objects.get(id.0 as usize).filter(|o| o.tracked) else {
+            return false;
+        };
+        let at = |g: u32| {
+            let span = self.tracked_at(id, g)?;
+            o.spans.iter().position(|other| std::ptr::eq(other, span))
+        };
+        let (Some(first), Some(last)) = (at(from), at(to)) else {
+            return false;
+        };
+        o.spans.get(first..=last).is_some_and(|path| {
+            path.windows(2).all(|pair| {
+                pair[0].end.is_some_and(|end| {
+                    end.split
+                        && is_public(end.from)
+                        && pair[1].start_item == end.item
+                        && pair[1].start_gen == end.last_gen + 1
+                })
+            })
+        })
+    }
     pub(crate) fn last_span(&self, id: ObjectId) -> Option<&SpanV1> {
         self.objects.get(id.0 as usize)?.spans.last()
     }
@@ -512,6 +536,12 @@ pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
         Zone::Battlefield | Zone::Command => true,
     };
     !listed
+}
+
+/// Whether `row` is a waiting ward. Its source is the permanent it belongs to.
+pub(crate) fn waiting_ward_v1(row: &crate::state::StackItem) -> bool {
+    let effect = row.inline_effect.as_ref();
+    effect.is_some_and(crate::rl::is_ward_payment_v1)
 }
 
 fn project_versioned(

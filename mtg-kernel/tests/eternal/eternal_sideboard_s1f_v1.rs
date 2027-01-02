@@ -13,6 +13,10 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{FaceDownV1, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+#[path = "eternal_sideboard_s1f_v1/face_down.rs"]
+mod face_down;
+#[path = "eternal_sideboard_s1f_v1/painter_entry.rs"]
+mod painter_entry;
 #[path = "eternal_sideboard_s1f_v1/painter_order.rs"]
 mod painter_order;
 
@@ -248,6 +252,19 @@ fn choose_target(state: &mut GameState, target: Target) {
                 "{target:?} not in {legal_targets:?}"
             );
             act(state, Action::ChooseTarget(target));
+        }
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(
+                legal_targets.contains(&target),
+                "{target:?} not in {legal_targets:?}"
+            );
+            act(state, Action::ChooseEffectTarget(target));
+            if let Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } = next(state)
+            {
+                act(state, Action::FinishEffectSelection);
+            }
         }
         other => panic!("expected targets, got {other:?}"),
     }
@@ -582,7 +599,1242 @@ fn a_land_made_an_artifact_pays_a_bargain() {
     }
 }
 
+// ---- Changed permanents as optional costs (#1621) ---------------------------------
+
+/// A creature card, a card that is no permanent card and a land.
+const HIDDEN_CARDS: [&str; 3] = ["Mother of Runes", "Lightning Bolt", "Island"];
+
+/// `player`'s first main phase.
+fn main_phase_of(player: PlayerId) -> GameState {
+    let mut state = islands();
+    if player == P1 {
+        opponents_main_phase(&mut state);
+    }
+    state
+}
+
+/// `player`'s first main phase with a face-down permanent that Abhorrent
+/// Oculus manifested. It hides the card `name`.
+fn manifested(player: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let mut state = main_phase_of(player);
+    entered(&mut state, player, "Abhorrent Oculus");
+    let hidden = put(&mut state, player, name, Zone::Library);
+    for active in [player.opponent(), player] {
+        run_until(
+            &mut state,
+            |s| s.active_player == active && s.step == Step::Main1,
+            |_, decision| match decision {
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(hidden)) =>
+                {
+                    Some(Action::ChooseEffectTarget(Target::Object(hidden)))
+                }
+                _ => None,
+            },
+        );
+    }
+    assert_eq!(zone(&state, hidden), Zone::Battlefield);
+    assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+    (state, hidden)
+}
+
+/// Casts `spell` and pays its optional cost with `paid`.
+fn cast_paying(state: &mut GameState, spell: ObjectId, target: Option<Target>, paid: ObjectId) {
+    assert!(castable(state, spell));
+    act(state, Action::CastSpell(spell));
+    for _ in 0..5 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { source, .. } if source == spell => {
+                Action::ChooseEffectOption(1)
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(target.unwrap()),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&paid));
+                Action::ChooseCostTarget(paid)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    assert_eq!(zone(state, spell), Zone::Stack);
+}
+
+/// In `player`'s main phase the opponent casts Lightning Bolt, and `player`
+/// answers with Make Disappear and sacrifices `paid` for casualty.
+fn pays_a_casualty(mut state: GameState, player: PlayerId, paid: ObjectId, label: &str) {
+    let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+    act(&mut state, Action::Pass);
+    pool(&mut state, player.opponent(), &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(player)]);
+    act(&mut state, Action::Pass);
+    let counter = put(&mut state, player, "Make Disappear", Zone::Hand);
+    pool(&mut state, player, &[ManaColor::U], 1);
+    let target = Target::Object(bolt);
+    cast_paying(&mut state, counter, Some(target), paid);
+    assert_eq!(zone(&state, paid), Zone::Graveyard, "{label}");
+    for mut game in [state.clone(), restored(&state)] {
+        assert!(matches!(
+            settle(&mut game),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        act(&mut game, Action::FinishEffectSelection);
+        next(&mut game);
+        let copy = game.stack.last().unwrap();
+        assert!(copy.is_copy);
+        assert_eq!(copy.targets, [target]);
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, bolt), Zone::Graveyard);
+    }
+}
+
+/// `player`'s Mishra's Foundry as a 2/2 artifact creature until end of turn.
+fn animated_foundry(state: &mut GameState, player: PlayerId) -> ObjectId {
+    let foundry = put(state, player, "Mishra's Foundry", Zone::Battlefield);
+    pool(state, player, &[], 2);
+    activate(state, foundry, 0, &[]);
+    settled(state);
+    assert!(has_type(state, foundry, CardType::Creature));
+    foundry
+}
+
+#[test]
+fn issue1621_a_face_down_permanent_pays_a_casualty() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (state, hidden) = manifested(player, name);
+            pays_a_casualty(state, player, hidden, name);
+        }
+    }
+}
+
+#[test]
+fn issue1621_a_crewed_vehicle_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let copter = put(&mut state, player, "Smuggler's Copter", Zone::Battlefield);
+        put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        activate(&mut state, copter, 0, &[]);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        assert!(has_type(&state, copter, CardType::Creature));
+        pays_a_casualty(state, player, copter, "Smuggler's Copter");
+    }
+}
+
+#[test]
+fn issue1621_a_land_that_copies_a_creature_land_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let arbor = put(
+            &mut state,
+            player.opponent(),
+            "Dryad Arbor",
+            Zone::Battlefield,
+        );
+        let stage = put(&mut state, player, "Thespian's Stage", Zone::Battlefield);
+        pool(&mut state, player, &[], 2);
+        activate(&mut state, stage, 0, &[Target::Object(arbor)]);
+        settled(&mut state);
+        assert!(has_type(&state, stage, CardType::Creature));
+        pays_a_casualty(state, player, stage, "Thespian's Stage");
+    }
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_a_bargain() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let foundry = animated_foundry(&mut state, player);
+        let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Hand);
+        let black = [ManaColor::B, ManaColor::B, ManaColor::B];
+        pool(&mut state, player, &black, 1);
+        cast_paying(&mut state, beseech, None, foundry);
+        assert_eq!(zone(&state, foundry), Zone::Graveyard);
+        for mut game in [state.clone(), restored(&state)] {
+            settle_with(&mut game, |_, decision| first_answer(decision));
+            assert_eq!(zone(&game, beseech), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn issue1621_a_face_down_permanent_pays_a_bargain_under_the_lattice() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (mut state, hidden) = manifested(player, name);
+            entered(&mut state, player, LATTICE);
+            let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Hand);
+            pool(&mut state, player, &[], 4);
+            cast_paying(&mut state, beseech, None, hidden);
+            assert_eq!(zone(&state, hidden), Zone::Graveyard, "{name}");
+            for mut game in [state.clone(), restored(&state)] {
+                settle_with(&mut game, |_, decision| first_answer(decision));
+                assert_eq!(zone(&game, beseech), Zone::Graveyard);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1621_popular_a_face_down_creature_can_be_blighted() {
+    for player in [P0, P1] {
+        for name in HIDDEN_CARDS {
+            let (mut state, hidden) = manifested(player, name);
+            let target = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::B], 0);
+            cast_paying(&mut state, hex, Some(Target::Object(target)), hidden);
+            let life = state.players[player.index()].life;
+            for mut game in [state.clone(), restored(&state)] {
+                let counters = game.objects.get(hidden).counters.minus1_minus1;
+                assert_eq!(counters, 1, "{name}");
+                settled(&mut game);
+                assert_eq!(zone(&game, hidden), Zone::Battlefield);
+                assert_eq!(zone(&game, target), Zone::Graveyard);
+                assert_eq!(game.players[player.index()].life, life + 2);
+            }
+        }
+    }
+}
+
+/// Whether the game stops before the stack is empty.
+fn halts(mut state: GameState) -> bool {
+    for _ in 0..50 {
+        let action = match engine::advance_until_decision(&mut state) {
+            Decision::Halted { .. } => return true,
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return false,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => first_answer(other),
+        };
+        if engine::step(&mut state, action).is_err() {
+            return true;
+        }
+    }
+    panic!("the stack never emptied");
+}
+
+/// The counter kills a 1/1 at once, before Requiting Hex resolves, and an
+/// animated land survives it. Neither has to be a creature any more then.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1621_popular_a_blighted_creature_may_be_a_land_or_already_dead() {
+    for player in [P0, P1] {
+        for land in [true, false] {
+            let mut state = main_phase_of(player);
+            let blighted = if land {
+                animated_foundry(&mut state, player)
+            } else {
+                put(&mut state, player, "Llanowar Elves", Zone::Battlefield)
+            };
+            let target = put(
+                &mut state,
+                player.opponent(),
+                "Llanowar Elves",
+                Zone::Battlefield,
+            );
+            let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::B], 0);
+            cast_paying(&mut state, hex, Some(Target::Object(target)), blighted);
+            let left = if land {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            };
+            assert_eq!(zone(&state, blighted), left);
+            let life = state.players[player.index()].life;
+            for mut game in [state.clone(), restored(&state)] {
+                settled(&mut game);
+                assert_eq!(zone(&game, target), Zone::Graveyard);
+                assert_eq!(game.players[player.index()].life, life + 2);
+            }
+
+            let halts_after = |change: &dyn Fn(&mut GameState)| {
+                let mut saved = restored(&state);
+                change(&mut saved);
+                halts(saved)
+            };
+            assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 1);
+            assert!(!halts_after(&|_| {}));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].controller = player.opponent()
+            }));
+            assert!(halts_after(&|s| {
+                let paid = s.stack[0].v4.paid_cost_refs[0];
+                s.stack[0].v4.paid_cost_refs.push(paid);
+            }));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].zone = Zone::Graveyard
+            }));
+            assert!(halts_after(&|s| {
+                s.stack[0].v4.paid_cost_refs[0].visible_to_mask = 0b01
+            }));
+        }
+    }
+}
+
 // ---- Mycosynth Lattice: colors --------------------------------------------------
+
+// ---- Token copies beside an optional cost (#1646) ----------------------------------
+
+/// `player`'s Reflection of Kiki-Jiki copies `original`. Returns the token.
+fn copied_by_the_reflection(
+    state: &mut GameState,
+    player: PlayerId,
+    original: ObjectId,
+) -> ObjectId {
+    let fable = put(
+        state,
+        player,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    event::propose_and_commit(state, ProposedEvent::transform_in_place(fable, 1));
+    settled(state);
+    let before = state.players[player.index()].battlefield.clone();
+    pool(state, player, &[], 1);
+    activate(state, fable, 0, &[Target::Object(original)]);
+    settled(state);
+    let mut made = state.players[player.index()].battlefield.clone();
+    made.retain(|object| !before.contains(object));
+    assert_eq!(made.len(), 1);
+    let token = state.objects.get(made[0]);
+    assert!(token.v4.is_token);
+    assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
+    made[0]
+}
+
+/// `player` casts Beseech the Mirror and sacrifices `paid` for bargain. It
+/// resolves, live and after a reload.
+fn pays_a_bargain(mut state: GameState, player: PlayerId, paid: ObjectId) {
+    let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Hand);
+    let black = [ManaColor::B, ManaColor::B, ManaColor::B];
+    pool(&mut state, player, &black, 1);
+    cast_paying(&mut state, beseech, None, paid);
+    assert_ne!(zone(&state, paid), Zone::Battlefield);
+    for mut game in [state.clone(), restored(&state)] {
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, beseech), Zone::Graveyard);
+    }
+}
+
+/// `player` answers the opponent's Lightning Bolt with Make Disappear and
+/// sacrifices `paid` for casualty, or nothing.
+fn make_disappear_with(state: &GameState, player: PlayerId, paid: Option<ObjectId>) {
+    let mut state = state.clone();
+    let bolt = put(&mut state, player.opponent(), "Lightning Bolt", Zone::Hand);
+    // Without the fix the game stops once this can be cast.
+    let counter = put(&mut state, player, "Make Disappear", Zone::Hand);
+    next(&mut state);
+    act(&mut state, Action::Pass);
+    pool(&mut state, player.opponent(), &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(player)]);
+    act(&mut state, Action::Pass);
+    pool(&mut state, player, &[ManaColor::U], 1);
+    let target = Target::Object(bolt);
+    if let Some(paid) = paid {
+        cast_paying(&mut state, counter, Some(target), paid);
+        assert_ne!(zone(&state, paid), Zone::Battlefield);
+        assert_eq!(state.stack.len(), 3, "the casualty trigger");
+    } else {
+        assert!(castable(&mut state, counter));
+        act(&mut state, Action::CastSpell(counter));
+        for _ in 0..3 {
+            let action = match next(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        assert_eq!(state.stack.len(), 2, "no casualty trigger");
+    }
+    for mut game in [state.clone(), restored(&state)] {
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, counter), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn issue1646_a_token_copy_stands_beside_and_pays_both_costs() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let copy = copied_by_the_reflection(&mut state, player, elves);
+        let relic = put(&mut state, player, "Great Furnace", Zone::Battlefield);
+        for state in [state.clone(), restored(&state)] {
+            for paid in [None, Some(elves), Some(copy)] {
+                make_disappear_with(&state, player, paid);
+            }
+            for paid in [relic, copy] {
+                pays_a_bargain(state.clone(), player, paid);
+            }
+        }
+    }
+}
+
+/// Sage of the Skies copies itself as it is cast. The copy resolves as a token
+/// that was never created as one.
+#[test]
+fn issue1646_a_spell_copy_that_became_a_token_pays_a_bargain() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(player.opponent())]);
+        settled(&mut state);
+        let sage = put(&mut state, player, "Sage of the Skies", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::W], 2);
+        cast(&mut state, sage, &[]);
+        settled(&mut state);
+        let permanents = state.players[player.index()].battlefield.clone();
+        let copies = permanents
+            .into_iter()
+            .filter(|&object| state.objects.get(object).v4.is_token)
+            .collect::<Vec<_>>();
+        let [copy] = copies[..] else {
+            panic!("one token: {copies:?}");
+        };
+        assert_eq!(state.objects.get(copy).card_def, id("Sage of the Skies"));
+        for state in [state.clone(), restored(&state)] {
+            pays_a_bargain(state, player, copy);
+        }
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1646_popular_a_token_copy_can_be_blighted() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let blighted = copied_by_the_reflection(&mut state, player, elves);
+        let target = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B], 0);
+        cast_paying(&mut state, hex, Some(Target::Object(target)), blighted);
+        assert_ne!(zone(&state, blighted), Zone::Battlefield, "it was a 1/1");
+        for mut game in [state.clone(), restored(&state)] {
+            settled(&mut game);
+            assert_eq!(zone(&game, target), Zone::Graveyard);
+        }
+    }
+}
+
+// ---- Payments that end up elsewhere, and paid spells that change hands (#1645) -----
+
+/// `thief` casts Dominate and gains control of the opponent's `creature`,
+/// which costs one mana.
+fn dominated(state: &mut GameState, thief: PlayerId, creature: ObjectId) {
+    let dominate = put(state, thief, "Dominate", Zone::Hand);
+    pool(state, thief, &[ManaColor::U; 2], 2);
+    cast(state, dominate, &[Target::Object(creature)]);
+    settle_with(state, |_, decision| first_answer(decision));
+    let live = state.objects.get(creature);
+    assert_eq!((live.owner, live.controller), (thief.opponent(), thief));
+}
+
+/// `player` casts Beseech the Mirror and sacrifices `paid` for bargain.
+fn bargained_beseech(state: &mut GameState, player: PlayerId, paid: ObjectId) -> ObjectId {
+    let beseech = put(state, player, "Beseech the Mirror", Zone::Hand);
+    pool(state, player, &[ManaColor::B; 3], 1);
+    cast_paying(state, beseech, None, paid);
+    assert_ne!(zone(state, paid), Zone::Battlefield);
+    beseech
+}
+
+/// `player` answers their own Lightning Bolt with Make Disappear and sacrifices
+/// `paid` for casualty.
+fn casualty_spell(state: &mut GameState, player: PlayerId, paid: ObjectId) -> ObjectId {
+    let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
+    pool(state, player, &[ManaColor::R], 0);
+    cast(state, bolt, &[Target::Player(player.opponent())]);
+    let counter = put(state, player, "Make Disappear", Zone::Hand);
+    pool(state, player, &[ManaColor::U], 1);
+    cast_paying(state, counter, Some(Target::Object(bolt)), paid);
+    assert_eq!(state.stack.len(), 3, "the casualty trigger");
+    counter
+}
+
+/// The player with priority passes, and the opponent gains control of
+/// `spell` with Commandeer.
+fn commandeered(state: &mut GameState, caster: PlayerId, spell: ObjectId) {
+    let thief = caster.opponent();
+    act(state, Action::Pass);
+    let commandeer = put(state, thief, "Commandeer", Zone::Hand);
+    pool(state, thief, &[ManaColor::U; 2], 5);
+    cast(state, commandeer, &[Target::Object(spell)]);
+    for _ in 0..10 {
+        let action = match next(state) {
+            Decision::CastSpellOrPass { .. } if zone(state, commandeer) == Zone::Graveyard => {
+                let item = state.stack.iter().find(|item| item.source == spell);
+                assert_eq!(item.unwrap().controller, thief);
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => first_answer(other),
+        };
+        act(state, action);
+    }
+    panic!("Commandeer didn't resolve");
+}
+
+/// Everything on the stack resolves, live and after a reload.
+fn resolves(state: &GameState, spell: ObjectId) {
+    for mut game in [state.clone(), restored(state)] {
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, spell), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn issue1645_a_stolen_creature_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        dominated(&mut state, player, elves);
+        pays_a_casualty(state, player, elves, "stolen Llanowar Elves");
+    }
+}
+
+/// Dack Fayden's -2 steals an artifact card or an artifact token.
+#[test]
+fn issue1645_a_stolen_artifact_pays_a_bargain() {
+    for player in [P0, P1] {
+        for name in ["Sol Ring", "Servo Token"] {
+            let mut state = main_phase_of(player);
+            let stolen = put(&mut state, player.opponent(), name, Zone::Battlefield);
+            let dack = put(&mut state, player, "Dack Fayden", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::U, ManaColor::R], 1);
+            cast(&mut state, dack, &[]);
+            settled(&mut state);
+            activate(&mut state, dack, 1, &[Target::Object(stolen)]);
+            settled(&mut state);
+            assert_eq!(state.objects.get(stolen).controller, player);
+            let beseech = bargained_beseech(&mut state, player, stolen);
+            resolves(&state, beseech);
+        }
+    }
+}
+
+/// The payment must be what the caster sacrificed, whoever owns it.
+#[test]
+fn issue1645_a_sacrifice_by_the_other_player_is_still_no_payment() {
+    for player in [P0, P1] {
+        for stolen in [false, true] {
+            let mut state = main_phase_of(player);
+            let owner = if stolen { player.opponent() } else { player };
+            let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+            if stolen {
+                give_control(&mut state, furnace, player);
+            }
+            bargained_beseech(&mut state, player, furnace);
+            assert!(!halts(restored(&state)));
+
+            // A card that left the battlefield is back with its owner, so no
+            // receipt names another player as its controller.
+            let mut other = restored(&state);
+            let paid = &mut other.stack[0].v4.paid_cost_refs[0];
+            assert_eq!((paid.owner, paid.controller), (owner, owner));
+            paid.controller = owner.opponent();
+            assert!(halts(other));
+
+            // The other player made the sacrifice. Only the stolen permanent
+            // needs that record.
+            let mut other = restored(&state);
+            let mut by = sacrificed_by(&mut other, furnace);
+            assert_eq!(by.len(), 1);
+            assert_eq!(*by[0], player);
+            *by[0] = player.opponent();
+            assert_eq!(halts(other), stolen);
+        }
+    }
+}
+
+/// Who sacrificed `object`, for each time in the history.
+fn sacrificed_by(state: &mut GameState, object: ObjectId) -> Vec<&mut PlayerId> {
+    let events = state.engine.event_history.iter_mut();
+    events
+        .filter_map(|event| match event {
+            CommittedEvent::Sacrificed {
+                object: paid,
+                controller_before,
+                ..
+            } if *paid == object => Some(controller_before),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where `object` went from the battlefield and who controlled it, for each
+/// time in the history.
+fn departures(state: &mut GameState, object: ObjectId) -> Vec<(&mut Zone, &mut PlayerId)> {
+    let events = state.engine.event_history.iter_mut();
+    events
+        .filter_map(|event| match event {
+            CommittedEvent::ZoneChange {
+                object: moved,
+                from: Zone::Battlefield,
+                to,
+                controller_before,
+            } if *moved == object => Some((to, controller_before)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The same card is stolen and sacrificed twice. Only the second sacrifice
+/// belongs to the second payment.
+#[test]
+fn issue1645_an_earlier_sacrifice_is_no_payment() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let owner = player.opponent();
+        let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+        give_control(&mut state, furnace, player);
+        bargained_beseech(&mut state, player, furnace);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(furnace, Zone::Battlefield),
+        );
+        settled(&mut state);
+        assert_eq!(state.objects.get(furnace).controller, owner);
+        give_control(&mut state, furnace, player);
+        let beseech = bargained_beseech(&mut state, player, furnace);
+        resolves(&state, beseech);
+
+        let mut other = restored(&state);
+        let mut by = sacrificed_by(&mut other, furnace);
+        assert_eq!(by.len(), 2);
+        assert_eq!(*by[1], player);
+        *by[1] = owner;
+        assert!(halts(other));
+    }
+}
+
+/// Two stolen cards of the same name pay for two spells. The sacrifice of the
+/// first is no proof for the second.
+#[test]
+fn issue1645_a_sacrifice_of_the_same_name_is_no_payment() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let [first, second] = [(); 2].map(|()| {
+            let owner = player.opponent();
+            put(&mut state, owner, "Great Furnace", Zone::Battlefield)
+        });
+        for furnace in [first, second] {
+            give_control(&mut state, furnace, player);
+        }
+        bargained_beseech(&mut state, player, first);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        let beseech = bargained_beseech(&mut state, player, second);
+        resolves(&state, beseech);
+
+        let mut other = restored(&state);
+        let events = other.engine.event_history.iter_mut();
+        let last = events
+            .filter_map(|event| match event {
+                CommittedEvent::Sacrificed { object, .. } => Some(object),
+                _ => None,
+            })
+            .next_back()
+            .unwrap();
+        assert_eq!(*last, second);
+        *last = first;
+        assert!(halts(other));
+    }
+}
+
+/// The owner of the stolen card casts it again, with escape from Underworld
+/// Breach, while the paid spell waits. A game saved at the choice of the cards
+/// to exile plays on: the card is on the stack by then, but its cast isn't in the
+/// history yet.
+#[test]
+fn issue1645_a_stolen_payment_may_be_cast_again() {
+    for player in [P0, P1] {
+        for copied in [false, true] {
+            let mut state = main_phase_of(player);
+            let owner = player.opponent();
+            entered(&mut state, owner, "Underworld Breach");
+            let mage = put(&mut state, owner, "Snapcaster Mage", Zone::Battlefield);
+            for _ in 0..4 {
+                put(&mut state, owner, "Island", Zone::Graveyard);
+            }
+            give_control(&mut state, mage, player);
+            let counter = casualty_spell(&mut state, player, mage);
+            if copied {
+                act(&mut state, Action::Pass);
+                act(&mut state, Action::Pass);
+                assert!(matches!(
+                    next(&mut state),
+                    Decision::ChooseEffectTargets { .. }
+                ));
+                act(&mut state, Action::FinishEffectSelection);
+                next(&mut state);
+            }
+            assert_eq!(state.stack.last().unwrap().is_copy, copied);
+            act(&mut state, Action::Pass);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, mage, &[]);
+            for _ in 0..3 {
+                let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+                    panic!("escape asks which cards to exile");
+                };
+                assert_eq!(zone(&state, mage), Zone::Stack);
+                resolves(&state, counter);
+
+                // The move to the stack counts once, and the payer still counts.
+                let mut other = restored(&state);
+                *sacrificed_by(&mut other, mage)[0] = owner;
+                assert!(halts(other));
+                for generation in [-1, 1] {
+                    let mut other = restored(&state);
+                    let rows = other.stack.iter_mut();
+                    let paid = rows
+                        .filter(|item| item.source == counter)
+                        .flat_map(|item| &mut item.v4.paid_cost_refs);
+                    for paid in paid {
+                        paid.zone_change_count = paid
+                            .zone_change_count
+                            .checked_add_signed(generation)
+                            .unwrap();
+                    }
+                    assert!(halts(other));
+                }
+                act(&mut state, Action::ChooseCostTarget(candidates[0]));
+            }
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.stack.last().unwrap().source, mage);
+            resolves(&state, counter);
+        }
+    }
+}
+
+/// The sacrificed card is cast again, and the game takes that cast back: with
+/// one red mana, Snapcaster Mage's flashback offers Dead // Gone but can't
+/// finish the cast. The card moves to the stack and back without a move in the
+/// history. The payment still counts, also if Make Disappear was countered and
+/// only its waiting casualty trigger knows it.
+#[test]
+fn issue1645_a_payment_may_be_cast_again_and_taken_back() {
+    for owner in [P0, P1] {
+        for (stolen, countered) in [(true, true), (true, false), (false, true), (false, false)] {
+            let label = format!("{owner:?}, stolen: {stolen}, countered: {countered}");
+            let (mut state, split) = manifested(owner, "Dead // Gone");
+            let player = if stolen { owner.opponent() } else { owner };
+            if stolen {
+                give_control(&mut state, split, player);
+                act(&mut state, Action::Pass);
+            }
+            let counter = casualty_spell(&mut state, player, split);
+            assert_eq!(zone(&state, split), Zone::Graveyard, "{label}");
+            if stolen {
+                act(&mut state, Action::Pass);
+            }
+            if countered {
+                let answer = put(&mut state, owner, "Counterspell", Zone::Hand);
+                pool(&mut state, owner, &[ManaColor::U; 2], 0);
+                cast(&mut state, answer, &[Target::Object(counter)]);
+                pass_until(&mut state, |s| zone(s, counter) == Zone::Graveyard);
+            }
+            let waiting = state.stack.len();
+            assert_eq!(waiting, if countered { 2 } else { 3 }, "{label}");
+
+            let mage = put(&mut state, owner, "Snapcaster Mage", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, mage, &[]);
+            run_until(
+                &mut state,
+                |s| {
+                    zone(s, mage) == Zone::Battlefield
+                        && s.stack.len() == waiting
+                        && s.engine.pending_triggers.is_empty()
+                },
+                |_, decision| match decision {
+                    Decision::ChooseTargets { .. } => {
+                        Some(Action::ChooseTarget(Target::Object(split)))
+                    }
+                    _ => None,
+                },
+            );
+
+            let generation = state.objects.get(split).zone_change_count;
+            pool(&mut state, owner, &[ManaColor::R], 0);
+            cast(&mut state, split, &[]);
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(zone(&state, split), Zone::Graveyard, "{label}");
+            let back = state.objects.get(split).zone_change_count;
+            assert_eq!(back, generation + 2, "{label}: taken back");
+            assert_eq!(state.stack.len(), waiting, "{label}");
+            assert_eq!(taken_back(&state, split).len(), 1, "{label}");
+            resolves(&state, counter);
+
+            // Only a stolen payment needs the record of the two moves.
+            let mut other = restored(&state);
+            let at = taken_back(&other, split)[0];
+            let mut history = other
+                .engine
+                .event_history
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            history.remove(at);
+            other.engine.event_history = history.into();
+            assert_eq!(halts(other), stolen, "{label}: without the record");
+        }
+    }
+}
+
+/// The places in the history where the game took back a cast of `card`.
+fn taken_back(state: &GameState, card: ObjectId) -> Vec<usize> {
+    let events = state.engine.event_history.iter().enumerate();
+    events
+        .filter(|(_, event)| {
+            matches!(event, CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+                if restored.object == card)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Rest in Peace exiles the stolen permanent. It was sacrificed all the same.
+#[test]
+fn issue1645_a_stolen_payment_may_be_exiled() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        entered(&mut state, player, "Rest in Peace");
+        let owner = player.opponent();
+        let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+        give_control(&mut state, furnace, player);
+        let beseech = bargained_beseech(&mut state, player, furnace);
+        assert_eq!(zone(&state, furnace), Zone::Exile);
+        for mut game in [state.clone(), restored(&state)] {
+            settle_with(&mut game, |_, decision| first_answer(decision));
+            assert_eq!(zone(&game, beseech), Zone::Exile);
+        }
+    }
+}
+
+/// Blightsteel Colossus is shuffled into its owner's library instead. It was
+/// sacrificed all the same, and nobody knows where it is now.
+#[test]
+fn issue1654_a_payment_may_be_shuffled_into_a_library() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            for casualty in [false, true] {
+                let mut state = main_phase_of(player);
+                let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+                if owner != player {
+                    give_control(&mut state, colossus, player);
+                }
+                let spell = if casualty {
+                    casualty_spell(&mut state, player, colossus)
+                } else {
+                    bargained_beseech(&mut state, player, colossus)
+                };
+                assert!(state.players[owner.index()].library.contains(&colossus));
+                let item = state.stack.iter().find(|item| item.source == spell);
+                let paid = item.unwrap().v4.paid_cost_refs[0];
+                assert!(!paid.visible_to(P0) && !paid.visible_to(P1));
+                resolves(&state, spell);
+            }
+        }
+    }
+}
+
+/// A Phyrexian Metamorph that copies Blightsteel Colossus is shuffled away as
+/// well. The receipt names the Metamorph.
+#[test]
+fn issue1654_a_copy_of_the_colossus_is_shuffled_into_a_library_too() {
+    for player in [P0, P1] {
+        for casualty in [false, true] {
+            let mut state = main_phase_of(player);
+            let colossus = put(
+                &mut state,
+                player.opponent(),
+                "Blightsteel Colossus",
+                Zone::Battlefield,
+            );
+            let metamorph = put(&mut state, player, "Phyrexian Metamorph", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::U], 3);
+            cast(&mut state, metamorph, &[]);
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { .. })
+            ));
+            act(
+                &mut state,
+                Action::ChooseEffectTarget(Target::Object(colossus)),
+            );
+            settled(&mut state);
+            let copy = state.objects.get(metamorph);
+            assert_eq!(copy.card_def, id("Blightsteel Colossus"));
+
+            let spell = if casualty {
+                casualty_spell(&mut state, player, metamorph)
+            } else {
+                bargained_beseech(&mut state, player, metamorph)
+            };
+            assert_eq!(zone(&state, metamorph), Zone::Library);
+            let item = state.stack.iter().find(|item| item.source == spell);
+            let paid = item.unwrap().v4.paid_cost_refs[0];
+            assert_eq!(paid.card_def, id("Phyrexian Metamorph"));
+            assert!(!paid.visible_to(P0) && !paid.visible_to(P1));
+            resolves(&state, spell);
+
+            // Only the note of what this permanent copied as it left proves it.
+            let saved = restored(&state);
+            let (sacrifice, moved) = departure_rows(&saved, metamorph);
+            let note = (sacrifice..moved).find(|&at| {
+                matches!(
+                    saved.engine.event_history.get(at),
+                    Some(CommittedEvent::LeftBattlefieldCopyV1 { source, .. })
+                        if source.source == metamorph
+                )
+            });
+            let note = note.expect("the note of the copy");
+            for change in 0..4 {
+                let mut saved = restored(&state);
+                match saved.engine.event_history.get_mut(note) {
+                    Some(CommittedEvent::LeftBattlefieldCopyV1 { source, face_index }) => {
+                        assert_eq!(source.card_def, id("Blightsteel Colossus"));
+                        match change {
+                            0 => source.card_def = id("Sol Ring"),
+                            1 => source.zone_change_count += 1,
+                            2 => source.source = colossus,
+                            _ => *face_index = 1,
+                        }
+                    }
+                    other => panic!("unexpected row: {other:?}"),
+                }
+                assert!(halts(saved), "change {change}");
+            }
+        }
+    }
+}
+
+/// The Colossus may leave the library again before the spell resolves.
+#[test]
+fn issue1654_the_shuffled_payment_may_move_on() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            for next_zone in [Zone::Hand, Zone::Exile] {
+                let mut state = main_phase_of(player);
+                let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+                if owner != player {
+                    give_control(&mut state, colossus, player);
+                }
+                let beseech = bargained_beseech(&mut state, player, colossus);
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(colossus, next_zone),
+                );
+                assert_eq!(zone(&state, colossus), next_zone);
+                resolves(&state, beseech);
+            }
+        }
+    }
+}
+
+/// Where the history has the sacrifice of `object`, and its move after that.
+fn departure_rows(state: &GameState, object: ObjectId) -> (usize, usize) {
+    let history = &state.engine.event_history;
+    let sacrifice = history.iter().position(
+        |event| matches!(event, CommittedEvent::Sacrificed { object: paid, .. } if *paid == object),
+    );
+    let moved = history.iter().position(|event| {
+        matches!(
+            event,
+            CommittedEvent::ZoneChange { object: moved, from: Zone::Battlefield, .. }
+                if *moved == object
+        )
+    });
+    (sacrifice.unwrap(), moved.unwrap())
+}
+
+/// A permanent without its printed abilities is not shuffled away.
+#[test]
+fn issue1654_a_payment_without_its_abilities_is_not_in_a_library() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            let mut state = main_phase_of(player);
+            let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+            if owner != player {
+                give_control(&mut state, colossus, player);
+            }
+            bargained_beseech(&mut state, player, colossus);
+            assert!(!halts(restored(&state)));
+
+            let mut saved = restored(&state);
+            let (sacrifice, moved) = departure_rows(&saved, colossus);
+            assert!(sacrifice < moved);
+            let paid = saved.stack[0].v4.paid_cost_refs[0];
+            let _ = saved.engine.event_history.insert(
+                moved,
+                CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object: colossus,
+                    zone_change_count: paid.zone_change_count - 1,
+                },
+            );
+            assert!(halts(saved));
+        }
+    }
+}
+
+/// Without its abilities the Colossus goes to the graveyard like any other
+/// payment.
+#[test]
+fn issue1654_a_colossus_under_dress_down_goes_to_the_graveyard() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        entered(&mut state, player, "Dress Down");
+        let colossus = put(
+            &mut state,
+            player,
+            "Blightsteel Colossus",
+            Zone::Battlefield,
+        );
+        let beseech = bargained_beseech(&mut state, player, colossus);
+        assert_eq!(zone(&state, colossus), Zone::Graveyard);
+        let paid = state.stack[0].v4.paid_cost_refs[0];
+        assert!(paid.visible_to(P0) && paid.visible_to(P1));
+        resolves(&state, beseech);
+    }
+}
+
+/// Only the Colossus that this player sacrificed for this spell may be in a
+/// library, and nobody may know where.
+#[test]
+fn issue1654_every_other_payment_in_a_library_is_refused() {
+    for player in [P0, P1] {
+        let other_player = player.opponent();
+        let mut state = main_phase_of(player);
+        let colossus = put(
+            &mut state,
+            player,
+            "Blightsteel Colossus",
+            Zone::Battlefield,
+        );
+        bargained_beseech(&mut state, player, colossus);
+        let edits: [&dyn Fn(&mut GameState); 7] = [
+            &|s| s.stack[0].v4.paid_cost_refs[0].visible_to_mask = 0b01,
+            &|s| s.stack[0].v4.paid_cost_refs[0].controller = other_player,
+            &|s| s.stack[0].v4.paid_cost_refs[0].card_def = id("Sol Ring"),
+            &|s| s.stack[0].v4.paid_cost_refs[0].zone_change_count -= 1,
+            &|s| *sacrificed_by(s, colossus)[0] = other_player,
+            &|s| *departures(s, colossus)[0].0 = Zone::Graveyard,
+            &|s| *departures(s, colossus)[0].1 = other_player,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let mut saved = restored(&state);
+            edit(&mut saved);
+            assert!(halts(saved), "edit {index}");
+        }
+
+        // Another artifact is no payment there, wherever its history says
+        // it went.
+        let mut state = main_phase_of(player);
+        let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
+        bargained_beseech(&mut state, player, furnace);
+        assert!(!halts(restored(&state)));
+        let mut saved = restored(&state);
+        *departures(&mut saved, furnace)[0].0 = Zone::Library;
+        let paid = &mut saved.stack[0].v4.paid_cost_refs[0];
+        (paid.zone, paid.visible_to_mask) = (Zone::Library, 0);
+        assert!(halts(saved));
+
+        // The same if it is put there after the payment.
+        let mut saved = restored(&state);
+        event::propose_and_commit(
+            &mut saved,
+            ProposedEvent::zone_change(furnace, Zone::Library),
+        );
+        assert!(!halts(restored(&saved)));
+        let paid = &mut saved.stack[0].v4.paid_cost_refs[0];
+        (paid.zone, paid.visible_to_mask) = (Zone::Library, 0);
+        paid.zone_change_count += 1;
+        assert!(halts(saved));
+    }
+}
+
+/// `thief` took the bargained `beseech`. They search their own library, and the
+/// bargain lets them cast Dark Ritual from there for free, live and after a
+/// reload.
+fn thief_casts_for_free(state: &GameState, thief: PlayerId, beseech: ObjectId, ritual: ObjectId) {
+    let ritual_target = Target::Object(ritual);
+    for mut game in [state.clone(), restored(state)] {
+        assert_eq!(zone(&game, ritual), Zone::Library);
+        let mut offered = false;
+        settle_with(&mut game, |game, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&ritual_target) =>
+            {
+                offered |= zone(game, ritual) == Zone::Hand;
+                Action::ChooseEffectTarget(ritual_target)
+            }
+            other => first_answer(other),
+        });
+        assert!(offered, "the free cast");
+        assert_eq!(zone(&game, ritual), Zone::Graveyard);
+        assert_eq!(zone(&game, beseech), Zone::Graveyard);
+        let pool = game.players[thief.index()].mana_pool;
+        assert_eq!(pool[ManaColor::B.pool_index()], 3);
+    }
+}
+
+#[test]
+fn issue1655_a_bargained_spell_can_be_commandeered() {
+    for player in [P0, P1] {
+        for stolen in [false, true] {
+            let mut state = main_phase_of(player);
+            let thief = player.opponent();
+            let ritual = put(&mut state, thief, "Dark Ritual", Zone::Library);
+            let owner = if stolen { player.opponent() } else { player };
+            let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+            if stolen {
+                give_control(&mut state, furnace, player);
+            }
+            let beseech = bargained_beseech(&mut state, player, furnace);
+            commandeered(&mut state, player, beseech);
+            thief_casts_for_free(&state, thief, beseech, ritual);
+
+            // The new controller of the spell paid nothing, even if the
+            // permanent was theirs.
+            let mut other = restored(&state);
+            other.stack[0].v4.paid_cost_refs[0].controller = owner.opponent();
+            assert!(halts(other));
+            if !stolen {
+                let mut other = restored(&state);
+                let paid = &mut other.stack[0].v4.paid_cost_refs[0];
+                (paid.owner, paid.controller) = (player.opponent(), player.opponent());
+                assert!(halts(other));
+            }
+            let mut other = restored(&state);
+            *sacrificed_by(&mut other, furnace)[0] = player.opponent();
+            assert_eq!(halts(other), stolen);
+        }
+    }
+}
+
+/// Commandeer takes the original while the copy that casualty made waits
+/// above it. The copy keeps its own controller.
+#[test]
+fn issue1655_a_spell_with_casualty_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let counter = casualty_spell(&mut state, player, elves);
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectTargets { .. }
+        ));
+        act(&mut state, Action::FinishEffectSelection);
+        next(&mut state);
+        assert!(state.stack.last().unwrap().is_copy);
+        commandeered(&mut state, player, counter);
+        assert_eq!(state.stack.last().unwrap().controller, player);
+        resolves(&state, counter);
+    }
+}
+
+/// The caster also exiled the cards for an escape cost.
+#[test]
+fn issue1655_a_bargained_spell_that_escaped_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        entered(&mut state, player, "Underworld Breach");
+        let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
+        let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Graveyard);
+        for _ in 0..3 {
+            put(&mut state, player, "Island", Zone::Graveyard);
+        }
+        pool(&mut state, player, &[ManaColor::B; 3], 1);
+        assert!(castable(&mut state, beseech));
+        act(&mut state, Action::CastSpell(beseech));
+        for _ in 0..8 {
+            let action = match next(&mut state) {
+                Decision::CastSpellOrPass { .. } => break,
+                // Bargain, and the exiles before the sacrifice.
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let furnace = candidates.iter().find(|&&card| card == furnace);
+                    Action::ChooseCostTarget(*furnace.unwrap_or(&candidates[0]))
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        assert_eq!(zone(&state, furnace), Zone::Graveyard);
+        assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 4);
+        commandeered(&mut state, player, beseech);
+        resolves(&state, beseech);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1655_popular_a_spell_with_evidence_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let evidence = put(&mut state, player, "Gurmag Angler", Zone::Graveyard);
+        put(&mut state, player, "Island", Zone::Graveyard);
+        let spell = put(&mut state, player, "Deadly Cover-Up", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B; 2], 3);
+        cast(&mut state, spell, &[]);
+        for _ in 0..5 {
+            let evidence = Target::Object(evidence);
+            let action = match next(&mut state) {
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&evidence) =>
+                {
+                    Action::ChooseEffectTarget(evidence)
+                }
+                Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        assert_eq!(zone(&state, evidence), Zone::Exile);
+        commandeered(&mut state, player, spell);
+        resolves(&state, spell);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1655_popular_a_spell_with_blight_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let target = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B], 0);
+        cast_paying(&mut state, hex, Some(Target::Object(target)), elves);
+        commandeered(&mut state, player, hex);
+        resolves(&state, hex);
+    }
+}
 
 #[test]
 fn mycosynth_lattice_makes_every_object_colorless() {

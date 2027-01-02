@@ -1061,7 +1061,8 @@ pub enum CommittedEvent {
     /// Precedes a transforming permanent's departure from the battlefield
     /// while it showed a face other than its front, so leave triggers see
     /// the face that left. Only the Standard catalog's transforming cards
-    /// record it.
+    /// record it, and the land sides that Titania sees going to a graveyard
+    /// (`eternal_cube_c5b_v1::note_land_side`).
     LeftBattlefieldFaceV1 {
         object: ObjectId,
         zone_change_count: u32,
@@ -5554,13 +5555,10 @@ fn commit_with_entry_batch_and_source_color(
         }
         | CommittedEvent::CreateToken { object, .. }
             if state.objects.get(*object).v4.face_index == 0
-                && (!season_entry_active
-                    || state.objects.get(*object).v4.face_down_v1.is_none())
+                && state.objects.get(*object).v4.face_down_v1.is_none()
                 && crate::card_def::CARD_DEFS[usize::from(state.objects.get(*object).card_def)]
                     .saga
-                    .is_some()
-                && (matches!(&committed, CommittedEvent::ZoneChange { .. })
-                    || season_entry_active) =>
+                    .is_some() =>
         {
             Some(*object)
         }
@@ -6842,6 +6840,17 @@ fn direct_zone_pt_plan_v1(
     previewed.plan.map(Some)
 }
 
+/// Whether the permanent `object` is a copy now, so that it is its own card
+/// again once it leaves the battlefield.
+pub(crate) fn copy_ends_on_departure(state: &GameState, object: ObjectId) -> bool {
+    crate::standard_cards_v1::active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || (cfg!(feature = "eternal-fixtures")
+            && (crate::eternal_cube_c8b_v1::active_copy(state, object)
+                || crate::eternal_cube_c8c_v1::active_copy(state, object)))
+}
+
 fn finish_progenitus_error(
     state: &mut GameState,
     error: crate::progenitus_v1::FinishErrorV1,
@@ -7200,14 +7209,7 @@ fn materialize_event_v1(
                     crate::engine::record_different_controller_target_departure(state, z.object);
                 }
                 crate::standard_cards_v1::before_departure(state, z.object);
-                if from == Zone::Battlefield
-                    && (crate::standard_cards_v1::active_aegis_copy(state, z.object)
-                        || crate::eternal_vintage_v1::active_copy(state, z.object)
-                        || crate::eternal_legacy_e7a_v1::active_copy(state, z.object)
-                        || (cfg!(feature = "eternal-fixtures")
-                            && (crate::eternal_cube_c8b_v1::active_copy(state, z.object)
-                                || crate::eternal_cube_c8c_v1::active_copy(state, z.object))))
-                {
+                if from == Zone::Battlefield && copy_ends_on_departure(state, z.object) {
                     let marker = CommittedEvent::LeftBattlefieldCopyV1 {
                         source: crate::state::AbilitySourceContractV4::capture(state, z.object),
                         face_index: state.objects.get(z.object).v4.face_index,
@@ -7237,9 +7239,21 @@ fn materialize_event_v1(
                         }
                     }
                 }
+                // Titania reads whether a double-faced card left with its land
+                // side up (#1823). A batch has noted that for all its members.
+                #[cfg(feature = "eternal-fixtures")]
+                if from == Zone::Battlefield && z.to_zone == Zone::Graveyard && !batch_decided {
+                    crate::eternal_cube_c5b_v1::note_land_side(state, z.object).ok()?;
+                }
                 if from == Zone::Battlefield {
                     record_counter_lki(state, z.object);
-                    if departure_pt.is_some() {
+                    // A batch recorded its creatures before the first one moved.
+                    // Judged again now, an Equipment that isn't a creature while
+                    // attached would be one, once its host has left in the same
+                    // batch (603.10a, #1823).
+                    let batch_recorded =
+                        batch_decided && cfg!(feature = "standard-magezero-fixtures");
+                    if departure_pt.is_some() && !batch_recorded {
                         crate::creature_stats_lki_v1::record_creature_stats_lki_with_pt(
                             state,
                             z.object,
@@ -7247,7 +7261,9 @@ fn materialize_event_v1(
                         );
                     } else {
                         #[cfg(feature = "standard-magezero-fixtures")]
-                        crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        if !batch_recorded {
+                            crate::standard_statics_v1::record_creature_stats_lki(state, z.object);
+                        }
                     }
                     #[cfg(feature = "popular-202612-fixtures")]
                     if z.to_zone == Zone::Exile
@@ -8687,7 +8703,11 @@ fn commit_batch_survivors(
         prepared_zone_plan,
     )?;
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p3d_v1::end_departure_batch(state, enclosing);
+    {
+        let auras = crate::eternal_premodern_p3d_v1::take_returning_auras(state);
+        crate::effect::return_exiled_auras(state, &auras)?;
+        crate::eternal_premodern_p3d_v1::end_departure_batch(state, enclosing);
+    }
     Ok(())
 }
 
@@ -8835,6 +8855,14 @@ fn commit_batch_survivors_native(
         if let ProposedEvent::ZoneChange(change) = event {
             if state.objects.get(change.object).zone == Zone::Battlefield {
                 crate::standard_statics_v1::record_creature_stats_lki(state, change.object);
+            }
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    for event in &survivors {
+        if let ProposedEvent::ZoneChange(change) = event {
+            if change.to_zone == Zone::Graveyard {
+                crate::eternal_cube_c5b_v1::note_land_side(state, change.object)?;
             }
         }
     }

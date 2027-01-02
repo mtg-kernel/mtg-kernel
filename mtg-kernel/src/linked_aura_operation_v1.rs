@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 mod hallow_replay;
+mod printed_mox;
 pub(crate) use hallow_replay::{
     legacy_damage_order_v1, legacy_hallow_only_v1, legacy_sphere_order_v1,
     soul_scar_damage_order_v1,
 };
+pub(crate) use printed_mox::paid as printed_mox_paid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationV1 {
@@ -1371,6 +1373,7 @@ fn potential_operation(state: &GameState) -> bool {
         })
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
+        || printed_mox::waiting(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)
@@ -4245,6 +4248,14 @@ pub(crate) fn resolve_show_and_tell(
             return Ok(true);
         }
     }
+    // Ask the printed cards too, before a copy can discard a land.
+    for &physical in &entrants {
+        if printed_mox::definition(physical.card_def)
+            && !printed_mox::ask(state, physical, physical.owner)?
+        {
+            return Ok(true);
+        }
+    }
     let mut proposals = Vec::new();
     for physical in entrants {
         // A payment or replacement before may be the crossing: no copy clone,
@@ -4471,7 +4482,9 @@ pub(crate) fn paid_return_authorized(
 /// Prepare the whole roster before replacement effects inspect any member (CR 614.12).
 /// Returning false suspends the enclosing replay without committing the proposal.
 pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
-    ask_copy_batch(state, events) && pay_copy_batch(state, events)
+    ask_copy_batch(state, events)
+        && printed_mox::prepare(state, events)
+        && pay_copy_batch(state, events)
 }
 
 /// The questions of `prepare_copy_batch`: what each entrant copies, and that permanent's own
@@ -5067,12 +5080,13 @@ fn pay_copy_entry_cost(
 }
 
 pub(crate) fn copy_declined_discard(state: &GameState, entrant: crate::ids::ObjectId) -> bool {
-    metamorph_mage_copy(state, entrant).is_some_and(|copy| {
-        matches!(
-            copy.entry_answer,
-            Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
-        )
-    })
+    printed_mox::declined(state, entrant)
+        || metamorph_mage_copy(state, entrant).is_some_and(|copy| {
+            matches!(
+                copy.entry_answer,
+                Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
+            )
+        })
 }
 
 fn mage_answer(

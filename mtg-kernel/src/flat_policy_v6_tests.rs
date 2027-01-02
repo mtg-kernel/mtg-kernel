@@ -1040,5 +1040,9 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
 mod live_guards;
 
 #[cfg(feature = "eternal-fixtures")]
+#[path = "flat_v9_returning_aura_tests.rs"]
+mod returning_auras;
+
+#[cfg(feature = "eternal-fixtures")]
 #[path = "flat_v9_action_coverage_tests.rs"]
 pub(crate) mod action_coverage;

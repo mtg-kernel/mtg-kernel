@@ -1516,6 +1516,127 @@ fn phyrexian_metamorph_copying_bahamut_enters_with_a_lore_counter_in_both_seats(
     }
 }
 
+/// `actor` controls Summon: Bahamut at two lore counters and a Reflection of
+/// Kiki-Jiki, whose ability targeting Bahamut is on the stack.
+fn reflection_copies_bahamut(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = game(actor);
+    let bahamut = put(&mut state, actor, BAHAMUT, Zone::Battlefield);
+    state.objects.get_mut(bahamut).counters.lore = 2;
+    let reflection = put(
+        &mut state,
+        actor,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(reflection, 1));
+    pool(&mut state, actor, &[ManaColor::R], 0);
+    activate(&mut state, reflection, 0);
+    act(&mut state, Action::ChooseTarget(Target::Object(bahamut)));
+    (state, bahamut)
+}
+
+fn bahamut_token(state: &GameState, actor: PlayerId) -> ObjectId {
+    let tokens = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| {
+            let live = state.objects.get(object);
+            live.v4.is_token && live.card_def == id(BAHAMUT)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tokens.len(), 1);
+    tokens[0]
+}
+
+/// Fails on `main`: the token has no counter, so nothing asks for a target.
+#[test]
+fn issue1725_reflections_copy_of_bahamut_enters_with_chapter_one_in_both_seats() {
+    for actor in [P0, P1] {
+        let (mut state, bahamut) = reflection_copies_bahamut(actor);
+        let ring = put(&mut state, actor.opponent(), "Sol Ring", Zone::Battlefield);
+        let offered = trigger_target(&mut state, Some(ring));
+        let token = bahamut_token(&state, actor);
+        assert!(offered.contains(&Target::Object(token)), "itself");
+        // Saved with chapter I on the stack.
+        let mut restored: GameState =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        for branch in [&mut state, &mut restored] {
+            settled(branch);
+            assert_eq!(branch.objects.get(token).counters.lore, 1);
+            assert_eq!(branch.objects.get(bahamut).counters.lore, 2);
+            assert_eq!(zone(branch, ring), Zone::Graveyard);
+        }
+        assert_eq!(state, restored);
+    }
+}
+
+/// Control: Dress Down resolves first, so the token enters without its
+/// abilities and 715.3a gives it nothing. `settled` refuses any prompt.
+#[test]
+fn issue1725_a_bahamut_token_under_dress_down_gets_no_counter_in_both_seats() {
+    for actor in [P0, P1] {
+        let (state, _) = reflection_copies_bahamut(actor);
+        // Cast in response, then let everything on the stack resolve.
+        let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for mut branch in [state, saved] {
+            dress_down(&mut branch, actor);
+            let token = bahamut_token(&branch, actor);
+            assert_eq!(branch.objects.get(token).counters.lore, 0);
+        }
+    }
+}
+
+/// Control: a face-down permanent has no chapter abilities (708.2a), so a
+/// manifested Bahamut gets no counter that would give it away, neither as it
+/// enters nor in a later main phase.
+#[test]
+fn issue1725_a_manifested_bahamut_gets_no_counter_in_both_seats() {
+    for actor in [P0, P1] {
+        let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+        let mut views = Vec::new();
+        for name in [BAHAMUT, "Island"] {
+            let mut state = game(actor);
+            let hidden = put(&mut state, actor, name, Zone::Library);
+            let mut entry = ProposedEvent::zone_change(hidden, Zone::Battlefield);
+            if let ProposedEvent::ZoneChange(change) = &mut entry {
+                change.battlefield_controller = Some(actor);
+                change.battlefield_manifested_v1 = true;
+            }
+            event::propose_and_commit(&mut state, entry);
+            settled(&mut state);
+            let saved: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for mut branch in [state, saved] {
+                for phase in [None, Some(actor.opponent()), Some(actor)] {
+                    if let Some(player) = phase {
+                        run_until(
+                            &mut branch,
+                            |s| s.active_player == player && s.step == Step::Main1,
+                            |_, _| None,
+                        );
+                    }
+                    let live = branch.objects.get(hidden);
+                    assert_eq!(live.zone, Zone::Battlefield);
+                    assert!(live.v4.face_down_v1.is_some());
+                    assert_eq!(live.counters.lore, 0);
+                    assert!(!branch.engine.event_history.iter().any(|event| matches!(
+                        event,
+                        event::CommittedEvent::SagaChapter { source, .. } if *source == hidden
+                    )));
+                    let view =
+                        mtg_kernel::rl::observe_v2(&branch, &surface, actor.opponent(), 0).unwrap();
+                    assert!(view.known_face_down_cards.is_empty());
+                    views.push(view);
+                }
+            }
+        }
+        for trace in views.chunks_exact(3) {
+            assert_eq!(trace, &views[..3]);
+        }
+    }
+}
+
 // ---- S1q Public-Session Consumer Games ----------------------------------------------
 
 #[derive(Default)]

@@ -393,7 +393,7 @@ const GRAFDIGGERS_CAGE: &str = "Grafdigger's Cage";
 const ICETILL_EXPLORER: &str = "Icetill Explorer";
 const KAPPA_CANNONEER: &str = "Kappa Cannoneer";
 const LEGION_EXTRUDER: &str = "Legion Extruder";
-const MOX_DIAMOND: &str = "Mox Diamond";
+pub(crate) const MOX_DIAMOND: &str = "Mox Diamond";
 const PATCHWORK_AUTOMATON: &str = "Patchwork Automaton";
 const PHYREXIAN_DRAGON_ENGINE: &str = "Phyrexian Dragon Engine";
 const PHYREXIAN_DREADNOUGHT: &str = "Phyrexian Dreadnought";
@@ -1341,7 +1341,9 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
+            let exceptions = crate::copy_entry_v1::copiable_exceptions(state, land);
             become_copy(state, stage, CopyKindV1::Stage, copied, face);
+            crate::eternal_cube_c8b_v1::install_stage_exceptions(state, stage, exceptions);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
@@ -2873,6 +2875,7 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
             let counters = &mut state.objects.get_mut(object).counters.charge;
             *counters = counters.saturating_add(1);
         }
+        MOX_DIAMOND if crate::linked_aura_operation_v1::printed_mox_paid(state, link) => {}
         MOX_DIAMOND => {
             let entering = &mut e7a_state(state).mox_entering;
             if !entering.contains(&link) {
@@ -3032,7 +3035,7 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
                 def.types_for_face(live.v4.face_index)
                     .contains(&CardType::Creature)
-                    || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
+                    || crate::continuous_characteristics_v1::own_animation(live).is_some()
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
@@ -3525,10 +3528,16 @@ pub(crate) fn retained_stage_ability_on_stack(
 
 /// Mox Diamond: "If this artifact would enter, you may discard a land card
 /// instead. If you do, put this artifact onto the battlefield. If you
-/// don't, put it into its owner's graveyard." The choice is made just after
-/// it enters: option 0 puts it into the graveyard, option N discards its
-/// controller's Nth land card in hand.
+/// don't, put it into its owner's graveyard." A printed card asks before it
+/// enters. Older saves and copies may still have a battlefield choice.
 pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::Decision> {
+    if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
+        return Some(crate::engine::Decision::ChooseEffectOption {
+            player: menu.player,
+            source: menu.physical.source,
+            option_count: u16::try_from(menu.options.len()).ok()?,
+        });
+    }
     let mox = live_mox_entry(state)?;
     let controller = state.objects.get(mox.object).controller;
     let lands = hand_land_cards(state, controller);

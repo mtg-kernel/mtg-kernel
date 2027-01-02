@@ -257,7 +257,35 @@ pub(super) fn normalize_owned_candidates(
     let copy_entry = session.is_cube_v1()
         && crate::flat_policy_v6::in_v9_scope_v1()
         && crate::flat_policy_v6::copy_entry_admitted_v1(state);
-    if !copy_entry {
+    // A selected Mox is the source of ordered discard options, not a
+    // search target. Bind every row to the chooser's single visible card.
+    let mox_options = extension
+        .decision_local_library
+        .as_ref()
+        .is_some_and(|library| {
+            let [card] = library.cards.as_slice() else {
+                return false;
+            };
+            let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) else {
+                return false;
+            };
+            menu.physical.zone == crate::state::Zone::Library
+                && menu.physical.source.0 == card.stable.arena_id
+                && menu.player == menu.physical.owner
+                && normalized.len() == menu.options.len()
+                && normalized.iter().enumerate().all(|(index, candidate)| {
+                    matches!(
+                        &candidate.semantic,
+                        ActionSemanticV1::ChooseEffectOption {
+                            actor, source, option_index, option_count
+                        } if *actor == library.chooser
+                            && *source == card.stable
+                            && usize::from(*option_index) == index
+                            && usize::from(*option_count) == normalized.len()
+                    )
+                })
+        });
+    if !copy_entry && !mox_options {
         crate::rl::canonical_effect_rows_v1(
             &mut normalized,
             extension,

@@ -603,6 +603,19 @@ pub(crate) fn try_record(
         })
 }
 
+/// A suspended draw checks its start row against the resolving item again
+/// after import. Only that row and its source share the live reference. A
+/// second target of Flame of Anor is not the source.
+pub(crate) fn active_draw_source(state: &GameState) -> Option<(usize, ObjectId)> {
+    let pending = state.engine.pending_effect.as_ref()?;
+    let (active, started, _) = progress(state, pending)?;
+    let source = match started.source {
+        SourceV1::Spell(spell) | SourceV1::FlameOfAnor { spell, .. } => spell.source,
+        SourceV1::Ability(ability) => ability.source,
+    };
+    Some((active.started_at, source))
+}
+
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {
     state
         .engine

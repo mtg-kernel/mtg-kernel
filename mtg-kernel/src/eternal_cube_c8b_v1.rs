@@ -1086,6 +1086,38 @@ pub(crate) fn entered_as_copy(state: &GameState, object: ObjectId) -> bool {
     c8b.permanent_copies.iter().any(|copy| copy.host == link)
 }
 
+/// Whether the saved exceptions of `object` belong to the way it entered: as a
+/// copy, or as a token. Those of any other permanent come from Thespian's Stage's
+/// ability or, until cleanup, from Saheeli's.
+pub(crate) fn has_entry_exceptions(state: &GameState, object: ObjectId) -> bool {
+    state.objects.get(object).v4.is_token
+        || entered_as_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+}
+
+/// `host` has just become a copy of a land through Thespian's Stage's ability,
+/// and that land has the exceptions `mods` of an earlier copy effect. The Stage
+/// has them too (CR 707.2). A permanent that entered as a copy, or a token, gets
+/// only the card: nothing in a save would tell these exceptions from its own.
+pub(crate) fn install_stage_exceptions(state: &mut GameState, host: ObjectId, mods: C8bCopyModsV1) {
+    if mods.is_empty() || has_entry_exceptions(state, host) {
+        return;
+    }
+    let live = state.objects.get(host);
+    let (card_def, face_index) = (live.card_def, live.v4.face_index);
+    apply_copied_characteristics(state, host, card_def, face_index, mods);
+}
+
+/// Another copy with no end replaces Stage's on `object`: what the older one had
+/// copied besides the card is gone.
+pub(crate) fn end_stage_exceptions(state: &mut GameState, object: ObjectId) {
+    let link = live_link(state, object);
+    if current_copy_mods(state, link).is_some() && !has_entry_exceptions(state, object) {
+        let copy_mods = &mut c8b_state(state).copy_mods;
+        copy_mods.retain(|(existing, _)| *existing != link);
+    }
+}
+
 fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link))
 }
@@ -1716,6 +1748,13 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     let host_link = live_link(state, target_artifact);
     let model_link = live_link(state, copied_perm);
     let own_def = state.objects.get(target_artifact).card_def;
+    // Layer 1 changes the card, not an animation that already resolved.
+    // A second copy must not replace the first animation's source.
+    let host = state.objects.get_mut(target_artifact);
+    if host.v4.animation_timestamp.is_some() && CARD_DEFS[usize::from(own_def)].animation.is_some()
+    {
+        host.v4.animation_source_v1.get_or_insert(own_def);
+    }
     if !crate::copy_order_v1::start(state, host_link, CopyKindV1::Saheeli) {
         crate::eternal_pauper_pf2c_v1::save_saheeli_prototype(state, target_artifact);
         let prev_mods = current_copy_mods(state, host_link);

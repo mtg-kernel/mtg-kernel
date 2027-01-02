@@ -1451,15 +1451,7 @@ pub(crate) fn requires_successor(state: &GameState) -> bool {
         .scan_for_v1(&[crate::event_history_v1::EventKindV1::MeddlingMageEntryV1])
         .iter()
         .any(|event| matches!(event, CommittedEvent::MeddlingMageEntryV1 { .. }))
-        || state
-            .engine
-            .linked_aura_operation_v1
-            .pending_meddling_mage_v1
-            .as_ref()
-            .is_some_and(|pending| {
-                !matches!(&pending.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. }
-                    if choice.physical.is_none())
-            })
+        || crate::copy_entry_v1::flat_pending_requires_successor(state)
         || super::read_state(state).is_some_and(|s1b| !s1b.mage_names.is_empty())
 }
 

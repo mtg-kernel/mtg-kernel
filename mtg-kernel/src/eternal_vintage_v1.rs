@@ -921,6 +921,7 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
             if !animated.contains(&(link, controller)) {
                 animated.push((link, controller));
             }
+            crate::eternal_cube_c9b_v1::note_karn_animation(state, object, controller);
         }
         VintageOpV1::TezzeretUntapTargetV1 => {
             let Some(object) = legal_object_target(ctx, state) else {
@@ -964,6 +965,7 @@ pub(crate) fn execute(op: &VintageOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     ids.insert(position, robot);
                 }
                 vintage_state(state).robots.push(link);
+                crate::eternal_cube_c9b_v1::note_robot(state, object);
             }
         }
         VintageOpV1::SagaGainsAbilityV1 { level } => {
@@ -1225,10 +1227,63 @@ fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
     }
 }
 
+/// What Phyrexian Metamorph copies of battlefield permanent `object`: the face
+/// that is up, its prototype values and what a copy effect added to it (CR
+/// 707.2, 707.9). A copied artifact type is left out, because Metamorph's own
+/// copy adds that. A face-down permanent has no such values here.
+pub(crate) fn metamorph_copied_values(
+    state: &GameState,
+    object: ObjectId,
+) -> Option<crate::copy_entry_v1::CopiableValuesV1> {
+    if state.objects.try_get(object)?.v4.face_down_v1.is_some() {
+        return None;
+    }
+    let mut values = crate::copy_entry_v1::capture_battlefield_copiable_values(state, object)?;
+    values.mods.added_artifact = false;
+    Some(values)
+}
+
+/// Phyrexian Metamorph `host` has just entered and becomes a copy with `values`
+/// until it leaves.
+fn become_metamorph_copy(
+    state: &mut GameState,
+    host: ObjectId,
+    values: &crate::copy_entry_v1::CopiableValuesV1,
+) {
+    let link = live_link(state, host);
+    let live = state.objects.get_mut(host);
+    let record = CopyV1 {
+        host: link,
+        physical_face: PhysicalFaceV1::default(),
+        card_def: live.card_def,
+        name: std::mem::take(&mut live.name),
+        color_mask: live.v4.effective_color_mask,
+        subtype_ids: std::mem::take(&mut live.v4.effective_subtype_ids),
+    };
+    let own_def = record.card_def;
+    vintage_state(state).copies.push(record);
+    crate::eternal_cube_c8b_v1::apply_copied_characteristics(
+        state,
+        host,
+        values.card_def,
+        values.face_index,
+        values.mods.clone(),
+    );
+    if values.prototyped {
+        crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
+    }
+    crate::standard_cards_v1::note_copied_definitions(
+        state,
+        host,
+        link.zone_change_count,
+        &[own_def, values.card_def],
+    );
+}
+
 /// Phyrexian Metamorph: "You may have this creature enter as a copy of any
 /// artifact or creature on the battlefield, except it's an artifact in
 /// addition to its other types." The resolving spell enters, then takes
-/// the copied definition, name, colors and subtypes until it leaves.
+/// the copied values until it leaves.
 pub(crate) fn enter_as_copy(
     state: &mut GameState,
     ctx: &ExecCtx,
@@ -1246,12 +1301,11 @@ pub(crate) fn enter_as_copy(
         enter_anonymous_metamorph(state, ctx);
         return;
     }
-    let copied_def = original.card_def;
-    #[cfg(feature = "popular-202612-fixtures")]
-    let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
-    let copied_prototyped =
-        crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
-    let copied_haste = crate::copy_entry_v1::copiable_haste(state, copied.object);
+    let Some(values) = metamorph_copied_values(state, copied.object) else {
+        halt(state, ctx.source);
+        return;
+    };
+    let copied_def = values.card_def;
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
     match MetamorphCopyV1::capture(state, ctx, copied) {
         Ok(Some(copy)) => {
@@ -1281,37 +1335,11 @@ pub(crate) fn enter_as_copy(
         return;
     }
     let link = live_link(state, host);
-    let live = state.objects.get_mut(host);
-    let record = CopyV1 {
-        host: link,
-        physical_face: PhysicalFaceV1::default(),
-        card_def: live.card_def,
-        name: std::mem::take(&mut live.name),
-        color_mask: live.v4.effective_color_mask,
-        subtype_ids: std::mem::take(&mut live.v4.effective_subtype_ids),
-    };
-    let base = crate::state::ObjectStateV4::from_card_def(copied_def);
-    live.card_def = copied_def;
-    live.name = CARD_DEFS[copied_def as usize].object_name.into();
-    live.v4.effective_color_mask = base.effective_color_mask;
-    live.v4.effective_subtype_ids = base.effective_subtype_ids;
-    crate::eternal_cube_c8b_v1::show_copied_ward(live);
-    let own_def = record.card_def;
-    vintage_state(state).copies.push(record);
-    #[cfg(feature = "popular-202612-fixtures")]
-    creature_grant.install_on_copy(state, host);
-    if copied_prototyped {
-        crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
+    become_metamorph_copy(state, host, &values);
+    // The entry rules below are those of a front face. No back face has one.
+    if values.face_index != 0 {
+        return;
     }
-    if copied_haste {
-        crate::eternal_cube_c8b_v1::note_copied_haste(state, host);
-    }
-    crate::standard_cards_v1::note_copied_definitions(
-        state,
-        host,
-        link.zone_change_count,
-        &[own_def, copied_def],
-    );
     // A copy of a permanent that enters tapped enters tapped.
     if CARD_DEFS[copied_def as usize].enters_battlefield_tapped {
         state.objects.get_mut(host).tapped = true;
@@ -1360,7 +1388,11 @@ pub(crate) fn paid_metamorph_copy_is_suppressed(state: &GameState, ctx: &ExecCtx
 /// initialization (`apply_entry_counters`), before entry observers, copied
 /// entry counters, and ETB triggers run. Used when an effect such as
 /// Metamorphosis Fanatic returns Metamorph to the battlefield.
-pub(crate) fn apply_metamorph_entry_copy(state: &mut GameState, host: ObjectId, copied_def: u16) {
+pub(crate) fn apply_metamorph_entry_copy(
+    state: &mut GameState,
+    host: ObjectId,
+    values: &crate::copy_entry_v1::CopiableValuesV1,
+) {
     if state
         .objects
         .try_get(host)
@@ -1368,31 +1400,8 @@ pub(crate) fn apply_metamorph_entry_copy(state: &mut GameState, host: ObjectId, 
     {
         return;
     }
-    let link = live_link(state, host);
-    let live = state.objects.get_mut(host);
-    let record = CopyV1 {
-        host: link,
-        physical_face: PhysicalFaceV1::default(),
-        card_def: live.card_def,
-        name: std::mem::take(&mut live.name),
-        color_mask: live.v4.effective_color_mask,
-        subtype_ids: std::mem::take(&mut live.v4.effective_subtype_ids),
-    };
-    let base = crate::state::ObjectStateV4::from_card_def(copied_def);
-    live.card_def = copied_def;
-    live.name = CARD_DEFS[copied_def as usize].object_name.into();
-    live.v4.effective_color_mask = base.effective_color_mask;
-    live.v4.effective_subtype_ids = base.effective_subtype_ids;
-    crate::eternal_cube_c8b_v1::show_copied_ward(live);
-    let own_def = record.card_def;
-    vintage_state(state).copies.push(record);
-    crate::standard_cards_v1::note_copied_definitions(
-        state,
-        host,
-        link.zone_change_count,
-        &[own_def, copied_def],
-    );
-    if CARD_DEFS[copied_def as usize].enters_battlefield_tapped {
+    become_metamorph_copy(state, host, values);
+    if values.enter_tapped() {
         state.objects.get_mut(host).tapped = true;
     }
 }
@@ -1411,15 +1420,19 @@ pub(crate) fn retain_mage_copy_on_entry(
     // Token status is not copiable (CR 707.2). Zone initialization ordinarily
     // sets it from the card definition, which may be a token blueprint here.
     state.objects.get_mut(object).v4.is_token = false;
-    #[cfg(feature = "popular-202612-fixtures")]
+    // The receipt of a Metamorph that was cast has no values. The Mage it copies
+    // is still on the battlefield.
     if copy.physical.zone == Zone::Stack {
-        crate::copy_entry_v1::creature_grant(state, copy.copied.source)
-            .install_on_copy(state, object);
-    }
-    if copy.physical.zone == Zone::Stack
-        && crate::copy_entry_v1::copiable_haste(state, copy.copied.source)
-    {
-        crate::eternal_cube_c8b_v1::note_copied_haste(state, object);
+        let copied = metamorph_copied_values(state, copy.copied.source);
+        if let Some(values) = copied.filter(|values| !values.mods.is_empty()) {
+            crate::eternal_cube_c8b_v1::apply_copied_characteristics(
+                state,
+                object,
+                copy.copied.card_def,
+                0,
+                values.mods,
+            );
+        }
     }
     if let Some(answer) = copy.entry_answer {
         crate::copy_entry_v1::install_answer(state, host, answer);

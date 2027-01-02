@@ -3631,6 +3631,164 @@ fn avatar_of_burgeoning_echoes_empowers_jace_and_grants_its_ability() {
     assert_eq!(loyalty(&state, jace), None, "no loyalty left");
 }
 
+/// Puts `name` onto the battlefield under `player` with `face` up and gives
+/// it `total` loyalty.
+fn issue1826_planeswalker(
+    state: &mut GameState,
+    player: PlayerId,
+    name: &str,
+    face: u8,
+    total: i32,
+) -> ObjectId {
+    let object = put(state, player, name, Zone::Exile);
+    let entry = if face == 0 {
+        ProposedEvent::zone_change(object, Zone::Battlefield)
+    } else {
+        ProposedEvent::transformed_battlefield_return(object, face, player)
+    };
+    event::propose_and_commit(state, entry);
+    assert_eq!(state.objects.get(object).v4.face_index, face, "{name}");
+    let starting = loyalty(state, object).unwrap_or_else(|| panic!("{name} has no loyalty"));
+    let starting = i32::try_from(starting).unwrap();
+    mtg_kernel::planeswalker_v1::change_loyalty(state, object, total - starting);
+    object
+}
+
+/// Saves `state` as JSON and loads it. The first decision after loading runs
+/// the saved-game checks, so the loaded game must ask what the live one asks.
+fn issue1826_reloaded(state: &mut GameState) -> GameState {
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut restored), next(state));
+    assert_eq!(restored.state_hash(), state.state_hash());
+    restored
+}
+
+/// `name` with `face` up uses the -10 it has from Avatar of Burgeoning
+/// Echoes: once with 12 loyalty, so 2 are left, and once with 10, so it is
+/// gone while the ability waits. Both seats, live and reloaded.
+fn issue1826_uses_avatars_ability(name: &str, face: u8) {
+    for actor in [P0, P1] {
+        for (total, left, end) in [
+            (12, Some(2), Zone::Battlefield),
+            (10, None, Zone::Graveyard),
+        ] {
+            let context = format!("{name}, {actor:?}, {total} loyalty");
+            let opponent = actor.opponent();
+            let mut state = islands();
+            state.active_player = actor;
+            state.priority_player = actor;
+            put(
+                &mut state,
+                actor,
+                "Avatar of Burgeoning Echoes",
+                Zone::Battlefield,
+            );
+            for player in [actor, actor, actor, opponent, opponent] {
+                put(&mut state, player, "Island", Zone::Battlefield);
+            }
+            let creature = put(&mut state, actor, "Narcomoeba", Zone::Battlefield);
+            let other = put(&mut state, opponent, "Narcomoeba", Zone::Battlefield);
+            let planeswalker = issue1826_planeswalker(&mut state, actor, name, face, total);
+            // One index past the abilities printed on the card's faces.
+            let granted = u8::try_from(def(name).activated_abilities.len()).unwrap();
+            activate(
+                &mut state,
+                planeswalker,
+                granted,
+                &[Target::Object(creature)],
+            );
+
+            // The ability is paid and waits.
+            assert!(
+                matches!(
+                    next(&mut state),
+                    Decision::CastSpellOrPass { player, .. } if player == actor
+                ),
+                "{context}"
+            );
+            assert_eq!(state.stack.len(), 1, "{context}");
+            assert_eq!(state.stack[0].source, planeswalker, "{context}");
+            assert_eq!(state.stack[0].controller, actor, "{context}");
+            assert_eq!(power_toughness(&state, creature), (1, 1), "{context}");
+
+            let restored = issue1826_reloaded(&mut state);
+            for mut game in [state, restored] {
+                assert_eq!(loyalty(&game, planeswalker), left, "{context}");
+                assert_eq!(zone(&game, planeswalker), end, "{context}");
+                settled(&mut game);
+                // One counter for each land its controller has.
+                assert_eq!(
+                    game.objects.get(creature).counters.plus1_plus1,
+                    3,
+                    "{context}"
+                );
+                assert_eq!(power_toughness(&game, creature), (4, 4), "{context}");
+                assert_eq!(power_toughness(&game, other), (1, 1), "{context}");
+                assert_eq!(loyalty(&game, planeswalker), left, "{context}");
+                assert_eq!(zone(&game, planeswalker), end, "{context}");
+                // It counts as the one loyalty ability of this turn.
+                assert!(
+                    priority(&mut game)
+                        .1
+                        .iter()
+                        .all(|&(source, _)| source != planeswalker),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1826_avatars_ability_resolves_for_jace_telepath_unbound() {
+    issue1826_uses_avatars_ability("Jace, Vryn's Prodigy", 1);
+}
+
+#[test]
+fn issue1826_avatars_ability_resolves_for_tamiyo_seasoned_scholar() {
+    issue1826_uses_avatars_ability("Tamiyo, Inquisitive Student", 1);
+}
+
+#[test]
+fn issue1826_avatars_ability_resolves_for_ajani_nacatl_avenger() {
+    issue1826_uses_avatars_ability("Ajani, Nacatl Pariah", 1);
+}
+
+#[test]
+fn issue1826_avatars_ability_still_resolves_for_a_planeswalker_on_the_front() {
+    issue1826_uses_avatars_ability("Wrenn and Six", 0);
+}
+
+/// The three cards with a creature on the front don't have the ability until
+/// they turn over.
+#[test]
+fn issue1826_a_creature_on_the_front_doesnt_get_avatars_ability() {
+    for actor in [P0, P1] {
+        for name in [
+            "Jace, Vryn's Prodigy",
+            "Tamiyo, Inquisitive Student",
+            "Ajani, Nacatl Pariah",
+        ] {
+            let mut state = islands();
+            state.active_player = actor;
+            state.priority_player = actor;
+            put(
+                &mut state,
+                actor,
+                "Avatar of Burgeoning Echoes",
+                Zone::Battlefield,
+            );
+            let card = put(&mut state, actor, name, Zone::Battlefield);
+            let granted = u8::try_from(def(name).activated_abilities.len()).unwrap();
+            let mut restored = issue1826_reloaded(&mut state);
+            for game in [&mut state, &mut restored] {
+                assert!(!activatable(game, card, granted), "{name}, {actor:?}");
+            }
+        }
+    }
+}
+
 // ---- Uro and Golos ----------------------------------------------------------------
 
 #[test]
