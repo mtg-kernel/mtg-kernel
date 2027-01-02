@@ -176,7 +176,8 @@ New, each built once in the first wave that needs it:
   and Forth Eorlingas! queue delayed triggers from main-phase and combat-damage hooks;
   Hexing Squelcher grants "Ward--Pay 2 life" and makes its controller's spells
   uncounterable; Null Rod and Pithing Needle prohibit activations (the Needle names a
-  card visible to its controller); Mox Opal's metalcraft gates its mana ability.
+  card visible to its controller, or the back face of one in a public zone); Mox Opal's
+  metalcraft gates its mana ability.
 - E5b, built in `src/eternal_legacy_e5b_v1.rs` and `build_eternal_e5b_v1.rs`: casting
   during resolution with a cost (miracle, Amped Raptor) pays the mana or energy first,
   then casts through a typed selection; a miracle card's first draw offers its owner a
