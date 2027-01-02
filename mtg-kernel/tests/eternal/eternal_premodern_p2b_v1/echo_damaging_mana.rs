@@ -1723,6 +1723,9 @@ fn waiting_at_the_old_question(seat: PlayerId, (creature, lands, _): OldBoard) -
 /// Full English Breakfast plays a card that gets one (Volrath's Shapeshifter),
 /// with Karmic Guide and Ghitu Slinger to take it from. Avalanche Riders'
 /// donated form is in no supported list: a guard for the shared payment only.
+/// No game can be in this state: the stack item still belongs to the printed
+/// creature, which has no donated trigger. An observation refuses it for that
+/// alone, so only `feb_tests` asks what an observation says.
 fn as_donated(game: &Echo) -> Echo {
     let payment = if game.name == "Karmic Guide" {
         "\"DonatedGuideEchoPayV1\"".to_owned()
@@ -1737,8 +1740,8 @@ fn as_donated(game: &Echo) -> Echo {
     donated
 }
 
-/// Every way to see or answer the question names the reason, and the saved
-/// bytes stay as they were.
+/// Going on, answering and exporting all name the reason, and the saved bytes
+/// stay as they were.
 fn assert_refused_unchanged(game: &Echo) {
     let bytes = serde_json::to_vec(&game.state).unwrap();
     let halted = |decision: &Decision| {
@@ -1764,9 +1767,6 @@ fn assert_refused_unchanged(game: &Echo) {
         }
     }
     for viewer in SEATS {
-        let seen = observe_policy_v5(&state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1);
-        let refusal = seen.unwrap_err().to_string();
-        assert!(refusal.contains(NEEDS_TAP), "{refusal}");
         for export in exports(&state, viewer) {
             match export {
                 Err(ExportErrorV1::Refused { code, detail }) => {
@@ -1778,6 +1778,15 @@ fn assert_refused_unchanged(game: &Echo) {
         }
     }
     assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
+}
+
+/// An observation of the printed question names the reason for both viewers.
+fn assert_observation_refused(game: &Echo) {
+    for viewer in SEATS {
+        let seen = observe_policy_v5(&game.state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1);
+        let refusal = seen.unwrap_err().to_string();
+        assert!(refusal.contains(NEEDS_TAP), "{refusal}");
+    }
 }
 
 /// Who builds the rows of answers straight from a decision, without the
@@ -1824,11 +1833,15 @@ fn an_old_echo_question_is_refused_by_name_only_where_a_damaging_tap_is_needed()
     for board in OLD_BOARDS {
         for seat in SEATS {
             let old = waiting_at_the_old_question(seat, board);
-            for game in [old.clone(), as_donated(&old)] {
-                assert_refused_unchanged(&game);
+            for (game, printed) in [(old.clone(), true), (as_donated(&old), false)] {
                 let mut loaded = game.clone();
                 loaded.state = reloaded(&game.state);
-                assert_refused_unchanged(&loaded);
+                for game in [game, loaded] {
+                    assert_refused_unchanged(&game);
+                    if printed {
+                        assert_observation_refused(&game);
+                    }
+                }
             }
 
             let last = *old.permanents.last().unwrap();

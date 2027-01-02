@@ -1007,10 +1007,12 @@ fn frozen_feb_human_names_the_damaging_tap_that_pays_guide_echo_both_seats() {
 
 /// An older program asked "pay or sacrifice" where this one asks for the tap.
 /// Here the payable question waits and one {W} is taken away behind it, for
-/// the printed trigger and for a real donated one.
+/// the printed trigger and for a real donated one. This game's observation and
+/// both exports name the reason too, for both viewers.
 #[test]
 fn a_waiting_old_guide_echo_question_is_refused_by_name_both_seats() {
     use crate::eternal_premodern_p2d_v1::ECHO_QUESTION_NEEDS_TAP_V1;
+    use crate::infoset_v1::{export_v2, export_v3, ExportErrorV1, ExportInputV1, RefusalCodeV1};
     for (seat, donated) in [
         (PlayerSeatV1::P0, false),
         (PlayerSeatV1::P1, false),
@@ -1040,6 +1042,31 @@ fn a_waiting_old_guide_echo_question_is_refused_by_name_both_seats() {
             assert_eq!(refusal.unwrap_err(), ECHO_QUESTION_NEEDS_TAP_V1);
             let refusal = crate::effect::choose_resumable_option(&mut state, option);
             assert_eq!(refusal.unwrap_err(), ECHO_QUESTION_NEEDS_TAP_V1);
+        }
+        let mut decks = [Vec::new(), Vec::new()];
+        for (_, object) in state.objects.iter() {
+            decks[object.owner.index()].push(object.card_def);
+        }
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let inner = &owner.inner;
+            let seen = rl::observe_premodern_ordered_v1(&state, &inner.surface, viewer, inner.step);
+            assert_eq!(seen.unwrap_err().to_string(), ECHO_QUESTION_NEEDS_TAP_V1);
+            let input = ExportInputV1 {
+                state: &state,
+                journal: state.observation_journal.notes(),
+                viewer,
+                decklists: [&decks[0], &decks[1]],
+                marks: None,
+            };
+            for export in [export_v2(&input), export_v3(&input)] {
+                assert_eq!(
+                    export.unwrap_err(),
+                    ExportErrorV1::Refused {
+                        code: RefusalCodeV1::R3,
+                        detail: ECHO_QUESTION_NEEDS_TAP_V1.into(),
+                    }
+                );
+            }
         }
         assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
 
