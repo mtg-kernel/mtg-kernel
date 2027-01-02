@@ -1039,12 +1039,14 @@ mod positions {
 
             let v8 =
                 mtg_kernel::rl::observe_policy_v8(&state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let seat = mtg_kernel::rl::PlayerSeatV1::from(self.payer);
             let queued: Vec<_> = v8
                 .extensions
                 .queued_ward_life_payments
                 .iter()
                 .map(|row| {
                     let payment = &row.payment;
+                    assert_eq!(payment.payer, seat);
                     (
                         row.stack_index as usize,
                         payment.targeting_stack_index,
@@ -1602,6 +1604,136 @@ mod positions {
                         "{what}: {decision:?}"
                     );
                 }
+            }
+        }
+    }
+
+    // ---- The spell was changed while its ward waited (#1346) ----------------------------
+
+    /// `player` casts `changer` at `spell` and turns it to `target`.
+    fn change_spell(
+        state: &mut GameState,
+        player: PlayerId,
+        changer: &str,
+        spell: ObjectId,
+        target: ObjectId,
+    ) {
+        let colorless = if changer == "Commandeer" { 5 } else { 3 };
+        // `resolve` adds the other blue mana.
+        pool(state, player, &[ManaColor::U], 0);
+        resolve(state, player, changer, colorless, &[spell, target]);
+        let row = state.stack.iter().find(|row| row.source == spell).unwrap();
+        assert_eq!(row.targets, [Target::Object(target)]);
+        assert_eq!(row.controller, player);
+    }
+
+    /// The Bolt is turned from the Elves to a creature of `payer`, who did that
+    /// with Misdirection, or whose opponent did it with Commandeer. The player
+    /// who cast the Bolt is asked to pay (CR 702.21a). `answer` is `None` if
+    /// they have too little life and aren't asked.
+    fn check_changed_bolt(payer: PlayerId, changer: &str, died: bool, answer: Option<bool>) {
+        let at = format!("{payer:?}, {changer}, grantor died: {died}, {answer:?}");
+        let mut ward = if died {
+            SquelcherWard::after(payer, Grantor::Dies)
+        } else {
+            SquelcherWard::new(payer, 1)
+        };
+        let birds = put(
+            &mut ward.state,
+            payer,
+            "Birds of Paradise",
+            Zone::Battlefield,
+        );
+        let stolen = changer == "Commandeer";
+        let user = if stolen { payer.opponent() } else { payer };
+        change_spell(&mut ward.state, user, changer, ward.bolt, birds);
+        if answer.is_none() {
+            ward.state.players[payer.index()].life = 1;
+        }
+        run_until(&mut ward.state, priority_for(payer));
+        ward.assert_waiting();
+        ward.assert_both_players_see_payments();
+
+        let life = ward.life();
+        let pay = answer == Some(true);
+        let asked = play_until(&mut ward.state, pay, |state| state.stack.is_empty());
+        assert_eq!(asked, usize::from(answer.is_some()), "{at}");
+        assert_eq!(ward.life(), life - if pay { 2 } else { 0 }, "{at}");
+        // The spells of Hexing Squelcher's controller can't be countered.
+        let resolves = pay || (stolen && !died);
+        let zone = |object| ward.state.objects.get(object).zone;
+        assert_eq!(zone(birds) == Zone::Graveyard, resolves, "{at}");
+        assert_eq!(zone(ward.bolt), Zone::Graveyard, "{at}");
+        assert_eq!(zone(ward.elves), Zone::Battlefield, "{at}");
+    }
+
+    fn check_changed_bolts(changer: &str) {
+        for payer in [P0, P1] {
+            for died in [false, true] {
+                for answer in [Some(true), Some(false), None] {
+                    check_changed_bolt(payer, changer, died, answer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue1346_ward_asks_for_its_payment_after_misdirection() {
+        check_changed_bolts("Misdirection");
+    }
+
+    #[test]
+    fn issue1346_ward_asks_the_first_controller_after_commandeer() {
+        check_changed_bolts("Commandeer");
+    }
+
+    /// Two Vintage lists of one stored snapshot can play this. Sink into Stupor
+    /// targets Patchwork Automaton (ward {2}), and its caster turns it to the
+    /// other player's Sol Ring with Misdirection.
+    #[test]
+    fn issue1346_a_mana_ward_still_asks_for_a_misdirected_sink_into_stupor() {
+        for payer in [P0, P1] {
+            for answer in [Some(true), Some(false), None] {
+                let at = format!("{payer:?}, {answer:?}");
+                let owner = payer.opponent();
+                let mut state = game();
+                state.active_player = payer;
+                state.priority_player = payer;
+                let automaton = put(&mut state, owner, "Patchwork Automaton", Zone::Battlefield);
+                let ring = put(&mut state, owner, "Sol Ring", Zone::Battlefield);
+                let sink = put(&mut state, payer, "Sink into Stupor", Zone::Hand);
+                pool(&mut state, payer, &[ManaColor::U; 2], 1);
+                act_and_reload(&mut state, Action::CastSpell(sink));
+                let aim = Action::ChooseTarget(Target::Object(automaton));
+                act_and_reload(&mut state, aim);
+                run_until(&mut state, priority_for(payer));
+                assert_eq!(state.stack.len(), 2, "{at}: Sink and the ward");
+                change_spell(&mut state, payer, "Misdirection", sink, ring);
+
+                if answer.is_some() {
+                    pool(&mut state, payer, &[], 2);
+                    let mut asked = state.clone();
+                    run_until(&mut asked, |_, decision| is_ward_boolean(decision));
+                    let (observation, actions) = public_view(&asked);
+                    let pending = &observation["projection"]["ward_payments"]["pending"];
+                    let source = card_stable(&state, automaton);
+                    assert_eq!(pending["ward_source"], source, "{at}");
+                    let seat = ["p0", "p1"][payer.index()];
+                    assert_eq!(pending["payer"], seat, "{at}");
+                    let cost = json!({"kind": "generic", "amount": 2});
+                    assert_eq!(pending["cost"], cost, "{at}");
+                    assert_eq!(actions.len(), 2, "{at}: pay or decline");
+                }
+                let pay = answer == Some(true);
+                let asked = play_until(&mut state, pay, |state| state.stack.is_empty());
+                assert_eq!(asked, usize::from(answer.is_some()), "{at}");
+                let left = state.players[payer.index()].mana_pool[ManaColor::C.pool_index()];
+                assert_eq!(left, if answer == Some(false) { 2 } else { 0 }, "{at}");
+                let zone = |object| state.objects.get(object).zone;
+                let expected = if pay { Zone::Hand } else { Zone::Battlefield };
+                assert_eq!(zone(ring), expected, "{at}");
+                assert_eq!(zone(sink), Zone::Graveyard, "{at}");
+                assert_eq!(zone(automaton), Zone::Battlefield, "{at}");
             }
         }
     }

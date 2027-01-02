@@ -16,7 +16,7 @@ use crate::engine::CastMode;
 use crate::flat_action_contract_v2::{
     FLAT_ACTION_CONTRACT_SEMANTIC_SHA256_V2, FLAT_ACTION_CONTRACT_SOURCE_SHA256_V2,
 };
-use crate::policy_observation_v6::ObservationV6;
+use crate::policy_observation_v6::{ward_payer_fits_v6, ward_target_fits_v6, ObservationV6};
 use crate::policy_surface_v5::PolicySurfaceStageV5;
 use crate::rl::{
     BooleanChoicePurposeV4, CardPrivateV1, CardPublicV2, CardStableRefV1, ContinuousEffectPublicV2,
@@ -4146,7 +4146,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5354,7 +5354,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5895,7 +5895,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5955,12 +5955,8 @@ impl FlatDecisionEncoderV2 {
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
             if ward.life == 0
-                || targeting.controller != ward.payer
-                || !targeting.targets.iter().any(|target| {
-                    matches!(target,
-                    TargetRefV1::Object { object } if object.arena_id == source.arena_id
-                        && object.zone_change_count == source.zone_change_count)
-                })
+                || !ward_payer_fits_v6(targeting.controller, ward.payer)
+                || !ward_target_fits_v6(&targeting.targets, source)
             {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }

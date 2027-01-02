@@ -7498,10 +7498,40 @@ fn generic_mana_cost(generic: u8) -> Cost {
     }
 }
 
+/// Whether `payer` made `object` a target of `spell`, as the history says.
+/// Misdirection and Commandeer (Eternal only) can give a spell other targets
+/// while the ward trigger waits, and ward still counters that spell (#1346).
+fn ward_spell_had_target_v1(
+    state: &GameState,
+    spell: &StackItem,
+    object: ObjectId,
+    generation: u32,
+    payer: PlayerId,
+) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && spell.kind == crate::state::StackItemKind::Spell
+        && state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::Targeted])
+            .any(|(_, entry)| {
+                *entry
+                    == event::CommittedEvent::Targeted {
+                        target: object,
+                        target_zone_change_count: generation,
+                        targeting_stack_item: spell.v4.stack_item_id,
+                        targeting_controller: payer,
+                    }
+            })
+}
+
 /// Revalidates every Ward binding from immutable target provenance through
 /// the exact targeter stack id. `allow_absent` is used only before a later
 /// Ward trigger begins resolving, where an earlier Ward may already have
 /// countered the shared targeter.
+///
+/// `player` pays: "that player" is the opponent who controlled the spell when
+/// it became that target (CR 702.21a). Commandeer doesn't change who it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_ward_targeter_provenance(
     state: &GameState,
@@ -7568,12 +7598,17 @@ pub(crate) fn validate_ward_targeter_provenance(
         [item] => item.clone(),
         _ => return Err("the Ward-bound stack incarnation is duplicated".to_string()),
     };
-    if item.controller != player || player == ward_controller {
+    if player == ward_controller
+        || (item.controller != player
+            && crate::eternal_vintage_e7b_v1::spell_caster(state, &item).is_none())
+    {
         return Err("the Ward payer/controller binding changed".to_string());
     }
     crate::engine::validated_stack_item_target_spec(&item, state)
         .map_err(|error| format!("Ward targeter has invalid stack provenance: {error}"))?;
-    if !item.v4.target_contracts.contains(&ward_target) {
+    if !item.v4.target_contracts.contains(&ward_target)
+        && !ward_spell_had_target_v1(state, &item, ward_source, zone_change_count, player)
+    {
         return Err(
             "the Ward-bound stack item no longer carries its triggering target".to_string(),
         );
@@ -7667,18 +7702,12 @@ pub(crate) fn validated_ward_observation_targeter(
         return Ok(None);
     };
     crate::engine::validated_stack_item_target_spec(trigger, state)?;
-    let payer = state
-        .stack
-        .iter()
-        .find(|item| item.v4.stack_item_id == *targeting_stack_item)
-        .map(|item| item.controller)
-        .unwrap_or(trigger.controller.opponent());
     Ok(validate_counter_unless_pays_generic(
         state,
         *ward_target,
         trigger.controller,
         *targeting_stack_item,
-        payer,
+        trigger.controller.opponent(),
         *generic,
         true,
         false,
@@ -7700,18 +7729,12 @@ pub(crate) fn validated_life_ward_observation_targeter(
         return Ok(None);
     };
     crate::engine::validated_stack_item_target_spec(trigger, state)?;
-    let payer = state
-        .stack
-        .iter()
-        .find(|item| item.v4.stack_item_id == *targeting_stack_item)
-        .map(|item| item.controller)
-        .unwrap_or(trigger.controller.opponent());
     Ok(validate_counter_unless_pays_life(
         state,
         *ward_target,
         trigger.controller,
         *targeting_stack_item,
-        payer,
+        trigger.controller.opponent(),
         *life,
         true,
         false,
@@ -7990,7 +8013,7 @@ fn validate_counter_target_unless_pays_binding(
         .ok_or("counter-unless-pay target object no longer exists")?;
     if live.card_def != card_def
         || live.owner != owner
-        || live.controller != controller
+        || live.controller != player
         || live.zone != Zone::Stack
         || live.zone_change_count != zone_change_count
         || live.spell_copy_origin != spell_copy_origin
@@ -8009,11 +8032,14 @@ fn validate_counter_target_unless_pays_binding(
             matches.len()
         ));
     };
+    // The spell's controller now pays (CR 608.2h). The target names the one it
+    // had before, if Commandeer has changed it since (#1346).
     if item.v4.stack_item_id == pending.resolving_item.v4.stack_item_id
         || item.kind != crate::state::StackItemKind::Spell
         || item.source != object
         || item.controller != player
-        || controller != player
+        || (controller != player
+            && crate::eternal_vintage_e7b_v1::spell_caster(state, item).is_none())
     {
         return Err("counter-unless-pay target/controller binding changed".to_string());
     }
@@ -8026,7 +8052,7 @@ fn validate_counter_target_unless_pays_binding(
     if source.source != object
         || source.card_def != card_def
         || source.owner != owner
-        || source.controller != controller
+        || source.controller != player
         || source.zone != Zone::Stack
         || source.zone_change_count != zone_change_count
         || source.spell_copy_origin != spell_copy_origin
@@ -17568,26 +17594,22 @@ fn drive_resumable_in_departure_scope_v1(
                 if continuation.ctx.source != ward_source || !path.is_empty() {
                     return Err("Ward effect no longer matches its root trigger".into());
                 }
-                let Some(bound) = validate_counter_unless_pays_generic(
+                let player = continuation.ctx.controller.opponent();
+                if validate_counter_unless_pays_generic(
                     state,
                     ward_target,
                     continuation.ctx.controller,
                     targeting_stack_item,
-                    state
-                        .stack
-                        .iter()
-                        .find(|item| item.v4.stack_item_id == targeting_stack_item)
-                        .map(|item| item.controller)
-                        .unwrap_or(continuation.ctx.controller.opponent()),
+                    player,
                     generic,
                     true,
                     false,
                 )?
-                else {
+                .is_none()
+                {
                     // Another Ward trigger already countered this targeter.
                     continue;
-                };
-                let player = bound.controller;
+                }
                 if crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state).is_none() {
                     crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
@@ -17635,26 +17657,22 @@ fn drive_resumable_in_departure_scope_v1(
                 if continuation.ctx.source != ward_source || !path.is_empty() {
                     return Err("Ward effect no longer matches its root trigger".into());
                 }
-                let Some(bound) = validate_counter_unless_pays_life(
+                let player = continuation.ctx.controller.opponent();
+                if validate_counter_unless_pays_life(
                     state,
                     ward_target,
                     continuation.ctx.controller,
                     targeting_stack_item,
-                    state
-                        .stack
-                        .iter()
-                        .find(|item| item.v4.stack_item_id == targeting_stack_item)
-                        .map(|item| item.controller)
-                        .unwrap_or(continuation.ctx.controller.opponent()),
+                    player,
                     life,
                     true,
                     false,
                 )?
-                else {
+                .is_none()
+                {
                     // Another Ward trigger already countered this targeter.
                     continue;
-                };
-                let player = bound.controller;
+                }
                 if !crate::mana::life_payment_affordable(
                     i32::from(life),
                     state.players[player.index()].life,

@@ -3982,7 +3982,9 @@ pub(super) fn label_parts_v8(
             .stack
             .get(payment.targeting_stack_index as usize)
             .ok_or(Error::InvalidVisibleReference)?;
-        if targeter.stack_index != payment.targeting_stack_index || targeter.controller != human {
+        if targeter.stack_index != payment.targeting_stack_index
+            || !crate::policy_observation_v6::ward_payer_fits_v6(targeter.controller, human)
+        {
             return Err(Error::InvalidVisibleReference);
         }
         return Ok(format!(
