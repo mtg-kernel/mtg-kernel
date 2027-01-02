@@ -50,6 +50,50 @@ back.
   - `flash-spider-man-both-p0` and `flash-spider-man-both-p1`, step 5:
     - base: `9718d841dbabcee0a1f3a346cfabca4adfc8a3b4cb80428751d09e5e989f4c61`
     - rules 97: `20e767e08470482af26b0d33706cd8f9d9ed38785f9bbd38748e4e17d4df3064`
+- **Rules 104** (#1675): Phantasmal Image can copy only creatures that were
+  on the battlefield before it. In these ten runs, other cards enter together
+  with it, and its list no longer has those. So the menu at each of these
+  steps is shorter. The new digests are those that the three library tests
+  compute with rules 104.
+  - `legend-waiting-trigger-p0` and `legend-waiting-trigger-p1`, step 0:
+    - base: `495b615bae22cbb997d8fc2fce8bb713fcf907854d70618b09407556ee67b368`
+    - rules 104: `65c078fa1ac0c9bcc96440c30fe833a4a66e866c3793596d5a3fe2686ad67294`
+  - `seven-legends-p0` and `seven-legends-p1`, step 0:
+    - base: `91aa36aaeee3636b9630c3a161951090b4b1894aa340afda23d2165d500bf3cd`
+    - rules 104: `77295966abada2b48cec4ae20a208259e5ca6077924fceb489269fc6ffd20169`
+  - `seven-legends-p0` and `seven-legends-p1`, step 1:
+    - base: `731994457acae4008a57c36949a5e25b042c42c66af14e1fdb76f0419c47a561`
+    - rules 104: `aeb54cbca020e4de2318bc02a5fc4fa38d68316d84adb25b9a40934ab75e9106`
+  - `seven-legends-p0` and `seven-legends-p1`, step 2:
+    - base: `bdfdd1902530aff11a5888cbe6e8ce0a31cef0310c8c887eb381bd591bf8bfff`
+    - rules 104: `05c1345e4036b74056069ac6774cbf601a5083ada846e5578d426f5c3325211f`
+  - `seven-legends-p0` and `seven-legends-p1`, step 3:
+    - base: `6a0b17836a477147f576ef7eef1239f6f73410bca39cf7ffc96ffc767c21e78c`
+    - rules 104: `aa32c662dbd0d269ff805e48d5904c771a3fc1a4a6a3c4388af30300e3d6d340`
+  - `seven-legends-p0` and `seven-legends-p1`, step 4:
+    - base: `81639c57b1b39e56ed8c9110f915da892153eb12c18502e7b1181ef590ce7ef9`
+    - rules 104: `e55e6da8f46151341ee281d657d11ce851d9086012203742e6b890459a3b904d`
+  - `seven-legends-p0` and `seven-legends-p1`, step 5:
+    - base: `500ac97b3271be7b08b1e622fba32873d799655971df15284192b743c3a7b025`
+    - rules 104: `9342251ed437d06cb2adeef4aaca68a3921b87faff665fb3b059844ffe9947d3`
+  - `show-and-tell-legends-p0` and `show-and-tell-legends-p1`, step 5:
+    - base: `5521e1c298644b2442874a616f54fc72b67660ecb537061548d55dfc4b611536`
+    - rules 104: `a75b99e4a9371d30fa564964b972156bd27d2d78511c29803f1b527d8294ee69`
+  - `show-and-tell-legends-p0` and `show-and-tell-legends-p1`, step 6:
+    - base: `46c410617d7df17ad3382cd940f07170eba68b1c0514d72fb19c9fef4cb531e8`
+    - rules 104: `c6b50d9bf5c8e6c44280e5794fc0fc27d82e81a4b196014b3964bbafd2be6f4e`
+  - `two-groups-one-controller-p0` and `two-groups-one-controller-p1`, step 0:
+    - base: `6fa9bf9872bacd451e9df4139161ace0702074afb7ae0852d8702b31d3179508`
+    - rules 104: `f2d8e216cc35cafb439350d1d9f91a7cc99347ee7df62e6393dacd08aa47a247`
+  - `two-groups-one-controller-p0` and `two-groups-one-controller-p1`, step 1:
+    - base: `bf8f527fc4d7a22170482860c47e750fc4283c6b0e5ad4c9df74141d581f94d8`
+    - rules 104: `1d6cdcfcfddeab439d81787268112484765bf92fadfb8b366b4894665526c0c2`
+  - `two-images-legend-p0` and `two-images-legend-p1`, step 0:
+    - base: `54eae0eb6a2b848196fc08a4b686c65afb757d2648d25fc8ed1f5187511ee143`
+    - rules 104: `4905cad9b78bbf40b645b2307bdc74423885e52d0f1b7b7fd5e8f0a79ea6b64d`
+  - `two-images-legend-p0` and `two-images-legend-p1`, step 1:
+    - base: `166112e37caa3f7c0061513471d0dff148b8f1fe75567ad13d9860060f4b2900`
+    - rules 104: `c7d992c622b0416cd1afe5a427f8dd58d7325f0ab95ea376f64f653fe6e74215`
 
 ## Regenerating
 
