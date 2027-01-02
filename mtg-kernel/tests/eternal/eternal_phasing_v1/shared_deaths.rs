@@ -7,6 +7,9 @@ use super::*;
 use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::standard_creatures_v1::TidebinderSuppressionV1;
 
+#[path = "question_between_deaths.rs"]
+mod question_between_deaths;
+
 const SEATS: [PlayerId; 2] = [P0, P1];
 const TIDEBINDER: &str = "Tishana's Tidebinder";
 const INNOCENCE: &str = "Enduring Innocence";
