@@ -2994,6 +2994,9 @@ fn export_versioned(
                 if choice.physical.is_none())
         }),
         GeneralChoiceV36::ReanimateMetamorphV1 { choice, .. } => {
+            // Shallow Grave and Corpse Dance take the top creature from
+            // a public graveyard. Flash, Breach and Tinker still have a
+            // private hand or search selection at this checkpoint.
             pending.answers.is_empty()
                 && matches!(
                     card_name(choice.producer.card_def),
@@ -3003,6 +3006,8 @@ fn export_versioned(
                         | "Recurring Nightmare"
                         | "Oath of Druids"
                         | "Exhume"
+                        | "Shallow Grave"
+                        | "Corpse Dance"
                 )
         }
         _ => false,
