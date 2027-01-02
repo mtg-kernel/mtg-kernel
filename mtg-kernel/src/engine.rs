@@ -75,7 +75,9 @@ use std::hash::Hash;
 
 #[path = "resolution_cast_v1.rs"]
 pub(crate) mod resolution_cast_v1;
-pub(crate) use resolution_cast_v1::{can_cast_exiled_without_mana, can_play_exiled_land};
+pub(crate) use resolution_cast_v1::{
+    can_cast_exiled_without_mana, can_play_exiled_land, with_resolving_parent,
+};
 
 mod activation_rules_v1;
 pub(crate) use activation_rules_v1::immediate_mana_payment;

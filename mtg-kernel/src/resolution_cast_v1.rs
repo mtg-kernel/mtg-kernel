@@ -394,21 +394,51 @@ pub(super) fn form_completable(
     complete(state, def, &mut selected, method, spec)
 }
 
+/// `state` with the resolving `parent` on the stack. An ability leaves the
+/// stack only as the last part of its resolution (608.2n), so a spell cast
+/// before that may target it. The interpreter holds `parent` off the stack
+/// while it works out an offer, and puts it back for the player's choice.
+pub(crate) fn with_resolving_parent<'a>(
+    state: &'a GameState,
+    parent: &StackItem,
+) -> std::borrow::Cow<'a, GameState> {
+    let id = parent.v4.stack_item_id;
+    let mut stack = state.stack.iter();
+    if stack.any(|item| item.v4.stack_item_id == id) {
+        return std::borrow::Cow::Borrowed(state);
+    }
+    let mut scene = state.clone();
+    restore_parent(&mut scene, parent.clone());
+    std::borrow::Cow::Owned(scene)
+}
+
 pub(crate) fn can_cast_exiled_without_mana(
     state: &GameState,
     controller: PlayerId,
     card: EffectObjectBinding,
     maximum_mana_value: Option<u16>,
 ) -> bool {
+    let scene = std::borrow::Cow::Borrowed(state);
+    can_cast_exiled_in(scene, controller, card, maximum_mana_value)
+}
+
+/// [`can_cast_exiled_without_mana`] in `scene`, which is copied only if it is
+/// borrowed.
+fn can_cast_exiled_in(
+    scene: std::borrow::Cow<'_, GameState>,
+    controller: PlayerId,
+    card: EffectObjectBinding,
+    maximum_mana_value: Option<u16>,
+) -> bool {
     let hand = cfg!(feature = "eternal-fixtures") && card.expected_zone == Zone::Hand;
-    if !(card.expected_zone == Zone::Exile || hand) || !live(state, card) {
+    if !(card.expected_zone == Zone::Exile || hand) || !live(&scene, card) {
         return false;
     }
-    let def = &card_def::CARD_DEFS[state.objects.get(card.object).card_def as usize];
+    let def = &card_def::CARD_DEFS[scene.objects.get(card.object).card_def as usize];
     if !def.is_executable() || !def.is_castable() || def.has_type(CardType::Land) {
         return false;
     }
-    let mut projected = state.clone();
+    let mut projected = scene.into_owned();
     projected.engine.pending_effect = None;
     projected.engine.pending_cast = None;
     projected.engine.pending_triggers.clear();
@@ -547,8 +577,19 @@ pub(crate) fn stage(
         if maximum_mana_value.is_some() || !can_cast_from_graveyard_v1(state, controller, card) {
             return Err("resolution graveyard cast has no payable legal form".into());
         }
-    } else if !can_cast_exiled_without_mana(state, controller, card, maximum_mana_value) {
-        return Err("resolution cast has no payable legal form".into());
+    } else {
+        // Etali's batch counts its own ability in the offer, so the check of
+        // the chosen card does too. Other instructions offer without theirs.
+        let state: &GameState = state;
+        let scene = match answer {
+            effect::EffectFrame::ExileBatchSelect { .. } => {
+                with_resolving_parent(state, &continuation.resolving_item)
+            }
+            _ => std::borrow::Cow::Borrowed(state),
+        };
+        if !can_cast_exiled_in(scene, controller, card, maximum_mana_value) {
+            return Err("resolution cast has no payable legal form".into());
+        }
     }
     let parent = continuation.resolving_item.v4.stack_item_id;
     let parent_index = state.stack.len();
