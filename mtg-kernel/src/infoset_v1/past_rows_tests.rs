@@ -1429,8 +1429,13 @@ fn issue1750_two_withdrawn_spells_do_not_identify_the_bolt_cast_later() {
                     if index == 0 {
                         refuse(&legacy);
                     } else {
-                        export(&token_input(&legacy, viewer, &lists))
-                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        // The last payment names the revealed Bolt on the stack.
+                        assert_export_refused(
+                            export(&token_input(&legacy, viewer, &lists)),
+                            RefusalCodeV1::R1,
+                            crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                            &at,
+                        );
                     }
                 }
             }
@@ -1461,7 +1466,7 @@ fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript
     for me in BOTH {
         let viewer = me.opponent();
         // The rest of the hand is Islands. Duress can discard nothing.
-        let (mut game, lists) = deal(viewer, &["Duress"], &[ELVES]);
+        let (mut game, lists) = deal(viewer, &["Duress", "Lotus Petal"], &[ELVES]);
         let duress = in_hand(&game, viewer, "Duress");
         let land = in_hand(&game, me, "Island");
         let elves = in_hand(&game, me, ELVES);
@@ -1479,6 +1484,9 @@ fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript
         act(&mut game, Action::PlayLand(land)).unwrap();
         settle(&mut game, &[]);
         cast(&mut game, me, elves, &[(ManaColor::G, 1)], &[]);
+        // Replace the last payment so it no longer names a revealed spell.
+        pass_turns(&mut game, 1, &[]);
+        cast_free(&mut game, viewer, "Lotus Petal");
         check_public_reveals(&game, &lists);
     }
 }
@@ -1487,7 +1495,7 @@ fn issue1750_playing_two_cards_seen_by_duress_still_exports_without_a_transcript
 fn issue1750_recasting_two_returned_creatures_still_exports_without_a_transcript() {
     for me in BOTH {
         let birds = "Birds of Paradise";
-        let (mut game, lists) = deal(me, &[ELVES, ELVES, birds], &[]);
+        let (mut game, lists) = deal(me, &[ELVES, ELVES, birds, "Lotus Petal"], &[]);
         let creatures = [in_hand(&game, me, ELVES), in_hand(&game, me, birds)];
         for zone in [Zone::Battlefield, Zone::Hand] {
             for card in creatures {
@@ -1499,6 +1507,7 @@ fn issue1750_recasting_two_returned_creatures_still_exports_without_a_transcript
             cast(&mut game, me, card, &[(ManaColor::G, 1)], &[]);
             assert_eq!(game.objects.get(card).zone, Zone::Battlefield);
         }
+        cast_free(&mut game, me, "Lotus Petal");
         check_public_reveals(&game, &lists);
     }
 }
