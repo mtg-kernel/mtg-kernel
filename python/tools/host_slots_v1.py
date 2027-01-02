@@ -115,6 +115,7 @@ Roots and host move only through HOST_SLOTS_ROOT / HOST_SLOTS_HOST.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -130,7 +131,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from itertools import product
+from itertools import chain, product
 from math import prod
 from pathlib import Path
 
@@ -154,6 +155,11 @@ EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
 MUTEX_TIMEOUT_SECONDS = 45.0  # longer than the stale limit: whoever comes to a mutex without an owner outlasts it
 FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
+# An owner record for nobody. No system has this process id, so every user, and every older copy, sees it as absent.
+NO_PROCESS = {"pid": 0xFFFFFFFC, "creation_time": 1}
+NO_HARD_LINKS = (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS)
+# These can mean it too, but a missing permission or a mount gives the same.
+PERHAPS_NO_HARD_LINKS = (errno.EPERM, errno.EACCES, errno.EXDEV)
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
 BACKFILL_MAX_SECONDS = 30 * 86400.0
@@ -704,6 +710,40 @@ def write_json(path: Path, value: dict) -> None:
             time.sleep(pause)
 
 
+def create_json(path: Path, value: dict) -> None:
+    """As write_json, but it never replaces a file: FileExistsError when there is one. The whole
+    record appears in one step, or nothing does. The temp file is beside the folder, never in it."""
+    tmp = path.parent.with_name(f"{path.parent.name}.{uuid.uuid4().hex}.tmp")
+    pauses = retry_pauses()
+    try:
+        tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        while True:
+            try:
+                if os.name == "nt":
+                    os.rename(tmp, path)
+                else:                      # a rename would replace the file there
+                    os.link(tmp, path)
+                return
+            except OSError as error:
+                pause = next(pauses, None) if isinstance(error, PermissionError) else None
+                if pause is not None:
+                    time.sleep(pause)
+                elif os.name != "nt" and error.errno in NO_HARD_LINKS:
+                    raise Refused(f"this system has no hard links ({error.strerror}), and host slots cannot create "
+                                  f"{path} without one") from error
+                elif os.name != "nt" and error.errno in PERHAPS_NO_HARD_LINKS:
+                    why = (f"{error.strerror} (a permission or a mount is in the way, or this system refuses "
+                           "a hard link from one folder to another)")
+                    raise OSError(error.errno, why, str(tmp), None, str(path)) from error
+                else:
+                    raise
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def read_json(path: Path) -> dict | None:
     """A JSON object, or None when the file is absent or not one. A read that a concurrent
     rename blocks is retried for up to a second."""
@@ -847,7 +887,12 @@ else:
 class Mutex:
     """A short-held directory mutex over the slot records (mkdir is atomic on both platforms).
     A holder that is absent by pid and creation time, or that never recorded itself within
-    MUTEX_STALE_SECONDS, is broken. SIGINT and SIGTERM wait until it is released."""
+    MUTEX_STALE_SECONDS, is broken. SIGINT and SIGTERM wait until it is released.
+
+    The directory only reserves the place: whoever creates owner.json in it, which never replaces
+    one, is the holder. So a process that stands still between the two and wakes up in the directory
+    of the next holder finds the record there and waits like anybody else (#1908). Nobody removes
+    anything but its own record, an empty directory, or what a holder or launcher that is gone left."""
 
     def __init__(self):
         self.path = slots_dir() / ".mutex"
@@ -864,15 +909,20 @@ class Mutex:
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
+        too_late = TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
         pid, creation = self_identity()
+        self.record = {"pid": pid, "creation_time": creation}
         while True:
             try:
                 self._make()
             except FileExistsError:
                 if time.monotonic() > deadline:
-                    raise TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
+                    raise too_late
                 if self._stale():
-                    if not self._break():
+                    removed = self._break()
+                    if time.monotonic() > deadline:
+                        raise too_late
+                    if not removed:
                         time.sleep(0.05)
                     continue
                 time.sleep(0.05)
@@ -887,14 +937,27 @@ class Mutex:
                 time.sleep(0.05)
                 continue
             try:
-                write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+                create_json(self.path / "owner.json", self.record)
+            except FileExistsError:        # it stood still, and somebody else is the holder now: wait for it
+                self.signals.deliver()
+                if time.monotonic() > deadline:
+                    raise too_late
+                continue
             except FileNotFoundError:      # it stood still for so long that a waiter removed its mutex: what is there
                 self.signals.deliver()     # now belongs to somebody else
                 raise
-            except BaseException:
-                self.__exit__()
+            except BaseException:          # the directory can be somebody else's by now: remove it only if it is empty
+                self._remove_empty()
+                self.signals.deliver()
                 raise
             return self
+
+    def _remove_empty(self) -> bool:
+        try:
+            self.path.rmdir()
+            return True
+        except OSError:
+            return False
 
     def _break(self) -> bool:
         """Remove a mutex that its holder left behind; False if the caller should pause before its next try. One
@@ -905,37 +968,124 @@ class Mutex:
             # Read only is enough for the lock, and the file can belong to another user.
             guard = os.open(self.path.with_name(".mutex.breaking"), os.O_RDONLY | os.O_CREAT, 0o666)
             _lock_now(guard)
-            if self._stale():
+            why = self._stale()
+            if why:
+                # Without a record, its holder may be about to wake up. It must not record itself in a directory that is
+                # being removed, so a record for nobody takes the place. This fails if the holder was faster. If the
+                # removal fails after it, every waiter can try again at once.
+                if why != "recorded":
+                    if not os.access(self.path, os.W_OK | os.X_OK,
+                                     effective_ids=os.access in os.supports_effective_ids):
+                        return False       # another user's: it cannot be closed, so it stays
+                    create_json(self.path / "owner.json", NO_PROCESS)
                 stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
                 os.rename(self.path, stale)
                 shutil.rmtree(stale, ignore_errors=True)
+                self._delete_leftovers()
             return True
-        except OSError:
+        except OSError:                    # a waiter waits. Without hard links it would wait in vain: that is Refused
             return False
         finally:
             if guard is not None:
                 os.close(guard)
             signals.deliver()
 
-    def _stale(self) -> bool:
-        owner = read_json(self.path / "owner.json")
-        if owner is not None:
-            return process_state(owner.get("pid"), owner.get("creation_time")) == "absent"
+    def _delete_leftovers(self) -> None:
+        """Temporary files of launchers that were killed while they wrote. One that only stands still does not need its
+        file any more: it is past its own time limit."""
+        for path in self.path.parent.glob(f"{self.path.name}.*.tmp"):
+            try:
+                if time.time() - path.stat().st_mtime > 2 * MUTEX_TIMEOUT_SECONDS:
+                    path.unlink()
+            except OSError:
+                pass
+
+    def _stale(self) -> str | None:
+        """Why the mutex counts as left behind, or None. "recorded": the record's process is gone, or the record is
+        damaged and older than the stale limit. "unrecorded": there has been none for that long. A record that cannot
+        be read now says nothing about its holder, so the mutex stays."""
+        record = self.path / "owner.json"
         try:
-            return time.time() - self.path.stat().st_mtime > MUTEX_STALE_SECONDS
+            body = read_shared(record)
+        except FileNotFoundError:
+            body = None
         except OSError:
+            return None
+        try:
+            owner = None if body is None else json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            owner = None
+        try:
+            if isinstance(owner, dict):
+                if process_state(owner.get("pid"), owner.get("creation_time")) != "absent":
+                    return None
+            elif time.time() - self.path.stat().st_mtime <= MUTEX_STALE_SECONDS:
+                return None
+            # Its holder can have released the mutex and ended since the first look, and the record there can be the
+            # next holder's. One that is still there after its process ended stays until somebody in _break removes it.
+            return "unrecorded" if body is None else "recorded" if read_shared(record) == body else None
+        except OSError:
+            return None
+
+    def _say_refused(self, error: OSError) -> None:
+        """The release failed for good. It must not raise: what the mutex protected is done."""
+        if sys.stderr is None:             # print would take the standard output instead
+            return
+        said = (f"host_slots: cannot release {self.path} ({error}). Every launcher waits for it until process "
+                f"{os.getpid()} ends; the next one then removes it. Do not delete anything in it by hand while any "
+                "launcher is running: it can belong to the next holder by then.\n")
+        try:
+            try:
+                target = sys.stderr.fileno()
+            except (AttributeError, OSError, ValueError):  # not a file
+                print(said, end="", file=sys.stderr, flush=True)
+            else:
+                # Unbuffered: if nobody reads it any more, Python would try a buffered line again as it ends, and
+                # then end with 120 instead of the command's exit code.
+                os.write(target, said.encode("utf-8", "backslashreplace"))
+        except (OSError, ValueError):
+            pass
+
+    def _is_own(self, body: bytes) -> bool:
+        try:
+            return json.loads(body.decode("utf-8")) == self.record
+        except (ValueError, RecursionError):
             return False
+
+    def _release(self) -> None:
+        """Delete the own record, then the empty directory. What is refused is tried again: at once, then with
+        pauses, for about a second in all. Each try looks at the record first, because a person can have removed the
+        mutex during a pause, and the one at this path then belongs to somebody else."""
+        record, gone, pauses = self.path / "owner.json", False, chain([0.0], retry_pauses())
+        while True:
+            try:
+                try:
+                    body = read_shared(record)
+                except FileNotFoundError:
+                    gone = True
+                else:
+                    if gone or not self._is_own(body):
+                        return
+                    record.unlink(missing_ok=True)
+                    gone = True
+                # Without its record the mutex is free, and a process that stood still can already have recorded
+                # itself in it. Then it is not empty and stays. On Windows a file that somebody still reads can keep
+                # the directory from being empty for a moment after its deletion.
+                self.path.rmdir()
+                return
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                pause = next(pauses, None)
+                if pause is None:
+                    if not gone:
+                        self._say_refused(error)
+                    return
+            time.sleep(pause)
 
     def __exit__(self, *_):
         try:
-            try:
-                (self.path / "owner.json").unlink()
-            except OSError:
-                pass
-            try:
-                self.path.rmdir()
-            except OSError:
-                shutil.rmtree(self.path, ignore_errors=True)
+            self._release()
         finally:
             self.signals.deliver()
 
