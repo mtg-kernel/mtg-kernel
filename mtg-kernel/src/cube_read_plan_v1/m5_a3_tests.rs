@@ -172,6 +172,10 @@ struct ForeignJournalWorker<'a> {
 }
 
 impl PodWorkerLauncher for ForeignJournalWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -365,7 +369,7 @@ fn a3_write_conformance_plan_trees() {
 }
 
 /// A store tree as `{"files": {path: text}, "dirs": [empty folders]}`.
-fn dump_tree(root: &Path) -> Value {
+pub(super) fn dump_tree(root: &Path) -> Value {
     fn walk(
         root: &Path,
         dir: &Path,

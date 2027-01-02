@@ -1,11 +1,10 @@
 // Mobile regression for the assembled Pages bundle or its deployed URL.
 // Usage: node web/play/browser.mjs <site directory or https://.../play/> [webkit]
 import assert from "node:assert/strict";
-import { mkdir, readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { extname, join, resolve, sep } from "node:path";
-import { once } from "node:events";
+import { join } from "node:path";
+import { serve } from "./serve.mjs";
 
 const { chromium, webkit } = createRequire(new URL("../../viewer/package.json", import.meta.url))("playwright");
 const source = process.argv[2];
@@ -13,37 +12,15 @@ const engine = process.argv[3] === "webkit" ? webkit : chromium;
 const evidence = process.env.PLAY_SCREENSHOTS;
 const firstStart = Promise.withResolvers();
 let downloads = 0;
-const types = {
-  ".js": "text/javascript", ".html": "text/html", ".css": "text/css",
-  ".webmanifest": "application/manifest+json", ".json": "application/json",
-  ".txt": "text/plain", ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp",
-};
 
-async function serve(root) {
-  const server = createServer(async (request, response) => {
-    try {
-      const path = new URL(request.url, "http://localhost").pathname;
-      if (!path.startsWith("/mtg-kernel/")) throw new Error();
-      const file = resolve(root, path.slice("/mtg-kernel/".length), path.endsWith("/") ? "index.html" : "");
-      if (!file.startsWith(root + sep)) throw new Error();
-      // Reproduce tapping Start before the first offline install completes.
-      if (path.endsWith("/play.wasm.gz")) {
-        downloads++;
-        await firstStart.promise;
-      }
-      const body = await readFile(file);
-      response.writeHead(200, { "Content-Type": types[extname(file)] || "application/octet-stream" });
-      response.end(body);
-    } catch {
-      response.writeHead(404).end();
-    }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  return server;
-}
-
-const server = source.startsWith("https://") ? null : await serve(resolve(source));
+const server = source.startsWith("https://") ? null : await serve(source, async (path, body) => {
+  // Reproduce tapping Start before the first offline install completes.
+  if (path.endsWith("/play.wasm.gz")) {
+    downloads++;
+    await firstStart.promise;
+  }
+  return body;
+});
 const url = server ? "http://127.0.0.1:" + server.address().port + "/mtg-kernel/play/" : source;
 let browser;
 try {

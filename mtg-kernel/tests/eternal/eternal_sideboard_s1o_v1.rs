@@ -16,6 +16,9 @@ use mtg_kernel::state::{DayNightV1, GameObject, GameState, ObjectStateV4, Step, 
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+#[path = "eternal_sideboard_s1o_v1/gambit_metamorph.rs"]
+mod gambit_metamorph;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
@@ -406,62 +409,39 @@ fn stronghold_gambit_ties_containment_priest_noncreature_and_empty_hand_in_both_
 }
 
 /// Phyrexian Metamorph chosen with no artifact or creature on the battlefield
-/// has nothing to copy, enters as itself (a 0/0) and dies. With something to
-/// copy, its owner's as-enters copy choice is not modeled on this route, so
-/// the engine refuses the game rather than guess.
+/// has nothing to copy, enters as itself (a 0/0) and dies. So does one that
+/// enters while Dress Down takes its abilities away.
 #[test]
-fn stronghold_gambit_metamorph_enters_uncopied_or_refuses_its_copy_menu() {
+fn stronghold_gambit_metamorph_without_a_copy_choice_enters_as_itself_in_both_seats() {
     for actor in [P0, P1] {
-        let opponent = actor.opponent();
-        let mut state = game(actor);
-        let griselbrand = put(&mut state, actor, "Griselbrand", Zone::Hand);
-        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
-        cast_gambit(&mut state, actor);
-        assert!(settle(&mut state).is_some());
-        gambit_pick(&mut state, actor, griselbrand);
-        gambit_pick(&mut state, opponent, metamorph);
-        settled(&mut state);
-        assert_eq!(zone(&state, metamorph), Zone::Graveyard);
-        assert_eq!(zone(&state, griselbrand), Zone::Hand);
-
-        let mut state = game(actor);
-        put(&mut state, actor, "Golgari Thug", Zone::Battlefield);
-        let griselbrand = put(&mut state, actor, "Griselbrand", Zone::Hand);
-        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
-        cast_gambit(&mut state, actor);
-        assert!(settle(&mut state).is_some());
-        gambit_pick(&mut state, actor, griselbrand);
-        let chosen = Target::Object(metamorph);
-        match next(&mut state) {
-            Decision::ChooseEffectTargets { legal_targets, .. } => {
-                assert!(legal_targets.contains(&chosen))
+        for dress_down in [false, true] {
+            let opponent = actor.opponent();
+            let mut state = game(actor);
+            if dress_down {
+                put(&mut state, actor, "Golgari Thug", Zone::Battlefield);
+                let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::U], 1);
+                cast(&mut state, dress);
+                settled(&mut state);
             }
-            other => panic!("expected the opponent's prompt, got {other:?}"),
+            let griselbrand = put(&mut state, actor, "Griselbrand", Zone::Hand);
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
+            cast_gambit(&mut state, actor);
+            assert!(settle(&mut state).is_some());
+            gambit_pick(&mut state, actor, griselbrand);
+            gambit_pick(&mut state, opponent, metamorph);
+            settled(&mut state);
+            assert_eq!(zone(&state, metamorph), Zone::Graveyard);
+            assert_eq!(zone(&state, griselbrand), Zone::Hand);
         }
-        act(&mut state, Action::ChooseEffectTarget(chosen));
-        let mut halted = false;
-        for _ in 0..20 {
-            match engine::advance_until_decision(&mut state) {
-                Decision::Halted { .. } => {
-                    halted = true;
-                    break;
-                }
-                Decision::ChooseEffectTargets {
-                    can_finish: true, ..
-                } => act(&mut state, Action::FinishEffectSelection),
-                other => panic!("expected the refusal, got {other:?}"),
-            }
-        }
-        assert!(halted);
-        assert_eq!(zone(&state, metamorph), Zone::Hand);
     }
 }
 
 /// The second chooser's menu and policy observation are the same whatever the
-/// first player picked, and the first pick is not known to the opponent before
-/// the reveal. After the reveal, the chosen card that stays in hand is known
-/// to its owner's opponent and the one that entered is on the battlefield; the
-/// unchosen card stays private.
+/// first player holds or picked (a Phyrexian Metamorph included), and the first
+/// pick is not known to the opponent before the reveal. After the reveal, the
+/// chosen card that stays in hand is known to its owner's opponent and the one
+/// that entered is on the battlefield; the unchosen card stays private.
 #[test]
 fn stronghold_gambit_second_chooser_learns_nothing_before_the_reveal_in_both_seats() {
     use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
@@ -469,13 +449,11 @@ fn stronghold_gambit_second_chooser_learns_nothing_before_the_reveal_in_both_sea
 
     for actor in [P0, P1] {
         let opponent = actor.opponent();
-        let run = |pick: usize| {
+        let run = |hand: [&str; 2], pick: usize| {
             let mut state = game(actor);
             mtg_kernel::rl::enable_public_shroud_v1(&mut state);
-            let hand = [
-                put(&mut state, actor, "Griselbrand", Zone::Hand),
-                put(&mut state, actor, "Golgari Thug", Zone::Hand),
-            ];
+            put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+            let hand = hand.map(|name| put(&mut state, actor, name, Zone::Hand));
             let rootwalla = put(&mut state, opponent, "Basking Rootwalla", Zone::Hand);
             let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
             cast_gambit(&mut state, actor);
@@ -503,10 +481,14 @@ fn stronghold_gambit_second_chooser_learns_nothing_before_the_reveal_in_both_sea
                 .any(|entry| entry.object == bolt));
             (menu, observation)
         };
-        let (menu_a, observation_a) = run(0);
-        let (menu_b, observation_b) = run(1);
-        assert_eq!(menu_a, menu_b);
-        assert_eq!(observation_a, observation_b);
+        let first = run(["Griselbrand", "Golgari Thug"], 0);
+        for (hand, pick) in [
+            (["Griselbrand", "Golgari Thug"], 1),
+            (["Griselbrand", "Phyrexian Metamorph"], 0),
+            (["Griselbrand", "Phyrexian Metamorph"], 1),
+        ] {
+            assert_eq!(run(hand, pick), first);
+        }
     }
 }
 
@@ -594,27 +576,6 @@ fn stronghold_gambit_priest_and_meddling_mage_enter_together_in_both_seats() {
         gambit_pick(&mut state, actor, mage);
         settled(&mut state);
         assert_eq!(zone(&state, mage), Zone::Exile);
-    }
-}
-
-/// A Metamorph that a Containment Priest already on the battlefield would
-/// exile never enters, so no copy choice arises and the game goes on.
-#[test]
-fn stronghold_gambit_metamorph_exiled_by_a_priest_needs_no_copy_choice_in_both_seats() {
-    for actor in [P0, P1] {
-        let opponent = actor.opponent();
-        let mut state = game(actor);
-        put(&mut state, actor, "Containment Priest", Zone::Battlefield);
-        put(&mut state, actor, "Golgari Thug", Zone::Battlefield);
-        let griselbrand = put(&mut state, actor, "Griselbrand", Zone::Hand);
-        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
-        cast_gambit(&mut state, actor);
-        assert!(settle(&mut state).is_some());
-        gambit_pick(&mut state, actor, griselbrand);
-        gambit_pick(&mut state, opponent, metamorph);
-        settled(&mut state);
-        assert_eq!(zone(&state, metamorph), Zone::Exile);
-        assert_eq!(zone(&state, griselbrand), Zone::Hand);
     }
 }
 

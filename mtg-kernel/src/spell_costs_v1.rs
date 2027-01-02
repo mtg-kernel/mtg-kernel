@@ -7,6 +7,21 @@ use super::{
     ObjectId, PlayerId, Target,
 };
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    /// How often this thread looked for the mana of a spell with a certain
+    /// choice of objects for its other cost.
+    static OBJECT_COST_QUOTES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What `menu` returns, and how many such quotes it made.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(super) fn count_object_cost_quotes<T>(menu: impl FnOnce() -> T) -> (T, u32) {
+    let before = OBJECT_COST_QUOTES.get();
+    let found = menu();
+    (found, OBJECT_COST_QUOTES.get() - before)
+}
+
 pub(super) struct SpellManaPaymentV1 {
     pub(super) mana: mana::PaymentPlan,
     pub(super) delve_exiled: Vec<ObjectId>,
@@ -607,6 +622,28 @@ impl SelectedSpellManaCostsV1 {
             self.mana_payment_plan(x, player, state, increase, reduction, &excluded)?;
         payment.convoke_tapped = chosen.to_vec();
         Some(payment)
+    }
+
+    /// The permanents that this spell's payment could tap for mana.
+    fn mana_payers(&self, player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+        mana::gather_sources_for_spell_restrictions_v1(
+            player,
+            state,
+            self.types.contains(&CardType::Creature),
+            self.legendary_spell,
+            &self.spell_subtypes,
+            self.all_creature_types_v60,
+            self.types.contains(&CardType::Artifact),
+            self.colorless_eldrazi,
+            #[cfg(feature = "popular-202612-fixtures")]
+            self.types
+                .iter()
+                .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
+        )
+        .0
+        .into_iter()
+        .map(|source| source.id)
+        .collect()
     }
 
     /// The total before choosing which resources pay it (CR 601.2f).
@@ -1254,6 +1291,31 @@ pub(super) fn selected_spell_mana_costs_for_source_v1(
     )
 }
 
+/// Both the base-cost removal and the mana-X restriction use the same
+/// selected spell. Citadel's library payment stays on its existing route.
+fn replaces_printed_mana_cost(
+    state: &GameState,
+    source: ObjectId,
+    player: PlayerId,
+    definition: &card_def::CardDef,
+    method: CastMethodV4,
+    mode: u8,
+) -> bool {
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    match method {
+        CastMethodV4::Normal => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+                || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player)
+        }
+        CastMethodV4::Omen if mode == 1 && super::has_printed_second_form(definition) => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn selected_spell_mana_costs_for_source_grant_v1(
     source: ObjectId,
@@ -1386,28 +1448,37 @@ fn selected_spell_mana_costs_for_source_grant_v1(
                 player,
                 selected.colorless_eldrazi,
             ));
-        selected.own_generic_increase =
-            crate::eternal_vintage_v1::spell_tax(state, definition.object_name, player)
-                .saturating_add(crate::eternal_sideboard_s1a_v1::statics::flute_spell_tax(
-                    state,
-                    definition.object_name,
-                ))
-                .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
-                    state, colors,
-                ))
-                .saturating_add(
-                    crate::eternal_premodern_p3b_v1::statics::gloom_matching_tax(state, colors),
-                )
-                // Kaervek's Torch: spells that target it cost {2} more
-                // (Pauper field wave Pf1c).
-                .saturating_add(crate::eternal_pauper_pf1c_v1::torch_target_tax(
-                    state, targets,
-                ))
-                // Elite Spellbinder: a spell cast via its exile permission
-                // costs {2} more to cast (Vintage Cube wave C8c).
-                .saturating_add(crate::eternal_cube_c8c_v1::spellbinder_spell_tax(
-                    state, source, player,
-                ));
+        // Stomp is not a spell named Bonecrusher Giant. The name menu lists a
+        // split card once, under both names, so that choice taxes each half.
+        let name = if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::split_names(definition)
+            .is_some()
+        {
+            Some(definition.object_name)
+        } else {
+            crate::eternal_sideboard_s1b_v1::selected_spell_name(definition, form)
+        };
+        let name_tax = name.map_or(0, |name| {
+            crate::eternal_vintage_v1::spell_tax(state, name, player).saturating_add(
+                crate::eternal_sideboard_s1a_v1::statics::flute_spell_tax(state, name),
+            )
+        });
+        selected.own_generic_increase = name_tax
+            .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
+                state, colors,
+            ))
+            .saturating_add(
+                crate::eternal_premodern_p3b_v1::statics::gloom_matching_tax(state, colors),
+            )
+            // Kaervek's Torch: spells that target it cost {2} more
+            // (Pauper field wave Pf1c).
+            .saturating_add(crate::eternal_pauper_pf1c_v1::torch_target_tax(
+                state, targets,
+            ))
+            // Elite Spellbinder: a spell cast via its exile permission
+            // costs {2} more to cast (Vintage Cube wave C8c).
+            .saturating_add(crate::eternal_cube_c8c_v1::spellbinder_spell_tax(
+                state, source, player,
+            ));
         // Retrace (Wrenn and Six's emblem): discard a land card in addition
         // to the other costs.
         if (matches!(method, CastMethodV4::Normal | CastMethodV4::Alternative)
@@ -1437,11 +1508,7 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             return None;
         }
         selected.costs.remove(0);
-    } else if cfg!(feature = "eternal-fixtures")
-        && method == CastMethodV4::Normal
-        && (crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
-            || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))
-    {
+    } else if replaces_printed_mana_cost(state, source, player, definition, method, mode) {
         // Omniscience, Aluren: "without paying its mana cost". Bolas's
         // Citadel: "pay life equal to its mana value rather than pay its
         // mana cost", paid as the cast completes.
@@ -1839,11 +1906,7 @@ fn selected_spell_quote_branch_grant_v1(
         && (super::resolution_cast_v1::free_cast_for(state, source, player)
             || (cfg!(feature = "eternal-fixtures")
                 && crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, source, player))
-            || (cfg!(feature = "eternal-fixtures")
-                && method == CastMethodV4::Normal
-                && (crate::eternal_cards_v1::e3::free_hand_cast_selected(
-                    state, source, player, mode,
-                ) || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))))
+            || replaces_printed_mana_cost(state, source, player, definition, method, mode))
     {
         return None;
     }
@@ -1983,6 +2046,7 @@ fn selected_spell_quote_branch_grant_v1(
     let mut needs_creature = false;
     let mut reveals_hand = false;
     let mut graveyard_family = false;
+    let mut taps_family = false;
     for component in selected
         .component_groups
         .iter()
@@ -2026,10 +2090,13 @@ fn selected_spell_quote_branch_grant_v1(
                     .map(|binding| binding.object)
                     .collect(),
             )),
-            CostComponent::TapUntappedControlledPermanentsV1 { count, filter } => Some((
-                usize::from(*count),
-                super::tap_permanent_cost_candidates(player, state, *filter, &[]),
-            )),
+            CostComponent::TapUntappedControlledPermanentsV1 { count, filter } => {
+                taps_family = true;
+                Some((
+                    usize::from(*count),
+                    super::tap_permanent_cost_candidates(player, state, *filter, &[]),
+                ))
+            }
             CostComponent::ExileCardFromHandWithColorV1(color) => Some((
                 1,
                 super::hand_exile_cost_candidates(player, source, *color, state),
@@ -2134,6 +2201,8 @@ fn selected_spell_quote_branch_grant_v1(
         }
     }
     let quote = |chosen: &[ObjectId]| {
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        OBJECT_COST_QUOTES.set(OBJECT_COST_QUOTES.get() + 1);
         let choices = selected.component_choices_v1(definition, method, player, state, chosen)?;
         let groups = choices
             .chosen_by_group
@@ -2231,6 +2300,28 @@ fn selected_spell_quote_branch_grant_v1(
             chosen.pop();
         }
         None
+    }
+    // Which creatures are tapped only matters to the mana if they could make
+    // some. So take as many of the others as there are, and only try each set
+    // of the few that are still missing (#1555).
+    if taps_family {
+        let payers = selected.mana_payers(player, state);
+        let (payers, others): (Vec<_>, Vec<_>) = candidates
+            .into_iter()
+            .partition(|object| payers.contains(object));
+        let prefix = chosen.len();
+        let missing = needed - prefix;
+        for taken in missing.saturating_sub(others.len())..=missing {
+            chosen.extend(&others[..missing - taken]);
+            let payment = complete(&payers, needed, &mut chosen, &quote);
+            // Taking more of them leaves less mana. That can only help if
+            // there may be too much for the pool.
+            if payment.is_some() || !mana::pool_may_fill(player, state) {
+                return payment;
+            }
+            chosen.truncate(prefix);
+        }
+        return None;
     }
     complete(&candidates, needed, &mut chosen, &quote)
 }

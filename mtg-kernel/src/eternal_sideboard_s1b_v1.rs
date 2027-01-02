@@ -410,7 +410,12 @@ pub(crate) fn execute(op: &S1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             let opponent = ctx.controller.opponent();
             let start = state.engine.event_history.len();
-            event::propose_and_commit(state, ProposedEvent::life_loss(opponent, 2 * x));
+            // A crossing at the loss ends the spell before the scan and the gain.
+            if event::try_propose_and_commit(state, ProposedEvent::life_loss(opponent, 2 * x))
+                .is_err()
+            {
+                return;
+            }
             let lost: i32 = state.engine.event_history[start..]
                 .iter()
                 .filter_map(|event| match event {
@@ -740,7 +745,9 @@ pub(crate) fn applying_mage_names(state: &GameState) -> Vec<(ObjectId, &'static 
     names
 }
 
-fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static str> {
+/// The name of the spell `def` becomes when cast as `method`'s form. `None`
+/// face down, which has no name (CR 708.2a).
+pub(crate) fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static str> {
     if method == CastMethodV4::Alternative
         && def
             .alt_cost

@@ -2,8 +2,11 @@
 //! declared table and scales pins, zero missing rows over the active cards,
 //! the fetch family, the column map and the `PilotPin.table_sha256` binding.
 
-use mtg_kernel::card_def::{CardType, CARD_DEFS, KERNEL_CARDDB_HASH};
+use mtg_kernel::card_def::{card_id_by_name, CardType, CARD_DEFS, KERNEL_CARDDB_HASH};
 use mtg_kernel::card_semantics_e1_cube_v1::*;
+use mtg_kernel::cube_draft_build_v1::card_index::{
+    CardIndexErrorV1, CardIndexV1, CubeTableSourceV1, TABLE_SCHEMA_V1,
+};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, land_fetch_bits};
 use mtg_kernel::cube_pilot_adapter_v1::{verify_pilot_pin_match, M3_SAMPLE_TEMP1_WIDE_V1};
 use mtg_kernel::cube_training_driver_v1::PilotPin;
@@ -344,6 +347,100 @@ fn scales_and_row_check_refuse_what_the_reader_refuses() {
     bytes.truncate(TABLE_FILE_CAP_V1 as usize);
     assert!(scales_v1(&bytes).is_ok(), "a table at the cap is accepted");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+// Both alternatives are known nonbasic cards. Neither is added back by the readers.
+const AMBIGUOUS_CUBE_LISTS: [&str; 8] = [
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt"}],"cards":[{"name":"Counterspell"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Counterspell"}],"cards":[{"name":"Lightning Bolt"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt"}],"\u0063ards":[{"name":"Counterspell"}]}"#,
+    r#"{"schema":"cube_list/v1","\u0063ards":[{"name":"Counterspell"}],"cards":[{"name":"Lightning Bolt"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt","name":"Counterspell"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Counterspell","name":"Lightning Bolt"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt","\u006eame":"Counterspell"}]}"#,
+    r#"{"schema":"cube_list/v1","cards":[{"\u006eame":"Counterspell","name":"Lightning Bolt"}]}"#,
+];
+
+#[test]
+fn issue1898_active_ids_reject_duplicate_cube_and_fence_keys() {
+    for list in AMBIGUOUS_CUBE_LISTS {
+        let error = active_ids_v1(list, "[]").unwrap_err();
+        assert!(error.starts_with("duplicate JSON object key"), "{error}");
+    }
+    let list = r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt","weight":0.5}]}"#;
+    let fence = r#"{"cards":[{"name":"Lightning Bolt","reason":"excluded"}],"\u0063ards":[]}"#;
+    let error = active_ids_v1(list, fence).unwrap_err();
+    assert!(
+        error.starts_with("invalid cube JSON: fence record: duplicate JSON object key"),
+        "{error}"
+    );
+}
+
+fn table_with_lightning_bolt() -> CubeTableSourceV1 {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": TABLE_SCHEMA_V1,
+        "kernel_carddb_hash": format!("{KERNEL_CARDDB_HASH:016x}"),
+        "vector_width": 1, "card_count": 1,
+        "vocabulary": [{"index": 0, "token": "stat:mana_value"}],
+        "cards": [{"card_id": card_id_by_name("Lightning Bolt").unwrap(),
+                   "name": "Lightning Bolt", "vector": [1]}]
+    }))
+    .unwrap();
+    CubeTableSourceV1::from_bytes_v1(&bytes, &sha256(&bytes)).unwrap()
+}
+
+#[test]
+fn issue1898_full_and_provisional_indexes_reject_duplicate_cube_keys() {
+    let table = table_with_lightning_bolt();
+    for list in AMBIGUOUS_CUBE_LISTS {
+        let error = CardIndexV1::full_v1(list).unwrap_err();
+        assert_eq!(
+            CardIndexV1::provisional_v1(list, &table).unwrap_err(),
+            error,
+            "{list}"
+        );
+        let CardIndexErrorV1::CubeList(message) = error else {
+            panic!("expected a cube list error for {list}, got {error:?}");
+        };
+        assert!(
+            message.starts_with("duplicate JSON object key"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn issue1898_indexes_keep_sorted_basics_and_report_only_missing_nonbasics() {
+    let list = r#"{"cards":[{"name":"Fire // Ice"},{"name":"Island"},
+        {"name":"Lightning Bolt","weight":0.5},{"name":"Counterspell"},{"name":"Lightning Bolt"}]}"#;
+    let (index, left_out) =
+        CardIndexV1::provisional_v1(list, &table_with_lightning_bolt()).unwrap();
+    let mut kept = basic_land_ids().unwrap().to_vec();
+    kept.push(card_id_by_name("Lightning Bolt").unwrap());
+    kept.sort_unstable();
+    assert_eq!(index.ids(), kept);
+    let mut missing = ["Fire // Ice", "Counterspell"].map(|name| card_id_by_name(name).unwrap());
+    missing.sort_unstable();
+    assert_eq!(left_out, missing);
+    kept.extend(missing);
+    kept.sort_unstable();
+    assert_eq!(CardIndexV1::full_v1(list).unwrap().ids(), kept);
+}
+
+#[test]
+fn issue1898_active_ids_still_exclude_cards_and_refuse_repeated_names() {
+    let list = r#"{"schema":"cube_list/v1","cards":[{"name":"Lightning Bolt","weight":0.5}]}"#;
+    let fence = r#"[{"name":"Lightning Bolt","reason":"excluded"}]"#;
+    assert_eq!(
+        active_ids_v1(list, fence).unwrap(),
+        BTreeSet::from(basic_land_ids().unwrap())
+    );
+    let repeated = r#"{"schema":"cube_list/v1",
+        "cards":[{"name":"Lightning Bolt"},{"name":"Lightning Bolt"}]}"#;
+    assert_eq!(
+        active_ids_v1(repeated, "[]").unwrap_err(),
+        "Lightning Bolt is listed twice"
+    );
 }
 
 #[test]

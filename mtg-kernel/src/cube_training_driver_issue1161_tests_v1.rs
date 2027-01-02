@@ -7,7 +7,7 @@ use super::*;
 use crate::cube_draft_v1::{basic_land_ids, GameCaps, GameEnd};
 use crate::cube_pilot_adapter_v1::D9DecodingMode;
 use crate::cube_pod_runner_v1::watchdog_game_end;
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, HandRule};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MARKER: &str = "runner-active.json";
@@ -143,6 +143,10 @@ fn l3(root: &Path, updates: u64) -> RunConfig {
 struct Natural;
 
 impl GamePilot for Natural {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         let key = spec.decks[0]
             .card_ids()
@@ -173,6 +177,10 @@ impl GamePilot for Natural {
 struct WatchdogOnce(AtomicBool);
 
 impl GamePilot for WatchdogOnce {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.0.swap(true, Ordering::SeqCst) {
             return AttemptOutcome {
@@ -763,6 +771,10 @@ fn stage_league_snapshot(root: &Path, update: u64) -> (PathBuf, Vec<u8>) {
 struct Sampled;
 
 impl GamePilot for Sampled {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let mut counts = crate::cube_seat_v1::PilotSampleCounts::default();
         let card = spec.decks[0].card_ids()[0];
@@ -781,6 +793,10 @@ impl GamePilot for Sampled {
 struct HaltOnce(AtomicBool, GameEnd);
 
 impl GamePilot for HaltOnce {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.0.swap(true, Ordering::SeqCst) {
             return halted_outcome(&self.1);
@@ -793,6 +809,10 @@ impl GamePilot for HaltOnce {
 struct AlwaysHalt(GameEnd);
 
 impl GamePilot for AlwaysHalt {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, _spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         halted_outcome(&self.0)
     }
@@ -2194,4 +2214,179 @@ fn a_device_root_with_a_slash_is_refused() {
         matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
         "{spelled}: {error:?}"
     );
+}
+
+// ---- #1342 ----
+
+/// By-name pods can't be stored: a run with v4 records is refused before it
+/// has a store, and a by-name pilot before its batch starts. By then the
+/// pause note is gone, as before any other failure of the batch.
+#[test]
+fn issue1342_closed_training_refuses_by_name_play() {
+    struct ByName;
+    impl GamePilot for ByName {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::ByNameV2
+        }
+
+        fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
+            panic!("a refused pilot was asked to play")
+        }
+
+        fn prepare_attempt(&self) -> Option<AttemptOutcome> {
+            panic!("a refused pilot was asked to get ready")
+        }
+    }
+    let refusal =
+        || TrainingDriverError::Pod(refuse_by_name_storage([HandRule::ByNameV2]).unwrap_err());
+    let scratch = Scratch::new("by-name");
+    let root = scratch.join("b1");
+    let mut v4 = l3(&root, 1);
+    v4.interfaces = PodRecordVersion::V4.interfaces_str().to_owned();
+    v4.pod_record_version = PodRecordVersion::V4;
+    assert_eq!(refused(&scratch.0, v4), refusal());
+
+    let mut driver = TrainingDriver::open(l3(&root, 1), rows(), 1234).unwrap();
+    let before = tree(&root);
+    fs::write(root.join("pause.json"), b"{}\n").unwrap();
+    let cube = pool();
+    assert_eq!(
+        driver.run_next_update(&cube, &Provider(Arc::new(ByName))),
+        Err(refusal())
+    );
+    assert_eq!(tree(&root), before);
+    // The same run goes on with a pilot of the old rule.
+    assert_eq!(
+        driver.run_next_update(&cube, &natural()),
+        Ok(RunOutcome::Published { update: 0 })
+    );
+}
+
+// ---- #1890 ----
+
+/// `Natural` with the other seat winning every game.
+struct Reversed;
+
+impl GamePilot for Reversed {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
+    fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
+        let mut outcome = Natural.play(spec, caps);
+        if let GameEnd::Natural { winner_seat, .. } = &mut outcome.end {
+            *winner_seat = spec
+                .seats
+                .into_iter()
+                .find(|seat| Some(*seat) != *winner_seat);
+        }
+        outcome
+    }
+}
+
+fn receipt(root: &Path, update: u64) -> UpdateReceipt {
+    let batch = root.join("updates").join(update_name(update));
+    read_json(&batch.join("update.json")).unwrap()
+}
+
+/// Two histories of one plan, two of its three updates published: the same
+/// starting state, and first updates that end in different states. Each
+/// reopens by itself.
+fn two_histories(scratch: &Scratch, plan: impl Fn(&Path) -> RunConfig) -> [PathBuf; 2] {
+    let roots = [scratch.join("first"), scratch.join("second")];
+    drop(publish(plan(&roots[0]), &natural(), 2));
+    drop(publish(plan(&roots[1]), &Provider(Arc::new(Reversed)), 2));
+    for root in &roots {
+        let reopened = TrainingDriver::open(plan(root), rows(), 1234).unwrap();
+        assert_eq!(reopened.next_update(), 2);
+        assert_eq!(
+            receipt(root, 1).before_state_sha256,
+            receipt(root, 0).after_state_sha256
+        );
+    }
+    let [first, second] = [receipt(&roots[0], 0), receipt(&roots[1], 0)];
+    assert_eq!(first.before_state_sha256, second.before_state_sha256);
+    assert_ne!(first.after_state_sha256, second.after_state_sha256);
+    roots
+}
+
+/// Replaces update 0 of `root` with the whole update 0 of `other`, whose
+/// commit is valid by itself.
+fn splice(root: &Path, other: &Path) {
+    let update = root.join("updates/update-0000");
+    fs::remove_dir_all(&update).unwrap();
+    copy_tree(&other.join("updates/update-0000"), &update);
+    assert!(read_commit(&update, 0, true, None).unwrap().is_some());
+}
+
+fn assert_two_histories(error: &TrainingDriverError) {
+    assert!(
+        matches!(error, TrainingDriverError::Damaged(message) if message.contains("updates 0 and 1 belong to different histories")),
+        "{error:?}"
+    );
+}
+
+/// Published updates of two histories are refused on a clean reopen without
+/// writes, also when the earlier checkpoint was pruned. A matching history
+/// with a pruned checkpoint still opens, and an older refusal still comes
+/// first.
+#[test]
+fn issue1890_published_updates_of_two_histories_are_refused() {
+    let scratch = Scratch::new("two-histories");
+    let plan = |root: &Path| config(root, 3, HostLossPolicy::AbandonTouchedBatch);
+    let [first, second] = two_histories(&scratch, plan);
+    let root = scratch.join("spliced");
+    copy_tree(&first, &root);
+    splice(&root, &second);
+    assert_two_histories(&refused(&root, plan(&root)));
+
+    let checkpoint = second.join("updates/update-0000/checkpoint.json");
+    prune_checkpoint(&checkpoint, "host-a").unwrap();
+    let reopened = TrainingDriver::open(plan(&second), rows(), 1234).unwrap();
+    assert_eq!(reopened.next_update(), 2);
+    drop(reopened);
+    splice(&root, &second);
+    assert!(!root.join("updates/update-0000/checkpoint.json").exists());
+    assert_two_histories(&refused(&root, plan(&root)));
+
+    // With an active league snapshot missing too, that refusal is the one given.
+    let head: Checkpoint = read_json(&root.join("updates/update-0001/checkpoint.json")).unwrap();
+    fs::remove_file(root.join(&head.league[0].path)).unwrap();
+    let error = refused(&root, plan(&root));
+    assert!(
+        matches!(&error, TrainingDriverError::Damaged(message) if message.contains("league snapshot is missing")),
+        "{error:?}"
+    );
+}
+
+/// A committed pending batch is compared as recovery would publish it. If it
+/// does not follow the published update, the resume is refused before its
+/// receipt, the rename and the removal of the interrupted batch. With the
+/// matching update back in place, the same proof resumes the same store.
+#[test]
+fn issue1890_a_pending_commit_of_another_history_is_refused_before_recovery() {
+    let scratch = Scratch::new("pending-history");
+    let plan = |root: &Path| l3(root, 3);
+    let [first, second] = two_histories(&scratch, plan);
+    let root = scratch.join("spliced");
+    copy_tree(&first, &root);
+    interrupt(&root, 2);
+    let pending = root.join("pending/update-0001");
+    fs::rename(root.join("updates/update-0001"), &pending).unwrap();
+    let mut records = Records::new(&scratch.0);
+    let seq = records.append(2);
+    let proof = records.proof(seq);
+
+    splice(&root, &second);
+    assert_two_histories(&refused(&root, with_proof(plan(&root), &proof)));
+    assert!(pending.join("commit.json").is_file());
+    assert!(root.join("pending/update-0002/partial").is_dir());
+    assert!(!root.join("resumes").exists());
+
+    splice(&root, &first);
+    let resumed = TrainingDriver::open(with_proof(plan(&root), &proof), rows(), 1234)
+        .expect("the same entry resumes the matching history");
+    assert_eq!(resumed.next_update(), 2);
+    assert!(root.join("updates/update-0001/commit.json").is_file());
+    assert!(!root.join("pending/update-0002").exists());
 }

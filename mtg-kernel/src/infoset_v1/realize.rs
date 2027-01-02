@@ -910,6 +910,7 @@ pub(crate) fn impossible_at(
 mod tests {
     use super::super::fixtures::{
         cawgates_lorien, fable_bounce, record, spy_versus_terror, w_pin, AtV1, PinTopV1, ScriptV1,
+        REVEAL_REFUSAL_V1,
     };
     use super::*;
 
@@ -977,7 +978,31 @@ mod tests {
             .iter()
             .filter(|r| !r.nodes.is_empty() && r.p.is_ok())
             .collect();
-        assert!(!with_node.is_empty());
+        if cfg!(feature = "eternal-fixtures") {
+            // Terror's Brainstorm has a revealed name, so its Eternal mana
+            // record refuses wherever the node holds, whichever cards Terror
+            // put back. No export is left for L11 to break.
+            let (other, _) = record(
+                spy_versus_terror(["Tolarian Terror", "Deep Analysis"]),
+                PlayerId::P0,
+                30,
+            );
+            for (world, rec) in [&records, &other].into_iter().enumerate() {
+                let mut nodes = 0;
+                for r in rec.iter().filter(|r| !r.nodes.is_empty()) {
+                    nodes += 1;
+                    assert_eq!(
+                        r.refused(),
+                        Some(REVEAL_REFUSAL_V1),
+                        "world {world}, step {}",
+                        r.step
+                    );
+                }
+                assert!(nodes > 0, "world {world}: the node appears");
+            }
+        } else {
+            assert!(!with_node.is_empty());
+        }
         let l11 = with_node
             .iter()
             .filter(|r| unrealizable(&game, r.step, PlayerId::P0, MutantV1::L11))

@@ -590,7 +590,8 @@ pub(crate) mod statics {
     }
 
     /// Urborg, Tomb of Yawgmoth: "Each land is a Swamp in addition to its
-    /// other land types."
+    /// other land types." A permanent that stopped being a land (Oko's Elk)
+    /// is none (205.3d).
     pub(crate) fn is_extra_swamp(state: &GameState, object: ObjectId) -> bool {
         state.objects.try_get(object).is_some_and(|live| {
             live.zone == Zone::Battlefield
@@ -600,6 +601,7 @@ pub(crate) mod statics {
                         .contains(&CardType::Land)
                 })
         }) && any_active(state, URBORG)
+            && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
     }
 
     /// The timestamp of the latest Urborg, Tomb of Yawgmoth whose ability

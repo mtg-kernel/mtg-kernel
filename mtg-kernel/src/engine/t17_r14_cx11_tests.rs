@@ -326,3 +326,61 @@ fn monstrous_emergence_mana_projection_stops_before_the_hand_reveal() {
         reference.object == revealed && reference.zone == Zone::Hand && reference.visible_to(P1)
     }));
 }
+
+/// Wherever Reckoner's Bargain crosses the step limit while a face-down
+/// permanent is sacrificed for it, no payment is left without its mark.
+#[test]
+fn issue1622_a_crossed_payment_never_loses_its_mark() {
+    let mut state = world();
+    let hidden = put(&mut state, P0, "Sol Ring", Zone::Library);
+    let ProposedEvent::ZoneChange(mut entry) =
+        ProposedEvent::zone_change_to_battlefield_under_controller(hidden, P0)
+    else {
+        unreachable!("a zone change")
+    };
+    entry.battlefield_manifested_v1 = true;
+    event::propose_and_commit(&mut state, ProposedEvent::ZoneChange(entry));
+    assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+    put(&mut state, P0, "Llanowar Elves", Zone::Battlefield);
+    for _ in 0..3 {
+        put(&mut state, P0, "Island", Zone::Library);
+    }
+    let bargain = put(&mut state, P0, "Reckoner's Bargain", Zone::Hand);
+    let mana = &mut state.players[P0.index()].mana_pool;
+    mana[ManaColor::B.pool_index()] = 1;
+    mana[ManaColor::C.pool_index()] = 1;
+    advance_until_decision(&mut state);
+    issue_and_step_for_test(&mut state, Action::CastSpell(bargain)).unwrap();
+    choose_cost(&mut state, bargain, hidden, 1);
+    let marks = |state: &GameState| -> Vec<bool> {
+        let row = state.stack.iter().find(|row| row.source == bargain);
+        row.map_or(Vec::new(), |row| {
+            row.v4
+                .paid_cost_refs
+                .iter()
+                .map(|paid| !paid.face_down_v1.is_empty())
+                .collect()
+        })
+    };
+    let mut fit = state.clone();
+    start_at(&mut fit, 0);
+    advance_until_decision_in_driver_v1(&mut fit);
+    assert_eq!(fit.engine.halted, None);
+    assert_eq!(marks(&fit), [true]);
+    let mut stopped_after_the_sacrifice = false;
+    for remaining in 0..steps_since_decision_v1(&fit) {
+        let mut crossed = state.clone();
+        start_at(&mut crossed, STEP_BOUND_V1 - remaining);
+        assert!(matches!(
+            advance_until_decision_in_driver_v1(&mut crossed),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                ..
+            }
+        ));
+        assert!(marks(&crossed).iter().all(|&marked| marked), "{remaining}");
+        stopped_after_the_sacrifice |=
+            crossed.objects.get(hidden).zone == Zone::Graveyard && marks(&crossed).is_empty();
+    }
+    assert!(stopped_after_the_sacrifice);
+}

@@ -22,6 +22,7 @@ use crate::limited_session_v1::{
     CustomCardCountV1, CustomDeckV1, LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedRequestV1,
 };
 use crate::mana::{ManaColor, Pip};
+use crate::rl::parse_strict_json_value;
 pub(crate) use crate::rl_session::CubeDealtResetV2;
 use crate::rl_session::RlSessionTerminalV1;
 use crate::state::{SplitMix64, Zone};
@@ -394,7 +395,8 @@ impl CubePool {
     /// top-level array of names, such as `partial`, `fdn_only` and
     /// `missing`, is excluded) and an optional fence record (see
     /// [`parse_fence_record`]), whose cards are excluded too. `None` fences
-    /// nothing. A name listed twice, or two names of one registry card, enter
+    /// nothing. All three inputs reject duplicate JSON object keys.
+    /// A name listed twice, or two names of one registry card, enter
     /// the pool once, at the first position. A name outside the gap record
     /// and the fence that the registry does not know is an error, and so is a
     /// fenced name that is not on the cube list.
@@ -403,13 +405,13 @@ impl CubePool {
         gap_record: &str,
         fence_record: Option<&str>,
     ) -> Result<Self, CubeDraftError> {
-        let cube: Value = serde_json::from_str(cube_list)
+        let cube = parse_strict_json_value(cube_list)
             .map_err(|error| CubeDraftError::Json(format!("cube list: {error}")))?;
         let fenced_names = match fence_record {
             Some(text) => parse_fence_record(text)?,
             None => BTreeSet::new(),
         };
-        let gaps: Value = serde_json::from_str(gap_record)
+        let gaps = parse_strict_json_value(gap_record)
             .map_err(|error| CubeDraftError::Json(format!("gap record: {error}")))?;
         let gap_object = gaps
             .as_object()
@@ -484,9 +486,9 @@ impl CubePool {
 /// "reason": ...}, ...]}`, or the bare `[{"name": ..., "reason": ...}, ...]`
 /// list that `tools/cube_v1/pool.py` reads. Every entry needs a non-empty
 /// string `name` and a non-empty string `reason`; a name listed twice is an
-/// error. An empty list fences nothing.
+/// error. Duplicate JSON object keys are rejected. An empty list fences nothing.
 pub fn parse_fence_record(text: &str) -> Result<BTreeSet<String>, CubeDraftError> {
-    let record: Value = serde_json::from_str(text)
+    let record = parse_strict_json_value(text)
         .map_err(|error| CubeDraftError::Json(format!("fence record: {error}")))?;
     let entries = match &record {
         Value::Array(entries) => entries,
@@ -1423,11 +1425,20 @@ pub(crate) fn drive_uniform_attempt_with_options(
 }
 
 /// One in-process client Swiss attempt. The runner already chose the physical
-/// chairs, episode and both streams, including any retry. Keep the projection
-/// in sync with the ordinary typed pilot in cube_seat_v1::uniform_attempt.
+/// chairs, episode and both streams, including any retry.
 pub(crate) fn drive_client_swiss_attempt_v2(
     spec: &crate::cube_seat_v1::AttemptSpec<'_>,
     caps: &GameCaps,
+) -> (crate::cube_seat_v1::AttemptOutcome, CubeDealtResetV2) {
+    drive_by_name_attempt_v2(spec, caps, true, false)
+}
+
+/// One uniform attempt under the by-name rule, with what its reset selected.
+pub(crate) fn drive_by_name_attempt_v2(
+    spec: &crate::cube_seat_v1::AttemptSpec<'_>,
+    caps: &GameCaps,
+    typed: bool,
+    sample_pilot_path: bool,
 ) -> (crate::cube_seat_v1::AttemptOutcome, CubeDealtResetV2) {
     let setup = GameSetup {
         decks: spec.decks,
@@ -1437,23 +1448,18 @@ pub(crate) fn drive_client_swiss_attempt_v2(
         action_seed: spec.action_seed,
     };
     let mut reset = CubeDealtResetV2::Unconfirmed;
-    let (decisions, end, tally) =
-        drive_uniform_attempt(&setup, caps, true, false, Some(&mut reset));
-    let outcome = crate::cube_seat_v1::AttemptOutcome {
-        decisions,
-        physical_decisions: tally.physical_decisions,
-        policy_steps: tally.policy_steps,
-        end,
-        last_action_source: tally.last_action_source,
-        first_player_seat: tally.first_player_seat,
-        last_acting_seat: if decisions == 0 {
-            None
-        } else {
-            tally.last_acting_seat
-        },
-        pilot_sample: tally.pilot_sample,
-    };
-    (outcome, reset)
+    let driven = drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, Some(&mut reset));
+    (crate::cube_seat_v1::attempt_outcome(driven), reset)
+}
+
+impl From<CubeDealtResetV2> for crate::cube_seat_v1::ByNameReset {
+    fn from(reset: CubeDealtResetV2) -> Self {
+        match reset {
+            CubeDealtResetV2::ConfirmedByNameV2 => Self::ConfirmedByNameV2,
+            CubeDealtResetV2::OpeningWorkBound => Self::OpeningWorkBound,
+            CubeDealtResetV2::Unconfirmed => Self::Unconfirmed,
+        }
+    }
 }
 
 /// The caller owns the reset result across unwinding, just like the tally.

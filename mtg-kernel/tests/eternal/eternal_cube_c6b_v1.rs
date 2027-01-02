@@ -8,7 +8,7 @@ use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::limited_session_v1::{CustomCardCountV1, CustomDeckV1};
 use mtg_kernel::mana::{ManaColor, Pip};
@@ -1787,6 +1787,49 @@ fn cryomancer_can_choose_zero_or_fewer_targets_and_stun_prevents_next_untap() {
         });
         assert_eq!(state.objects.get(victim).tapped, chosen == 1);
         assert_eq!(state.objects.get(victim).counters.stun, 0);
+    }
+}
+
+#[test]
+fn issue1479_cryomancer_stuns_a_tapped_creature_without_tapping_it_again() {
+    for player in [P0, P1] {
+        let mut state = game(&["Lightning Bolt", "Llanowar Elves", "Plains", "Plains"]);
+        state.active_player = player;
+        state.priority_player = player;
+        let source = put(&mut state, player, "Seasoned Cryomancer", Zone::Hand);
+        let opponent = player.opponent();
+        let tapped = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+        let untapped = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+        state.objects.get_mut(tapped).tapped = true;
+        pool(&mut state, player, &[ManaColor::U, ManaColor::U], 1);
+        cast(&mut state, source, &[]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseTargets { remaining: 2, .. })
+        ));
+        choose_target(&mut state, Target::Object(tapped));
+        choose_target(&mut state, Target::Object(untapped));
+        on_the_stack(&mut state);
+        let mut reloaded: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        for game in [&mut state, &mut reloaded] {
+            settled(game);
+            let taps: Vec<ObjectId> = game
+                .engine
+                .event_history
+                .iter()
+                .filter_map(|event| match event {
+                    CommittedEvent::Tap { object } => Some(*object),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(taps, [untapped], "only the untapped creature");
+            for creature in [tapped, untapped] {
+                assert!(game.objects.get(creature).tapped);
+                assert_eq!(game.objects.get(creature).counters.stun, 1);
+            }
+        }
+        assert_eq!(state, reloaded);
     }
 }
 

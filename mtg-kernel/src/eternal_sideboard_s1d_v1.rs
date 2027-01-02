@@ -1441,7 +1441,12 @@ pub(crate) fn execute(op: &S1dOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             };
             let controller = state.objects.get(target).controller;
-            event::propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile));
+            // A crossing at the exile ends the spell before the life gain.
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             event::propose_and_commit(state, ProposedEvent::life_gain(controller, 4));
         }
         S1dOpV1::BoostAllV1 {
@@ -1599,7 +1604,13 @@ pub(crate) fn drive(
         S1dOpV1::ReturnToDustV1 => {
             let ctx = continuation.ctx.clone();
             if let Some(first) = bound_target_in(&ctx, state, 0, Zone::Battlefield) {
-                event::propose_and_commit(state, ProposedEvent::zone_change(first, Zone::Exile));
+                // A crossing at the first exile ends the spell before the
+                // second target's choice is staged.
+                event::try_propose_and_commit(
+                    state,
+                    ProposedEvent::zone_change(first, Zone::Exile),
+                )
+                .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
             }
             let main_phase = state.active_player == controller
                 && matches!(state.step, Step::Main1 | Step::Main2);
@@ -1939,7 +1950,9 @@ pub(crate) mod statics {
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
-    /// end of turn, each with the timestamp of the effect that gave it.
+    /// end of turn, each with the timestamp of the effect that gave it. It
+    /// has none while it isn't a land (205.3d), except as `keeps_compass_types`
+    /// says.
     pub(crate) fn extra_land_type_timestamps(
         state: &GameState,
         object: ObjectId,
@@ -1963,6 +1976,7 @@ pub(crate) mod statics {
                 record.turn == now
                     && record.land.object == object
                     && record.land.zone_change_count == live.zone_change_count
+                    && crate::eternal_legacy_e8a_v1::statics::keeps_compass_types(state, object)
             })
             .map(|record| (record.subtype, record.timestamp))
             .collect()

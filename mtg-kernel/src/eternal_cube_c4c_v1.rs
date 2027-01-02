@@ -582,10 +582,17 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             .count();
         total += i128::try_from(count).unwrap_or(0);
     }
-    if animated
-        && active_named(state, object, IRON_MAN_ARMOR)
-        && crate::continuous_characteristics_v1::animation(state, object).is_some()
-    {
+    // The animation grants the bonus at the same time as flying. A copy
+    // can change the printed abilities without changing either grant.
+    if crate::continuous_characteristics_v1::own_animation(live).is_some_and(
+        |(source, _, timestamp)| {
+            source.name == IRON_MAN_ARMOR
+                && crate::continuous_characteristics_v1::animation(state, object).is_some()
+                && crate::continuous_characteristics_v1::granted_ability_survives(
+                    state, object, timestamp,
+                )
+        },
+    ) {
         let count = controlled(state, live.controller)
             .into_iter()
             .filter(|&permanent| {

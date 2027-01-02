@@ -7498,10 +7498,40 @@ fn generic_mana_cost(generic: u8) -> Cost {
     }
 }
 
+/// Whether `payer` made `object` a target of `spell`, as the history says.
+/// Misdirection and Commandeer (Eternal only) can give a spell other targets
+/// while the ward trigger waits, and ward still counters that spell (#1346).
+fn ward_spell_had_target_v1(
+    state: &GameState,
+    spell: &StackItem,
+    object: ObjectId,
+    generation: u32,
+    payer: PlayerId,
+) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && spell.kind == crate::state::StackItemKind::Spell
+        && state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::Targeted])
+            .any(|(_, entry)| {
+                *entry
+                    == event::CommittedEvent::Targeted {
+                        target: object,
+                        target_zone_change_count: generation,
+                        targeting_stack_item: spell.v4.stack_item_id,
+                        targeting_controller: payer,
+                    }
+            })
+}
+
 /// Revalidates every Ward binding from immutable target provenance through
 /// the exact targeter stack id. `allow_absent` is used only before a later
 /// Ward trigger begins resolving, where an earlier Ward may already have
 /// countered the shared targeter.
+///
+/// `player` pays: "that player" is the opponent who controlled the spell when
+/// it became that target (CR 702.21a). Commandeer doesn't change who it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_ward_targeter_provenance(
     state: &GameState,
@@ -7521,7 +7551,7 @@ pub(crate) fn validate_ward_targeter_provenance(
         controller: target_controller,
         zone: Zone::Battlefield,
         zone_change_count,
-        spell_copy_origin: None,
+        ..
     } = ward_target
     else {
         return Err("Ward lost its battlefield-permanent target contract".to_string());
@@ -7552,6 +7582,9 @@ pub(crate) fn validate_ward_targeter_provenance(
     {
         return Err("Ward source incarnation metadata is inconsistent".to_string());
     }
+    if !crate::engine::ward_copy_record_holds(state, ward_target, targeting_stack_item) {
+        return Err("Ward source is not the copied spell that its record names".to_string());
+    }
 
     let matches = state
         .stack
@@ -7565,12 +7598,17 @@ pub(crate) fn validate_ward_targeter_provenance(
         [item] => item.clone(),
         _ => return Err("the Ward-bound stack incarnation is duplicated".to_string()),
     };
-    if item.controller != player || player == ward_controller {
+    if player == ward_controller
+        || (item.controller != player
+            && crate::eternal_vintage_e7b_v1::spell_caster(state, &item).is_none())
+    {
         return Err("the Ward payer/controller binding changed".to_string());
     }
     crate::engine::validated_stack_item_target_spec(&item, state)
         .map_err(|error| format!("Ward targeter has invalid stack provenance: {error}"))?;
-    if !item.v4.target_contracts.contains(&ward_target) {
+    if !item.v4.target_contracts.contains(&ward_target)
+        && !ward_spell_had_target_v1(state, &item, ward_source, zone_change_count, player)
+    {
         return Err(
             "the Ward-bound stack item no longer carries its triggering target".to_string(),
         );
@@ -7664,18 +7702,12 @@ pub(crate) fn validated_ward_observation_targeter(
         return Ok(None);
     };
     crate::engine::validated_stack_item_target_spec(trigger, state)?;
-    let payer = state
-        .stack
-        .iter()
-        .find(|item| item.v4.stack_item_id == *targeting_stack_item)
-        .map(|item| item.controller)
-        .unwrap_or(trigger.controller.opponent());
     Ok(validate_counter_unless_pays_generic(
         state,
         *ward_target,
         trigger.controller,
         *targeting_stack_item,
-        payer,
+        trigger.controller.opponent(),
         *generic,
         true,
         false,
@@ -7697,18 +7729,12 @@ pub(crate) fn validated_life_ward_observation_targeter(
         return Ok(None);
     };
     crate::engine::validated_stack_item_target_spec(trigger, state)?;
-    let payer = state
-        .stack
-        .iter()
-        .find(|item| item.v4.stack_item_id == *targeting_stack_item)
-        .map(|item| item.controller)
-        .unwrap_or(trigger.controller.opponent());
     Ok(validate_counter_unless_pays_life(
         state,
         *ward_target,
         trigger.controller,
         *targeting_stack_item,
-        payer,
+        trigger.controller.opponent(),
         *life,
         true,
         false,
@@ -7987,7 +8013,7 @@ fn validate_counter_target_unless_pays_binding(
         .ok_or("counter-unless-pay target object no longer exists")?;
     if live.card_def != card_def
         || live.owner != owner
-        || live.controller != controller
+        || live.controller != player
         || live.zone != Zone::Stack
         || live.zone_change_count != zone_change_count
         || live.spell_copy_origin != spell_copy_origin
@@ -8006,11 +8032,14 @@ fn validate_counter_target_unless_pays_binding(
             matches.len()
         ));
     };
+    // The spell's controller now pays (CR 608.2h). The target names the one it
+    // had before, if Commandeer has changed it since (#1346).
     if item.v4.stack_item_id == pending.resolving_item.v4.stack_item_id
         || item.kind != crate::state::StackItemKind::Spell
         || item.source != object
         || item.controller != player
-        || controller != player
+        || (controller != player
+            && crate::eternal_vintage_e7b_v1::spell_caster(state, item).is_none())
     {
         return Err("counter-unless-pay target/controller binding changed".to_string());
     }
@@ -8023,7 +8052,7 @@ fn validate_counter_target_unless_pays_binding(
     if source.source != object
         || source.card_def != card_def
         || source.owner != owner
-        || source.controller != controller
+        || source.controller != player
         || source.zone != Zone::Stack
         || source.zone_change_count != zone_change_count
         || source.spell_copy_origin != spell_copy_origin
@@ -11759,6 +11788,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     alesha_optional_v1::validate_continuation(state, pending)?;
     crate::frenzied_goblin_v1::validate_continuation(state, pending)?;
     validate_answered_choice_guard(state, pending)?;
+    crate::eternal_cards_v1::e3::validate_answered_cast(state, pending)?;
     nonland_copy_v1::validate_boundary(state, pending)?;
     #[cfg(feature = "eternal-fixtures")]
     if let Some((
@@ -12173,11 +12203,13 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                 EffectTargetSelectionPurpose::CopyTarget { choice } => {
                     let view = standard_copy::staging_view(state, pending)?;
                     standard_copy::validate(&view, pending, choice)?;
-                    let mut all = selected.clone();
-                    all.extend(legal.iter().cloned());
                     let expected = standard_copy::candidates(&view, pending, choice)?;
-                    if all.len() != expected.len()
-                        || !all.iter().all(|x| expected.contains(x))
+                    // `stage` asks only while a target is missing, and the
+                    // first answer completes the prompt, so a waiting one has
+                    // a target to fill and nothing selected.
+                    if choice.targets.len() >= choice.spell.targets.len()
+                        || !selected.is_empty()
+                        || !standard_copy::same_candidates(legal, &expected)
                         || *chooser != pending.ctx.controller
                         || *path != choice.path
                         || *ordered
@@ -13623,6 +13655,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
             EffectOptionChoicePurpose::Generic => {
                 for option in options {
                     validate_resumable_program(option)?;
+                    crate::eternal_cards_v1::e3::validate_offered_cast(state, pending, option)?;
                 }
             }
             EffectOptionChoicePurpose::ChooseTextColorWordV1 { stage, from } => {
@@ -14617,6 +14650,22 @@ fn shuffle_after_search_move(
         crate::step_bound_v1::carry_staged_work_v1(state, staged);
     }
     shuffled.map_err(|error| error.to_string())
+}
+
+/// Puts the +1/+1 counter of an explore on `explorer`, which `player` controls.
+fn explore_counter_v1(
+    state: &mut GameState,
+    explorer: ObjectId,
+    player: PlayerId,
+) -> Result<(), String> {
+    if crate::doubling_season_v48::requires_successor(state) {
+        return event::add_plus_one_counters(state, explorer, player, 1);
+    }
+    let counters = &mut state.objects.get_mut(explorer).counters.plus1_plus1;
+    *counters = counters
+        .checked_add(1)
+        .ok_or("Explore +1/+1 counter overflow")?;
+    Ok(())
 }
 
 fn drive_resumable_in_departure_scope_v1(
@@ -16466,16 +16515,20 @@ fn drive_resumable_in_departure_scope_v1(
                         return Err("land-untap frame metadata changed".into());
                     }
                     let candidates = tapped_land_bindings(state);
-                    let mut seen = Vec::new();
+                    let mut lands = Vec::new();
                     for binding in objects {
                         validate_effect_object_binding(state, binding)?;
-                        if !candidates.contains(&binding) || seen.contains(&binding.object) {
+                        if !candidates.contains(&binding) || lands.contains(&binding.object) {
                             return Err(
                                 "land-untap frame contains a stale or duplicate land".into()
                             );
                         }
-                        seen.push(binding.object);
-                        crate::engine::attempt_untap(state, binding.object);
+                        lands.push(binding.object);
+                    }
+                    // Only once all of them are checked, so that a refused
+                    // answer untaps nothing.
+                    for land in lands {
+                        crate::engine::attempt_untap(state, land);
                     }
                 }
                 EffectFrame::LinkedExileChosenHandCard {
@@ -17532,26 +17585,22 @@ fn drive_resumable_in_departure_scope_v1(
                 if continuation.ctx.source != ward_source || !path.is_empty() {
                     return Err("Ward effect no longer matches its root trigger".into());
                 }
-                let Some(bound) = validate_counter_unless_pays_generic(
+                let player = continuation.ctx.controller.opponent();
+                if validate_counter_unless_pays_generic(
                     state,
                     ward_target,
                     continuation.ctx.controller,
                     targeting_stack_item,
-                    state
-                        .stack
-                        .iter()
-                        .find(|item| item.v4.stack_item_id == targeting_stack_item)
-                        .map(|item| item.controller)
-                        .unwrap_or(continuation.ctx.controller.opponent()),
+                    player,
                     generic,
                     true,
                     false,
                 )?
-                else {
+                .is_none()
+                {
                     // Another Ward trigger already countered this targeter.
                     continue;
-                };
-                let player = bound.controller;
+                }
                 if crate::mana::can_pay(&generic_mana_cost(generic), 0, player, state).is_none() {
                     crate::engine::counter_stack_item_by_id(state, targeting_stack_item)?
                         .ok_or("the unpayable Ward binding disappeared during resolution")?;
@@ -17599,26 +17648,22 @@ fn drive_resumable_in_departure_scope_v1(
                 if continuation.ctx.source != ward_source || !path.is_empty() {
                     return Err("Ward effect no longer matches its root trigger".into());
                 }
-                let Some(bound) = validate_counter_unless_pays_life(
+                let player = continuation.ctx.controller.opponent();
+                if validate_counter_unless_pays_life(
                     state,
                     ward_target,
                     continuation.ctx.controller,
                     targeting_stack_item,
-                    state
-                        .stack
-                        .iter()
-                        .find(|item| item.v4.stack_item_id == targeting_stack_item)
-                        .map(|item| item.controller)
-                        .unwrap_or(continuation.ctx.controller.opponent()),
+                    player,
                     life,
                     true,
                     false,
                 )?
-                else {
+                .is_none()
+                {
                     // Another Ward trigger already countered this targeter.
                     continue;
-                };
-                let player = bound.controller;
+                }
                 if !crate::mana::life_payment_affordable(
                     i32::from(life),
                     state.players[player.index()].life,
@@ -18782,8 +18827,22 @@ fn drive_resumable_in_departure_scope_v1(
                             && live.zone_change_count == contract.zone_change_count
                     }
                 };
-                let player = continuation.ctx.controller;
+                // The exploring permanent's controller reveals and chooses
+                // (701.44a), even if another player controls the ability.
+                let player = if explorer_on_battlefield {
+                    state.objects.get(target).controller
+                } else {
+                    continuation.ctx.controller
+                };
                 let Some(top) = bind_library_top(state, player, 1).into_iter().next() else {
+                    // A creature that another player took explores for them,
+                    // and their library may be empty. No land is revealed, so
+                    // it gets its counter (701.44a), whatever lies on top of
+                    // the other library (#1735). One that explores for the
+                    // ability's own controller still gets none (#1772).
+                    if explorer_on_battlefield && player != continuation.ctx.controller {
+                        explore_counter_v1(state, target, player)?;
+                    }
                     continue;
                 };
                 // spellbench-public-reveal: public reveal to both players.
@@ -18802,12 +18861,7 @@ fn drive_resumable_in_departure_scope_v1(
                     continue;
                 }
                 if explorer_on_battlefield {
-                    if crate::doubling_season_v48::requires_successor(state) {
-                        event::add_plus_one_counters(state, target, player, 1)?;
-                    } else {
-                        let counters = &mut state.objects.get_mut(target).counters.plus1_plus1;
-                        *counters = counters.checked_add(1).ok_or("Explore +1/+1 counter overflow")?;
-                    }
+                    explore_counter_v1(state, target, player)?;
                 }
                 let canonical_path = path.clone();
                 continuation.choice = Some(PendingEffectChoice::ChooseOption {
@@ -20929,6 +20983,158 @@ pub(crate) fn battlefield_exile_until_source_leaves(card_def: u16) -> bool {
     )
 }
 
+/// Whether `record` returns an Aura card that must enter attached (303.4f).
+/// Banishing Light and Pinnacle Starcage return their cards through
+/// `linked_aura_operation_v1`. An Aura that enchants a player has no host
+/// rule here and returns as before.
+fn returns_attached_aura(state: &GameState, record: &LinkedExileRecordV4) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && battlefield_exile_until_source_leaves(record.source.card_def)
+        && !crate::linked_aura_operation_v1::batched_return_source(record.source.card_def)
+        && state.objects.try_get(record.exiled).is_some_and(|live| {
+            let def = &crate::card_def::CARD_DEFS[live.card_def as usize];
+            live.zone == Zone::Exile
+                && live.zone_change_count == record.exiled_zone_change_count
+                && !live.v4.is_token
+                && (def.attachment.is_some() || crate::standard_cards_v1::is_aura(def))
+        })
+}
+
+/// What the exiled Aura card `aura` could enchant as it enters under its
+/// owner's control. It targets nothing (303.4f), so hexproof and ward don't
+/// matter. Permanents that return at the same time are left out. Animate
+/// Dead enchants a creature card in a graveyard.
+fn exiled_aura_entry_hosts(state: &GameState, aura: ObjectId) -> Vec<EffectObjectBinding> {
+    let live = state.objects.get(aura);
+    let def = &crate::card_def::CARD_DEFS[live.card_def as usize];
+    let bind = |object: ObjectId| {
+        let live = state.objects.get(object);
+        EffectObjectBinding {
+            object,
+            expected_zone: live.zone,
+            expected_zone_change_count: live.zone_change_count,
+        }
+    };
+    if def.name == "Animate Dead" {
+        return state
+            .players
+            .iter()
+            .flat_map(|seat| seat.graveyard.iter().copied())
+            .filter(|&card| {
+                crate::eternal_legacy_e7a_v1::graveyard_target_matches(
+                    crate::standard_cards_v1::StandardTargetV1::CreatureCardInAGraveyardV1,
+                    live.owner,
+                    card,
+                    state,
+                )
+            })
+            .map(bind)
+            .collect();
+    }
+    let hosts: Vec<EffectObjectBinding> = if def.attachment.is_some() {
+        exiled_aura_hosts(state, bind(aura)).unwrap_or_default()
+    } else {
+        state
+            .objects
+            .iter()
+            .map(|(host, _)| host)
+            .filter(|&host| {
+                crate::standard_cards_v1::aura_host_legal(def, live.owner, host, state)
+                    == Some(true)
+                    && !crate::eternal_pauper_e6b_v1::protection_removes_attachment(
+                        state, aura, host,
+                    )
+            })
+            .map(bind)
+            .collect()
+    };
+    let colors = crate::engine::object_color_mask(state, aura);
+    hosts
+        .into_iter()
+        .filter(|host| {
+            !crate::eternal_premodern_p3d_v1::just_returned(state, host.object)
+                && !crate::progenitus_v1::attachment_forbidden(state, aura, host.object)
+                && !crate::controlled_creature_grants_v1::protects_from_colors(
+                    state,
+                    host.object,
+                    colors,
+                )
+        })
+        .collect()
+}
+
+/// Whether the owner of this Aura chooses something as it enters, such as a
+/// color for Utopia Sprawl. Its spell offers that choice as it resolves.
+fn aura_entry_asks(card_def: u16) -> bool {
+    let def = &crate::card_def::CARD_DEFS[usize::from(card_def)];
+    matches!((def.spell_effect)(), Some(EffectOp::Choice { .. }))
+}
+
+/// Returns Aura cards whose "until this leaves" source left. They enter at
+/// the same time, so each one's hosts are read before any of them moves.
+/// With nothing to enchant the card stays in exile (303.4g), and no
+/// permanent holds it there any more. With one host it enters attached to
+/// it. With more its owner should choose (303.4f), and some Auras need a
+/// color as they enter. Neither question is asked yet, so such an Aura still
+/// enters unattached.
+pub(crate) fn return_exiled_auras(
+    state: &mut GameState,
+    records: &[LinkedExileRecordV4],
+) -> crate::step_bound_v1::ChargeV1 {
+    if state.engine.halted.is_some() {
+        return Ok(());
+    }
+    let returns = records
+        .iter()
+        .filter(|record| returns_attached_aura(state, record))
+        .map(|record| (record.exiled, exiled_aura_entry_hosts(state, record.exiled)))
+        .collect::<Vec<_>>();
+    for (aura, hosts) in returns {
+        if hosts.is_empty() {
+            state.objects.get_mut(aura).v4.exiled_by = None;
+            continue;
+        }
+        event::try_propose_and_commit(
+            state,
+            event::ProposedEvent::zone_change_preserving_known_identity(aura, Zone::Battlefield),
+        )?;
+        let live = state.objects.get(aura);
+        let (zone, incarnation) = (live.zone, live.zone_change_count);
+        let &[host] = hosts.as_slice() else {
+            continue;
+        };
+        if zone != Zone::Battlefield || aura_entry_asks(live.card_def) {
+            continue;
+        }
+        if host.expected_zone == Zone::Graveyard {
+            crate::eternal_legacy_e7a_v1::bind_animate_dead_entry(
+                state,
+                aura,
+                ObjectLinkV4 {
+                    object: host.object,
+                    zone_change_count: host.expected_zone_change_count,
+                },
+            );
+            continue;
+        }
+        let attached = state.attach_object_exact(
+            aura,
+            incarnation,
+            host.object,
+            host.expected_zone_change_count,
+        );
+        crossed_v1(state)?;
+        if attached.is_err() {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                aura,
+            ));
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// Returns the card an "until this leaves" source exiled once that exact
 /// battlefield incarnation (`left_zone_change_count`) has left. Called from
 /// the zone-change commit, so the return happens immediately rather than
@@ -20954,6 +21160,7 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
             &[(source, left_zone_change_count)],
         )?;
     }
+    let mut auras = Vec::new();
     loop {
         crate::step_bound_v1::crossed_v1(state)?;
         let position = state.engine.linked_exile_records.iter().position(|record| {
@@ -20966,6 +21173,10 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
         });
         let Some(position) = position else { break };
         let record = state.engine.linked_exile_records.remove(position);
+        if returns_attached_aura(state, &record) {
+            auras.push(record);
+            continue;
+        }
         let return_start = state.engine.event_history.len();
         let mut no_return_reason = None;
         if crate::banishing_light_v1::owns_definition(record.source.card_def) {
@@ -21062,8 +21273,19 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
                 event::ProposedEvent::zone_change_preserving_known_identity(record.exiled, to),
             );
             crate::step_bound_v1::crossed_v1(state)?;
+            if cfg!(feature = "eternal-fixtures")
+                && state.objects.get(record.exiled).zone == Zone::Battlefield
+            {
+                crate::eternal_premodern_p3d_v1::note_returned(state, record.exiled);
+            }
         }
         crate::banishing_light_v1::record_expiry(state, record, return_start, no_return_reason);
+    }
+    if !auras.is_empty() && !crate::eternal_premodern_p3d_v1::defer_returning_auras(state, &auras) {
+        return_exiled_auras(state, &auras)?;
+    }
+    if cfg!(feature = "eternal-fixtures") {
+        crate::eternal_premodern_p3d_v1::forget_returned(state);
     }
     Ok(())
 }
@@ -21110,7 +21332,7 @@ fn tapped_land_bindings(state: &GameState) -> Vec<EffectObjectBinding> {
         .filter_map(|(object, live)| {
             (live.zone == Zone::Battlefield
                 && live.tapped
-                && crate::card_def::CARD_DEFS[live.card_def as usize].has_type(CardType::Land))
+                && crate::engine::object_has_type(state, object, CardType::Land))
             .then_some(EffectObjectBinding {
                 object,
                 expected_zone: Zone::Battlefield,
@@ -23714,10 +23936,7 @@ fn execute_in_departure_scope_v1(
         EffectOp::GainLifeEqualToPaidCostManaValue { player } => {
             let player = ctx.resolve_player(*player, state);
             let amount = ctx.paid_cost_refs.iter().try_fold(0_i32, |total, paid| {
-                let mana_value = crate::card_def::CARD_DEFS
-                    .get(paid.card_def as usize)
-                    .map(|def| i32::from(def.mana_value))?;
-                total.checked_add(mana_value)
+                total.checked_add(i32::from(paid.mana_value()?))
             });
             let Some(amount) = amount else {
                 state.engine.halted = Some((
@@ -23960,7 +24179,10 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             let attached = link.object;
-            event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
+            // As in `TapObject`, a tapped creature can't become tapped again.
+            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(attached).tapped) {
+                event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
+            }
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Bind the Monster power");
             let amount = crate::engine::effective_power(state, attached).max(0);
@@ -25303,8 +25525,17 @@ fn execute_in_departure_scope_v1(
             {
                 return Ok(());
             }
+            // A target that is already tapped can't become tapped again. Any
+            // later part of the effect, such as a stun counter, still happens.
+            // This applies to every card in an `eternal-fixtures` build,
+            // including the Standard, Pauper and Limited cards it contains.
+            // Builds without that feature keep the extra tap event.
+            let targeted = matches!(object, ObjectRef::Target(_));
             let object = ctx.resolve_object(*object);
-            event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            if !(cfg!(feature = "eternal-fixtures") && targeted && state.objects.get(object).tapped)
+            {
+                event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            }
         }
         EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index } => {
             let Ok(()) = temporary_control_v1::gain_control(ctx, usize::from(*target_index), state)
@@ -25340,8 +25571,14 @@ fn execute_in_departure_scope_v1(
             }
             #[cfg(feature = "eternal-fixtures")]
             let source_card_def = source.card_def;
+            // When a temporary copy animates itself, cleanup restores its
+            // previous card before checking the animation's duration.
+            let origin = crate::eternal_cube_c8b_v1::has_saheeli_copy(state, ctx.source)
+                .then_some(source.card_def);
             let timestamp = crate::engine::next_timestamp(state);
-            state.objects.get_mut(ctx.source).v4.animation_timestamp = Some(timestamp);
+            let live = state.objects.get_mut(ctx.source);
+            live.v4.animation_timestamp = Some(timestamp);
+            live.v4.animation_source_v1 = origin;
             #[cfg(feature = "eternal-fixtures")]
             if let Some(stack_item) = ctx.stack_item_id {
                 if crate::copy_entry_v1::record_land_animated(
@@ -27172,6 +27409,23 @@ fn execute_in_departure_scope_v1(
                 ctx.source,
                 event::ProposedEvent::zone_change(ctx.source, Zone::Exile),
             )?;
+            // Only the card that the Saga became in exile returns (400.7j). A
+            // copy is its own card again there, and it returns if its back face
+            // is a permanent (712.11a, 712.11b). A token can't come back (111.8).
+            // If an older save takes the card for another one after two copies,
+            // the return does what it did before #1652.
+            let card = state.objects.get(ctx.source);
+            let can_return =
+                crate::standard_cards_v1::copies_leave_its_card_open(state, ctx.source)
+                    || event::battlefield_back_face_v1(card.card_def).is_some();
+            if card.v4.is_token
+                || card.zone != Zone::Exile
+                || !state.exile.contains(&ctx.source)
+                || card.zone_change_count != source_contract.zone_change_count + 1
+                || !can_return
+            {
+                return Ok(());
+            }
             try_commit_resolving_event_v1(
                 state,
                 ctx.source,
@@ -27349,7 +27603,10 @@ fn execute_in_departure_scope_v1(
                 ));
                 return Ok(());
             };
-            if !definition.has_type(CardType::Creature) {
+            // A revealed card must be a creature card. On the battlefield
+            // the cost was checked against its types at payment (CR 601.2h),
+            // which can include Creature only through an animation effect.
+            if reference.zone != Zone::Battlefield && !definition.has_type(CardType::Creature) {
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     ctx.source,

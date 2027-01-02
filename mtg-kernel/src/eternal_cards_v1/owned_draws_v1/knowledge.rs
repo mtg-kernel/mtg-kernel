@@ -1,4 +1,5 @@
 //! The paid physical Accumulated Knowledge spell owns two sequential instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     completed_attempts, has_started, record, start_instruction, InstructionV1,
     JournalV1 as DrawJournal, SourceV1, StartedV1,
@@ -131,6 +132,54 @@ fn matches_controller_binding(
     prior.controller = historical.controller;
     prior.v4.source_contract = Some(historical);
     digest(&prior) == Some(stack_sha256)
+}
+
+/// `binding` reads the payment and every rebind of a waiting row, each with
+/// the row's controller at that time.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Rebound};
+    let (Paid {
+        item,
+        source: before,
+        stack_sha256: stored,
+    }
+    | Rebound {
+        item,
+        source: before,
+        stack_sha256: stored,
+        ..
+    }) = row
+    else {
+        return Ok(());
+    };
+    let (Paid {
+        source,
+        stack_sha256,
+        ..
+    }
+    | Rebound {
+        source,
+        stack_sha256,
+        ..
+    }) = new
+    else {
+        return Err("an export changed a Knowledge entry".into());
+    };
+    let hash = |row: &StackItem, source: StackSourceContractV4| {
+        let mut row = row.clone();
+        row.controller = source.controller;
+        row.v4.source_contract = Some(source);
+        digest(&row)
+    };
+    *stack_sha256 = match worlds.waiting(*item) {
+        Some([native, out]) => rebuilt(*stored, [hash(native, *before), hash(out, *source)])?,
+        None => [0; 32],
+    };
+    Ok(())
 }
 
 fn binding(

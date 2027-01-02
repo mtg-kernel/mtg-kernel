@@ -328,11 +328,14 @@ pub struct ObjectStateV4 {
     /// enchantment" (not a creature). Every zone change clears it.
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub enduring_enchantment_v1: bool,
-    /// Timestamp of the ability that made this incarnation its
-    /// `CardDef::animation` creature (Mishra's Foundry). Cleared at cleanup
-    /// (every animation lasts until end of turn) and by every zone change.
+    /// Timestamp of the animation from this incarnation's own ability.
+    /// Cleared when that effect expires or the permanent changes zones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_timestamp: Option<u64>,
+    /// The animation's printing when Saheeli can change the card it shows.
+    /// Older saves without it keep using the displayed card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_source_v1: Option<u16>,
     /// Latest layer-7b base setting until cleanup, kept on this incarnation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_base_pt_v1: Option<(i16, i16, u64)>,
@@ -433,6 +436,10 @@ impl Hash for ObjectStateV4 {
             "animation_timestamp/v1".hash(state);
             timestamp.hash(state);
         }
+        if let Some(source) = self.animation_source_v1 {
+            "animation_source/v1".hash(state);
+            source.hash(state);
+        }
         if let Some(upgrade) = &self.creature_upgrade {
             "creature_upgrade/v1".hash(state);
             upgrade.hash(state);
@@ -519,6 +526,7 @@ impl ObjectStateV4 {
             time_counters_v1: 0,
             enduring_enchantment_v1: false,
             animation_timestamp: None,
+            animation_source_v1: None,
             temporary_base_pt_v1: None,
             creature_upgrade: None,
             skrelv_grants_v1: None,
@@ -1247,6 +1255,66 @@ pub struct PaidCostRefV4 {
     /// Other costs leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_lki: Option<i32>,
+    /// Set if this permanent was face down as this cost exiled it from the
+    /// battlefield, or sacrificed it for a spell or ability that reads a paid
+    /// mana value. It had no name and mana value 0 (708.2a), which the card it
+    /// became doesn't show. A sacrifice for anything else leaves this unset.
+    #[serde(default, skip_serializing_if = "FaceDownPaidV1::is_empty")]
+    pub face_down_v1: FaceDownPaidV1,
+    /// What this permanent was as this cost sacrificed it, for a spell or
+    /// ability that reads a paid mana value. Set only if it was face up and its
+    /// card says anything else: a copy is its own card again by now.
+    #[serde(default, skip_serializing_if = "PaidPermanentV1::is_empty")]
+    pub permanent_v1: PaidPermanentV1,
+}
+
+/// Whether a permanent that a cost exiled, or sacrificed for a reader of its
+/// mana value, was face down as it left the battlefield. `false` writes neither
+/// serialized bytes nor a hash domain, so every other payment keeps both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FaceDownPaidV1(pub(crate) bool);
+
+impl FaceDownPaidV1 {
+    pub fn is_empty(&self) -> bool {
+        !self.0
+    }
+}
+
+impl Hash for FaceDownPaidV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if self.0 {
+            b"face-down-paid/v1".hash(state);
+        }
+    }
+}
+
+/// What a sacrificed permanent last was on the battlefield (608.2h), where both
+/// players saw it. Empty writes neither serialized bytes nor a hash domain, so
+/// every other payment keeps both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PaidPermanentV1(pub(crate) Option<PaidCharacteristicsV1>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaidCharacteristicsV1 {
+    pub(crate) mana_value: u16,
+    pub(crate) artifact: bool,
+}
+
+impl PaidPermanentV1 {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Hash for PaidPermanentV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(last) = &self.0 {
+            b"paid-permanent/v1".hash(state);
+            last.hash(state);
+        }
+    }
 }
 
 /// Dynamic cast choices whose exact values must remain independently bound
@@ -3338,11 +3406,35 @@ impl PaidCostRefV4 {
             zone_change_count: object.zone_change_count,
             visible_to_mask,
             power_lki: None,
+            face_down_v1: FaceDownPaidV1::default(),
+            permanent_v1: PaidPermanentV1::default(),
         }
     }
 
     pub fn visible_to(self, observer: PlayerId) -> bool {
         self.visible_to_mask & (1 << observer.index()) != 0
+    }
+
+    /// The mana value this object had as it paid the cost: 0 for a face-down
+    /// permanent (708.2a), then what the payment says of the permanent,
+    /// otherwise the recorded card's. `None` if the catalog doesn't have that
+    /// card.
+    pub(crate) fn mana_value(self) -> Option<u16> {
+        let card = self.card_characteristics()?;
+        Some(if self.face_down_v1.is_empty() {
+            self.permanent_v1.0.unwrap_or(card).mana_value
+        } else {
+            0
+        })
+    }
+
+    /// What the recorded card is by itself.
+    pub(crate) fn card_characteristics(self) -> Option<PaidCharacteristicsV1> {
+        let def = crate::card_def::CARD_DEFS.get(usize::from(self.card_def))?;
+        Some(PaidCharacteristicsV1 {
+            mana_value: def.mana_value,
+            artifact: def.has_type(crate::card_def::CardType::Artifact),
+        })
     }
 }
 

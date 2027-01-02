@@ -293,6 +293,21 @@ fn taxed_tap_payment(
     output: ManaColor,
     printed: bool,
 ) -> Result<Option<mana::PaymentPlan>, &'static str> {
+    tap_tax_payment(state, player, source, || {
+        let mut incoming = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed);
+        incoming[output.pool_index()] += 1;
+        incoming
+    })
+}
+
+/// The same tax for a tap that adds `incoming` to the ordinary pool, its
+/// triggers included. The payment leaves room for all of it.
+fn tap_tax_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    incoming: impl FnOnce() -> [usize; 6],
+) -> Result<Option<mana::PaymentPlan>, &'static str> {
     // Quote the same tap-only cost as an immediate creature mana ability.
     // This includes Gloom and Gadgeteer, and exempts Peacekeeper and Zirda.
     let Some(cost) = activation_total_mana_cost_with_x(
@@ -306,8 +321,7 @@ fn taxed_tap_payment(
     ) else {
         return Ok(None);
     };
-    let mut incoming = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed);
-    incoming[output.pool_index()] += 1;
+    let incoming = incoming();
     let mut excluded = vec![source];
     let mut deferred = Vec::new();
     let mut retry = false;
@@ -358,6 +372,27 @@ fn taxed_tap_payment(
         }
         excluded.push(payer);
     }
+}
+
+/// The payment for a borrowed creature tap for `output` when other permanents
+/// add `bonus` to it, for example Badgermole Cub.
+pub(super) fn borrowed_tap_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    output: ManaColor,
+    bonus: [usize; 6],
+) -> Result<Option<mana::PaymentPlan>, &'static str> {
+    let mut incoming = bonus;
+    incoming[output.pool_index()] += 1;
+    let payment = tap_tax_payment(state, player, source, || incoming)?;
+    let pool = state.players[player.index()].mana_pool;
+    if payment.is_none()
+        && (0..6).any(|i| usize::from(pool[i]) + incoming[i] > usize::from(u8::MAX))
+    {
+        return Err("no room for the borrowed mana and its triggers");
+    }
+    Ok(payment)
 }
 
 /// None leaves the existing untaxed menu and its choice order intact.

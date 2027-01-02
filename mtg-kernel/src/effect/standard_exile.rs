@@ -836,18 +836,22 @@ pub(crate) fn batch_candidates(
     pending: &EffectContinuation,
     choice: &ExileBatchChoice,
 ) -> Vec<EffectObjectBinding> {
+    let mut hits = choice.scans.iter().filter_map(|scan| scan.hit);
+    if hits.all(|card| choice.cast.contains(&card)) {
+        return Vec::new();
+    }
+    // The offer and the check of the open choice must see the same stack.
+    let scene = crate::engine::with_resolving_parent(state, &pending.resolving_item);
+    let state: &GameState = &scene;
     choice
         .scans
         .iter()
         .filter_map(|scan| scan.hit)
         .filter(|card| {
+            let player = pending.ctx.controller;
             !choice.cast.contains(card)
-                && crate::engine::can_cast_exiled_without_mana(
-                    state,
-                    pending.ctx.controller,
-                    *card,
-                    None,
-                )
+                && !crate::engine::needs_a_land_side_to_cast_v1(state, player, card.object)
+                && crate::engine::can_cast_exiled_without_mana(state, player, *card, None)
         })
         .collect()
 }

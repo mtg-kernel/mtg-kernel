@@ -348,14 +348,7 @@ fn form(state: &GameState, id: ObjectId) -> Result<FormV53, RlContractError> {
         .map_err(error)?;
     let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, id);
     let removed = crate::continuous_characteristics_v1::removal_timestamp(state, id).is_some();
-    let keyword_bits = (0..u32::BITS).fold(0, |bits, bit| {
-        let keyword = Keywords(1_u32 << bit);
-        if crate::engine::has_effective_keyword(state, id, keyword) {
-            bits | keyword.0
-        } else {
-            bits
-        }
-    });
+    let keyword_bits = crate::engine::effective_keywords(state, id, Keywords(u32::MAX)).0;
     Ok(FormV53 {
         names: crate::engine::effective_names(state, id)
             .into_iter()
@@ -439,6 +432,13 @@ fn temporary_boosts(state: &GameState, id: ObjectId) -> Vec<TemporaryBoostV53> {
         .collect()
 }
 fn battlefield(
+    state: &GameState,
+    scope: crate::optional_trigger_public_v1::CounterScopeV61,
+) -> Result<[Vec<CardV53>; 2], RlContractError> {
+    crate::continuous_source_frame_v1::with_frame(state, || battlefield_unframed(state, scope))
+}
+// The body of the function above, run inside its source-list frame.
+fn battlefield_unframed(
     state: &GameState,
     scope: crate::optional_trigger_public_v1::CounterScopeV61,
 ) -> Result<[Vec<CardV53>; 2], RlContractError> {

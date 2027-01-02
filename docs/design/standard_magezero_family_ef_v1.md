@@ -45,7 +45,11 @@ its mana abilities are not summoning sick.
 The kernel announces targets before X. A creature is a legal target only
 if some payable X reaches its mana value, and X is then at least that
 mana value. The spell gains control of the target and, at X 5 or more,
-creates a token copy of it.
+creates a token copy of it. For a face-down target that token is a face-up
+2/2 creature without a name (708.2a). If the target is disguised, the token
+also has ward {2} (702.168a), and so has a copy of that token. The ward is
+only saved with the token, because its form has none. The Eternal catalogs
+don't copy a disguised creature yet: the game stops before a token exists.
 
 ## Rooms
 
@@ -174,6 +178,8 @@ copy has haste as part of the copy, recorded per exact incarnation and
 read by the keyword query, and a delayed "sacrifice it at the beginning of
 the next end step" trigger (603.7) fires from the next `BeginningEndStep`.
 The stack accepts that trigger only for a token Reflection created.
+A face-down creature, disguised or not, gives the same token as for Blue
+Sun's Twilight, with haste.
 
 ## Repurposing Bay
 

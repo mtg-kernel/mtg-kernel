@@ -48,6 +48,7 @@ use mtg_kernel::cube_read_plan_v1::{
 };
 #[path = "cube_pod_runner/worker.rs"]
 mod worker;
+use mtg_kernel::cube_seat_v1::HandRule;
 use mtg_kernel::cube_training_driver_v1::read_regular_file_v1;
 use mtg_kernel::cube_worker_liveness_v1::LIVENESS;
 use std::collections::BTreeMap;
@@ -418,7 +419,11 @@ fn run_worker_plan(args: &Args, loaded: &LoadedPool) -> Fallible<()> {
         &loaded.pool,
         &plan,
         &loaded.seats,
-        &SupervisedUniformPilot::new(Duration::from_secs(plan.caps.watchdog_seconds), false),
+        &SupervisedUniformPilot::new(
+            Duration::from_secs(plan.caps.watchdog_seconds),
+            false,
+            HandRule::Legacy,
+        ),
         &run_opts,
     )
     .map_err(|e| e.to_string())?;
@@ -673,7 +678,11 @@ fn run_cli(args: &Args) -> Fallible<()> {
         .ok_or("--pod-start + --pods overflows u64")?;
 
     write_training_run_record(pod_use, &namespace, &run, workers, caps, &run_record_path)?;
-    let pilot = SupervisedUniformPilot::new(Duration::from_secs(watchdog_seconds), false);
+    let pilot = SupervisedUniformPilot::new(
+        Duration::from_secs(watchdog_seconds),
+        false,
+        HandRule::Legacy,
+    );
     let records = if pod_use == PodUse::Client {
         let mut out = Vec::with_capacity(pods as usize);
         for pod_index in pod_start..pod_end {
@@ -752,15 +761,11 @@ fn run_cli(args: &Args) -> Fallible<()> {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [flag, path, interval] if flag == worker::FLAG || flag == worker::TYPED_FLAG => interval
+        [flag, path, interval] if worker::uniform_worker(flag).is_some() => interval
             .parse::<u64>()
             .map_err(|error| format!("invalid heartbeat interval: {error}"))
             .and_then(|ms| {
-                worker::run_worker(
-                    PathBuf::from(path),
-                    Duration::from_millis(ms),
-                    flag == worker::TYPED_FLAG,
-                )
+                worker::run_worker(PathBuf::from(path), Duration::from_millis(ms), flag)
             }),
         _ => Args::parse(args).and_then(|args| run_cli(&args)),
     };

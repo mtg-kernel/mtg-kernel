@@ -454,12 +454,14 @@ pub(crate) fn granted_keywords(state: &GameState, object: ObjectId) -> Keywords 
 /// A permanent entering face down is a creature. Called from the two
 /// battlefield-entry sites of `event.rs` once the permanent is on the
 /// battlefield, so its current types decide (614.12): a Mycosynth Lattice
-/// makes it an artifact.
+/// makes it an artifact. `before` has who applied before a batch, if `object`
+/// enters in one.
 pub(crate) fn enters_tapped(
     state: &GameState,
     object: ObjectId,
     controller: PlayerId,
     face_down: bool,
+    before: Option<&crate::event::EntryTapSourcesV1>,
 ) -> bool {
     if !cfg!(feature = "eternal-fixtures") {
         return false;
@@ -470,5 +472,13 @@ pub(crate) fn enters_tapped(
     (face_down
         || crate::engine::object_has_type(state, object, CardType::Creature)
         || crate::engine::object_has_type(state, object, CardType::Artifact))
-        && controls_active(state, controller.opponent(), static_ids()[2], SPIDER_WOMAN)
+        && before.map_or_else(
+            || spider_woman_taps_for(state, controller),
+            |before| before.artifacts_and_creatures_of[controller.index()],
+        )
+}
+
+/// Whether an opponent of `player` controls a Spider-Woman now.
+pub(crate) fn spider_woman_taps_for(state: &GameState, player: PlayerId) -> bool {
+    controls_active(state, player.opponent(), static_ids()[2], SPIDER_WOMAN)
 }

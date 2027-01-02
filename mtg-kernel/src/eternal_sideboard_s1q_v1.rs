@@ -401,7 +401,17 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         links
             .iter()
             .copied()
-            .filter(|&link| link_live_in(state, link, Zone::Battlefield))
+            .filter(|&link| {
+                // Keep both facts through phasing (702.26d). A copy can
+                // have gained a different exhaust ability in the same stay.
+                link_live_in(state, link, Zone::Battlefield)
+                    || (crate::state::battlefield_incarnation_holds(state, link)
+                        && named(state, link.object, INVASION_SUBMERSIBLE)
+                        && !crate::standard_cards_v1::copies_leave_its_card_open(
+                            state,
+                            link.object,
+                        ))
+            })
             .collect::<Vec<_>>()
     };
     let exhausted = keep(&s1q.exhausted);

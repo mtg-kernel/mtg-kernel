@@ -844,7 +844,14 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         if effect == CreatureEffectV1::FloodpitsTapStun {
-            if crate::event::try_propose_and_commit(state, crate::event::ProposedEvent::tap(target))
+            // A tapped creature can't become tapped again (Eternal builds).
+            let already_tapped =
+                cfg!(feature = "eternal-fixtures") && state.objects.get(target).tapped;
+            if !already_tapped
+                && crate::event::try_propose_and_commit(
+                    state,
+                    crate::event::ProposedEvent::tap(target),
+                )
                 .is_err()
             {
                 return;

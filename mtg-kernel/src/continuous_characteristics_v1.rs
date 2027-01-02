@@ -1,6 +1,6 @@
 //! Exact attachments and timestamp ordering for creature-Aura overrides.
 
-use crate::card_def::{AttachmentDef, CreatureCharacteristicsOverrideDef, CARD_DEFS};
+use crate::card_def::{AttachmentDef, CardType, CreatureCharacteristicsOverrideDef, CARD_DEFS};
 use crate::ids::ObjectId;
 use crate::state::{GameState, ObjectLinkV4, Zone};
 
@@ -41,22 +41,83 @@ pub(crate) fn creature_override(
 }
 
 pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, true)
+    removal_timestamp_with(state, host, true, true)
 }
 
-/// Whether `host` currently has a creature ability-removal effect other than
-/// Dress Down (Aura override, Standard creature removal, or Oko Elk).
-#[cfg_attr(not(feature = "standard-magezero-fixtures"), allow(dead_code))]
-pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: ObjectId) -> bool {
-    #[cfg(feature = "popular-202612-fixtures")]
-    if crate::popular_w07_v1::removal_timestamp(state, host).is_some() {
-        return true;
+/// Dress Down: "Creatures lose all abilities." The timestamp of the latest one that
+/// took the abilities of `host`.
+pub(crate) fn dress_down_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    if state.objects.try_get(host)?.v4.face_down_v1.is_some() {
+        dress_down_over_face_down(state, host)
+    } else {
+        crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
     }
-    creature_override(state, host)
-        .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
-        || crate::standard_creatures_v1::removal_timestamp(state, host).is_some()
-        || (cfg!(feature = "eternal-fixtures")
-            && crate::eternal_e5a_v1::statics::removal_timestamp(state, host).is_some())
+}
+
+/// When a Dress Down took the abilities of the face-down permanent `host`. That is a
+/// 2/2 creature whatever its card is (708.2a), unless Swift Reconfiguration made it a
+/// Vehicle. So the answer never depends on the hidden card (#1506).
+///
+/// A Dress Down that lost its own ability, for example as Oko's Elk, takes none
+/// (613.8). If some are creatures, one that isn't takes the ability of those. If all
+/// are, the earliest takes the ability of the others.
+fn dress_down_over_face_down(state: &GameState, host: ObjectId) -> Option<u64> {
+    let live = state.objects.try_get(host)?;
+    if live.zone != Zone::Battlefield
+        || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+            state,
+            host,
+            CardType::Creature,
+        ) == Some(false)
+    {
+        return None;
+    }
+    let mut lasting: Option<u64> = None;
+    let mut animated: Option<u64> = None;
+    for &(link, timestamp) in &state.eternal_v1.as_ref()?.e7a.dress_downs {
+        let works = state.objects.try_get(link.object).is_some_and(|dress| {
+            dress.zone == Zone::Battlefield
+                && dress.zone_change_count == link.zone_change_count
+                && dress.v4.face_down_v1.is_none()
+                && CARD_DEFS
+                    .get(usize::from(dress.card_def))
+                    .is_some_and(|def| def.name == "Dress Down")
+        }) && granted_ability_removal_timestamp(state, link.object).is_none();
+        if !works {
+            continue;
+        }
+        if crate::engine::object_has_type(state, link.object, CardType::Creature) {
+            animated = Some(animated.map_or(timestamp, |other| other.min(timestamp)));
+        } else {
+            lasting = lasting.max(Some(timestamp));
+        }
+    }
+    lasting.or(animated)
+}
+
+/// Whether a ward that is later than Dress Down still counts for the face-down
+/// permanent `host` (613.7): its card isn't a creature card, and nothing else took its
+/// abilities. A hidden creature card has no such ward yet. That still tells the two
+/// apart and is left for #1719, because a ward that is new there would meet the open
+/// faults of every ward (#1346, #1604).
+pub(crate) fn keeps_wards_after_dress_down(state: &GameState, host: ObjectId) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && state.objects.try_get(host).is_some_and(|live| {
+            live.v4.face_down_v1.is_some()
+                && CARD_DEFS
+                    .get(usize::from(live.card_def))
+                    .is_some_and(|def| {
+                        !def.types_for_face(live.v4.face_index)
+                            .contains(&CardType::Creature)
+                    })
+        })
+        && crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+            state,
+            host,
+            CardType::Creature,
+        )
+        .is_none()
+        && removal_timestamp_with(state, host, true, false).is_none()
 }
 
 /// The latest effect that also removes abilities other effects granted
@@ -65,7 +126,7 @@ pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: Object
 /// only the abilities from its rules text and keeps granted ones, whatever
 /// the timestamps.
 pub(crate) fn granted_ability_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, false)
+    removal_timestamp_with(state, host, false, true)
 }
 
 /// Whether an ability granted to `host` by an effect with `timestamp` still
@@ -96,6 +157,7 @@ fn removal_timestamp_with(
     state: &GameState,
     host: ObjectId,
     land_type_setters: bool,
+    dress_down: bool,
 ) -> Option<u64> {
     let removals = creature_override(state, host)
         .filter(|(characteristics, _)| characteristics.loses_abilities)
@@ -109,9 +171,8 @@ fn removal_timestamp_with(
         } else {
             None
         })
-        .chain(if cfg!(feature = "eternal-fixtures") {
-            // Dress Down: "Creatures lose all abilities."
-            crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
+        .chain(if cfg!(feature = "eternal-fixtures") && dress_down {
+            dress_down_timestamp(state, host)
         } else {
             None
         })
@@ -347,54 +408,355 @@ pub(crate) fn granted_ability_survives(state: &GameState, host: ObjectId, timest
     granted_ability_removal_timestamp(state, host).is_none_or(|removed_at| timestamp > removed_at)
 }
 
-/// The keywords the active animation gives `id`. In the eternal build each
-/// is a layer-6 grant at the timestamp of the ability that applied the
-/// animation, so a later ability removal takes it away (613.7). "Can't be
-/// blocked this turn" (Creeping Tar Pit) is a rule effect of the resolved
-/// ability, not an ability: neither a removal nor an Aura creature override
-/// that replaces the animation takes it away. Other builds keep every
-/// keyword of the active animation.
+// ---- Ward from another permanent beside an ability removal ----------------------------
+
+/// When a permanent got the ability that gives other creatures ward.
+enum WardGrantStart {
+    /// At this timestamp.
+    At(u64),
+    /// Right after the event at this place in the game's history.
+    After(usize),
+}
+
+/// Whether `host` still has the ward that `source`, a permanent with its
+/// abilities, gives it. A later effect that removes all abilities of `host`
+/// takes the ward (613.7).
+///
+/// Compare the recorded removals with each grant separately. Keep the ward
+/// when the order is unknown, for example for some copies (#1541).
+pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: ObjectId) -> bool {
+    let Some(removed_at) = ward_removal_timestamp(state, host) else {
+        return true;
+    };
+    match ward_grant_start(state, source) {
+        Some(WardGrantStart::At(granted_at)) => removed_at <= granted_at,
+        Some(WardGrantStart::After(place)) => !surely_after(state, removed_at, place),
+        None => true,
+    }
+}
+
+/// The latest removal that reaches granted ward on this face-up permanent.
+/// Use the same live suppression links as for printed abilities. Phasing out
+/// retires both Tidebinder and Wasp links permanently (702.26f). Old saves
+/// can still contain a stale link or an out-of-order Elk timestamp.
+fn ward_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    let live = state
+        .objects
+        .try_get(host)
+        .filter(|live| live.zone == Zone::Battlefield && live.v4.face_down_v1.is_none())?;
+    let link = ObjectLinkV4 {
+        object: host,
+        zone_change_count: live.zone_change_count,
+    };
+    let latest = live
+        .attachments
+        .iter()
+        .filter(|&&aura| aura != host && removal_aura_applies(state, aura, link))
+        .filter_map(|&aura| state.objects.get(aura).v4.layer_timestamp)
+        .max()
+        .max(crate::standard_creatures_v1::removal_timestamp(state, host));
+    let Some(eternal) = state
+        .eternal_v1
+        .as_ref()
+        .filter(|_| cfg!(feature = "eternal-fixtures"))
+    else {
+        return latest;
+    };
+    let beastbinders = eternal
+        .s1e
+        .bound
+        .iter()
+        .filter(|bound| bound.host == link)
+        .map(|bound| bound.timestamp);
+    let is_creature =
+        crate::engine::object_has_type(state, host, crate::card_def::CardType::Creature);
+    let dress_downs = eternal
+        .e7a
+        .dress_downs
+        .iter()
+        .filter(|(dress, _)| is_creature && dress_down_applies(state, *dress))
+        .filter_map(|(dress, _)| state.objects.get(dress.object).v4.layer_timestamp);
+    beastbinders
+        .chain(dress_downs)
+        .chain(latest)
+        .chain(crate::eternal_cube_c7c_v1::removal_timestamp(state, host))
+        .chain(crate::eternal_e5a_v1::statics::removal_timestamp(
+            state, host,
+        ))
+        .max()
+}
+
+/// Whether `aura` is Unable to Scream or Witness Protection, is attached to
+/// `host`, and surely has been a working Aura since it was cast. One that was
+/// a creature should have gone to the graveyard (303.4d), but the game leaves
+/// it attached.
+fn removal_aura_applies(state: &GameState, aura: ObjectId, host: ObjectLinkV4) -> bool {
+    let Some(live) = state.objects.try_get(aura) else {
+        return false;
+    };
+    let Some(definition) = CARD_DEFS.get(usize::from(live.card_def)) else {
+        return false;
+    };
+    let removes = match definition.attachment {
+        Some(AttachmentDef::AuraCreatureOverride(characteristics)) => {
+            characteristics.loses_abilities
+        }
+        _ => {
+            cfg!(feature = "eternal-fixtures")
+                && definition.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
+        }
+    };
+    removes
+        && definition.is_executable()
+        && live.zone == Zone::Battlefield
+        && live.v4.attached_to == Some(host)
+        && works_untouched_since_cast(state, aura)
+}
+
+/// Whether `dress` is a Dress Down that surely takes the abilities of all
+/// creatures. One that is a creature itself can lose its ability to another
+/// (613.8b), so it isn't counted.
+fn dress_down_applies(state: &GameState, dress: ObjectLinkV4) -> bool {
+    on_battlefield(state, dress)
+        && CARD_DEFS
+            .get(usize::from(state.objects.get(dress.object).card_def))
+            .is_some_and(|definition| definition.name == "Dress Down")
+        && works_untouched_since_cast(state, dress.object)
+}
+
+/// Whether the enchantment `object` is face up, no creature and has its
+/// abilities, was cast, and has never been a target since it resolved.
+///
+/// Nothing enters together with a spell that resolves, so its timestamp has a
+/// sure place in the order (613.7m). And it was the same all that time: only
+/// effects with a target make an Aura a creature or take an enchantment's
+/// abilities, unless it is a creature.
+fn works_untouched_since_cast(state: &GameState, object: ObjectId) -> bool {
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    if !printed_abilities_active(state, object)
+        || crate::engine::object_has_type(state, object, crate::card_def::CardType::Creature)
+    {
+        return false;
+    }
+    let mut untouched = false;
+    let kinds = [K::ZoneChange, K::CreateToken, K::Targeted];
+    for (_, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+        match event {
+            E::ZoneChange {
+                object: entered,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *entered == object => untouched = *from == Zone::Stack,
+            E::CreateToken {
+                object: entered, ..
+            } if *entered == object => untouched = false,
+            E::Targeted {
+                target,
+                target_zone_change_count,
+                ..
+            } if *target == object && *target_zone_change_count == live.zone_change_count => {
+                untouched = false;
+            }
+            _ => {}
+        }
+    }
+    untouched
+}
+
+/// When `source` surely got the abilities it has now. `None` if the game
+/// doesn't know: it has no record of when an Assimilation Aegis, a Shifting
+/// Woodland or Curie made its copy.
+fn ward_grant_start(state: &GameState, source: ObjectId) -> Option<WardGrantStart> {
+    use crate::copy_entry_v1::ProvenanceV1 as P;
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let live = state.objects.try_get(source)?;
+    let entered_at = live.v4.layer_timestamp?;
+    let link = ObjectLinkV4 {
+        object: source,
+        zone_change_count: live.zone_change_count,
+    };
+    if crate::standard_cards_v1::active_aegis_copy(state, source)
+        || state
+            .eternal_v1
+            .as_ref()
+            .is_some_and(|eternal| eternal.e7a.copies.iter().any(|copy| copy.host == link))
+    {
+        return None;
+    }
+    let saheeli = crate::eternal_cube_c8b_v1::has_saheeli_copy(state, source);
+    let absorbing = crate::eternal_cube_c8c_v1::is_absorbing_copy(state, source);
+    let (mut entered, mut copied, mut place) = (false, false, None);
+    let kinds = [
+        K::ZoneChange,
+        K::CreateToken,
+        K::TurnedFaceUp,
+        K::CopyEntryProvenanceV1,
+    ];
+    for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+        match event {
+            E::ZoneChange {
+                object,
+                to: Zone::Battlefield,
+                ..
+            }
+            | E::CreateToken { object, .. }
+                if *object == source =>
+            {
+                (entered, copied, place) = (true, false, None);
+            }
+            // It gets a new timestamp (613.7f), but not in the game (#1541).
+            E::TurnedFaceUp {
+                object,
+                zone_change_count,
+            } if *object == source && *zone_change_count == link.zone_change_count => {
+                place = Some(at);
+            }
+            E::CopyEntryProvenanceV1 { journal } => {
+                let copy = match journal.as_ref() {
+                    P::SaheeliApplied { host, .. } => saheeli && *host == link,
+                    P::AbsorbingCopyApplied { host, .. } => absorbing && *host == link,
+                    _ => false,
+                };
+                if copy {
+                    (copied, place) = (true, Some(at));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !entered || ((saheeli || absorbing) && !copied) {
+        return None;
+    }
+    Some(place.map_or(WardGrantStart::At(entered_at), WardGrantStart::After))
+}
+
+/// Whether `timestamp` is surely later than the event at `place` in the
+/// game's history: a permanent that entered after that event has no later one.
+fn surely_after(state: &GameState, timestamp: u64, place: usize) -> bool {
+    use crate::event::CommittedEvent as E;
+    let later = state.engine.event_history.range_v2((place + 1)..);
+    later.iter().any(|event| {
+        let (E::ZoneChange {
+            object,
+            to: Zone::Battlefield,
+            ..
+        }
+        | E::CreateToken { object, .. }) = event
+        else {
+            return false;
+        };
+        state.objects.try_get(*object).is_some_and(|live| {
+            live.zone == Zone::Battlefield
+                && live
+                    .v4
+                    .layer_timestamp
+                    .is_some_and(|entered| entered <= timestamp)
+        })
+    })
+}
+
+fn on_battlefield(state: &GameState, link: ObjectLinkV4) -> bool {
+    state.objects.try_get(link.object).is_some_and(|live| {
+        live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
+    })
+}
+
+/// What is left of the `keywords` that a resolved spell or ability gave a
+/// permanent, if the abilities it gave `survive` or not. "Can't be blocked this
+/// turn" is a quality and no ability (113.12), so no loss of abilities ends it.
+/// Every other keyword here is an ability.
+pub(crate) fn kept_keywords(
+    keywords: crate::card_def::Keywords,
+    survive: bool,
+) -> crate::card_def::Keywords {
+    use crate::card_def::Keywords;
+    if survive {
+        keywords
+    } else {
+        Keywords(keywords.0 & Keywords::CANT_BE_BLOCKED.0)
+    }
+}
+
+/// The source of a resolved animation, independent of the current copy
+/// and of later Aura settings. This lookup cannot query abilities or types:
+/// Dress Down needs the layer 4 result to decide which abilities it removes.
+pub(crate) fn own_animation(
+    object: &crate::state::GameObject,
+) -> Option<(
+    &'static crate::card_def::CardDef,
+    crate::card_def::AnimationDef,
+    u64,
+)> {
+    let timestamp = object.v4.animation_timestamp?;
+    let source = object.v4.animation_source_v1.unwrap_or(object.card_def);
+    let definition = CARD_DEFS.get(usize::from(source))?;
+    Some((definition, definition.animation?, timestamp))
+}
+
+/// A later base power and toughness setting from Zoetic Glyph leaves the
+/// earlier animation's layer 6 grants in place. Compare each grant to ability
+/// loss at its own timestamp. A prohibition on blocking isn't an ability.
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
-    if !cfg!(feature = "eternal-fixtures") {
-        return active.map_or(Keywords::NONE, |(animation, _)| animation.keywords);
-    }
-    let rule_effects = Keywords::CANT_BE_BLOCKED;
-    let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {
-        if granted_ability_survives(state, id, timestamp) {
-            animation.keywords
-        } else {
-            Keywords(animation.keywords.0 & rule_effects.0)
-        }
+    let mut result = active.map_or(Keywords::NONE, |(animation, timestamp)| {
+        kept_keywords(
+            animation.keywords,
+            granted_ability_survives(state, id, timestamp),
+        )
     });
-    let own = state
+    if let Some((_, animation, timestamp)) = state
         .objects
         .try_get(id)
-        .filter(|object| {
-            object.zone == Zone::Battlefield && object.v4.animation_timestamp.is_some()
-        })
-        .and_then(|object| CARD_DEFS.get(object.card_def as usize))
-        .filter(|definition| definition.is_executable())
-        .and_then(|definition| definition.animation)
-        .map_or(Keywords::NONE, |animation| {
-            Keywords(animation.keywords.0 & rule_effects.0)
-        });
-    granted | own
+        .filter(|object| object.zone == Zone::Battlefield)
+        .and_then(own_animation)
+    {
+        if active.is_none_or(|(_, current)| current != timestamp) {
+            let survives = active.is_some() && granted_ability_survives(state, id, timestamp);
+            result = result | kept_keywords(animation.keywords, survives);
+        }
+    }
+    result
 }
 
 /// The active `CardDef::animation` of a battlefield incarnation and the
-/// timestamp of the ability that applied it. An Aura
-/// creature override replaces it entirely while one applies.
+/// timestamp of the ability that applied it. An Aura creature override
+/// replaces every earlier animation. An activation that resolves after the
+/// Aura attached applies over it (613.7). Animations from other Auras still
+/// yield to the override in either order.
+///
+/// Under the Aura there is no animation at all, not even a real later one, in two
+/// cases. They stay as they were before #1442:
+/// - `standard_cards_v1::copies_leave_its_card_open` says so: a copy was recorded
+///   for this permanent in this stay, or the card it shows now differs from the
+///   first one recorded for it, in this stay or an earlier one. That doesn't tell
+///   which copy it was, or whether it came before the activation or after it.
+/// - It is a token. In a game from an older save it can be a copy of a permanent
+///   that shows the wrong card (#1211), and the game may have no record of that.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
 ) -> Option<(crate::card_def::AnimationDef, u64)> {
     let candidates = animation_candidates(state, id)?;
-    if creature_override(state, id).is_some() {
+    let Some((_, overridden_at)) = creature_override(state, id) else {
+        return candidates.max_by_key(|(_, timestamp)| *timestamp);
+    };
+    // A copy effect may have changed the definition since the activation (CR 707.4).
+    // What is read here is the current one, so the Aura stays alone.
+    let permanent = state.objects.get(id);
+    if permanent.v4.is_token || crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
         return None;
     }
-    candidates.max_by_key(|(_, timestamp)| *timestamp)
+    let activated = permanent.v4.animation_timestamp;
+    candidates
+        .filter(|&(_, timestamp)| timestamp > overridden_at && Some(timestamp) == activated)
+        .max_by_key(|(_, timestamp)| *timestamp)
 }
 
 /// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.
@@ -427,10 +789,7 @@ fn animation_candidates(
     if !definition.is_executable() {
         return None;
     }
-    let own = object
-        .v4
-        .animation_timestamp
-        .and_then(|timestamp| definition.animation.map(|animation| (animation, timestamp)));
+    let own = own_animation(object).map(|(_, effect, timestamp)| (effect, timestamp));
     let host = Some(ObjectLinkV4 {
         object: id,
         zone_change_count: object.zone_change_count,
@@ -441,12 +800,15 @@ fn animation_candidates(
             return None;
         }
         let def = CARD_DEFS.get(source.card_def as usize)?;
-        if !def.is_executable() || !printed_abilities_active(state, *aura) {
-            return None;
-        }
+        // Which Aura this is comes before whether it has its abilities. The
+        // second question can ask for the types of an attached land, so only a
+        // real animation Aura gets that far.
         let AttachmentDef::AuraArtifactAnimation(animation) = def.attachment? else {
             return None;
         };
+        if !def.is_executable() || !printed_abilities_active(state, *aura) {
+            return None;
+        }
         Some((animation, source.v4.layer_timestamp.unwrap_or(0)))
     });
     Some(own.into_iter().chain(attached))
@@ -490,10 +852,8 @@ pub(crate) fn base_power_toughness(state: &GameState, id: ObjectId) -> Option<(i
         settings.push((override_.power, override_.toughness, timestamp));
     }
     if object.zone == Zone::Battlefield {
-        if let Some(timestamp) = object.v4.animation_timestamp {
-            if let Some(animation) = CARD_DEFS[object.card_def as usize].animation {
-                settings.push((animation.power, animation.toughness, timestamp));
-            }
+        if let Some((_, animation, timestamp)) = own_animation(object) {
+            settings.push((animation.power, animation.toughness, timestamp));
         }
     }
     // Aura animation applies its base stats in layer 7b as well as making

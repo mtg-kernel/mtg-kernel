@@ -1,0 +1,287 @@
+name: Record a trainer profile
+
+# Records which code the Cube trainer uses in training, for a build that the
+# compiler guides with it. tools/trainer-profile/README.md says how to use the
+# result and what makes it useless.
+#
+#   gh workflow run trainer-profile.yml -f branch=BRANCH
+#
+# The games are made up: fresh synthetic weights and decks from a list of
+# cards. The first job looks up the branch's commit. All other jobs use that
+# commit, and so does a rerun of any of them. The first job refuses a rerun, so
+# a run never stands for two commits. The branch needs tools/trainer-profile,
+# the actions used here and the input writer.
+#
+# The artifact trainer-profile holds the profile and its manifest. The check
+# trains with the timing half of the cards, which shares no card with the
+# recording half. It fails if a program writes other result files than the
+# first one.
+
+'on':
+  workflow_dispatch:
+    inputs:
+      # A branch name and nothing else: a commit or a pull request ref could
+      # be code from a fork.
+      branch:
+        description: Branch of this repository to record. Empty takes the branch the run starts from.
+        type: string
+      target_cpu:
+        description: Processor type for the recording, plain and guided trainer. "none" runs on every x86-64 processor.
+        type: choice
+        options:
+          - none
+          - x86-64-v3
+        default: none
+      check:
+        description: Compare the guided trainer with one built without the profile
+        type: boolean
+        default: true
+      portable:
+        description: With a processor type, also compare with a trainer built without any compiler flag
+        type: boolean
+        default: true
+
+run-name: "Trainer profile${{ inputs.branch && format(' of {0}', inputs.branch) || '' }}"
+
+permissions:
+  contents: read
+
+# A run started from main builds another branch's code, which must not be able
+# to change the cache that main uses.
+cache-mode: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  # Once for all jobs, so a push in between can't give them different code.
+  commit:
+    name: Find the commit
+    # The repository's numeric id, as in pinned-release-build.yml: a fork has
+    # another one.
+    if: github.repository_id == '1303347549'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      # In a second attempt the branch may have moved.
+      - name: Require a branch and a first attempt
+        if: github.ref_type != 'branch' || github.run_attempt != 1
+        run: |
+          echo "::error::start a new run of this workflow, and from a branch, not from a tag"
+          exit 1
+
+      - name: Read the branch
+        id: find
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          sha=$GITHUB_SHA
+          if [ -n "$BRANCH" ]; then
+            # ls-remote also lists refs that only end in this name, so compare
+            # the whole ref.
+            export REF="refs/heads/$BRANCH"
+            sha=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$REF" |
+              awk '{ name = $0; sub(/^[^\t]*\t/, "", name) } name == ENVIRON["REF"] { print $1 }')
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::this repository has no such branch"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  programs:
+    name: Build ${{ matrix.program }}
+    needs: commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
+    strategy:
+      matrix:
+        # Without a processor type the plain trainer is the portable one.
+        program: >-
+          ${{ fromJSON(!inputs.check && '["recording"]' ||
+          (inputs.portable && inputs.target_cpu != 'none') && '["recording", "plain", "portable"]' ||
+          '["recording", "plain"]') }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      # Before any code from the checkout runs. Without a commit the checkout
+      # would have taken the branch this run started from.
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
+
+      - name: Build and keep the program
+        uses: ./.github/actions/trainer-program
+        with:
+          name: ${{ matrix.program }}
+          kind: ${{ matrix.program == 'recording' && 'recording' || 'plain' }}
+          target-cpu: ${{ (matrix.program != 'portable' && inputs.target_cpu != 'none') && inputs.target_cpu || '' }}
+
+  record:
+    name: Record the profile
+    needs: [commit, programs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install pinned Rust with its profile tool
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt \
+            --component llvm-tools-preview --no-self-update
+
+      - name: Fetch the recording trainer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: trainer-recording
+          path: ${{ runner.temp }}/program
+
+      - name: Train with the recording half of the cards and record
+        run: |
+          python3 tools/trainer-profile/trainer_profile.py record --program "$RUNNER_TEMP/program" \
+            --work "$RUNNER_TEMP/work" --output "$RUNNER_TEMP/profile"
+          {
+            echo '```json'
+            cat "$RUNNER_TEMP/profile/manifest.json"
+            echo '```'
+            echo "SHA-256 of manifest.json: \`$(sha256sum "$RUNNER_TEMP/profile/manifest.json" | cut -d ' ' -f 1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trainer-profile
+          path: ${{ runner.temp }}/profile/
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
+  guided:
+    name: Build guided
+    if: inputs.check
+    needs: [commit, record]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
+
+      - name: Fetch the profile
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: trainer-profile
+          path: ${{ runner.temp }}/profile
+
+      - name: Build and keep the program
+        uses: ./.github/actions/trainer-program
+        with:
+          name: guided
+          kind: guided
+          target-cpu: ${{ inputs.target_cpu != 'none' && inputs.target_cpu || '' }}
+          profile: ${{ runner.temp }}/profile
+
+  check:
+    name: Compare the trainers
+    if: inputs.check
+    needs: [commit, programs, guided]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Fetch the trainers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: trainer-*
+          path: ${{ runner.temp }}/programs
+
+      - name: Train in turns and compare the result files
+        env:
+          # The others are compared with the first one. A missing one is an error.
+          PROGRAMS: ${{ (inputs.portable && inputs.target_cpu != 'none') && 'portable plain guided' || 'plain guided' }}
+        run: |
+          programs=()
+          for name in $PROGRAMS; do
+            programs+=(--program "$name=$RUNNER_TEMP/programs/trainer-$name")
+          done
+          status=0
+          python3 tools/trainer-profile/trainer_profile.py compare "${programs[@]}" \
+            --work "$RUNNER_TEMP/work" --output "$RUNNER_TEMP/comparison" || status=$?
+          if [ -f "$RUNNER_TEMP/comparison/comparison.json" ]; then
+            {
+              echo '```json'
+              cat "$RUNNER_TEMP/comparison/comparison.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trainer-comparison
+          path: ${{ runner.temp }}/comparison/
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report

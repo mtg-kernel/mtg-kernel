@@ -269,7 +269,28 @@ check_fields!(FinalizedCastBindingV1 {
     chosen_creature_cost,
     mandatory_additional_cost
 });
-check_fields!(PaidCostRefV4 { object, owner, controller } printing card_def);
+impl CheckRanges for PaidCostRefV4 {
+    fn check(&self, ranges: &Ranges, field: &str) -> Check {
+        self.object.check(ranges, field)?;
+        self.owner.check(ranges, field)?;
+        self.controller.check(ranges, field)?;
+        ranges.printing(self.card_def, field)?;
+        // Only where the payment put the card counts, not where it is now.
+        let left = matches!(self.zone, Zone::Graveyard | Zone::Exile);
+        if !self.face_down_v1.is_empty() && !left {
+            return Err(format!(
+                "{field} marks a payment as face down outside the graveyard and exile"
+            ));
+        }
+        let face_up_sacrifice = left && self.face_down_v1.is_empty();
+        if !self.permanent_v1.is_empty() && !face_up_sacrifice {
+            return Err(format!(
+                "{field} describes a permanent that wasn't sacrificed face up"
+            ));
+        }
+        Ok(())
+    }
+}
 check_fields!(LinkedExileRecordV4 { source, exiled, exiled_owner } printing exiled_card_def);
 check_fields!(CauldronGrantV1 { host, donor });
 impl CheckRanges for FullTextActivationRecordV1 {
@@ -887,6 +908,14 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
         }
     }
     if let Some(eternal) = &state.eternal_v1 {
+        for offer in &eternal.c8b.image_offers_v1 {
+            let host = offer.host.object;
+            ranges.at(host, offer.host.check(ranges, "Phantasmal Image entrant"))?;
+            ranges.at(
+                host,
+                offer.creatures.check(ranges, "Phantasmal Image donor"),
+            )?;
+        }
         #[cfg(feature = "popular-202612-fixtures")]
         for offer in &eternal.c8b.creature_offers_v1 {
             let host = offer.host.object;
@@ -954,7 +983,18 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
                 host,
                 ranges.printing(copy.orig_card_def, "saved copy printing"),
             )?;
+            if copy.copied_stage_ability {
+                ranges.at(
+                    host,
+                    crate::eternal_legacy_e7a_v1::check_copied_stage_ability(state, copy.host),
+                )?;
+            }
         }
+        for row in &eternal.copy_order.rows {
+            let host = row.host.object;
+            ranges.at(host, row.host.check(ranges, "permanent with a copy effect"))?;
+        }
+        crate::copy_order_v1::check_rows(state)?;
         for &(_, caster) in &eternal.e7b.casters {
             ranges.at(ObjectId(0), caster.check(ranges, "original spell caster"))?;
         }
@@ -987,6 +1027,14 @@ pub(super) fn validate(state: &GameState) -> RestoreCheck {
     };
     for (id, object) in state.objects.iter() {
         ranges.at(id, object.check(&ranges, "saved card"))?;
+        if let Some(source) = object.v4.animation_source_v1 {
+            ranges.at(id, ranges.printing(source, "animation source"))?;
+            if object.v4.animation_timestamp.is_none()
+                || CARD_DEFS[usize::from(source)].animation.is_none()
+            {
+                return Err((id, "saved animation has no timestamp or definition".into()));
+            }
+        }
     }
     for item in state.stack.iter().rev() {
         ranges.at(item.source, item.check(&ranges, "saved stack row"))?;

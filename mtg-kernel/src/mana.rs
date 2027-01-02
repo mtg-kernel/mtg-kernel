@@ -241,6 +241,22 @@ impl ManaSource {
         (!grant.choices.is_empty()).then_some(grant)
     }
 
+    /// The source without a tap that sacrifices it. A land on its last
+    /// counter keeps the taps other cards gave it, such as Yavimaya's green.
+    fn tap_that_stays(self, _state: &GameState) -> Option<Self> {
+        #[cfg(feature = "eternal-fixtures")]
+        if sacrificed_by_own_tap(_state, self.id) {
+            let mut grant = self;
+            let (_, separate) = crate::standard_legends_v1::mana_grants_v1(_state, grant.id);
+            for color in separate.as_slice() {
+                grant.granted_colors |= 1 << color.pool_index();
+            }
+            grant.retain_granted_choices();
+            return (!grant.choices.is_empty()).then_some(grant);
+        }
+        Some(self)
+    }
+
     fn yield_for(&self, _color: ManaColor) -> u8 {
         #[cfg(feature = "eternal-fixtures")]
         if self.granted_colors & (1 << _color.pool_index()) != 0 {
@@ -1605,6 +1621,42 @@ fn solve_with_tap_bonuses<T: PartialEq>(
     }
 }
 
+/// Whether tapping everything could give `player` more mana than one color
+/// of the pool can hold. If it can't, there is always room for tap triggers,
+/// and a payment with fewer payers never fits better. This counts all colors
+/// together, and two mana for a permanent that may make only one.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pool_may_fill(player: PlayerId, state: &GameState) -> bool {
+    let seat = &state.players[player.index()];
+    let floating = seat
+        .mana_pool
+        .iter()
+        .map(|&n| usize::from(n))
+        .sum::<usize>();
+    let mut total = floating + seat.restricted_mana_pool.0.len();
+    for &id in &seat.battlefield {
+        if state.objects.get(id).tapped {
+            continue;
+        }
+        let made = crate::full_text_v1::mana_definition(state, id)
+            .and_then(|def| def.conditional_tap_yield)
+            .map_or(2, |value| {
+                conditional_tap_yield(value, player, state).max(2)
+            });
+        // A land that leaves when tapped for its printed mana has fewer
+        // triggers then, so a granted tap has the most.
+        let triggered = crate::eternal_pauper_e6b_v1::tap_bonus(state, id, false);
+        total += usize::from(made) + triggered.iter().sum::<usize>();
+    }
+    total > usize::from(u8::MAX)
+}
+
+/// Only the eternal catalog plans for tap triggers.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn pool_may_fill(_player: PlayerId, _state: &GameState) -> bool {
+    false
+}
+
 /// Triggered mana is added at the tap, outside the solver's ordinary
 /// yields. Reject a source whose bonus would exceed the final pool, or
 /// use the wide committer if spending the quoted debit first is enough.
@@ -1682,6 +1734,79 @@ fn overflowing_tap(
         }
     }
     None
+}
+
+/// Whether tapping `land` for its own mana takes its last counter, which
+/// sacrifices it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn sacrificed_by_own_tap(state: &GameState, land: ObjectId) -> bool {
+    crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land)
+        || crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land)
+}
+
+/// Whether a payment made while something resolves uses its Treasures after
+/// everything else, because another payer in `plan` counts them (#1516). The
+/// payment was planned with the Treasures still there. Without them Tolarian
+/// Academy makes less mana, and Mox Opal can stop working. So this compares
+/// what each payer's tap gives with and without them: whether the chosen color
+/// is still there, the amount, and the mana that triggers add.
+///
+/// If a land is sacrificed in the same payment, the Treasures still come
+/// first: one that is a creature may need that land for its haste.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn treasures_go_last(
+    player: PlayerId,
+    state: &GameState,
+    plan: &PaymentPlan,
+    treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    let granted = |id: ObjectId| plan.granted_taps.contains(&id);
+    if treasures.is_empty()
+        || plan.taps.is_empty()
+        || plan
+            .taps
+            .iter()
+            .any(|&(land, _)| !granted(land) && sacrificed_by_own_tap(state, land))
+    {
+        return false;
+    }
+    let mut without = state.clone();
+    for &(treasure, _) in treasures {
+        without.objects.get_mut(treasure).zone = crate::state::Zone::Graveyard;
+        without.players[player.index()]
+            .battlefield
+            .retain(|&id| id != treasure);
+    }
+    let [before, after] = [state, &without].map(|state| (state, gather_sources(player, state)));
+    let made = |side: &(&GameState, Vec<ManaSource>), id: ObjectId, color: ManaColor| {
+        let (state, sources) = side;
+        let amount = sources
+            .iter()
+            .find(|source| source.id == id && source.choices.contains(&color))
+            .map(|source| {
+                if granted(id) {
+                    1
+                } else {
+                    source.yield_for(color)
+                }
+            });
+        let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !granted(id));
+        (amount, bonus)
+    };
+    plan.taps
+        .iter()
+        .any(|&(id, color)| made(&before, id, color) != made(&after, id, color))
+}
+
+/// Only the eternal catalog has payers that count Treasures.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn treasures_go_last(
+    _player: PlayerId,
+    _state: &GameState,
+    _plan: &PaymentPlan,
+    _treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    false
 }
 
 /// Delve (702.65a): "For each generic mana in this spell's total cost, you
@@ -1829,7 +1954,7 @@ fn restriction_permits(
 /// Also return the physical Caverns whose restricted mana can pay this
 /// spell. Keep that information local to planning, including Convoke aliases.
 #[allow(clippy::too_many_arguments)]
-fn gather_sources_for_spell_restrictions_v1(
+pub(crate) fn gather_sources_for_spell_restrictions_v1(
     player: PlayerId,
     state: &GameState,
     creature_spell: bool,
@@ -1919,9 +2044,13 @@ fn gather_sources_for_spell_restrictions_v1(
             continue;
         }
         if !crate::standard_cards_v1::mana_abilities_active(state, id, def) {
+            // A land card that became a Vehicle has no mana of its own, but
+            // Katilda can still grant it some. A lock stops that as well.
             #[cfg(feature = "eternal-fixtures")]
             if (!granted_colors.is_empty() || !separate.is_empty())
-                && crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                && (crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                    || (!crate::standard_cards_v1::activations_locked(state, id)
+                        && crate::standard_cards_v1::mana_left_with_land_types(state, id, def)))
             {
                 let choices = granted_colors
                     .into_iter()
@@ -2959,6 +3088,46 @@ pub(crate) fn plan_activation_mana_v1(
             .filter(|land| !excluded.contains(&land.id))
             .collect()
     })
+}
+
+/// `plan_activation_mana_v1` for a cost that exiles `material` once all the
+/// mana is made. The material may be tapped for mana first, if it is still
+/// there afterwards, even though `excluded` names it (#1556).
+pub(crate) fn plan_activation_with_material_v1(
+    cost: &Cost,
+    x: u8,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    excluded: &[ObjectId],
+    material: ObjectId,
+) -> Option<PaymentPlan> {
+    let mut plan = plan_activation_from_inventory(cost, x, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter_map(|land| {
+                if land.id == material {
+                    land.tap_that_stays(s)
+                } else {
+                    (!excluded.contains(&land.id)).then_some(land)
+                }
+            })
+            .collect()
+    })?;
+    tap_leaving_lands_last(state, &mut plan);
+    Some(plan)
+}
+
+/// Taps the lands that leave after all others, because Tolarian Academy may
+/// have counted them.
+fn tap_leaving_lands_last(_state: &GameState, _plan: &mut PaymentPlan) {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let granted = &_plan.granted_taps;
+        _plan.taps.sort_by_key(|&(land, _)| {
+            !granted.contains(&land) && sacrificed_by_own_tap(_state, land)
+        });
+    }
 }
 
 /// If the subsequent mana ability would overflow, retry its cost with

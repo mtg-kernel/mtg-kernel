@@ -40,7 +40,7 @@ use mtg_kernel::cube_owner_view_v1::cube_pool_from_ordered_ids;
 use mtg_kernel::cube_pilot_adapter_v1::D9PilotConfig;
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, PodRecordVersion, SeedPart};
 use mtg_kernel::cube_read_plan_v1::{sha256_hex, shakedown_entry_values};
-use mtg_kernel::cube_seat_v1::GamePilot;
+use mtg_kernel::cube_seat_v1::{GamePilot, HandRule};
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, CensusBaselineFiles, CensusBaselinePin, HostLossPolicy,
     OpenIntent, PilotPin, PilotProvider, ResumeAuthorization, RunConfig, RunOutcome, Segment,
@@ -77,6 +77,7 @@ impl PilotProvider for Supervised {
         Arc::new(worker::SupervisedUniformPilot::new(
             Duration::from_secs(mtg_kernel::cube_pod_runner_v1::DEFAULT_WATCHDOG_SECONDS),
             self.typed_uniform_pilot,
+            HandRule::Legacy,
         ))
     }
     /// A checkpoint pilot plays only through its certified export binding
@@ -1005,11 +1006,11 @@ fn main() -> ExitCode {
         }
     }
     if let [flag, path, interval] = argv.as_slice() {
-        if flag == d9::D9_FLAG {
+        if let Some(rule) = d9::d9_worker(flag) {
             return match interval
                 .parse()
                 .map_err(|e| format!("{e}"))
-                .and_then(|ms| d9::run_d9_worker(path.into(), Duration::from_millis(ms)))
+                .and_then(|ms| d9::run_d9_worker(path.into(), Duration::from_millis(ms), rule))
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -1018,14 +1019,12 @@ fn main() -> ExitCode {
                 }
             };
         }
-        if flag == worker::FLAG || flag == worker::TYPED_FLAG {
-            return match interval.parse().map_err(|e| format!("{e}")).and_then(|ms| {
-                worker::run_worker(
-                    path.into(),
-                    Duration::from_millis(ms),
-                    flag == worker::TYPED_FLAG,
-                )
-            }) {
+        if worker::uniform_worker(flag).is_some() {
+            return match interval
+                .parse()
+                .map_err(|e| format!("{e}"))
+                .and_then(|ms| worker::run_worker(path.into(), Duration::from_millis(ms), flag))
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");

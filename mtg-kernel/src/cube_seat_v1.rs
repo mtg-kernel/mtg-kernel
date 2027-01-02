@@ -6,11 +6,12 @@
 //! baselines only, never teachers or opponents in training.
 
 use crate::cube_draft_v1::{
-    basic_land_ids, drive_uniform_attempt_with_options, generate_packs, picker_seed,
-    receiving_seat, uniform_index, CubeDraftError, CubePool, Deck, DraftRecord, GameCaps, GameEnd,
-    PickRecord, StatedRuleDeckBuilder, DECK_CARDS, DRAFTED_CARDS, DRAFT_RECORD_SCHEMA, PACK_SIZE,
-    POOL_CARDS, SEATS,
+    basic_land_ids, drive_by_name_attempt_v2, drive_uniform_attempt_with_options, generate_packs,
+    picker_seed, receiving_seat, uniform_index, CubeDraftError, CubePool, Deck, DraftRecord,
+    GameCaps, GameEnd, GameTally, PickRecord, StatedRuleDeckBuilder, DECK_CARDS, DRAFTED_CARDS,
+    DRAFT_RECORD_SCHEMA, PACK_SIZE, POOL_CARDS, SEATS,
 };
+use crate::expanded_deck_training_v1::cube_d9_collector_v1::D9_REQUEST_REFUSED_CODE;
 use crate::state::SplitMix64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,8 @@ use std::fmt;
 pub const M4_INTERFACES_VERSION: &str = "m4-interfaces/v2";
 /// Additive M5 interface contract version (`M4-INTERFACES-v3.md`).
 pub const M4_INTERFACES_VERSION_V3: &str = "m4-interfaces/v3";
+/// Reserved for the v3 layout played by name (#1342). Nothing writes it yet.
+pub const M4_INTERFACES_VERSION_V4: &str = "m4-interfaces/v4";
 /// Sampler identifier recorded by learned pickers and builders (D2a exact
 /// integer apportionment).
 pub const LEARNED_SAMPLER_ID: &str = "softmax-cdf-splitmix64-v2";
@@ -514,6 +517,10 @@ pub struct AttemptOutcome {
 
 /// Plays one game attempt under explicit caps.
 pub trait GamePilot {
+    /// The rule that [`GamePilot::play`] and [`GamePilot::play_sampled`] play
+    /// by. It has no default, so that no pilot leaves it out.
+    fn hand_rule(&self) -> HandRule;
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome;
 
     /// Plays one game attempt while optionally recording per-source-card
@@ -533,12 +540,104 @@ pub trait GamePilot {
     }
 }
 
+/// The known-hand rule an attempt is asked to play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandRule {
+    /// Known cards follow their physical copies, the rule of every attempt
+    /// worker so far.
+    Legacy,
+    /// Known cards follow their names (`cube-hand/v2`). Such an attempt counts
+    /// only with the evidence of its own reset, a [`ByNameReset`].
+    ByNameV2,
+}
+
+/// What the reset of one by-name attempt selected, as read back from its
+/// session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByNameReset {
+    /// The game started under the by-name rule.
+    ConfirmedByNameV2,
+    /// The opening deal crossed the work bound before the rule was set.
+    OpeningWorkBound,
+    /// No reset returned a game.
+    Unconfirmed,
+}
+
+impl ByNameReset {
+    /// Refuses an outcome that an attempt with this reset cannot have.
+    /// `seats` are the attempt's own, as in [`AttemptSpec::seats`].
+    pub fn check(self, outcome: &AttemptOutcome, seats: [usize; 2]) -> Result<(), String> {
+        let (first, last) = (outcome.first_player_seat, outcome.last_acting_seat);
+        let started = first == Some(seats[0]);
+        let undecided = outcome.decisions == 0;
+        let winner = match outcome.end {
+            GameEnd::Natural { winner_seat, .. } => winner_seat,
+            _ => None,
+        };
+        // Whatever the reset selected, someone acted last exactly if there
+        // were decisions, and only the attempt's two seats can act or win.
+        // Only a panic can lose who acted last.
+        let panicked = matches!(outcome.end, GameEnd::Panic { .. });
+        let attributed = match last {
+            Some(_) => !undecided,
+            None => undecided || panicked,
+        };
+        let seated = |seat: Option<usize>| seat.is_none_or(|seat| seats.contains(&seat));
+        let played = attributed && seated(last) && seated(winner);
+        let bound = matches!(&outcome.end, GameEnd::Terminal { code, classification, reason }
+            if code == "fail_closed" && classification == "halted"
+                && reason.starts_with("engine_halted:StepBoundExceeded:source:"));
+        let failure = matches!(
+            outcome.end,
+            GameEnd::SessionError { .. } | GameEnd::Panic { .. }
+        );
+        // The D9 collector refuses a request before any reset. Its other error
+        // can follow one.
+        let refused = matches!(&outcome.end, GameEnd::SessionError { code, .. }
+            if code == D9_REQUEST_REFUSED_CODE);
+        let fits = match self {
+            Self::ConfirmedByNameV2 => started && !refused,
+            Self::OpeningWorkBound => started && undecided && bound,
+            Self::Unconfirmed => undecided && first.is_none() && failure,
+        };
+        if played && fits {
+            return Ok(());
+        }
+        Err(format!(
+            "the reset {self:?} does not fit {} decisions, first seat {first:?}, last seat {last:?} \
+             and the end {:?} at seats {seats:?}",
+            outcome.decisions, outcome.end
+        ))
+    }
+}
+
+/// Play under [`HandRule::ByNameV2`]. This is a trait of its own, without a
+/// default, so that a pilot with no by-name play does not compile in its place.
+pub trait ByNamePilot {
+    /// Plays one attempt, with the pilot-path counts of
+    /// [`GamePilot::play_sampled`] if `sample_pilot_path`, and returns what
+    /// its own reset selected. An error means that the reset's own evidence
+    /// contradicts by-name play or the outcome. No [`ByNameReset`] describes
+    /// such an attempt, so it has no result.
+    fn play_by_name(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+    ) -> Result<(AttemptOutcome, ByNameReset), String>;
+}
+
 /// Test fixture and reference baseline only: plays uniform-random legal
 /// actions through the Limited session, matching `drive_game`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UniformPilot;
 
 impl GamePilot for UniformPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         uniform_attempt(spec, caps, false, false)
     }
@@ -548,11 +647,27 @@ impl GamePilot for UniformPilot {
     }
 }
 
+impl ByNamePilot for UniformPilot {
+    fn play_by_name(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+    ) -> Result<(AttemptOutcome, ByNameReset), String> {
+        let (outcome, reset) = drive_by_name_attempt_v2(spec, caps, false, sample_pilot_path);
+        Ok((outcome, reset.into()))
+    }
+}
+
 /// Uniform policy with an in-process Limited transport for trusted Cube decks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TypedUniformPilot;
 
 impl GamePilot for TypedUniformPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         uniform_attempt(spec, caps, true, false)
     }
@@ -562,13 +677,25 @@ impl GamePilot for TypedUniformPilot {
     }
 }
 
+impl ByNamePilot for TypedUniformPilot {
+    fn play_by_name(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+    ) -> Result<(AttemptOutcome, ByNameReset), String> {
+        let (outcome, reset) = drive_by_name_attempt_v2(spec, caps, true, sample_pilot_path);
+        Ok((outcome, reset.into()))
+    }
+}
+
 fn uniform_attempt(
     spec: &AttemptSpec<'_>,
     caps: &GameCaps,
     typed: bool,
     sample_pilot_path: bool,
 ) -> AttemptOutcome {
-    let (decisions, end, tally) = drive_uniform_attempt_with_options(
+    attempt_outcome(drive_uniform_attempt_with_options(
         spec.decks,
         spec.seats,
         spec.episode,
@@ -577,7 +704,13 @@ fn uniform_attempt(
         caps,
         typed,
         sample_pilot_path,
-    );
+    ))
+}
+
+/// The outcome of a driven uniform attempt, under either hand rule.
+pub(crate) fn attempt_outcome(
+    (decisions, end, tally): (u64, GameEnd, GameTally),
+) -> AttemptOutcome {
     AttemptOutcome {
         decisions,
         physical_decisions: tally.physical_decisions,

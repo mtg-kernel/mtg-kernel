@@ -6,7 +6,7 @@
 
 use super::fixtures::{
     cast, finish, force_deal, gate, id, kind, new_game, pick, play_land, restart, IntentV1,
-    ScriptV1, LEAKAGE_V1,
+    ScriptV1, LEAKAGE_V1, REVEAL_REFUSAL_V1,
 };
 use super::harness::{
     byte_window, f_cast, known_hand_casts, local_menu, record_game, seat, GameV1, PairReportV1,
@@ -175,10 +175,23 @@ fn ac1_f_cast_revealed_copies() {
         .map(|r| r.departs.get("L14").copied().unwrap_or(0))
         .sum();
     eprintln!("F-cast fixture: L14 departs from P at {departs} compared decisions");
-    assert!(
-        departs > 0,
-        "L14 binds the revealed copies where P does not: {reports:?}"
-    );
+    if cfg!(feature = "eternal-fixtures") {
+        // The Hawk just cast has a revealed name, so its Eternal mana record
+        // makes every compared decision refuse, in both worlds and for L14.
+        for r in &reports {
+            assert_eq!(
+                r.p_refusals,
+                BTreeMap::from([(REVEAL_REFUSAL_V1.to_string(), r.compared)]),
+                "every decision refuses by the reveal rule: {r:?}"
+            );
+        }
+        assert_eq!(departs, 0, "L14 refuses with P: {reports:?}");
+    } else {
+        assert!(
+            departs > 0,
+            "L14 binds the revealed copies where P does not: {reports:?}"
+        );
+    }
     let (mut pairs, mut compared, mut differs, mut truncated) = (0u64, 0u64, 0u64, 0u64);
     let mut witnesses: BTreeMap<String, u64> = BTreeMap::new();
     for (decks, seed) in ENGINE_FAMILY_GAMES {

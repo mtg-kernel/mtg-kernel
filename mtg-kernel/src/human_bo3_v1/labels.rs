@@ -785,6 +785,32 @@ fn land_type_granted_mana(
     .then_some(choice)
 }
 
+/// The text of a mana row that taps its source for a granted ability although
+/// the card has a mana ability of its own (#1651). The public observation
+/// can't tell the two apart, so this asks the engine.
+pub(super) fn granted_tap(
+    state: &crate::state::GameState,
+    action: &A,
+    handles: &Handles,
+) -> Option<String> {
+    let A::ActivateManaAbility {
+        source,
+        mana_choice: Some(choice),
+        cost_target: None,
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let id = crate::ids::ObjectId(source.arena_id);
+    state.objects.try_get(id)?;
+    if !crate::engine::granted_taps_beside_printed_v1(state, id).contains(choice) {
+        return None;
+    }
+    let name = handles.name(source).ok()?;
+    Some(format!("Tap {name}: add 1 {{{}}}", color(*choice)))
+}
+
 /// The amount a printed simple tap adds when its definition carries a
 /// conditional yield that the human label states: the fixed {C} of the fast
 /// mana rocks and Monoliths, and Tolarian Academy's count of artifacts.
@@ -1094,6 +1120,144 @@ pub(super) fn cube_fetchland(
         obs.acting_player,
     )?;
     Some(format!("search for a {first} or {second}"))
+}
+
+/// These questions share the generic OptionalEffect action. The pending
+/// effect identifies the objects. Only the chooser's view supplies names.
+/// Cube sorts the final wording and keeps the old No, Yes display indexes.
+pub(super) fn named_boolean(
+    state: &crate::state::GameState,
+    action: &A,
+    observation: &ObservationV6,
+    handles: &Handles,
+    cube: bool,
+) -> Result<Option<String>, Error> {
+    use crate::effect::{EffectBooleanChoicePurpose as Purpose, PendingEffectChoice};
+    let A::ChooseEffectBoolean {
+        actor,
+        source,
+        value,
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    let Some(pending) = &state.engine.pending_effect else {
+        return Ok(None);
+    };
+    let Some(PendingEffectChoice::ChooseBoolean {
+        player, purpose, ..
+    }) = &pending.choice
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        purpose,
+        Purpose::StandardSacrificePileV1 { .. }
+            | Purpose::ExilePlay { .. }
+            | Purpose::StandardMayBecomeEverflameV1 { .. }
+    ) {
+        return Ok(None);
+    }
+    if PlayerSeatV1::from(*player) != *actor
+        || *actor != observation.acting_player
+        || pending.resolving_item.source.0 != source.arena_id
+    {
+        return Err(Error::UnsupportedPrompt);
+    }
+    let bound = |card: &CardStableRefV1, binding: &crate::effect::EffectObjectBinding| {
+        card.arena_id == binding.object.0
+            && card.zone == binding.expected_zone
+            && card.zone_change_count == binding.expected_zone_change_count
+    };
+    let (pile_a, pile_b) = match purpose {
+        Purpose::ExilePlay { choice } => {
+            let binding = choice.card.ok_or(Error::InvalidVisibleReference)?;
+            let card = observation
+                .projection
+                .surface
+                .exile
+                .iter()
+                .map(|card| &card.stable)
+                .find(|card| bound(card, &binding))
+                .ok_or(Error::InvalidVisibleReference)?;
+            return Ok(Some(if choice.limit.is_some() {
+                let name = handles.name(card)?;
+                if *value {
+                    format!("Cast {name} without paying its mana cost")
+                } else if cube {
+                    format!("Add {name} to your hand")
+                } else {
+                    format!("Put {name} into your hand")
+                }
+            } else {
+                // The public reference names only a face-down card. Never
+                // look up its printed face in the game or its saved history.
+                let known = observation
+                    .known_face_down_cards
+                    .iter()
+                    .find(|known| &known.object == card)
+                    .ok_or(Error::InvalidVisibleReference)?;
+                let face = card_def::CARD_DEFS
+                    .get(usize::from(known.card_db_id))
+                    .ok_or(Error::InvalidVisibleReference)?;
+                let name = format!("{} [{}]", face.object_name, handles.get(card)?.handle);
+                if *value {
+                    format!("Play {name} without paying its mana cost")
+                } else {
+                    format!("Leave {name} in exile")
+                }
+            }));
+        }
+        Purpose::StandardMayBecomeEverflameV1 {
+            player: chooser,
+            source: binding,
+            ..
+        } if player == chooser && bound(source, binding) => {
+            let name = handles.name(source)?;
+            return Ok(Some(if *value {
+                format!("Turn {name} into Everflame, Heroes' Legacy")
+            } else {
+                format!("Leave {name} as it is")
+            }));
+        }
+        Purpose::StandardSacrificePileV1 {
+            player: chooser,
+            pile_a,
+            pile_b,
+            ..
+        } if player == chooser => (pile_a, pile_b),
+        _ => return Err(Error::UnsupportedPrompt),
+    };
+    let (which, kept, pile) = if *value {
+        ("first", "second", pile_a)
+    } else {
+        ("second", "first", pile_b)
+    };
+    let mut names = Vec::with_capacity(pile.len());
+    for binding in pile {
+        let card = observation
+            .projection
+            .surface
+            .battlefield
+            .iter()
+            .flatten()
+            .map(|card| &card.stable)
+            .find(|card| bound(card, binding) && card.controller == *actor)
+            .ok_or(Error::InvalidVisibleReference)?;
+        names.push(handles.name(card)?);
+    }
+    names.sort_unstable();
+    let sacrifice = if names.is_empty() {
+        format!("Sacrifice the {which} pile, which is empty")
+    } else {
+        format!("Sacrifice the {which} pile: {}", names.join(", "))
+    };
+    Ok(Some(if cube {
+        format!("Keep the {kept} pile. {sacrifice}")
+    } else {
+        sacrifice
+    }))
 }
 
 pub(super) fn label(
@@ -3818,7 +3982,9 @@ pub(super) fn label_parts_v8(
             .stack
             .get(payment.targeting_stack_index as usize)
             .ok_or(Error::InvalidVisibleReference)?;
-        if targeter.stack_index != payment.targeting_stack_index || targeter.controller != human {
+        if targeter.stack_index != payment.targeting_stack_index
+            || !crate::policy_observation_v6::ward_payer_fits_v6(targeter.controller, human)
+        {
             return Err(Error::InvalidVisibleReference);
         }
         return Ok(format!(

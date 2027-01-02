@@ -21,8 +21,8 @@ BASE = "0" * 40
 HEAD = "a" * 40
 NUMBER = 841
 
-# Real job lists (names, status, conclusion; latest attempt). No real run has a plan job yet: the plan row is
-# added by hand where a case needs it.
+# Historical job lists (names, status, conclusion), with the new Clippy row added to the two live runs.
+# Cases that need the plan row add it separately.
 # Run 45502283040 (a ready Rust-only pull request, 2026-11-24, in progress; Python skipped by relevance).
 RUST_ONLY_RUN_JOBS = [
     ('Build Python test binaries (${{ matrix.os }})', 'completed', 'skipped'),
@@ -44,6 +44,9 @@ RUST_ONLY_RUN_JOBS = [
     ('Rust tests (windows-2025, workspace-lib)', 'in_progress', None),
     ('Rust tests (windows-2025, workspace-targets)', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, eternal)', 'queued', None),
+    ('Rust tests (ubuntu-24.04, eternal-clippy)', 'queued', None),
+    ('Rust tests (ubuntu-24.04, popular)', 'queued', None),
+    ('Rust tests (ubuntu-24.04, popular-clippy)', 'queued', None),
     ('Rust tests (ubuntu-24.04, limited-store)', 'queued', None),
     ('Rust tests (ubuntu-24.04, saved-input)', 'queued', None),
     ('Rust tests (ubuntu-24.04, trace)', 'queued', None),
@@ -63,6 +66,9 @@ PYTHON_RUN_JOBS = [
     ('Rust formatting and lint', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, cuda)', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, eternal)', 'in_progress', None),
+    ('Rust tests (ubuntu-24.04, eternal-clippy)', 'in_progress', None),
+    ('Rust tests (ubuntu-24.04, popular)', 'in_progress', None),
+    ('Rust tests (ubuntu-24.04, popular-clippy)', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, limited-store)', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, native-store)', 'in_progress', None),
     ('Rust tests (ubuntu-24.04, saved-input)', 'in_progress', None),
@@ -432,7 +438,7 @@ class EvidenceTests(unittest.TestCase):
 
         def block(name):
             body = text[text.index(f"\n  {name}:\n"):]
-            return body[:body.index("\n    steps:\n")]
+            return body[:body.index("\n    steps:")]
 
         def groups(name):
             matrix = block(name).split("        group:\n", 1)[1]
@@ -447,15 +453,16 @@ class EvidenceTests(unittest.TestCase):
                          tuple(g for g in pr_lookup.RUST_TEST_GROUPS if g not in linux_excluded))
         self.assertIn("    name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})\n", block("rust-test-groups"))
         self.assertIn('"ubuntu-24.04"', block("rust-test-groups").split("        os: ", 1)[1].split("\n", 1)[0])
-        for other in ("rust-limited-groups", "rust-eternal-integration-parts", "rust-workspace-lib-parts"):
+        for other in ("rust-limited-groups", "rust-eternal-integration-parts", "rust-eternal-lib-parts",
+                      "rust-eternal-lib-rest", "rust-workspace-lib-parts", "rust-workspace-lib-parts-linux"):
             with self.subTest(job=other):
                 self.assertTrue(groups(other))
                 self.assertFalse(set(groups(other)) & set(pr_lookup.RUST_TEST_GROUPS))
         self.assertIn("    name: Rust tests (${{ matrix.os }})\n", block("rust-tests"))
-        python = block("python-env-build")
-        self.assertIn("    name: Build Python test binaries (${{ matrix.os }})\n", python)
-        self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                      """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", python)
+        for suffix, system in (("", "windows-2025"), ("-linux", "ubuntu-24.04")):
+            python = block("python-env-build" + suffix)
+            self.assertIn("    name: Build Python test binaries (${{ matrix.os }})\n", python)
+            self.assertIn(f"        os: [{system}]\n", python)
         self.assertEqual(pr_lookup.PYTHON_BUILD_JOBS, tuple(f"Build Python test binaries ({os_})"
                                                             for os_ in ("ubuntu-24.04", "windows-2025")))
 

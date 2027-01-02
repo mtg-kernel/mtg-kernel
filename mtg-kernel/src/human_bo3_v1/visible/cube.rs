@@ -37,7 +37,9 @@ pub(in crate::human_bo3_v1) fn project(
             session.game_state(),
             action.clone(),
         );
-        let mut text = renderer.label(&display, index);
+        let mut text =
+            labels::named_boolean(session.game_state(), action, observation, &handles, true)?
+                .unwrap_or_else(|| renderer.label(&display, index));
         if let Some(extra) = renderer.facts.mana_bonus.get(&index) {
             text.push_str(extra);
         }
@@ -355,7 +357,8 @@ impl Renderer<'_> {
                         return format!("Tap {name} for {{U}} per artifact you control");
                     }
                     if let Ok(text) = labels::label(action, self.observation, self.handles, actor) {
-                        return text;
+                        let granted = self.facts.granted_taps.get(&index);
+                        return granted.cloned().unwrap_or(text);
                     }
                 }
                 let choice =

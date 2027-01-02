@@ -20,10 +20,10 @@ use crate::cube_draft_v1::{
     CubePool, Deck, DraftRecord, GameCaps, GameEnd, SeedStream, DECK_CARDS, POD_GAMES, SEATS,
 };
 use crate::cube_seat_v1::{
-    canonical_deck, run_seat_draft, AttemptSpec, BuildRows, DecisionRow, GamePilot,
+    canonical_deck, run_seat_draft, AttemptSpec, BuildRows, DecisionRow, GamePilot, HandRule,
     PilotSampleCounts, SeatBuilder, SeatError, SeatPicker, StatedSeatBuilder,
     UniformFourStepBuilder, UniformSeatPicker, M4_INTERFACES_VERSION, M4_INTERFACES_VERSION_V3,
-    UNIFORM_SAMPLER_ID,
+    M4_INTERFACES_VERSION_V4, UNIFORM_SAMPLER_ID,
 };
 use crate::cube_worker_liveness_v1::observe_decisions;
 use crate::state::SplitMix64;
@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 pub const POD_RECORD_SCHEMA: &str = "mtg-kernel-cube-pod-record/v2";
 /// Additive M5 schema tag of [`PodRecord`] (`m4-interfaces/v3`).
 pub const POD_RECORD_SCHEMA_V3: &str = "mtg-kernel-cube-pod-record/v3";
+/// Reserved for the v3 layout played by name (#1342). Nothing writes it yet.
+pub const POD_RECORD_SCHEMA_V4: &str = "mtg-kernel-cube-pod-record/v4";
 /// Schema tag of the separately keyed training timing sidecar (`m4-interfaces/v3`).
 pub const TRAINING_TIMING_SCHEMA_V1: &str = "mtg-kernel-cube-timing/v1";
 /// Schema tag of the reproducible sampled pilot-path offered/chosen sidecar.
@@ -54,6 +56,10 @@ pub enum PodRecordVersion {
     #[default]
     V2,
     V3,
+    /// The v3 layout played by name (#1342), for the bot games of a human pod.
+    /// No pod record has it yet, and no input or file can name it.
+    #[serde(skip)]
+    V4,
 }
 
 impl PodRecordVersion {
@@ -61,6 +67,7 @@ impl PodRecordVersion {
         match self {
             Self::V2 => POD_RECORD_SCHEMA,
             Self::V3 => POD_RECORD_SCHEMA_V3,
+            Self::V4 => POD_RECORD_SCHEMA_V4,
         }
     }
 
@@ -68,12 +75,37 @@ impl PodRecordVersion {
         match self {
             Self::V2 => M4_INTERFACES_VERSION,
             Self::V3 => M4_INTERFACES_VERSION_V3,
+            Self::V4 => M4_INTERFACES_VERSION_V4,
         }
     }
 
-    pub const fn is_v3(self) -> bool {
-        matches!(self, Self::V3)
+    /// The hand rule that every game of this version is played by.
+    pub const fn hand_rule(self) -> HandRule {
+        match self {
+            Self::V2 | Self::V3 => HandRule::Legacy,
+            Self::V4 => HandRule::ByNameV2,
+        }
     }
+
+    /// Whether this version has the v3 layout.
+    pub const fn is_v3(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
+    }
+}
+
+/// Refuses by-name play in everything that makes, writes, continues or accepts
+/// a pod (#1342). `rules` are those of its record version and of its pilot,
+/// launcher or games.
+pub fn refuse_by_name_storage(
+    rules: impl IntoIterator<Item = HandRule>,
+) -> Result<(), PodRunnerError> {
+    if rules.into_iter().all(|rule| rule == HandRule::Legacy) {
+        return Ok(());
+    }
+    Err(PodRunnerError::InvalidPlan(
+        "by-name pods can't be stored yet, see #1342: use the old hand rule and record version v2 or v3"
+            .to_owned(),
+    ))
 }
 
 /// Deterministic logical-ID preselection for pilot-path offered/chosen counts
@@ -910,6 +942,9 @@ pub struct PodGameRecord {
     pub episode: u64,
     pub attempts: Vec<AttemptRecord>,
     pub scores: Option<[i8; 2]>,
+    /// The hand rule this game was played by. It is never written.
+    #[serde(skip)]
+    pub hand_rule: HandRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1464,7 @@ fn play_game_task(
         episode: task.episode,
         attempts,
         scores: final_scores,
+        hand_rule: ctx.record_version.hand_rule(),
     };
     let contribution = sampled.then_some(GameSampleContribution {
         attempts: sample_attempts,
@@ -1675,6 +1711,12 @@ fn execute_game_tasks(
     options: &ExecOptions<'_, '_>,
     pair: Option<(&TrainingPairSlots, TrainingPodSlot)>,
 ) -> Result<ExecOutput, PodRunnerError> {
+    let (rule, version) = (pilot.hand_rule(), options.record_version);
+    if rule != version.hand_rule() {
+        return Err(PodRunnerError::InvalidPlan(format!(
+            "a pilot of hand rule {rule:?} can't play {version:?} games, see #1342"
+        )));
+    }
     if tasks.is_empty() {
         return Ok(ExecOutput {
             games: Vec::new(),
@@ -2071,6 +2113,7 @@ pub(crate) fn run_training_pod_with_options(
     options: &TrainingPodOptions<'_>,
     pair: Option<(&TrainingPairSlots, TrainingPodSlot)>,
 ) -> Result<TrainingPodOutput, PodRunnerError> {
+    refuse_by_name_storage([options.record_version.hand_rule(), pilot.hand_rule()])?;
     validate_training_pod_config(config.pod_use, &config.namespace, &config.run, config.caps)?;
 
     let (mut learning, mut older, mut fixture) = (0usize, 0usize, 0usize);
@@ -2330,6 +2373,7 @@ pub fn run_read_plan(
     pilot: &(dyn GamePilot + Sync),
     workers: usize,
 ) -> Result<PodRecord, PodRunnerError> {
+    refuse_by_name_storage([pilot.hand_rule()])?;
     validate_common_config(plan.pod_use, &plan.namespace, &plan.run, plan.caps)?;
     if plan.pod_use == PodUse::Client || plan.namespace == CLIENT_NAMESPACE {
         return Err(PodRunnerError::InvalidPlan(

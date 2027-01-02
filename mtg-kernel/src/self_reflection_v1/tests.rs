@@ -113,6 +113,84 @@ fn anonymous_copy_values_contain_no_hidden_identity_before_any_entry_event() {
     }
 }
 
+/// The Eternal catalogs don't have the nameless token. A card that comes here without asking
+/// first stops the game, and no token exists (#1672).
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_token_copy_without_the_nameless_token_stops_the_game() {
+    use crate::engine::UnsupportedMechanic::InvalidEffectContinuation;
+
+    assert!(card_id_by_name(ANONYMOUS_BLUEPRINT).is_none());
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, creature, _) = fixture(actor);
+        state.objects.get_mut(creature).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+            disguised: false,
+            lookers: 1 << actor.index(),
+            hidden_by: None,
+            hidden_by_source: None,
+        });
+        assert!(state.engine.halted.is_none());
+        let token = crate::standard_cards_v1::create_token_copy(&mut state, creature, actor);
+        assert!(token.is_none());
+        assert!(matches!(
+            &state.engine.halted,
+            Some((InvalidEffectContinuation, object)) if *object == creature
+        ));
+        assert!(state.objects.iter().all(|(_, live)| !live.v4.is_token));
+    }
+}
+
+/// Reflection of Kiki-Jiki and Blue Sun's Twilight copy this way (#1672). They aren't in this
+/// catalog, the only one with the nameless token.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_token_copy_of_a_face_down_permanent_is_the_nameless_token() {
+    let mut copies = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for doubled in [false, true] {
+            for (hidden, from) in [
+                ("Llanowar Elves", Zone::Battlefield),
+                ("Forest", Zone::Battlefield),
+                ("Counterspell", Zone::Battlefield),
+                // A Banner on the battlefield needs the color or type chosen as it entered.
+                ("Heraldic Banner", Zone::Hand),
+                ("Banner of Kinship", Zone::Hand),
+            ] {
+                let mut state = crate::policy_observation_v6::tests::ready_state();
+                if doubled {
+                    put(&mut state, actor, "Doubling Season", Zone::Battlefield);
+                }
+                let original = put(&mut state, actor, hidden, from);
+                if from == Zone::Hand {
+                    let entry = ProposedEvent::zone_change(original, Zone::Battlefield);
+                    event::propose_and_commit(&mut state, entry);
+                    let choice = crate::engine::Action::ChooseEffectOption(0);
+                    crate::engine::issue_and_step_for_test(&mut state, choice).unwrap();
+                }
+                state.objects.get_mut(original).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+                    disguised: false,
+                    lookers: 1 << actor.index(),
+                    hidden_by: None,
+                    hidden_by_source: None,
+                });
+                crate::standard_cards_v1::create_token_copy(&mut state, original, actor);
+                let tokens = state.objects.iter().filter(|(_, live)| live.v4.is_token);
+                let names: Vec<_> = tokens
+                    .map(|(_, live)| CARD_DEFS[usize::from(live.card_def)].name)
+                    .collect();
+                copies.push((actor, doubled, hidden, names));
+            }
+        }
+    }
+    let nameless = |(_, doubled, _, names): &(PlayerId, bool, &str, Vec<&str>)| {
+        *names == vec![ANONYMOUS_BLUEPRINT; if *doubled { 2 } else { 1 }]
+    };
+    assert!(copies.iter().all(nameless), "{copies:#?}");
+}
+
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")

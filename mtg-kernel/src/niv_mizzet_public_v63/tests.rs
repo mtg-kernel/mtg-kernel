@@ -942,3 +942,25 @@ fn paid_niv_native_damage_primitive_keeps_full_width_and_real_collection_before_
         );
     }
 }
+
+/// The form of a Niv-Mizzet lists each kind of continuous source once.
+#[test]
+fn a_niv_mizzet_form_lists_each_continuous_source_once_both_seats() {
+    use crate::continuous_source_frame_v1::tallied;
+    let memorial = crate::controlled_creature_grants_v1::MEMORIAL.keywords.0;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        let niv = put(
+            &mut state,
+            actor,
+            "Niv-Mizzet, Visionary",
+            Zone::Battlefield,
+        );
+        put(&mut state, actor, "Akroma's Memorial", Zone::Battlefield);
+        let (framed, tally) = tallied(|| form(&state, niv).unwrap());
+        assert_eq!(tally.unframed, 0);
+        assert!((1..=6).contains(&tally.collected), "{tally:?}");
+        assert_eq!(framed.keyword_bits & memorial, memorial);
+        assert_eq!(framed, form_unframed(&state, niv).unwrap());
+    }
+}

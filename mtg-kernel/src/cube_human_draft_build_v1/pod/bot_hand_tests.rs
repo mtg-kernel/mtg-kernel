@@ -80,6 +80,10 @@ fn issue1342_swiss_typed_attempt_preserves_chairs_streams_and_tallies() {
 struct Retry<'a>(&'a RoundPilot<'a>);
 
 impl GamePilot for Retry<'_> {
+    fn hand_rule(&self) -> HandRule {
+        self.0.hand_rule()
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let table = self.0.plan.bot(spec.episode).unwrap();
         if spec.env_seed != attempt_seeds(table.game_seed, 0).1 {
@@ -301,6 +305,7 @@ fn issue1342_swiss_loss_is_neither_a_reset_nor_a_score() {
             v3: true,
         }],
         scores: None,
+        hand_rule: HandRule::ByNameV2,
     };
     let new = || RoundPilot::new("fixture", 1, 0, &round, &decks);
     let played = || Played {

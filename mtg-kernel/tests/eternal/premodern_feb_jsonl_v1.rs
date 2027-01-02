@@ -143,27 +143,36 @@ fn without_catalog_hash(value: &Value) -> Value {
     }
 }
 
-fn view_pin(views: &[(Value, usize)]) -> String {
-    let mut pin = Sha256::new();
-    for (view, ordinal) in views {
-        pin.update(serde_json::to_vec(&without_catalog_hash(view)).unwrap());
-        pin.update((*ordinal as u64).to_le_bytes());
+/// Hashes each view as it arrives, so a game's views are never in memory
+/// together.
+#[derive(Default)]
+struct ViewPin(Sha256);
+
+impl ViewPin {
+    fn add(&mut self, state: &Value, ordinal: usize) {
+        let view = ["numeric", "human"].map(|field| without_catalog_hash(&state[field]));
+        self.0.update(serde_json::to_vec(&view).unwrap());
+        self.0.update((ordinal as u64).to_le_bytes());
     }
-    pin.finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+
+    fn finish(self) -> String {
+        self.0
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
 }
 
 fn play(starting: PlayerSeatV1, replay: Option<&[TraceRow]>) -> (Value, Vec<TraceRow>) {
-    let (winner, trace, _) = play_with_views(starting, replay);
-    (winner, trace)
+    play_with_pin(starting, replay, None)
 }
 
-fn play_with_views(
+fn play_with_pin(
     starting: PlayerSeatV1,
     replay: Option<&[TraceRow]>,
-) -> (Value, Vec<TraceRow>, Vec<(Value, usize)>) {
+    mut pin: Option<&mut ViewPin>,
+) -> (Value, Vec<TraceRow>) {
     const MAX_ACTIONS: usize = 65_536;
     let mut process = Process::start();
     let reset = json!({"request_type": "reset", "expected_card_db_hash": KERNEL_CARDDB_HASH,
@@ -191,7 +200,6 @@ fn play_with_views(
     reply = refreshed;
 
     let mut trace = Vec::new();
-    let mut views = Vec::new();
     let mut cast = [false; 2];
     for step in 0..=MAX_ACTIONS {
         let state = &reply["state"];
@@ -206,7 +214,7 @@ fn play_with_views(
             let _ = process.request(reset);
             assert_eq!(process.request(restore)["code"], "unknown_snapshot");
             process.finish();
-            return (winner, trace, views);
+            return (winner, trace);
         }
         assert_eq!(
             state["state_type"], "decision",
@@ -251,7 +259,9 @@ fn play_with_views(
             assert_eq!(row, replay[step], "FEB replay diverged at step {step}");
         }
         trace.push(row);
-        views.push((json!([&state["numeric"], &state["human"]]), ordinal));
+        if let Some(pin) = &mut pin {
+            pin.add(state, ordinal);
+        }
         if labels[ordinal].starts_with("Begin casting ") {
             cast[usize::from(prompt["actor"] == "p1")] = true;
         }
@@ -280,8 +290,9 @@ fn feb_jsonl_subprocess_reaches_terminal_and_replays_both_starting_seats() {
 #[test]
 fn feb_jsonl_mirror_view_sequence_matches_its_pin_both_starting_seats() {
     let observed = MIRROR_VIEW_PINS.map(|(starting, _)| {
-        let (_, _, views) = play_with_views(starting, None);
-        (starting, view_pin(&views))
+        let mut pin = ViewPin::default();
+        play_with_pin(starting, None, Some(&mut pin));
+        (starting, pin.finish())
     });
     for ((starting, pinned), (_, actual)) in MIRROR_VIEW_PINS.iter().zip(&observed) {
         assert_eq!(

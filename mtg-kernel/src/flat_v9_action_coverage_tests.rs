@@ -17,7 +17,7 @@
 //! menu and, when FlatV9 encodes it, every tensor. The Python half is
 //! `python/tests/test_features_v12_action_coverage.py`.
 
-use super::{decision_v1, OwnedV1};
+use super::{assert_shared_observation_v1, decision_v1, OwnedV1};
 use crate::engine::{self, Action, Decision};
 use crate::event::{propose_and_commit, propose_and_commit_batch, ProposedEvent};
 use crate::flat_policy_v2::FlatDecisionErrorV2;
@@ -67,6 +67,7 @@ thread_local! {
 fn encode_v1(
     session: &FastActorSessionV1,
 ) -> Result<(NativeFlatDecisionTensorV2, Vec<i64>), OutcomeV1> {
+    assert_shared_observation_v1(session);
     let mut owned = OwnedV1::default();
     let decision = session
         .encode_current_flat_scoring_decision_owned_v9(
@@ -782,6 +783,7 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
         }
         return;
     }
+    let mut digest_mismatches = Vec::new();
     for run in runs {
         let expected = b3_base_matrix_v1()["runs"]
             .get(&run.label)
@@ -820,14 +822,15 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             if wanted.first().is_some_and(|outcome| outcome == "Encodes") {
                 // A base success keeps its FlatV9 tensors and pairing byte
                 // for byte, at the live decision.
-                assert_eq!(
-                    visit.digest.as_deref(),
-                    entry["v9_digest"].as_str(),
-                    "{} step {}: a base success's FlatV9 tensors changed\n{}",
-                    run.label,
-                    visit.step,
-                    run.text()
-                );
+                if visit.digest.as_deref() != entry["v9_digest"].as_str() {
+                    digest_mismatches.push(format!(
+                        "{} step {}: got {:?}, expected {:?}",
+                        run.label,
+                        visit.step,
+                        visit.digest.as_deref(),
+                        entry["v9_digest"].as_str()
+                    ));
+                }
                 // Design v8 A4 and B24: the new transport fields appear only
                 // where the base refuses.
                 let extensions = visit
@@ -878,6 +881,11 @@ fn assert_base_matrix_v1(runs: &[RunV1], base: Option<&[(&str, &str, OutcomeV1)]
             );
         }
     }
+    assert!(
+        digest_mismatches.is_empty(),
+        "a base success's FlatV9 tensors changed:\n{}",
+        digest_mismatches.join("\n")
+    );
 }
 
 /// The predecessor outcome of the live decision: the shared
@@ -895,7 +903,8 @@ fn predecessor_v1(session: &FastActorSessionV1) -> OutcomeV1 {
     }
 }
 
-/// The zero-instance controls' digests on the base of this change, by label.
+/// The zero-instance controls' digests by label. Mox Diamond includes the
+/// pre-entry question from #1764. All other controls retain their base digests.
 const PINNED_ZERO_DIGESTS_V1: &[(&str, &str)] = &[
     (
         "zero-flash-plain-p0",
@@ -915,11 +924,11 @@ const PINNED_ZERO_DIGESTS_V1: &[(&str, &str)] = &[
     ),
     (
         "zero-mox-diamond-land-p0",
-        "aadea24212cc6a436b2ec76a2cb58929547c5eba6917820c9845653975670d11",
+        "0a8f270508f6c7de2bf84516c5295c6ca5e2ed247383da29fac28c5568477968",
     ),
     (
         "zero-mox-diamond-land-p1",
-        "aadea24212cc6a436b2ec76a2cb58929547c5eba6917820c9845653975670d11",
+        "0a8f270508f6c7de2bf84516c5295c6ca5e2ed247383da29fac28c5568477968",
     ),
     (
         "zero-single-legend-p0",
@@ -1129,6 +1138,40 @@ fn player_target_v1(seat: PlayerId) -> impl Fn(&ActionSemanticV1) -> bool {
         matches!(row, ActionSemanticV1::ChooseTarget { target: TargetRefV1::Player { player }, .. }
             if *player == PlayerSeatV1::from(seat))
     }
+}
+
+/// The network gets an input at the live decision of `player`, and the same one
+/// after the game was saved and loaded.
+#[track_caller]
+fn assert_reads_v1(run: &RunV1, player: PlayerId) {
+    let acting = player_of_v1(decision_v1(&run.session).acting_player);
+    assert_eq!(acting, player, "{}", run.text());
+    let digest = |game: &FastActorSessionV1| {
+        let (tensor, pairs) =
+            encode_v1(game).unwrap_or_else(|refusal| panic!("{refusal:?}\n{}", run.text()));
+        tensor_digest_v1(&tensor, &pairs)
+    };
+    let saved = serde_json::to_vec(run.state()).unwrap();
+    let state = serde_json::from_slice(&saved).unwrap();
+    let loaded = imported_session_v1(&run.session, state, &[]);
+    assert_eq!(digest(&loaded), digest(&run.session), "{}", run.text());
+}
+
+/// Passes until `player` has priority. Something still waits on the stack.
+#[track_caller]
+fn pass_to_v1(run: &mut RunV1, player: PlayerId) {
+    run.pass_until("this player's priority", |menu| {
+        menu.iter().any(
+            |row| matches!(row, ActionSemanticV1::Pass { actor } if player_of_v1(*actor) == player),
+        )
+    });
+    assert!(!run.state().stack.is_empty(), "{}", run.text());
+}
+
+/// Gives `player` a real response, so that their priority isn't skipped.
+fn hold_a_response_v1(state: &mut GameState, player: PlayerId) {
+    put(state, player, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(state, player, &[(ManaColor::R, 1)]);
 }
 
 /// A target row naming a stack item whose source is `card`.
@@ -1359,7 +1402,7 @@ fn brainstorm_plain_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// Zero instances: Mox Diamond's own entry, discarding a land.
+/// Mox Diamond offers a land discard. Row zero declines it.
 fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let mox = put(&mut state, actor, "Mox Diamond", Zone::Hand);
@@ -1369,15 +1412,19 @@ fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     run.pass_until("Mox Diamond's entry", |menu| {
         effect_source_v1(menu) == Some(mox)
     });
+    let source = run.state().objects.get(mox);
+    assert_eq!(source.zone, Zone::Stack);
+    let generation = source.zone_change_count;
+    run.answer(0);
     run.settle(|_, _| None);
+    let result = run.state().objects.get(mox);
+    assert_eq!(result.zone, Zone::Graveyard);
+    assert_eq!(result.zone_change_count, generation + 1);
     run
 }
 
-/// Round-1 A4 control: Tinker puts Mox Diamond onto the battlefield while the
-/// actor holds no land card. Tinker's effect has finished when Mox Diamond's
-/// single-option entry is issued (no effect is suspended), so the menu is Mox
-/// Diamond's own: a base success that carries no interposed marker. The base
-/// matrix check requires both.
+/// Tinker finishes before the battlefield Mox asks for a discard (#1764).
+/// The chooser has no land. Neither a search nor a copy entry is pending.
 fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let tinker = put(&mut state, actor, "Tinker", Zone::Hand);
@@ -1398,8 +1445,22 @@ fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
     run.expect("Mox Diamond's single-option entry", |menu| {
         options_of_v1(menu, mox, 1)
     });
+    let source = run.state().objects.get(mox);
+    assert_eq!(source.zone, Zone::Battlefield);
+    assert!(run.state().engine.pending_effect.is_none());
+    let (observation, actions) = python_input_v1(&run.session);
+    assert!(observation["extensions"]["decision_local_library"].is_null());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["semantic"]["source"]["zone"], "Battlefield");
+    let generation = source.zone_change_count;
     run.answer(0);
     run.settle(|_, _| None);
+    let result = run.state().objects.get(mox);
+    assert_eq!(result.zone, Zone::Graveyard);
+    assert_eq!(result.zone_change_count, generation + 1);
+    assert!(run.state().players[actor.index()]
+        .graveyard
+        .ends_with(&[tinker, mox]));
     run
 }
 
@@ -8569,5 +8630,26 @@ mod cr;
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
 
+#[path = "flat_v9_land_payment_tests.rs"]
+mod land_payments;
+
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
+
+#[path = "flat_v9_stolen_map_tests.rs"]
+mod stolen_map;
+
+#[path = "flat_v9_ward_payment_tests.rs"]
+mod ward_payments;
+
+#[path = "flat_v9_brainstorm_draw_count_tests.rs"]
+mod brainstorm_draw_count;
+
+#[path = "flat_v9_untap_choice_tests.rs"]
+mod untap_choice;
+
+#[path = "flat_v9_rules_99_tests.rs"]
+mod rules_99;
+
+#[path = "flat_v9_kept_stage_ability_tests.rs"]
+mod kept_stage_ability;

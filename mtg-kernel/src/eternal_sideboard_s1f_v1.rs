@@ -520,10 +520,16 @@ pub(crate) fn execute(op: &S1fOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 halt(state, ctx.source);
                 return;
             }
-            event::propose_and_commit(
+            // A crossing at the entry ends the spell before the enchanted
+            // player is recorded.
+            if event::try_propose_and_commit(
                 state,
                 ProposedEvent::zone_change(ctx.source, Zone::Battlefield),
-            );
+            )
+            .is_err()
+            {
+                return;
+            }
             if let Some(host) = battlefield_link(state, ctx.source) {
                 let enchanted = &mut s1f_state(state).enchanted;
                 enchanted.retain(|(entry, _)| *entry != host);

@@ -649,7 +649,9 @@ pub(crate) fn execute(op: &Pf2bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 return;
             }
             if let Some(Target::Object(object)) = ctx.targets.first().copied() {
-                if state.objects.get(object).zone == Zone::Battlefield {
+                let live = state.objects.get(object);
+                // A tapped permanent stays a legal target but can't become tapped again.
+                if live.zone == Zone::Battlefield && !live.tapped {
                     event::propose_and_commit(state, ProposedEvent::tap(object));
                 }
             }

@@ -447,10 +447,13 @@ fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<crate::mana::
             return colors;
         }
         // Petrified Hamlet: 'Lands with the chosen name have "{T}: Add
-        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest.
+        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest. Its
+        // reader looks at the printed land only.
         let mut colors = crate::eternal_legacy_e5b_v1::granted_mana_colors(state, object);
         for color in crate::eternal_legacy_e7a_v1::granted_mana_colors(state, object) {
-            if !colors.contains(&color) {
+            if !colors.contains(&color)
+                && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
+            {
                 colors.push(color);
             }
         }
@@ -803,6 +806,10 @@ fn lagrella_exile(ctx: &ExecCtx, state: &mut GameState) {
         });
     }
 }
+/// Lagrella keeps her records with the others, but returns the cards herself.
+pub(crate) fn is_lagrella(card_def: u16) -> bool {
+    CARD_DEFS[card_def as usize].name == "Lagrella, the Magpie"
+}
 /// The duration ends immediately, even if Lagrella's own abilities were lost.
 /// Both exiled cards return simultaneously, then counter triggers are queued.
 pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId, generation: u32) {
@@ -813,7 +820,7 @@ pub(crate) fn return_lagrella_exiles(state: &mut GameState, source_id: ObjectId,
     state.engine.linked_exile_records.retain(|record| {
         if record.source.source == source_id
             && record.source.zone_change_count == generation
-            && CARD_DEFS[record.source.card_def as usize].name == "Lagrella, the Magpie"
+            && is_lagrella(record.source.card_def)
         {
             records.push(*record);
             false

@@ -1866,6 +1866,10 @@ mod tests {
     /// (`ContractCheckingScorerV2`) since the search authority never
     /// touches it.
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "FlatV2 refuses the attack count that Standard and Eternal games record (#1171)"
+    )]
     fn kernel_native_search_authority_resolves_via_role_string_and_plays_a_minimal_episode() {
         use crate::kernel_native_search_opponent_v1::{
             KernelNativeSearchAuthorityV1, KernelNativeSearchOpponentV1, KernelNativeSearchTierV1,

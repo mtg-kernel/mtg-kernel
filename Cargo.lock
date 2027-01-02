@@ -2961,13 +2961,22 @@ dependencies = [
  "flate2",
  "libm",
  "mimalloc",
+ "mtg-kernel-json",
  "semver",
  "serde",
- "serde_json",
  "sha2",
  "syn 2.0.118",
  "toml 0.8.23",
  "zstd",
+]
+
+[[package]]
+name = "mtg-kernel-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

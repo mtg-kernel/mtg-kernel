@@ -71,6 +71,30 @@ pub struct WardPaymentV6 {
     pub generic: u8,
 }
 
+/// Whether `payer` can owe a Ward payment for a stack item that `controller`
+/// controls. After Commandeer (Eternal only) that is the other player, and the
+/// payer stays the same (CR 702.21a).
+pub(crate) fn ward_payer_fits_v6(controller: PlayerSeatV1, payer: PlayerSeatV1) -> bool {
+    cfg!(feature = "eternal-fixtures") || controller == payer
+}
+
+/// Whether a stack item with these `targets` can be the one that a Ward of
+/// `source` asks to pay for. Misdirection and Commandeer (Eternal only) can
+/// have given it other targets since.
+pub(crate) fn ward_target_fits_v6(
+    targets: &[crate::rl::TargetRefV1],
+    source: &CardStableRefV1,
+) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        || targets.iter().any(|target| match target {
+            crate::rl::TargetRefV1::Object { object } => {
+                object.arena_id == source.arena_id
+                    && object.zone_change_count == source.zone_change_count
+            }
+            _ => false,
+        })
+}
+
 /// A live Ward trigger and its live bound targeter before trigger resolution.
 /// A trigger whose targeter has already departed resolves as a no-op and has
 /// no payment relation, while its ordinary public stack row remains present.

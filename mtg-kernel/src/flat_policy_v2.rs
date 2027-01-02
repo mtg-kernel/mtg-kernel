@@ -16,7 +16,7 @@ use crate::engine::CastMode;
 use crate::flat_action_contract_v2::{
     FLAT_ACTION_CONTRACT_SEMANTIC_SHA256_V2, FLAT_ACTION_CONTRACT_SOURCE_SHA256_V2,
 };
-use crate::policy_observation_v6::ObservationV6;
+use crate::policy_observation_v6::{ward_payer_fits_v6, ward_target_fits_v6, ObservationV6};
 use crate::policy_surface_v5::PolicySurfaceStageV5;
 use crate::rl::{
     BooleanChoicePurposeV4, CardPrivateV1, CardPublicV2, CardStableRefV1, ContinuousEffectPublicV2,
@@ -4146,7 +4146,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5354,7 +5354,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5421,10 +5421,14 @@ impl FlatDecisionEncoderV2 {
     /// reused unmodified: it cross-checks `self.action_objects` against
     /// `self.objects`/`self.v3_action_objects` generically, with no V3-only
     /// assumption baked in.
+    ///
+    /// `observation` is this decision's `flat_policy_observation_v4` if the
+    /// caller already has it.
     pub(crate) fn build_scoring_owned_v4(
         &mut self,
         session: &FastActorSessionV1,
         expected: FastActorDecisionV1,
+        observation: Option<crate::policy_observation_v6::ObservationV6>,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<crate::flat_policy_v4::FlatDecisionV4, FlatDecisionErrorV2> {
         self.clear_typed_cache(session.game_state());
@@ -5467,7 +5471,7 @@ impl FlatDecisionEncoderV2 {
         // V3-only layer this module never calls). See
         // `rl_session::flat_action_v4::flat_policy_observation_v4`'s doc
         // comment for the full explanation.
-        let observation = session.flat_policy_observation_v4(expected)?;
+        let observation = session.scorer_observation_v4(expected, observation)?;
         if observation.schema_version != 6
             || observation.acting_player != expected.acting_player
             || observation.step_index != expected.step
@@ -5891,7 +5895,7 @@ impl FlatDecisionEncoderV2 {
             let targeting = public_stack
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
-            if targeting.controller != ward.payer {
+            if !ward_payer_fits_v6(targeting.controller, ward.payer) {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }
             Ok(FlatWardPaymentV3 {
@@ -5951,12 +5955,8 @@ impl FlatDecisionEncoderV2 {
                 .get(ward.targeting_stack_index as usize)
                 .ok_or(FlatDecisionErrorV2::InvalidReference)?;
             if ward.life == 0
-                || targeting.controller != ward.payer
-                || !targeting.targets.iter().any(|target| {
-                    matches!(target,
-                    TargetRefV1::Object { object } if object.arena_id == source.arena_id
-                        && object.zone_change_count == source.zone_change_count)
-                })
+                || !ward_payer_fits_v6(targeting.controller, ward.payer)
+                || !ward_target_fits_v6(&targeting.targets, source)
             {
                 return Err(FlatDecisionErrorV2::InconsistentReference);
             }

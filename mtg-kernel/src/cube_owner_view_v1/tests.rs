@@ -7,7 +7,7 @@ use crate::cube_draft_v1::{
     GameCaps, GameEnd, SeedStream, PACK_SIZE, POOL_CARDS, SEATS,
 };
 use crate::cube_seat_v1::{
-    run_seat_draft, AttemptOutcome, AttemptSpec, GamePilot, SeatPicker, UniformSeatPicker,
+    run_seat_draft, AttemptOutcome, AttemptSpec, GamePilot, HandRule, SeatPicker, UniformSeatPicker,
 };
 use crate::cube_training_driver_v1::{
     load_checkpoint_read_only_v1, write_marked_test_checkpoint_v1, PilotPin, PilotProvider,
@@ -1269,6 +1269,10 @@ fn all_six_shakedown_pages_render_independently_and_satisfy_acceptance_labels() 
 struct FastDeterministicPilot;
 
 impl GamePilot for FastDeterministicPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         let deck_key = spec.decks[0]
             .card_ids()

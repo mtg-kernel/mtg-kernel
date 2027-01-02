@@ -2,6 +2,13 @@
 
 For a local human draft, deck build and three Swiss rounds, see the [Manabrew Cube client](../manabrew_cube/README.md).
 
+The [Cube survey formats](SURVEY_FORMATS.md) define two offline checks.
+
+- `python -I -B tools/cube_v1/survey_rebuild.py DEAL SHA256 OUT_DIR [--earlier REPORT SHA256 ...]` rebuilds the pool and decks and rejects repeated deck pairs.
+- `python -I -B tools/cube_v1/survey_reader.py MODE --out VERDICT --run PERMIT SHA256 [--run PERMIT SHA256 ...]` verifies a screen, survey or confirmation. Clean, refused and void results exit with 0, 2 and 3 respectively.
+
+The [runbook](SURVEY_RUNBOOK.md) has the steps of a survey from the deal file to the verdict. `survey_launch.py` starts one run of the survey program. `crash_check.py` plays games only to find errors of that program, and keeps nothing else of them.
+
 Offline input tools for cube self-play training configs:
 
 1. **Export kernel card ids** (requires `eternal-fixtures`):
@@ -23,13 +30,15 @@ Offline input tools for cube self-play training configs:
    ```
    Separates `spells`, `nonbasic_lands`, and `basics` (each sorted by `card_id`), excludes gaps and fenced cards, and records `kernel_carddb_hash` plus the SHA-256 of every input. Refuses fenced names outside the cube list, pool cards without a definition, or a mismatched `--carddb-hash`.
 
-3. **Deal episode schedules** (`tools/cube_v1/deal.py`):
+3. **Deal episode schedules** (`tools/cube_v1/deal_strict.py`):
    ```bash
-   python tools/cube_v1/deal.py \
+   python tools/cube_v1/deal_strict.py \
      --pool pool.json --constants constants.json \
      --namespace train --run cube-r1 --update-start 0 --update-end 8 \
      --out schedule.json
    ```
+   Both forms of this command (the update range above and read (b) below) refuse an input file in which a JSON object names a member twice, before anything is dealt or written. `deal.py` stays the pinned file whose code this command runs, without that check of its own, and the tools that import `deal.py` are unchanged.
+
    All deal constants come from `--constants` (`deck_size`, `colours_per_seat`, `nonland_spells`, `nonbasic_lands`, `basic_split` = `"even_first_colour_extra"`, `pairs_per_update`, which must be even). Derives episode seeds via `qual.py`'s SHA-256-of-JSON `seed([namespace, run, update, slot])`, deals non-basic cube cards without overlap across seats (basic lands are exempt: both decks may hold copies of the same basic land type), splits basics by seat colour, and emits both seat orders in run-config `iterations` shape (or stamps `--base BASE.json`, swapping seat-indexed `mulligan_modes` with the decks). Deck A of a pair is drawn first. The learner holds deck A in both slots of an even pair and deck B in both slots of an odd pair; seat 0 starts, so each deck is on the play once per pair.
 
    **Read (b)** (`--read-b-deck DECK.json --index I` in place of the update range): `DECK.json` is a drafted deck D (a JSON list of card ids, or an object with a `mainboard` list); every id must be a card of the active pool or a basic land. Deals one opponent deck with the same constants from the active pool minus D's nonbasic cards, under the key prefix `["cube_deal_b_v1", namespace, run, index, seed(["cube_deal_b_v1", namespace, run, index])]`, and emits 4 games in one iteration: slots 0 and 2 with D at seat 0 (on the play), slots 1 and 3 with D at seat 1 (on the draw). `learner_seat` is D's seat, and game seeds are `seed(["cube_deal_b_v1", namespace, run, index, slot])`.

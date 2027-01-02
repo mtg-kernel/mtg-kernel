@@ -1161,7 +1161,10 @@ fn anointed_peacekeeper_naming_entry_crossing_leaves_no_naming_record() {
     assert_eq!(done.0, Ok(()));
     let chosen = named(&fit);
     assert_eq!(chosen.len(), 1);
-    assert_eq!(chosen[0].1, names[0]);
+    assert_eq!(
+        chosen[0].1,
+        crate::eternal_lurrus_v1::ChosenCardNameV1::Front(names[0])
+    );
     assert_eq!(
         crossed.objects.get(keeper).zone,
         Zone::Battlefield,

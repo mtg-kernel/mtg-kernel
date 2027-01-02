@@ -64,12 +64,37 @@ pub fn run(command: Command) -> Result<Value, String> {
     let started = std::time::Instant::now();
     let mut games = Vec::with_capacity(episodes.len());
     let mut totals = [0usize; 3];
+    let fail = |completed_games: usize, failed_wave: &[ExpandedEpisodeV1], error: String| {
+        publish_json(
+            &command.output_directory,
+            "failure.json",
+            &json!({
+                "schema":"own-registration-evaluation-failure/v1",
+                "evaluation_sha256":evaluation_sha256,
+                "completed_games":completed_games,
+                "failed_wave_episode_ids":failed_wave.iter().map(|e| &e.id).collect::<Vec<_>>(),
+                "error":error,
+            }),
+        )?;
+        Err(error)
+    };
+    // The panel is one collection. The opponents the process cache can hold
+    // are checked once here and reused across waves. Any other opponent loads
+    // in full, with every check, once per worker in each wave.
+    let opponents = match verify_collection_opponent_sources_v1(&episodes) {
+        Ok(opponents) => opponents,
+        Err(error) => {
+            let error = format!("opponent check failed before the first game: {error}");
+            return fail(0, &[], error);
+        }
+    };
     // Bound retained tensor memory to one worker-sized wave. Every wave uses
     // the same frozen weights, and publication follows the input schedule.
     for (wave, batch) in episodes.chunks(command.collector_workers).enumerate() {
         let trajectories = match collect_parallel(
             &policy,
             batch,
+            &opponents,
             &evaluation_sha256,
             optimizer_sha256,
             mode,
@@ -77,20 +102,7 @@ pub fn run(command: Command) -> Result<Value, String> {
             command.collector_workers,
         ) {
             Ok(rows) => rows,
-            Err(error) => {
-                publish_json(
-                    &command.output_directory,
-                    "failure.json",
-                    &json!({
-                        "schema":"own-registration-evaluation-failure/v1",
-                        "evaluation_sha256":evaluation_sha256,
-                        "completed_games":games.len(),
-                        "failed_wave_episode_ids":batch.iter().map(|e| &e.id).collect::<Vec<_>>(),
-                        "error":error,
-                    }),
-                )?;
-                return Err(error);
-            }
+            Err(error) => return fail(games.len(), batch, error),
         };
         ensure(
             trajectories.len() == batch.len(),

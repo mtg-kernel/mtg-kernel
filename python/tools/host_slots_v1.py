@@ -26,8 +26,9 @@ never changes what it means. It keeps its own records beside it, under
   and returns at once.
 - Backfill: a request that declares `--max-seconds S` may start before the
   queue head when it fits in free cores now (never a background claim's) and
-  cannot delay the head, under every order in which the live claims could end
-  (at most 12 claims, never while a timed reservation is held, and only when
+  cannot delay the head under any release order, including partial releases
+  against a keep_free reserve (at most 12 claims and 4096 combinations,
+  never while a timed reservation is held, and only when
   the head was queued under the current config). A request that could delay
   the head may still start when the head declared its own --max-seconds H
   and every such delaying backfill for that head fits in one window (first
@@ -95,8 +96,10 @@ job object. The job kills every member when its runner exits, sets the
 affinity of the whole tree, and for claims also sets the priority class of
 the whole tree. On Linux the claim runs in its own session. Affinity and
 nice values are inherited, and suspension uses SIGSTOP/SIGCONT on that
-process group, so a process that leaves the group escapes. Linux is
-supported for WSL runners and tests; Windows is the production platform.
+process group, so a process that leaves the group escapes. The dedicated
+Linux claim runner must own the wait for its command and be able to act as
+a child subreaper for orphaned helpers. Linux is supported for WSL runners
+and tests. Windows is the production platform.
 
 CLI (JSON on stdout; exit 0 ok, 2 usage, 3 no room, 6 refused):
   run --lane L --work-id W --cores N [--wait] [--wait-timeout S] [--max-seconds S] [--priority P] [--id ID] [--cwd DIR]
@@ -116,6 +119,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -124,7 +128,10 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+from itertools import product
+from math import prod
 from pathlib import Path
 
 SCHEMA = "spellbench-host-slots/v1"
@@ -144,7 +151,8 @@ CPU_BINDING_ENV = "MTG_CPU_BINDING_V1"
 CANONICAL_ROOT = "C:/mtg-node/host-lock" if os.name == "nt" else "/mnt/c/mtg-node/host-lock"
 PRIORITIES = ("normal", "below_normal", "idle")
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
-MUTEX_TIMEOUT_SECONDS = 30.0
+MUTEX_TIMEOUT_SECONDS = 45.0  # longer than the stale limit: whoever comes to a mutex without an owner outlasts it
+FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
@@ -366,6 +374,8 @@ if os.name == "nt":
     _NtSuspendProcess = _fn(_ntdll, "NtSuspendProcess", ctypes.c_long, HANDLE)
     _TerminateProcess = _fn(_k32, "TerminateProcess", wintypes.BOOL, HANDLE, wintypes.UINT)
     _IsProcessInJob = _fn(_k32, "IsProcessInJob", wintypes.BOOL, HANDLE, HANDLE, ctypes.POINTER(wintypes.BOOL))
+    _QueryFullProcessImageNameW = _fn(_k32, "QueryFullProcessImageNameW", wintypes.BOOL, HANDLE, wintypes.DWORD,
+                                      wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     _NtResumeProcess = _fn(_ntdll, "NtResumeProcess", ctypes.c_long, HANDLE)
     _TerminateJobObject = _fn(_k32, "TerminateJobObject", wintypes.BOOL, HANDLE, wintypes.UINT)
     _GetProcessAffinityMask = _fn(_k32, "GetProcessAffinityMask", wintypes.BOOL, HANDLE,
@@ -442,14 +452,17 @@ if os.name == "nt":
         _, listed = struct.unpack_from("<II", buf, 0)
         return list(struct.unpack_from(f"<{listed}Q", buf, 8))
 
-    def _suspend_pid(pid: int, suspend: bool) -> bool:
-        handle = _OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
-        if not handle:
+    def _is_vctip(handle) -> bool:
+        image = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(image))
+        if not _QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
             return False
-        try:
-            return (_NtSuspendProcess if suspend else _NtResumeProcess)(handle) >= 0
-        finally:
-            _CloseHandle(handle)
+        path = Path(image.value)
+        if path.name.lower() != "vctip.exe" or not path.is_absolute() or ".." in path.parts:
+            return False
+        # Includes standalone Build Tools installed under the Visual Studio root.
+        return any(path.is_relative_to(Path(root) / "Microsoft Visual Studio")
+                   for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432") if (root := os.environ.get(key)))
 
     def current_affinity() -> list[int]:
         process, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
@@ -535,8 +548,103 @@ def host() -> str:
     return os.environ.get(HOST_ENV) or re.sub(r"[^A-Za-z0-9-]", "-", platform.node()).upper()
 
 
+def _linux_mount_id(path: Path) -> int | None:
+    """Identify even same-device bind mounts. A missing directory has no mount yet."""
+    try:
+        # Follow the root exactly as the scheduler will, even a final symlink.
+        # Host component symlinks are rejected separately.
+        fd = os.open(path, os.O_PATH)  # metadata only
+    except FileNotFoundError:
+        return None
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    finally:
+        os.close(fd)
+    ids = [line.partition(b":")[2].strip() for line in info.splitlines() if line.startswith(b"mnt_id:")]
+    if len(ids) != 1 or not ids[0].isdigit() or int(ids[0]) <= 0:
+        raise Refused("cannot verify the Linux mount identity of HOST_SLOTS_ROOT")
+    return int(ids[0])
+
+
+def _linux_registry_mount(path: Path, resolved: Path) -> int:
+    """A whole re-export can give the root and every child one new mount ID."""
+    # A new private registry inherits its nearest existing ancestor's mount.
+    while (mount := _linux_mount_id(path)) is None:
+        if (path.parent == path or path.name != resolved.name
+                or (path != resolved and _linux_mount_id(resolved) is not None)):
+            raise Refused("cannot identify the mount for HOST_SLOTS_ROOT")
+        path, resolved = path.parent, resolved.parent
+    if path != resolved and (_linux_mount_id(resolved) != mount or not path.samefile(resolved)):
+        raise Refused("HOST_SLOTS_ROOT resolves to a different registry")
+
+    # Match the descriptor's mount ID, not a path prefix or a device number.
+    prefix = f"{mount} ".encode("ascii")
+    rows = [row for row in Path("/proc/self/mountinfo").read_bytes().splitlines() if row.startswith(prefix)]
+    if len(rows) != 1:
+        raise Refused("cannot identify one mount for HOST_SLOTS_ROOT")
+    left, _, right = rows[0].partition(b" - ")
+    fields = right.split()
+    if len(left.split()) < 6 or len(fields) < 3:
+        raise Refused("cannot verify the filesystem for HOST_SLOTS_ROOT")
+    # A shared view can report its own device and inode numbers. Support
+    # known local filesystems only, including container and RAM scratch.
+    if fields[0] not in (b"ext2", b"ext3", b"ext4", b"xfs", b"btrfs", b"zfs",
+                         b"f2fs", b"tmpfs", b"ramfs", b"rootfs", b"overlay", b"squashfs"):
+        raise Refused("use a private Linux filesystem for HOST_SLOTS_ROOT. "
+                      "Windows reservations require the Windows scheduler")
+    return mount
+
+
 def root_dir() -> Path:
-    return Path(os.environ.get(ROOT_ENV) or CANONICAL_ROOT)
+    """Only the Windows scheduler can establish liveness in the Windows registry.
+
+    Even status reaps absent PIDs. Linux /proc cannot establish that a Windows
+    PID is absent, and silently moving the operation to a separate registry
+    would make an occupied host look free.
+    """
+    configured = os.environ.get(ROOT_ENV)
+    if os.name == "nt":
+        return Path(configured or CANONICAL_ROOT)
+    if sys.platform != "linux":
+        raise Refused("host slots require native Windows or Linux process accounting")
+    refusal = ("Windows host slots require the Windows scheduler, including status. "
+               "For an independent Linux host or test, set HOST_SLOTS_ROOT to its own directory.")
+    if (not configured or not configured.strip() or not configured.isprintable()
+            or re.match(r"^[A-Za-z]:", configured) or "\\" in configured):
+        raise Refused(refusal)
+    root = Path(configured)
+    windows = Path(CANONICAL_ROOT)
+    name = host()
+    if (not name.isprintable() or name in (".", "..") or not name.strip()
+            or any(c in name for c in "/\\:")):
+        raise Refused("HOST_SLOTS_HOST must be a single host name")
+    try:
+        # DrvFS accepts case variants. Compare path components, so a different
+        # directory with the same text prefix remains usable.
+        resolved = root.resolve()
+        for path, protected in ((Path(os.path.abspath(root)), windows), (resolved, windows.resolve())):
+            prefix = tuple(part.casefold() for part in protected.parts)
+            if tuple(part.casefold() for part in path.parts[:len(prefix)]) == prefix:
+                raise Refused(refusal)
+        # Magic links such as /proc/<pid>/root can cross namespaces. Inspect
+        # the actual lookup used for I/O, even if resolve() spells another path.
+        root_mount = _linux_registry_mount(root, resolved)
+        for suffix in ("", f"{name}.slots", f"{name}.util", f"{name}.lock"):
+            candidate, shared = root / suffix, windows / suffix
+            # An independent root may itself be a symlink. Its record directories
+            # must stay there, including when a link changes the host label.
+            if suffix and (candidate.is_symlink() or candidate.resolve() != resolved / suffix):
+                raise Refused(refusal)
+            if suffix and _linux_mount_id(candidate) not in (None, root_mount):
+                raise Refused(refusal)
+            try:
+                if candidate.samefile(shared):
+                    raise Refused(refusal)
+            except FileNotFoundError:
+                pass  # New private directories may not exist yet.
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise Refused("cannot verify that HOST_SLOTS_ROOT is separate from Windows") from exc
+    return root
 
 
 def lock_path() -> Path:
@@ -564,47 +672,88 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+_PAUSES = random.Random()  # its own, so that a program that imports this file keeps its random numbers
+
+
+def retry_pauses():
+    """The pauses between tries for a file that another process has open, about a second in all. Their
+    length varies, because equal pauses can stay in step with a process that polls the file at the same
+    interval. Then every try fails."""
+    left = FILE_RETRY_SECONDS
+    while left > 0:
+        pause = _PAUSES.uniform(0.01, 0.05)
+        left -= pause
+        yield pause
+
+
 def write_json(path: Path, value: dict) -> None:
     """Write through a temp file and a rename. On Windows a reader that has the file open
     briefly blocks the rename, so it is retried for up to a second."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    for attempt in range(20):
+    pauses = retry_pauses()
+    while True:
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == 19:
+            pause = next(pauses, None)
+            if pause is None:
                 os.remove(tmp)
                 raise
-            time.sleep(0.05)
+            time.sleep(pause)
 
 
 def read_json(path: Path) -> dict | None:
     """A JSON object, or None when the file is absent or not one. A read that a concurrent
     rename blocks is retried for up to a second."""
-    for attempt in range(20):
+    pauses = retry_pauses()
+    while True:
         try:
             value = json.loads(read_shared(path).decode("utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
-            time.sleep(0.05)
+            pause = next(pauses, None)
+            if pause is None:
+                return None
+            time.sleep(pause)
             continue
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return value if isinstance(value, dict) else None
-    return None
 
 
-def load_config() -> dict:
+def _read_record(path: Path) -> dict | None:
+    """Return None only for a confirmed absence, including a file removed since the listing."""
+    record = read_json(path)
+    if record is not None:
+        return record
+    try:
+        os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    raise ValueError(f"cannot read a JSON object from {path.name}")
+
+
+def load_config(*, shared: bool = False) -> dict:
     """The host's slot config with defaults: cores (preference order), keep_free, priority, and ci_floor (only
     when above 0, so a host without one keeps the config digest older launchers compute)."""
-    raw = read_json(slots_dir() / "config.json") or {}
+    raw = _read_record(slots_dir() / "config.json") or {}
+    # Check the lending gate on the same read, but keep it out of the config digest.
+    if shared and raw.get("lending") is not True:
+        raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json only "
+                         "after every host_slots copy that can queue here is c543e1b4 or later")
     total = cpu_total()
-    cores = parse_cores(str(raw["cores"])) if raw.get("cores") is not None else list(range(total - 1, -1, -1))
+    cores = parse_cores(str(raw["cores"])) if "cores" in raw else list(range(total - 1, -1, -1))
     if any(core >= total for core in cores):
         raise ValueError(f"config cores {format_cores(cores)} exceed this host's {total} logical CPUs")
+    for field in ("keep_free", "ci_floor"):
+        value = raw.get(field, 0)
+        if type(value) not in (int, str) and not (isinstance(value, float) and value.is_integer()):
+            raise ValueError(f"bad slot config {field}")
     keep_free = int(raw.get("keep_free", 0))
     ci_floor = int(raw.get("ci_floor", 0))
     priority = raw.get("priority", "below_normal")
@@ -614,13 +763,6 @@ def load_config() -> dict:
     if ci_floor:
         config["ci_floor"] = ci_floor
     return config
-
-
-def lending_enabled() -> bool:
-    """Whether shared claims may lend on this host: config "lending": true. It is kept out of load_config (and so
-    out of the config digest) and is set by the deploy only after an inventory shows that every host_slots copy
-    that can queue on this host honors the lending marker (c543e1b4 or later)."""
-    return (read_json(slots_dir() / "config.json") or {}).get("lending") is True
 
 
 def legacy_backfill_engine(tickets: list[dict], claims: list[dict]) -> bool:
@@ -639,13 +781,85 @@ def ci_floor_cores(config: dict) -> list[int]:
     return config["cores"][-count:] if count else []
 
 
+class _HeldSignals:
+    """Keeps SIGINT and SIGTERM for later, and delivers them at the end. Their handlers raise wherever the program is.
+    Raised inside the mutex, that would leave it behind with a live owner: this process would then wait for itself
+    before it could release its claim, and every other runner with it. One that waits too long ends its own command."""
+
+    def __init__(self):
+        self.keeping, self.kept, self.found = False, [], {}
+        self.delivery = map(signal.raise_signal, self.kept)    # takes each signal once, even if its handler raises
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handler = signal.getsignal(sig)
+            if handler in (None, signal.SIG_IGN):          # None: not set from Python, so it could not be put back
+                continue
+            self.found[sig] = handler
+            try:
+                signal.signal(sig, self._receive)
+            except ValueError:                             # not the main thread, the only one that handlers run in
+                return
+        self.keeping = True
+
+    def _receive(self, signum, frame):
+        """Keep it, or do what the handler found here would do. So it does no harm if it stays installed because a
+        signal raised before every handler was replaced or put back."""
+        handler = self.found[signum]
+        if self.keeping:
+            if signum not in self.kept:
+                self.kept.append(signum)
+        elif callable(handler):
+            handler(signum, frame)
+        else:                                              # the system's default: it ends the process
+            signal.signal(signum, handler)
+            signal.raise_signal(signum)
+
+    def deliver(self):
+        """Put the handlers back and run them for what came, each of the two signals once. They usually raise."""
+        try:
+            self.keeping = False
+            self._put_back()
+            list(self.delivery)
+        finally:                                               # the rest, after one of them or a new one raised
+            list(self.delivery)
+
+    def _put_back(self):
+        """Not in `deliver`: Python leaves the jump at the end of a loop out of the `try` around it, and it runs handlers
+        there."""
+        for sig, handler in self.found.items():
+            if signal.getsignal(sig) == self._receive:         # never in another thread
+                signal.signal(sig, handler)
+
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_now(descriptor: int) -> None:
+        """Lock the file for this process until it closes it or ends; OSError while another one has it."""
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+
+    def _lock_now(descriptor: int) -> None:
+        """Lock the file for this process until it closes it or ends; OSError while another one has it."""
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class Mutex:
     """A short-held directory mutex over the slot records (mkdir is atomic on both platforms).
     A holder that is absent by pid and creation time, or that never recorded itself within
-    MUTEX_STALE_SECONDS, is broken."""
+    MUTEX_STALE_SECONDS, is broken. SIGINT and SIGTERM wait until it is released."""
 
     def __init__(self):
         self.path = slots_dir() / ".mutex"
+
+    def _make(self):
+        """One try. A process that waits for another holder can still be interrupted."""
+        self.signals = _HeldSignals()
+        try:
+            self.path.mkdir()
+        except BaseException:
+            self.signals.deliver()
+            raise
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -653,16 +867,12 @@ class Mutex:
         pid, creation = self_identity()
         while True:
             try:
-                self.path.mkdir()
+                self._make()
             except FileExistsError:
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"slot mutex {self.path} stayed held for {MUTEX_TIMEOUT_SECONDS} s")
                 if self._stale():
-                    stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
-                    try:
-                        os.rename(self.path, stale)
-                        shutil.rmtree(stale, ignore_errors=True)
-                    except OSError:
+                    if not self._break():
                         time.sleep(0.05)
                     continue
                 time.sleep(0.05)
@@ -676,8 +886,36 @@ class Mutex:
                     raise
                 time.sleep(0.05)
                 continue
-            write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            try:
+                write_json(self.path / "owner.json", {"pid": pid, "creation_time": creation})
+            except FileNotFoundError:      # it stood still for so long that a waiter removed its mutex: what is there
+                self.signals.deliver()     # now belongs to somebody else
+                raise
+            except BaseException:
+                self.__exit__()
+                raise
             return self
+
+    def _break(self) -> bool:
+        """Remove a mutex that its holder left behind; False if the caller should pause before its next try. One
+        process at a time, and it looks again first: by now another waiter can have removed the mutex, and the one
+        at this path belongs to a new holder."""
+        signals, guard = _HeldSignals(), None
+        try:
+            # Read only is enough for the lock, and the file can belong to another user.
+            guard = os.open(self.path.with_name(".mutex.breaking"), os.O_RDONLY | os.O_CREAT, 0o666)
+            _lock_now(guard)
+            if self._stale():
+                stale = self.path.with_name(f".mutex.stale-{uuid.uuid4().hex}")
+                os.rename(self.path, stale)
+                shutil.rmtree(stale, ignore_errors=True)
+            return True
+        except OSError:
+            return False
+        finally:
+            if guard is not None:
+                os.close(guard)
+            signals.deliver()
 
     def _stale(self) -> bool:
         owner = read_json(self.path / "owner.json")
@@ -690,29 +928,22 @@ class Mutex:
 
     def __exit__(self, *_):
         try:
-            (self.path / "owner.json").unlink()
-        except OSError:
-            pass
-        try:
-            self.path.rmdir()
-        except OSError:
-            shutil.rmtree(self.path, ignore_errors=True)
-
-
-def _lock_cores(record: dict) -> list[int] | None:
-    """Cores the reservation recorded when it was acquired (acquire --cores), or None."""
-    cores = record.get("cores")
-    if (isinstance(cores, list) and cores and len(set(cores)) == len(cores)
-            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in cores)):
-        return sorted(cores)
-    return None
+            try:
+                (self.path / "owner.json").unlink()
+            except OSError:
+                pass
+            try:
+                self.path.rmdir()
+            except OSError:
+                shutil.rmtree(self.path, ignore_errors=True)
+        finally:
+            self.signals.deliver()
 
 
 def timed_state() -> dict:
     """The v1 reservation as slots see it. held=False: free. cores=None: the whole host.
-    A live declaration by `timed` names the cores; without one, cores recorded in the lock at
-    acquire do. An unreadable lock, or no live declaration and no recorded cores, means the
-    whole host."""
+    A live declaration by `timed` names the cores. Fall back to the cores recorded at
+    acquire only when the declaration or its owner is known to be absent."""
     try:
         body = read_shared(lock_path())
     except FileNotFoundError:
@@ -728,42 +959,42 @@ def timed_state() -> dict:
     digest = token_hash(record["token"])
     out = {"held": True, "cores": None, "token_sha256": digest,
            "lane": record.get("lane"), "work_id": record.get("work_id"), "acquired_at": record.get("acquired_at")}
-    share = read_json(slots_dir() / f"share-{digest[:16]}.json")
-    live = (share is not None and share.get("token_sha256") == digest
-            and process_state(share.get("pid"), share.get("creation_time")) == "alive")
-    if live:
-        return {**out, "cores": sorted(share["cores"]), "why": "timed work declared its cores"}
-    recorded = _lock_cores(record)
+    try:
+        share = _read_record(slots_dir() / f"share-{digest[:16]}.json")
+    except ValueError:
+        return {**out, "why": "core declaration unreadable: the whole host is reserved"}
+    if share is not None:
+        owner = process_state(share.get("pid"), share.get("creation_time"))
+        declared = _core_list(share.get("cores"))
+        if owner == "alive" and share.get("token_sha256") == digest and declared is not None:
+            return {**out, "cores": sorted(declared), "why": "timed work declared its cores"}
+        if owner != "absent":
+            return {**out, "why": "core declaration uncertain: the whole host is reserved"}
+    recorded = _core_list(record.get("cores"))
     if recorded is not None:
-        return {**out, "cores": recorded, "why": "the reservation recorded its cores when it was acquired"}
+        return {**out, "cores": sorted(recorded), "why": "the reservation recorded its cores when it was acquired"}
     if share is None:
         return {**out, "why": "no core declaration: the whole host is reserved"}
     return {**out, "why": "core declaration is not live: the whole host is reserved"}
 
 
-def _live(pattern: str) -> list[dict]:
-    """Records matching pattern whose process is not absent; absent ones are removed (call under the mutex)."""
-    rows = []
-    for path in sorted(slots_dir().glob(pattern)):
-        record = read_json(path)
-        if record is None:
-            continue
-        if process_state(record.get("pid"), record.get("creation_time")) == "absent":
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            continue
-        rows.append({**record, "path": str(path)})
-    return rows
+def _claims_or_none() -> list[dict] | None:
+    """Under the mutex, return a complete claim list or None when a transition must wait."""
+    snap = _snapshot(("claim-",))
+    return None if snap is None or snap["unreadable"] else snap["claims"]
 
 
 def live_claims() -> list[dict]:
-    return _live("claim-*.json")
+    """Under the mutex, return every live claim or refuse an incomplete reading."""
+    claims = _claims_or_none()
+    if claims is None:
+        raise Refused("cannot read all slot claims")
+    return claims
 
 
 def live_tickets() -> list[dict]:
-    return _live("queue-*.json")
+    snap = _snapshot(("queue-",))
+    return [] if snap is None else snap["tickets"]
 
 
 def _check_drain_rollout(claims: list[dict]) -> None:
@@ -776,8 +1007,9 @@ def _check_drain_rollout(claims: list[dict]) -> None:
 
 def _core_list(value) -> list[int] | None:
     """A non-empty list of distinct non-negative ints, or None."""
-    if (isinstance(value, list) and value and len(set(value)) == len(value)
-            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in value)):
+    if (isinstance(value, list) and value
+            and all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in value)
+            and len(set(value)) == len(value)):
         return value
     return None
 
@@ -822,12 +1054,28 @@ def available(config: dict, timed: dict, claims: list[dict], *, background: bool
     # The CI floor is for background (CI) claims only, which try it first; ordinary work never counts it as room.
     allowed = config["cores"] if ci else [core for core in config["cores"] if core not in floor]
     order = _preferred(allowed, floor) if ci else allowed
-    used = {core for claim in claims if background or not claim.get("background", False) or claim.get("draining")
-            for core in held(claim)}
-    room = len(allowed) - config["keep_free"] - len(used & set(allowed))
-    free = [core for core in order if core not in blocked and core not in used
-            and (core_pool is None or core in core_pool)]
-    return free[:max(0, room)]
+    used, reclaimable = set(), set()
+    for claim in claims:
+        if background or not claim.get("background") or claim.get("draining"):
+            used.update(held(claim))
+        else:
+            reclaimable.update(held(claim))
+    # Background claims retain their cores even while suspended. Charge them once, including
+    # those outside the pool. Taking one of those cores needs no additional budget.
+    room = len(allowed) - config["keep_free"] - len(used.intersection(allowed))
+    new_room = room - len((reclaimable - used).intersection(allowed))
+    free = []
+    for core in order:
+        if len(free) >= room:
+            break
+        if core in blocked or core in used or (core_pool is not None and core not in core_pool):
+            continue
+        if core not in reclaimable:
+            if new_room <= 0:
+                continue
+            new_room -= 1
+        free.append(core)
+    return free
 
 
 def background_order(config: dict, room: list[int]) -> list[int]:
@@ -836,11 +1084,8 @@ def background_order(config: dict, room: list[int]) -> list[int]:
     Ordinary admission takes the front of the same order, so this reduces avoidable overlap between ordinary and
     background work at admission; it does not remove it: once other claims end, a later ordinary request can still
     take a background claim's core while other cores are free.
-    A host with a keep_free reserve retains the original order: an ordinary core pool can use the whole
-    allocatable budget, so moving a background claim off that pool could keep it running outside the budget.
-    Ordinary admission and its prediction both use the live claims' cores and their original placement order, so
-    copies with the old and the new rule decide alike on an identical live snapshot; different placement histories
-    can still lead to different later admissions.
+    A host with a keep_free reserve retains the original order: moving a background claim off an
+    ordinary request's pool could leave too little budget for that request.
     """
     if config["keep_free"]:
         return room
@@ -870,21 +1115,85 @@ def conflicts(cores) -> bool:
     return timed["held"] and (timed["cores"] is None or bool(set(timed["cores"]) & set(cores)))
 
 
-def claim_conflicts(cores, background: bool) -> bool:
+def _foreground_overlap(cores: set[int], claims: list[dict], *, draining: bool = False,
+                        owner: dict | None = None) -> bool:
+    """A suspended shared drainer still owns its guarantee. A draining
+    borrower can also resume on a suspended lender's extra cores."""
+    # Demotion keeps an existing loan. Until this borrower leaves, give_back
+    # prevents the live lender from resuming on those cores if it cannot narrow.
+    borrowed = set()
+    if owner and owner.get("background") and owner.get("overdue_action") == "demote":
+        borrowed = set(owner["cores"]).intersection(_core_list(owner.get("took_lent")) or ())
+    for claim in claims:
+        if claim.get("background"):
+            continue
+        occupied = claim["cores"]
+        if claim.get("state") == "suspended":
+            if draining or claim.get("draining") is True:
+                occupied = _guaranteed_cores(claim)
+            elif borrowed and claim.get("draining") is False:
+                occupied = set(occupied) - borrowed.intersection(lent(claim))
+        if not cores.isdisjoint(occupied):
+            return True
+    return False
+
+
+def _background_blocked(cores, claims: list[dict], claim_id: str, *, draining: bool = False) -> bool:
+    """A borrower can demote while the original background owner is suspended.
+    Keep the active owner. Among suspended owners that can resume, prefer a
+    demoted borrower, then use claim ID independently of polling order."""
+    def order(claim):
+        return claim.get("overdue_action") != "demote", claim["id"]
+
+    cores = set(cores)
+    owners = [c for c in claims if c["id"] == claim_id]
+    # An ambiguous owner or allocation class cannot authorize a handoff.
+    if len(owners) != 1 or any(not isinstance(c.get("background", False), bool)
+                               or (c.get("background") and c.get("shared")) for c in claims):
+        return True
+    mine = owners[0]
+    if _foreground_overlap(cores, claims, draining=draining, owner=mine):
+        return True
+    for other in claims:
+        if other["id"] == claim_id or not other.get("background") or cores.isdisjoint(other["cores"]):
+            continue
+        if other.get("state") != "suspended":
+            return True
+        if mine.get("state") == "suspended" and order(other) < order(mine):
+            # A preferred peer can itself be waiting on a lender's guarantee
+            # while that lender waits for us to finish on a different core.
+            peer = set(other["cores"])
+            if _foreground_overlap(peer, claims, draining=other.get("draining") is True, owner=other):
+                continue
+            if any(c.get("background") and c.get("state") != "suspended"
+                   and not peer.isdisjoint(c["cores"]) for c in claims):
+                continue
+            if not conflicts(peer):
+                return True
+    return False
+
+
+def claim_conflicts(cores, background: bool, claim_id: str | None = None) -> bool:
     """Called under the admission mutex. Background work also yields to ordinary claims."""
-    return conflicts(cores) or (background and any(
-        not claim.get("background", False) and set(cores).intersection(
-            _guaranteed_cores(claim) if claim.get("draining") and claim.get("state") == "suspended"
-            else claim["cores"])
-        for claim in live_claims()))
+    if conflicts(cores):
+        return True
+    if not background:
+        return False
+    claims = _claims_or_none()
+    if claims is None:
+        return True
+    if claim_id is None:
+        return _foreground_overlap(set(cores), claims)
+    return _background_blocked(cores, claims, claim_id)
 
 
 def background_busy(cores, claim_id: str) -> bool:
     """True while a lender still runs on these cores: a background claim that has not suspended, or a shared claim
     whose published current cores (its job affinity, narrowed before it republishes) still include them."""
-    return any(claim["id"] != claim_id and (claim.get("background", False) or claim.get("shared") is True)
-               and set(claim["cores"]) & set(cores) and claim.get("state") != "suspended"
-               for claim in live_claims())
+    claims = _claims_or_none()
+    return claims is None or any(
+        claim["id"] != claim_id and (claim.get("background", False) or claim.get("shared") is True)
+        and set(claim["cores"]) & set(cores) and claim.get("state") != "suspended" for claim in claims)
 
 
 def occupied(config: dict, claims: list[dict]) -> set[int]:
@@ -1000,26 +1309,39 @@ def _delay_terms(claims: list[dict], head: dict, ticket: dict, now: float, windo
             "deadline_mono": now + own, "delay_window": {"head_id": head["id"], "start_mono": first, "end_mono": last}}
 
 
+def _demoted_claim(claim: dict, pool: set[int], same_window: bool) -> dict | None:
+    """Demotion can change which owners must yield to the head. With a reserve,
+    retained cores outside the head's pool can also cost budget."""
+    # Demotion ends a drain's exclusive hold, even when only helpers remain.
+    if (pool and claim.get("on_overdue") == "demote"
+            and (not claim.get("background") or claim.get("draining"))):
+        cores = _guaranteed_cores(claim)
+        # A drain that finally narrows can free budget even entirely outside the pool.
+        if pool.intersection(cores) or len(cores) < len(held(claim)):
+            # A demotion outside this delay window is background work the head would
+            # also face without the proposed backfill.
+            return {"cores": cores, "background": True, "backfill": same_window}
+    return None
+
+
 def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, ticket: dict,
                     now: float | None = None, window: dict | None = None) -> tuple[list[int], dict | None] | None:
     """Cores ticket may take ahead of head, with the bounded-delay terms when it could delay the head
     (None when it cannot), or None when it may not start.
 
-    A head that can start now is never jumped. Otherwise the live claims, backfills included, may end in any
-    order, so every subset of them is tried: whenever ending a subset would let the head start with no
-    backfills, it must still start with the remaining backfills and this one running, without waiting on more
-    background cores. If some subset would leave the head waiting on backfills, the request may start only
+    A head that can start now is never jumped. Otherwise check combinations of claims staying or
+    exiting, background jobs starting to drain, shared drains narrowing and jobs demoting. Even
+    without a reserve, an ordinary job that demotes can add a handoff on a newly chosen core. With
+    a reserve, a backfill outside the head's pool can leave too little room once a drain starts.
+    If the head could start without backfills but would need one to exit or yield, the request may start only
     under `_delay_terms`, and only if its own launcher applies that rule (`backfill_policy` 2; an older
     launcher refuses such a start, so judging its ticket by it would strand the requests behind it). It never
-    starts if it would leave the head waiting on more background cores. A backfill never takes a background
-    claim's cores, so it never suspends one.
+    starts if it would leave the head waiting on more background cores, apart from the delaying
+    backfills' own handoffs. A backfill never takes a background claim's cores, so it never suspends one.
     Only ordinary requests backfill, behind an ordinary head: later ordinary requests overtake a
-    background head, so its proof would not hold. Ending a backfill only adds non-background cores to
-    the head's choices, so including backfills in the enumeration never refuses more; it is kept so the
-    proof does not depend on that argument.
-    Scope: the guarantee covers claims ending. A timed reservation outranks the queue and may block any
-    cores at any time, so no backfill starts while one is held, and none can be proof against one
-    acquired later."""
+    background head, so its proof would not hold. Count existing backfills in the enumeration too.
+    A timed reservation outranks the queue and may block any cores at any time, so no backfill
+    starts while one is held, and none can be proof against one acquired later."""
     if (_max_seconds(ticket) is None or ticket.get("background", False) or head.get("background", False)
             or timed["held"] or len(claims) > BACKFILL_MAX_RUNNING or any(lent(claim) for claim in claims)):
         return None        # lenders give every lent core back within a poll of a ticket appearing (and keep a
@@ -1035,16 +1357,68 @@ def _backfill_cores(config: dict, timed: dict, claims: list[dict], head: dict, t
         return None
     cores = sorted(room[:wanted])
     candidate = {"cores": cores, "background": False, "backfill": True}
+    pool = set(_pool(head) or config["cores"]) if config["keep_free"] else set()
+    check_demotion = bool(pool) and ticket.get("on_overdue") == "demote"
+    outcomes, pending = [], []
+    demotion_handoffs = set()
+    own_handoffs = set(cores) if check_demotion else set()
+    for i, claim in enumerate(claims):
+        same_window = claim.get("backfill", False) and claim.get("delays_head") == head.get("id")
+        choices = [claim, None]
+        if claim.get("draining"):
+            # A failed give-back can succeed on the next poll, before either
+            # demotion or exit. The drain still holds its guarantee exclusively.
+            keep = _guaranteed_cores(claim)
+            if len(keep) < len(claim["cores"]):
+                choices.append({**claim, "cores": keep})
+        elif claim.get("background") and claim.get("overdue_action") != "demote":
+            # An interrupted kill can start the first exclusive drain even if
+            # the leader survives. A demoted owner must keep yielding instead.
+            choices.append({**claim, "draining": True})
+        if (not pool and not same_window and claim.get("on_overdue") == "demote"
+                and claim.get("overdue_action") != "demote"):
+            # Ordinary helpers can demote without ever publishing a drain.
+            # With no reserve, exit gives the same placement as demotion.
+            # Remember which newly chosen cores would still need a handoff.
+            demotion_handoffs.update(_guaranteed_cores(claim))
+        demoted = _demoted_claim(claim, pool, same_window)
+        if demoted:
+            choices.append(demoted)
+        outcomes.append(choices)
+        if same_window and (demoted or claim.get("on_overdue") == "kill"):
+            pending.append((i, demoted))
+    if prod(map(len, outcomes)) > 1 << BACKFILL_MAX_RUNNING:
+        return None        # keep the same bound on work under the admission mutex
     delays = False
-    for mask in range(1 << len(claims)):
-        rest = [claim for bit, claim in enumerate(claims) if not mask >> bit & 1]
+    for state in product(*outcomes):
+        rest = [claim for claim in state if claim is not None]
         without = _head_start(config, timed, [claim for claim in rest if not claim.get("backfill")], head)
         if without is None:
             continue
         with_backfill = _head_start(config, timed, rest + [candidate], head)
         if with_backfill is None:
             delays = True
-        elif not with_backfill[1] <= without[1]:
+            if not check_demotion:
+                continue
+            with_backfill = _head_start(config, timed, rest + [{"cores": cores, "background": True}], head)
+            if with_backfill is None:
+                # A narrowed backfill in this head's window still owes its guarantee.
+                # Its exit and demotion are checked separately in this enumeration.
+                if any(state[i] is not None and state[i] is not demotion for i, demotion in pending):
+                    continue
+                return None
+        extra = with_backfill[1] - without[1] - own_handoffs
+        if extra:
+            # A previous backfill's handoff belongs to this window only while
+            # that owner is present. Its exit cannot excuse another owner.
+            for i, demotion in pending:
+                if demotion is not None and state[i] is demotion:
+                    extra.difference_update(demotion["cores"])
+            if extra:
+                return None
+        # A claim still holding these cores would keep them out of either placement.
+        # If it demotes instead of exiting, only newly chosen cores add handoffs.
+        if demotion_handoffs and demotion_handoffs.intersection(with_backfill[0] - without[0]):
             return None
     if not delays:
         return cores, None
@@ -1093,17 +1467,16 @@ def _delay_window_path(head_id: str) -> Path:
     return slots_dir() / f"delay-{head_id}.json"
 
 
-def _snapshot() -> dict | None:
-    """One read of every queue, claim and delay file, for a whole admission decision (called under the admission
+def _snapshot(prefixes: tuple[str, ...] = ("queue-", "claim-", "delay-")) -> dict | None:
+    """One read of each requested queue, claim and delay file for a decision (called under the admission
     mutex), or None when the folder cannot be listed (`os.scandir` raises where `Path.glob` would return
-    nothing). Each file is read once: live tickets and claims come from those reads exactly as `_live` builds
-    them (an exited launcher's record is removed), and `unreadable` names every file that exists but could
+    nothing). An exited launcher's record is removed, and `unreadable` names every file that exists but could
     not be read, so a failed read is never mistaken for an absent record."""
     folder = slots_dir()
     try:
         with os.scandir(folder) as entries:
             names = sorted(entry.name for entry in entries
-                           if entry.name.endswith(".json") and entry.name.startswith(("queue-", "claim-", "delay-")))
+                           if entry.name.endswith(".json") and entry.name.startswith(prefixes))
     except OSError:
         return None
     records, unreadable, tickets, claims = {}, set(), [], []
@@ -1113,15 +1486,12 @@ def _snapshot() -> dict | None:
         if f"claim-{name.removeprefix(LENDING_MARKER)}" not in names:
             (folder / name).unlink(missing_ok=True)
     for name in names:
-        record = read_json(folder / name)
-        if record is None:
-            try:
-                os.stat(folder / name)
-            except FileNotFoundError:
-                continue           # removed since the listing
-            except OSError:
-                pass
+        try:
+            record = _read_record(folder / name)
+        except ValueError:
             unreadable.add(name)
+            continue
+        if record is None:
             continue
         if name.startswith("delay-"):
             records[name] = record
@@ -1131,6 +1501,10 @@ def _snapshot() -> dict | None:
                 (folder / name).unlink()
             except OSError:
                 pass
+            continue
+        if name.startswith("claim-") and (not isinstance(record.get("id"), str) or not record["id"]
+                                          or _core_list(record.get("cores")) is None):
+            unreadable.add(name)
             continue
         records[name] = record
         (tickets if name.startswith("queue-") else claims).append({**record, "path": str(folder / name)})
@@ -1184,18 +1558,260 @@ def backfill_admits(config: dict, timed: dict, claims: list[dict], tickets: list
 # ---------------------------------------------------------------- containment
 
 
+def _member_snapshot(tree: "Tree") -> list[int] | None:
+    """An unavailable member list is distinct from a confirmed empty tree."""
+    try:
+        return tree.members()
+    except OSError:
+        if os.name != "nt":
+            raise
+        return None
+
+
+def _suspend_pid(tree: "Tree", pid: int, suspend: bool, handles: ExitStack) -> int | None:
+    """Verify and operate on the same Windows handle. Return its creation time, or None to retry."""
+    if not tree.job or pid == os.getpid():
+        return None
+    handle = _OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    handles.callback(_CloseHandle, handle)
+    inside = wintypes.BOOL()
+    if not _IsProcessInJob(handle, tree.job, ctypes.byref(inside)) or not inside.value:
+        return None
+    creation = _creation_of(handle)
+    if creation is None:
+        return None
+    # Repeated stops must not increase the suspension count. A replacement
+    # in this same job needs its own stop and never inherits a pending resume.
+    previous = tree.suspended.get(pid)
+    if suspend:
+        if creation != previous and _NtSuspendProcess(handle) < 0:
+            return None
+    elif creation == previous and _NtResumeProcess(handle) < 0:
+        return None
+    return creation
+
+
+def _peek_exit(child) -> int | None:
+    """Observe the session leader without freeing its PID for a different group."""
+    if child.returncode is not None:
+        raise ChildProcessError("command already reaped")
+    info = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
+def _signal_group(child, sig) -> None:
+    # Only this runner reaps the leader. Fail closed if it is no longer our child,
+    # including when a signal handler interrupts the final wait.
+    _peek_exit(child)
+    os.killpg(child.pid, sig)
+
+
+def _set_child_subreaper(enabled: bool) -> bool:
+    """Return whether this runner changed its own Linux child subreaper setting."""
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    current = ctypes.c_int()
+    if prctl(37, ctypes.byref(current), 0, 0, 0) != 0:  # PR_GET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot check child subreaper setting")
+    if bool(current.value) == enabled:
+        return False
+    if prctl(36, int(enabled), 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot change child subreaper setting")
+    return True
+
+
+def _linux_stat(entry: Path, group: int) -> list[str]:
+    """Fields starting at state, for a process or thread still in our command's group and session."""
+    stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+    fields = stat[stat.rindex(")") + 2:].split()
+    if stat.split(" ", 1)[0] != entry.name or int(fields[2]) != group or int(fields[3]) != group:
+        raise ValueError("process identity changed during group inspection")
+    return fields
+
+
+def _linux_group(group: int) -> dict[int, int] | None:
+    """Live thread counts, plus zero for dead group children retained by this runner."""
+    members = {}
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid != group:
+                try:
+                    if os.getpgid(pid) != group:
+                        continue
+                except ProcessLookupError:
+                    continue
+            fields = _linux_stat(entry, group)
+            count = int(fields[17])
+            # A zombie thread-group leader can still have live sibling threads.
+            if fields[0] in ("Z", "X") and count <= 1:
+                if int(fields[1]) == os.getpid():
+                    members[pid] = 0
+            elif count > 0:
+                members[pid] = count
+            else:
+                return None
+    except (OSError, ValueError, IndexError):
+        return None
+    return members if group in members else None
+
+
+def _linux_members(child, *, verify_tasks: bool = False) -> dict[int, int] | None:
+    group = _linux_group(child.pid)
+    if group is None:
+        return None
+    live = {pid: count for pid, count in group.items() if count}
+    # Once the command exits, every surviving branch has a direct child here.
+    # If that child forks and exits during inspection, it stays visible as our
+    # zombie until we reap it. A fresh walk must find the same children, dead
+    # ones included. Two lists of *live* processes alone can both miss a fork.
+    if (verify_tasks or not live) and _linux_group(child.pid) != group:
+        return None
+    if child.reap_orphans:
+        for pid, count in group.items():
+            if not count and pid != child.pid:
+                if os.waitpid(pid, os.WNOHANG)[0] != pid:
+                    return None
+    return live
+
+
+def _linux_tasks(child) -> dict[tuple[int, int, int], str] | None:
+    """State by process, thread and start time. A partial task directory cannot confirm a handoff."""
+    group = child.pid
+    tasks = {}
+    try:
+        leader_alive = _peek_exit(child) is None
+        members = _linux_members(child, verify_tasks=True)
+        if members is None or (group in members) != leader_alive:
+            return None
+        for pid, count in members.items():
+            entries = list((Path("/proc") / str(pid) / "task").iterdir())
+            if len(entries) != count or not any(entry.name == str(pid) for entry in entries):
+                return None
+            before = len(tasks)
+            for entry in entries:
+                fields = _linux_stat(entry, group)
+                if fields[0] not in ("Z", "X"):
+                    tasks[pid, int(entry.name), int(fields[19])] = fields[0]
+            if len(tasks) == before:
+                return None  # the process exited during inspection
+    except (OSError, ValueError, IndexError):
+        return None
+    return tasks
+
+
+def _linux_transition_complete(child, suspend: bool) -> bool:
+    """Group signal delivery can be partial and asynchronous. Check every surviving thread."""
+    previous = None
+    for _ in range(2):
+        tasks = _linux_tasks(child)
+        if tasks is None or (previous is not None and previous.keys() != tasks.keys()):
+            return False
+        # A tracing stop ('t') proves neither a job-control stop nor a successful resume.
+        if not all(state == "T" if suspend else state not in ("T", "t") for state in tasks.values()):
+            return False
+        previous = tasks
+    return True
+
+
+def _linux_set_cores(tree: "Tree", physical: set[int]) -> bool:
+    """A mask is per thread. Retry on any change of membership, including a concurrent clone."""
+    try:
+        child = tree.child
+        if child is None:
+            os.sched_setaffinity(0, physical)
+            return os.sched_getaffinity(0) == physical
+        tasks = _linux_tasks(child)
+        if tasks is None:
+            return False
+        # Only the command PID is pinned by our wait. Stop helpers before
+        # addressing them by numeric TID. The normal handoff decides when to resume.
+        stop = any(tid != child.pid for _, tid, _ in tasks)
+        if stop and not tree.set_suspended(True):
+            return False
+        os.sched_setaffinity(0, physical)
+        for pid, tid, start in tasks:
+            entry = Path("/proc") / str(pid) / "task" / str(tid)
+            fields = _linux_stat(entry, child.pid)
+            if fields[0] in ("Z", "X") or int(fields[19]) != start or (stop and fields[0] != "T"):
+                return False
+            os.sched_setaffinity(tid, physical)
+        # Verify after all writes. A new thread can have inherited a wider mask
+        # from a parent we had enumerated but had not yet narrowed.
+        if os.sched_getaffinity(0) != physical or any(os.sched_getaffinity(tid) != physical for _, tid, _ in tasks):
+            return False
+        current = _linux_tasks(child)
+        return (current is not None and current.keys() == tasks.keys()
+                and (not stop or all(state == "T" for state in current.values())))
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+class _PosixCommand:
+    """Wait for the command now, but keep its group number pinned until all helpers have drained."""
+
+    def __init__(self, process, reap_orphans: bool = False):
+        self.process = process
+        self.pid = process.pid
+        self.reap_orphans = reap_orphans
+
+    @property
+    def returncode(self):
+        return self.process.returncode
+
+    def poll(self) -> int | None:
+        return _peek_exit(self.process)
+
+    def wait(self, timeout: float) -> int:
+        deadline = time.monotonic() + timeout
+        if self.reap_orphans and self.poll() is None:
+            # A long-running command may orphan helpers before it exits. Only
+            # collect exited children in this group, never the pinned command.
+            while time.monotonic() < deadline:
+                info = os.waitid(os.P_PGID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if info is None or info.si_pid <= 0 or info.si_pid == self.pid:
+                    break
+                if os.waitpid(info.si_pid, os.WNOHANG)[0] != info.si_pid:
+                    break
+        delay = 0.001
+        while (code := self.poll()) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(self.process.args, timeout)
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+        return code
+
+    def members(self) -> list[int] | None:
+        # A live command alone disproves emptiness during a bounded kill.
+        try:
+            if self.poll() is None:
+                return [self.pid]
+            members = _linux_members(self)
+            return None if members is None else list(members)
+        except OSError:
+            return None
+
+
 class Tree:
     """The pinned process tree of one claim or declaration."""
 
     def __init__(self, cores, priority: str | None, *, contain_self: bool = True):
         self.cores = sorted(cores)
-        # The last mask the OS accepted for the job (None when unknown). It can differ from `cores` after a failed
-        # change; a shared claim's runner re-applies `cores` before it resumes.
+        # Only a verified mask may authorize giving a core back. None requires a fresh check.
         self.applied = self.cores
         self.priority = priority
         self.job = None
         self.child = None
-        self.suspended: set[int] = set()
+        # Windows records creation times for stopped PIDs. POSIX stops the entire process group.
+        self.suspended: dict[int, int] | set[int] = {} if os.name == "nt" else set()
         if os.name == "nt":
             if max(self.cores) >= 64:
                 raise ValueError("cores above 63 (a second processor group) are not supported")
@@ -1229,15 +1845,29 @@ class Tree:
                 if current < floor:
                     os.setpriority(os.PRIO_PROCESS, 0, floor)
 
-    def start(self, command: list[str], cwd: str | None, env: dict) -> subprocess.Popen:
-        self.child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+    def start(self, command: list[str], cwd: str | None, env: dict, *,
+              hold_group: bool = False) -> subprocess.Popen | _PosixCommand:
+        hold_group = hold_group and os.name != "nt"
+        if hold_group and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise Refused("claim runner must own the wait for its command")
+        # Enable adoption before the command can fork. An existing subreaper
+        # retains its own waits for orphaned children.
+        reap_orphans = hold_group and _set_child_subreaper(True)
+        try:
+            self.child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=os.name != "nt")
+        except BaseException:
+            if reap_orphans:
+                _set_child_subreaper(False)
+            raise
+        if hold_group:
+            self.child = _PosixCommand(self.child, reap_orphans)
         return self.child
 
     def set_cores(self, cores) -> bool:
         """Change the affinity of the whole tree (this runner, its command and every descendant) to cores.
         Returns False when the change could not be applied to every member; the caller then suspends the tree.
         On Windows the job's affinity limit applies to every process in the job at once; on Linux each thread of
-        each process in the claim's session is set."""
+        each process in the command's group is set."""
         cores = sorted(cores)
         if os.name == "nt":
             if max(cores) >= 64:
@@ -1252,53 +1882,39 @@ class Tree:
             if not _SetInformationJobObject(self.job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info),
                                             ctypes.sizeof(info)):
                 return False
-            self.applied = cores      # the job limit took effect, even if a member's read-back disagrees below
-            # Read back every member's affinity: the limit must have reached all of them (a nested job could
-            # refuse it).
-            for pid in [os.getpid(), *self.members()]:
-                handle = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                if not handle:
-                    continue          # it exited
-                try:
+            # The job limit changed, but a member (e.g. in a nested job) might still
+            # have a wider mask. Even a restore must be verified before it counts.
+            self.applied = None
+            members = _member_snapshot(self)
+            if members is None:
+                return False
+            runner = os.getpid()
+            with ExitStack() as handles:
+                for pid in [runner, *members]:
+                    handle = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if not handle:
+                        return False  # a later snapshot can confirm an exit
+                    handles.callback(_CloseHandle, handle)
+                    if pid != runner:
+                        inside = wintypes.BOOL(False)
+                        if not _IsProcessInJob(handle, self.job, ctypes.byref(inside)) or not inside.value:
+                            return False
                     actual, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
                     if not _GetProcessAffinityMask(handle, ctypes.byref(actual), ctypes.byref(system)):
                         return False
                     if actual.value != limits.Affinity:
                         return False
-                finally:
-                    _CloseHandle(handle)
-            self.cores = cores
-            return True
-        physical = physical_cpus(cores)
-        ok = True
-        self.applied = None           # some threads may already have the new mask
-        try:
-            os.sched_setaffinity(0, physical)
-        except OSError:
-            ok = False
-        if self.child is not None:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    text = (entry / "stat").read_text(encoding="ascii", errors="replace")
-                    if int(text[text.rindex(")") + 2:].split()[3]) != self.child.pid:
-                        continue
-                    tasks = [int(t.name) for t in (entry / "task").iterdir()]
-                except (OSError, ValueError, IndexError):
-                    continue
-                for tid in tasks:
-                    try:
-                        os.sched_setaffinity(tid, physical)
-                        if sorted(os.sched_getaffinity(tid)) != sorted(physical):
-                            ok = False
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        ok = False
-        if ok:
+                # Keep the checked PIDs pinned through the last query, as for suspension.
+                current = _member_snapshot(self)
+                if current is None or not set(current) <= set(members):
+                    return False
             self.cores = self.applied = cores
-        return ok
+            return True
+        self.applied = None           # some threads may already have the new mask
+        if not _linux_set_cores(self, set(physical_cpus(cores))):
+            return False
+        self.cores = self.applied = cores
+        return True
 
     def adopt(self, pid: int, creation: int, *, suspend: bool = False) -> None:
         """Bind a verified existing process using the same handle for identity and assignment."""
@@ -1310,7 +1926,8 @@ class Tree:
             raise Refused(f"cannot open worker {pid} for containment")
         bound = frozen = False
         try:
-            if _creation_of(handle) != creation or _WaitForSingleObject(handle, 0) != WAIT_TIMEOUT:
+            if (pid == os.getpid() or not creation or _creation_of(handle) != creation
+                    or _WaitForSingleObject(handle, 0) != WAIT_TIMEOUT):
                 raise Refused(f"worker {pid} no longer has the declared identity")
             if suspend:
                 if _NtSuspendProcess(handle) < 0:
@@ -1320,7 +1937,7 @@ class Tree:
                 raise OSError(ctypes.get_last_error(), f"cannot contain worker {pid}")
             bound = True
             if frozen:
-                self.suspended.add(pid)
+                self.suspended[pid] = creation
             actual, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
             if not _GetProcessAffinityMask(handle, ctypes.byref(actual), ctypes.byref(system)):
                 raise Refused(f"cannot verify worker {pid} affinity after containment")
@@ -1390,12 +2007,15 @@ class Tree:
                 if handle:
                     _CloseHandle(handle)
 
-    def members(self) -> list[int]:
+    def members(self) -> list[int] | None:
         """Live processes of the tree other than this runner."""
         if os.name == "nt":
             return [pid for pid in _job_members(self.job) if pid != os.getpid()]
         if self.child is None:
             return []
+        if isinstance(self.child, _PosixCommand):
+            return self.child.members()
+        # A timed declaration only probes its group and never sends it signals.
         try:
             os.killpg(self.child.pid, 0)
         except ProcessLookupError:
@@ -1406,68 +2026,132 @@ class Tree:
 
     def set_suspended(self, suspend: bool) -> bool:
         if os.name == "nt":
-            if suspend:
-                for _ in range(2):  # a second pass catches a process created during the first
-                    for pid in self.members():
-                        if pid not in self.suspended and _suspend_pid(pid, True):
-                            self.suspended.add(pid)
-                return set(self.members()) <= self.suspended
-            else:
-                for pid in sorted(self.suspended):
-                    if _suspend_pid(pid, False):
-                        self.suspended.discard(pid)
-                self.suspended.intersection_update(self.members())
+            # Keep handles open through the final snapshot so a new process
+            # cannot take a PID we have already confirmed in this pass.
+            with ExitStack() as handles:
+                if suspend:
+                    confirmed = set()
+                    for _ in range(2):  # catch a process created during the first pass
+                        members = _member_snapshot(self)
+                        if members is None:
+                            return False
+                        for pid in members:
+                            if pid in confirmed:
+                                continue
+                            creation = _suspend_pid(self, pid, True, handles)
+                            if creation is not None:
+                                self.suspended[pid] = creation
+                                confirmed.add(pid)
+                    members = _member_snapshot(self)
+                    return members is not None and set(members) <= confirmed
+                if self.suspended:
+                    members = _member_snapshot(self)
+                    if members is None:
+                        return False
+                    alive = set(members)
+                    for pid in sorted(self.suspended):
+                        if pid not in alive or _suspend_pid(self, pid, False, handles) is not None:
+                            del self.suspended[pid]
                 return not self.suspended
         elif self.child is not None:
+            if not suspend and not self.suspended:
+                return True  # never continue a group this runner did not stop
             try:
-                os.killpg(self.child.pid, signal.SIGSTOP if suspend else signal.SIGCONT)
+                _signal_group(self.child, signal.SIGSTOP if suspend else signal.SIGCONT)
             except ProcessLookupError:
-                pass
-            self.suspended = {self.child.pid} if suspend else set()
+                if _member_snapshot(self) != []:
+                    return False
+                self.suspended.clear()
+                return True
+            except (PermissionError, ChildProcessError):
+                # A group that refused SIGKILL may also refuse a handoff. Keep
+                # the claim and retry without acknowledging a change that failed.
+                return False
+            if suspend:
+                # Even an incomplete stop can have left some helpers stopped.
+                self.suspended.add(self.child.pid)
+            if not _linux_transition_complete(self.child, suspend):
+                return False
+            if not suspend:
+                self.suspended.clear()
         return True
+
+    def end_idle_helpers(self, members: list[int]) -> list[str]:
+        """After command exit, verify the entire job before ending any helper. Keep the same handles throughout."""
+        handles = []
+        try:
+            for pid in members:
+                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if not handle:
+                    return []
+                handles.append(handle)
+                inside = wintypes.BOOL()
+                if not _IsProcessInJob(handle, self.job, ctypes.byref(inside)) or not inside.value:
+                    return []
+                if not _is_vctip(handle):
+                    return []
+            if set(self.members()) != set(members):
+                return []
+            return ["vctip.exe" for handle in handles if _TerminateProcess(handle, 0)]
+        except OSError:
+            return []  # A failed second snapshot leaves normal draining in control.
+        finally:
+            for handle in handles:
+                _CloseHandle(handle)
 
     def kill_members(self, timeout: float = 30.0) -> bool:
         """End every process of this claim's tree except this runner, so the runner survives to release the claim.
         Windows: each member listed by the job is opened by PID and ended only if that handle is still a process
         in this job (a reused PID is never touched); repeated until the job holds only the runner. Linux: the
-        command's own process group (the runner is outside it). True when the tree is empty."""
+        command's own process group (the runner is outside it). Neither platform needs to resume a stopped
+        member to terminate it. A survivor must stay stopped while another claim holds its cores."""
         if os.name != "nt":
-            if self.child is not None:
-                for sig in (signal.SIGKILL, signal.SIGCONT):
-                    try:
-                        os.killpg(self.child.pid, sig)
-                    except ProcessLookupError:
-                        pass
+            if self.child is None:
+                return True
+            deadline = time.monotonic() + timeout
+            try:
+                _signal_group(self.child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                return False  # the runner records the failure and waits for the group to empty
+            # A successful signal may only have reached part of the group. Keep
+            # the one attempt outside the mutex and wait for confirmed exit.
+            while _member_snapshot(self) != []:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(remaining, 0.05))
+            self.suspended.clear()
             return True
         deadline = time.monotonic() + timeout
-        while self.members():
+        while True:
+            members = _member_snapshot(self)
+            if members == []:
+                self.suspended.clear()
+                return True
             if time.monotonic() > deadline:
                 return False
-            for pid in self.members():
-                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME, False, pid)
+            # A failed query supplies no targets. Retry after the usual sleep,
+            # within this one kill attempt's original timeout.
+            for pid in members or ():
+                handle = _OpenProcess(0x0001 | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
                 if not handle:
                     continue
                 try:
                     inside = wintypes.BOOL(False)
                     if _IsProcessInJob(handle, self.job, ctypes.byref(inside)) and inside.value:
-                        _NtResumeProcess(handle)      # a suspended process still ends, but resume it first
                         _TerminateProcess(handle, 1)
                 finally:
                     _CloseHandle(handle)
             time.sleep(0.05)
-        self.suspended.clear()
-        return True
 
     def kill(self) -> None:
         if os.name == "nt":
             if self.job is not None:
                 _TerminateJobObject(self.job, 1)
         elif self.child is not None:
-            for sig in (signal.SIGKILL, signal.SIGCONT):
-                try:
-                    os.killpg(self.child.pid, sig)
-                except ProcessLookupError:
-                    pass
+            self.kill_members()  # a survivor must not be continued over an acknowledged handoff
 
 
 # ---------------------------------------------------------------- operations
@@ -1545,13 +2229,10 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     if shared and not 1 <= min_cores <= cores_wanted:
         raise ValueError("--min-cores must be from 1 to --cores")
     wanted = min_cores if shared else cores_wanted
-    config = load_config()
+    config = load_config(shared=shared)
     if core_pool is not None:
         if not core_pool or not set(core_pool) <= set(config["cores"]) or len(set(core_pool)) < wanted:
             raise ValueError("core pool must contain enough configured usable CPUs")
-    if shared and not lending_enabled():
-        raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json only "
-                         "after every host_slots copy that can queue here is c543e1b4 or later")
     priority = priority or config["priority"]
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {PRIORITIES}")
@@ -1577,7 +2258,12 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
     # on who may enter. Otherwise each can wait for the other's first ticket.
     queue_class = "z-" if background else ""
     claim = slots_dir() / f"claim-{claim_id}.json"
-    deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
+    deadline = time.monotonic() + wait_timeout if wait and wait_timeout is not None else None
+
+    def check_wait_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+
     enqueued_at = now_utc()
     request = {**base, "cores_wanted": wanted, "enqueued_at": enqueued_at, "config_sha256": config_digest(config)}
     if max_seconds is not None:
@@ -1586,23 +2272,26 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         # engine (the #427 one included) judge it by the zero-delay rule only, so all agree on the first eligible.
         request["backfill_policy"] = BACKFILL_POLICY if on_overdue != "flag" else 0
         request["on_overdue"] = on_overdue
-    with Mutex():
-        ticket = _ticket_path(queue_class, claim_id)
-        write_json(ticket, request)
-    queued_mono = time.monotonic()
-    backfill = None
+    backfill = ticket = share = code = limit = None
+    publishing = False      # from here on, the claim and the lending marker with this id are this run's own
+    ended_helpers = []
     try:
+        with Mutex():
+            ticket = _ticket_path(queue_class, claim_id)
+            write_json(ticket, request)
+        queued_mono = time.monotonic()
         while True:
             with Mutex():
-                # One snapshot for the whole decision. A file that exists but cannot be read leaves the true
-                # queue order or the claims unknown: no request starts while a queue file ahead of it is
-                # unreadable, and nothing backfills while any queue, claim or delay file is.
+                # An unreadable claim or earlier ticket blocks admission. Backfill also needs
+                # every later ticket and delay file to be readable in this same snapshot.
                 snap = _snapshot()
                 if snap is not None:
                     _check_drain_rollout(snap["claims"])
                 tickets = [] if snap is None else snap["tickets"]
                 tickets.sort(key=lambda ticket: bool(ticket.get("background", False)))
-                if snap is None or any(name.startswith("queue-") and name < ticket.name
+                record = delay_window = None
+                current = config
+                if snap is None or any(name.startswith("claim-") or (name.startswith("queue-") and name < ticket.name)
                                        for name in snap["unreadable"]):
                     pass
                 elif tickets and tickets[0]["id"] == claim_id:
@@ -1610,27 +2299,23 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                     room = available(config, timed, snap["claims"], background=background,
                                      core_pool=core_pool)
                     if len(room) >= wanted:
+                        # Placement uses the queued config. Check that the host config is
+                        # still readable and any lending permission still holds before publishing.
+                        load_config(shared=shared)
                         cores = sorted((background_order(config, room) if background else room)[:wanted])
                         alone = not any(n.startswith("queue-") and n != ticket.name for n in snap["names"])
                         record = _claim_record(base, cores, priority, now_utc(), enqueued_at,
                                                time.monotonic() - queued_mono, config, timed, snap["claims"],
                                                core_pool, alone)
-                        if lent(record):
-                            _set_lending_marker(claim_id, True)
                         if max_seconds is not None:
                             mono = time.monotonic()
                             record.update(max_seconds=max_seconds, on_overdue=on_overdue,
                                           deadline_mono=mono + max_seconds, deadline_at=(datetime.now(
                                               timezone.utc) + timedelta(seconds=max_seconds)).isoformat(
                                               timespec="milliseconds"))
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            config, timed, snap["claims"], base, wanted, core_pool))
-                        break
                 elif max_seconds is not None and len(tickets) > 1 and not snap["unreadable"]:
                     try:
-                        current = load_config()
+                        current = load_config(shared=shared)
                     except ValueError:  # an unreadable edit: no backfill until it is fixed
                         current = None
                     _prune_delay_windows(snap)
@@ -1643,7 +2328,7 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                         cores, terms = admitted
                         if terms is not None:
                             terms = dict(terms)
-                            write_json(_delay_window_path(tickets[0]["id"]), terms.pop("delay_window"))
+                            delay_window = terms.pop("delay_window")
                         backfill = {"backfill": True, "max_seconds": max_seconds, "on_overdue": on_overdue,
                                     "head_id": tickets[0]["id"],
                                     "deadline_at": (started + timedelta(seconds=max_seconds)).isoformat(
@@ -1653,31 +2338,29 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
                                                enqueued_at, mono - queued_mono, current, timed, snap["claims"],
                                                core_pool, False)
                         record = {**record, **backfill}
-                        write_json(claim, record)
-                        ticket.unlink()
-                        _event("admit", record, old_rules_room=old_rules_room(
-                            current, timed, snap["claims"], base, wanted, core_pool))
-                        break
+                if record is not None:
+                    # The locked decision itself can outlast the wait. Check before the first
+                    # admission write, including a lender's marker or a backfill's delay debit.
+                    check_wait_deadline()
+                    publishing = True
+                    if lent(record):
+                        _set_lending_marker(claim_id, True)
+                    if delay_window is not None:
+                        write_json(_delay_window_path(tickets[0]["id"]), delay_window)
+                    write_json(claim, record)
+                    ticket.unlink()
+                    _event("admit", record, old_rules_room=old_rules_room(
+                        current, timed, snap["claims"], base, wanted, core_pool))
+                    break
             if not wait:
                 raise NoRoom(f"{host()} has no {wanted} free cores for {lane}/{work_id} now")
             if adopted and process_state(adopted["pid"], adopted["creation"]) == "absent":
                 raise Refused("worker exited while waiting for CPU slots")
-            if deadline is not None and time.monotonic() > deadline:
-                raise NoRoom(f"{host()} had no {wanted} free cores within {wait_timeout} s")
+            check_wait_deadline()
             time.sleep(poll_seconds())
-    except BaseException:
-        with Mutex():
-            try:
-                ticket.unlink()
-            except OSError:
-                pass
-        raise
-    share = None
-    if shared:
-        share = {"guaranteed": record["guaranteed"], "max_cores": cores_wanted, "pool": core_pool}
-        cores = record["cores"]
-    code = None
-    try:
+        if shared:
+            share = {"guaranteed": record["guaranteed"], "max_cores": cores_wanted, "pool": core_pool}
+            cores = record["cores"]
         if on_claim is not None:
             on_claim({"id": claim_id, "cores": cores, **({"backfill": True} if backfill else {}),
                       **({"guaranteed": share["guaranteed"]} if share else {})})
@@ -1686,17 +2369,25 @@ def run(lane: str, work_id: str, cores_wanted: int, command: list[str], *, wait:
         else:
             limit = None if max_seconds is None else {"deadline_mono": record["deadline_mono"], "action": on_overdue}
             code = _run_claimed(claim, cores, priority, command, cwd, claim_id, background=background, share=share,
-                                overdue=limit)
+                                overdue=limit, ended_helpers=ended_helpers)
         return code
     finally:
-        with Mutex():
-            try:
-                claim.unlink()
-            except OSError:
-                pass
-            if shared:
-                _set_lending_marker(claim_id, False)
-            _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code)
+        if ticket is not None:
+            with Mutex():
+                # The tree may have emptied while the receipt mutex was unavailable.
+                # Use the release lock for one last attempt before unlinking its record.
+                _publish_kill_locked(claim, claim_id, limit)
+                for path in (ticket, claim) if publishing else (ticket,):
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                if publishing:
+                    if shared:
+                        _set_lending_marker(claim_id, False)
+                    extra = ({"ended_helpers": ended_helpers, "ended_helper_count": len(ended_helpers)}
+                             if ended_helpers else {})
+                    _event("end", {"id": claim_id, "lane": lane, "work_id": work_id}, exit_code=code, **extra)
 
 
 def _check_placement(core_pool, pool_reason, shared: bool, min_cores, background: bool, adopting: bool,
@@ -1783,16 +2474,14 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
     if not vacated:
         return False
     lent_cores = cores - set(guard) if shared else set()
-    claims = live_claims()
+    claims = _claims_or_none()
+    if claims is None:
+        return True
+    if background and _background_blocked(cores, claims, claim_id, draining=True):
+        return True
     for other in claims:
         if other["id"] == claim_id:
             continue
-        if background and not other.get("background"):
-            # A suspended shared lender still owns its guarantee. On its lent CPUs it yields
-            # to its borrower, even when both are draining.
-            occupied = _guaranteed_cores(other) if other.get("state") == "suspended" else other["cores"]
-            if cores.intersection(occupied):
-                return True
         if lent_cores.intersection(held(other)):
             return True
     if lent_cores and len(claims) > 1:
@@ -1804,8 +2493,44 @@ def _drain_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
         try:
             return over_budget(load_config(), owners) > 0
         except ValueError:
-            pass
+            return True
     return False
+
+
+def _interrupted_owner(tree: "Tree", claim: Path, claim_id: str, guard: list[int], share: dict | None) -> dict | None:
+    """Verify ownership and the shared guarantee before changing a survivor's allocation."""
+    record = read_json(claim)
+    if record is None or record.get("id") != claim_id or _core_list(record.get("cores")) is None:
+        return None
+    background, shared = record.get("background", False), record.get("shared", False)
+    if not isinstance(background, bool) or not isinstance(shared, bool):
+        return None
+    if share is not None and not shared and not (background and record.get("overdue_action") == "demote"):
+        return None
+    if shared and (share is None or background or _core_list(record.get("guaranteed")) != guard
+                   or not set(guard).issubset(record["cores"]) or not set(guard).issubset(tree.cores)):
+        return None
+    return record
+
+
+def _interrupted_conflict(tree: "Tree", claim: Path, claim_id: str, guard: list[int],
+                          share: dict | None = None, *, expired: dict | None = None) -> bool:
+    record = _interrupted_owner(tree, claim, claim_id, guard, share)
+    if record is None:
+        return True
+    if expired is not None:
+        _overdue_step(tree, claim, claim_id, expired, share)
+        # The demotion may have succeeded even if its read-back failed. Honor
+        # the class now on disk before resuming or publishing another drain.
+        record = _interrupted_owner(tree, claim, claim_id, guard, share)
+        if record is None:
+            return True
+    background, shared = record.get("background", False), record.get("shared", False)
+    if shared:
+        _share_step(tree, claim, claim_id, share, grow=False, draining=True)
+    if shared or (background and record.get("overdue_action") != "demote"):
+        return _drain_conflict(tree, claim, claim_id, guard, background, shared, True)
+    return claim_conflicts(guard, background, claim_id)
 
 
 def _share_step(tree: "Tree", claim: Path, claim_id: str, share: dict, *, grow: bool, draining: bool = False) -> bool:
@@ -1817,24 +2542,23 @@ def _share_step(tree: "Tree", claim: Path, claim_id: str, share: dict, *, grow: 
     later step succeeds. A draining shared tree tries to give back every lent core."""
     snap = _snapshot()
     try:
-        config = load_config()
+        config = load_config(shared=True)
     except ValueError:
         config = None
     timed = timed_state()
-    claims = live_claims() if snap is None else snap["claims"]
+    claims = [] if snap is None else snap["claims"]
     queued = snap is None or any(name.startswith("queue-") for name in snap["names"])
     # Lend nothing while lending is off here, or while an engine older than c543e1b4 shows itself (partial: it
     # cannot see an older copy that has not queued yet; the config gate is what keeps those away).
-    closed = (config is None or not lending_enabled()
-              or (snap is not None and legacy_backfill_engine(snap["tickets"], claims)))
-    # After a failed change the OS may still hold another mask: re-apply the intended cores before anything else,
-    # and report failure (the caller keeps the tree suspended) until that succeeds.
-    if getattr(tree, "applied", tree.cores) != tree.cores and not tree.set_cores(tree.cores):
-        return False
+    closed = (config is None or snap is None or any(n.startswith("claim-") for n in snap["unreadable"])
+              or legacy_backfill_engine(snap["tickets"], claims))
     me = {"id": claim_id, "shared": True, "guaranteed": share["guaranteed"], "cores": tree.cores}
     back = give_back(me, timed, claims, config, queued=queued or closed or draining)
-    if back and not tree.set_cores(sorted(set(tree.cores) - set(back))):
-        return False
+    # Retry a partial affinity change directly on the safe mask. Restoring the old mask
+    # first could briefly reclaim a core that must go back.
+    if back or getattr(tree, "applied", tree.cores) != tree.cores:
+        if not tree.set_cores(sorted(set(tree.cores) - set(back))):
+            return False
     # The record must show exactly the job's cores (this also repairs an earlier failed publish); until it does,
     # it may still lend cores already given back: suspend and keep the marker.
     if not _update_claim_locked(claim, cores=tree.cores):
@@ -1861,30 +2585,37 @@ def _budget_wait(claim_id: str) -> bool:
     try:
         config = load_config()
     except ValueError:
-        return False
-    return budget_pending(config, live_claims(), claim_id)
+        return True
+    claims = _claims_or_none()
+    return claims is None or budget_pending(config, claims, claim_id)
 
 
 def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share: dict | None) -> str | None:
-    """Apply the claim's own --on-overdue action once its deadline passed (under the admission mutex, by the
-    runner that owns the job, so only this claim's own processes are ever touched). Returns the action taken, or
-    None when nothing happened yet (not due, or a shared claim could not yet narrow to its guarantee)."""
-    if overdue.get("done") or time.monotonic() <= overdue["deadline_mono"]:
-        return None
+    """Apply the expired claim's action under the admission mutex. Return None to retry
+    if narrowing or publication failed. Only this runner handles its own job."""
     action = overdue["action"]
-    if action == "demote" and share is not None:
-        # A demoted claim is background work: it lends nothing, so it narrows to its guarantee first.
-        if not tree.set_cores(share["guaranteed"]):
-            return None
-        if not _update_claim_locked(claim, cores=tree.cores, shared=False):
-            return None
-        if not _record_lends(claim):
-            _set_lending_marker(claim_id, False)
     fields = {"overdue": True, "overdue_action": action, "overdue_at": now_utc()}
     if action == "demote":
-        fields.update(background=True, draining=False)
-    if not _update_claim_locked(claim, **fields) and action != "kill":
-        return None           # retried next poll; a kill does not depend on its record
+        if share is not None:
+            # A drainer may already have returned every lent core. Confirm the mask
+            # before publishing the new footprint and allocation class together.
+            keep = share["guaranteed"]
+            if (tree.cores != keep or tree.applied != keep) and not tree.set_cores(keep):
+                return None
+            fields.update(cores=tree.cores, shared=False)
+        # Once publication starts, a lost read-back may leave a background
+        # record on disk. Retrying the same fields needs no second write.
+        fields.update(background=True, draining=False, overdue_at=overdue.setdefault("demote_at", fields["overdue_at"]))
+    elif action == "flag":
+        fields["overdue_at"] = overdue.setdefault("flag_at", fields["overdue_at"])
+    if not _update_claim_locked(claim, **fields):
+        if action != "kill":
+            return None
+        # Termination does not wait for the decision write. Retry its fields
+        # with the result so a lost read-back keeps the original timestamp.
+        overdue["unpublished"] = fields
+    if action == "demote" and share is not None and not _record_lends(claim):
+        _set_lending_marker(claim_id, False)
     overdue["done"] = True
     if action != "kill":
         _event("overdue", {"id": claim_id, "cores": tree.cores}, action=action)
@@ -1892,19 +2623,72 @@ def _overdue_step(tree: "Tree", claim: Path, claim_id: str, overdue: dict, share
     return action
 
 
+def _publish_kill_locked(claim: Path, claim_id: str, overdue: dict | None) -> None:
+    """Consume the event once. Only unconfirmed claim fields need another write."""
+    receipt = overdue.get("kill_receipt") if overdue is not None else None
+    if receipt is None:
+        return
+    if "ended" in receipt:
+        _event("overdue", {"id": claim_id, "cores": receipt["cores"]}, action="kill", ended=receipt.pop("ended"))
+    fields = receipt["fields"]
+    if not fields or _update_claim_locked(claim, **fields):
+        del overdue["kill_receipt"]
+
+
 def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str], cwd: str | None,
                  claim_id: str, *, background: bool = False, share: dict | None = None,
-                 overdue: dict | None = None) -> int:
+                 overdue: dict | None = None, ended_helpers: list[str] | None = None) -> int:
     tree = Tree(cores, priority)
     # A shared claim's command sees only its guarantee in HOST_SLOTS_CORES: the rest can be taken back any time.
     env = dict(os.environ, **{CLAIM_ENV: claim_id, CORES_ENV: format_cores(share["guaranteed"] if share else cores)})
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
     # A shared claim suspends only when timed work overlaps its guaranteed cores; on its lent cores it narrows.
     guard = share["guaranteed"] if share else cores
+    stopping = kill_pending = kill_started = False
+    interrupted = None
+
+    def past_deadline():
+        return overdue is not None and not overdue.get("done") and time.monotonic() > overdue["deadline_mono"]
 
     def stop(signum, _frame):
-        tree.kill()
-        raise SystemExit(128 + signum)
+        nonlocal stopping, interrupted
+        if not stopping:
+            stopping = True
+            # The decision mutex can deliver a signal as it releases. Keep the
+            # first exit code through the one attempt and its bounded receipt.
+            if kill_pending:
+                interrupted = SystemExit(128 + signum)
+                return
+            raise SystemExit(128 + signum)
+
+    def receipt_pending():
+        return overdue is not None and "kill_receipt" in overdue
+
+    def try_receipt():
+        if receipt_pending():
+            try:
+                with Mutex():
+                    _publish_kill_locked(claim, claim_id, overdue)
+            except (OSError, Refused):
+                pass  # keep the result for the next poll, without repeating termination
+
+    def dispatch_kill():
+        nonlocal kill_started
+        # Both the normal and exceptional paths have released the decision mutex.
+        kill_started = True
+        ended = tree.kill_members()
+        fields = overdue.pop("unpublished", {})
+        if not ended:
+            fields["kill_failed"] = True
+        overdue["kill_receipt"] = {"ended": ended, "cores": list(tree.cores), "fields": fields}
+        try_receipt()
+
+    def poll_members():
+        members = _member_snapshot(tree)
+        if not members:
+            # There is no decision mutex on an unknown or empty snapshot.
+            try_receipt()
+        return members
 
     for sig in previous:
         signal.signal(sig, stop)
@@ -1913,62 +2697,99 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
         while True:
             with Mutex():
                 narrowed = _share_step(tree, claim, claim_id, share, grow=False) if share else True
-                conflict = claim_conflicts(guard, background) or not narrowed
+                conflict = claim_conflicts(guard, background, claim_id) or not narrowed
                 budget_wait = not conflict and _budget_wait(claim_id)
                 if not conflict and not budget_wait and not background_busy(tree.cores, claim_id):
                     if _set_state_locked(claim, "running"):
-                        child = tree.start(command, cwd, env)
+                        child = tree.start(command, cwd, env, hold_group=True)
                         _event("start", {"id": claim_id, "cores": cores})
                         break
                 # No child exists yet, so these cores are already vacated.
                 _set_state_locked(claim, "suspended")
                 # A lender may have started draining after this claim had already left the queue.
-                draining = not conflict and any(
+                claims = [] if conflict else _claims_or_none()
+                draining = claims is None or any(
                     c.get("draining") and c["id"] != claim_id and c.get("state") != "suspended"
                     and (set(c["cores"]).intersection(tree.cores) or (budget_wait and lending(c)))
-                    for c in live_claims())
+                    for c in claims)
             if conflict or draining:
                 deadline = time.monotonic() + TIMED_VACATE_SECONDS
             elif time.monotonic() > deadline:
                 raise Refused("background or shared work did not vacate the requested CPUs")
             time.sleep(poll_seconds())
         code = None
-        kill_pending = False
         vacated = False
+        protect_drain = background or share is not None
         grow_at = time.monotonic() + grow_seconds()
         while True:
             if kill_pending:
-                # Outside the admission mutex: other runners keep admitting while this claim's own processes end.
+                dispatch_kill()
                 kill_pending = False
-                ended = tree.kill_members()   # its own job's members only, never this runner or another claim
-                with Mutex():
-                    _event("overdue", {"id": claim_id, "cores": tree.cores}, action="kill", ended=ended)
-                    if not ended:
-                        _update_claim_locked(claim, kill_failed=True)
+                if interrupted is not None:
+                    raise interrupted
+                if receipt_pending():
+                    continue  # wait for the next poll before retrying the registry
+            elif code is not None:
+                # A failed snapshot, including the locked recheck below, retries
+                # on the next poll outside the mutex. A pending kill never waits.
+                time.sleep(poll_seconds())
             if code is None:
                 try:
                     code = child.wait(timeout=poll_seconds())
                 except subprocess.TimeoutExpired:
                     pass
             # A member seen in this snapshot could spawn another before exiting. Wait for an empty snapshot.
-            if code is not None and not tree.members():
-                break
-            with Mutex():
-                if overdue is not None and code is None:
+            if code is not None:
+                members = poll_members()
+                if members is None:
+                    continue
+                if not members:
+                    break
+                if os.name == "nt":
+                    ended = tree.end_idle_helpers(members)
+                    if ended_helpers is not None:
+                        ended_helpers.extend(ended)
+            with ExitStack() as poll:
+                try:
+                    poll.enter_context(Mutex())
+                except (OSError, Refused):
+                    if receipt_pending():
+                        continue  # a failed retry must not replace the command's status
+                    raise
+                _publish_kill_locked(claim, claim_id, overdue)
+                # The limit covers the whole claim, including descendants left after command exit.
+                if past_deadline():
+                    # The command or its last helper may have exited while we waited for the mutex.
+                    if code is None:
+                        code = child.poll()
+                    if code is not None:
+                        members = _member_snapshot(tree)
+                        if members is None:
+                            continue
+                        if not members:
+                            break
                     action = _overdue_step(tree, claim, claim_id, overdue, share)
+                    if action is None and "demote_at" in overdue:
+                        # The background record may already be visible to borrowers.
+                        # Reconcile it before resuming, growing or marking a drain.
+                        vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
+                        continue
                     if action == "demote":
                         share, background, guard = None, True, tree.cores
+                        # A demoted tree must yield even after command exit. Marking it
+                        # draining again would prevent ordinary work from taking its cores.
+                        protect_drain = False
                     elif action == "kill":
                         kill_pending = True
                 complete = None
-                if code is None or not (background or share):
+                if code is None or not protect_drain:
                     narrowed = _share_step(tree, claim, claim_id, share, grow=False) if share else True
-                    conflict = claim_conflicts(guard, background) or not narrowed
-                    if conflict and code is None and (background or share):
+                    conflict = claim_conflicts(guard, background, claim_id) or not narrowed
+                    if conflict and code is None and protect_drain:
                         # An exit can race a complete or partial suspension. Recheck before acknowledging it.
                         complete = tree.set_suspended(True)
                         code = child.poll()
-                if code is not None and (background or share):
+                if code is not None and protect_drain:
                     if share:
                         # If narrowing fails, drain using the still-published footprint.
                         _share_step(tree, claim, claim_id, share, grow=False, draining=True)
@@ -1983,17 +2804,76 @@ def _run_claimed(claim: Path, cores: list[int], priority: str, command: list[str
                         if not _share_step(tree, claim, claim_id, share, grow=True):
                             # The job's mask or record is not settled: suspend until a later step settles it.
                             vacated = _acknowledge_suspension_locked(claim, tree.set_suspended(True), vacated)
+                        elif tree.suspended:
+                            # A Linux growth step can stop helpers while changing their masks.
+                            _resume_tree_locked(tree, claim)
                         grow_at = time.monotonic() + grow_seconds()
-            if code is not None:
-                time.sleep(poll_seconds())
-        return code
     except BaseException:
-        # Retain containment on every exit, including partial suspension errors.
-        tree.kill()
+        # A signal and a caught failure share one cleanup path, outside the mutex.
+        # Further interrupts must not release the claim while a helper survives.
+        stopping = True
+        child = getattr(tree, "child", None)
+        if kill_pending and not kill_started:
+            # An error after commitment must not turn this into an unrecorded
+            # emergency kill. A failed receipt cannot release a survivor.
+            try:
+                dispatch_kill()
+            except (OSError, Refused):
+                pass
+        posix = isinstance(child, _PosixCommand)
+        if not posix and not kill_started:
+            tree.kill()
+        elif not posix or child.returncode is None:
+            # On Windows a whole-job kill would also terminate this runner.
+            # After a deadline attempt, retain ownership on either platform.
+            if not kill_started:
+                tree.kill()
+            if receipt_pending():
+                time.sleep(poll_seconds())
+            while True:
+                # A partial kill can leave a stopped helper. Keep any acknowledged
+                # handoff until the same locked check permits the survivor to run.
+                try:
+                    members = poll_members()
+                    if members == []:
+                        break
+                    if members is not None:
+                        with Mutex():
+                            _publish_kill_locked(claim, claim_id, overdue)
+                            # An emergency kill already made the one attempt. Flag
+                            # and demote still apply while the survivor holds cores.
+                            expired = overdue if past_deadline() and overdue["action"] != "kill" else None
+                            if expired is not None:
+                                members = _member_snapshot(tree)
+                                if members == []:
+                                    break
+                            if members is not None:
+                                if _interrupted_conflict(tree, claim, claim_id, guard, share, expired=expired):
+                                    _acknowledge_suspension_locked(claim, tree.set_suspended(True), True)
+                                else:
+                                    _resume_tree_locked(tree, claim)
+                except (OSError, Refused):
+                    pass  # an unavailable registry cannot authorize resume or release
+                time.sleep(poll_seconds())
+            if posix:
+                child.process.wait()
+        if interrupted is not None:
+            raise interrupted
         raise
+    else:
+        # The group is empty. Even an interruption between the kernel wait and
+        # Popen recording its result must never send this group another signal.
+        if isinstance(child, _PosixCommand):
+            child.process.wait()
+        return code
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        try:
+            child = getattr(tree, "child", None)
+            if isinstance(child, _PosixCommand) and child.reap_orphans:
+                _set_child_subreaper(False)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
@@ -2012,12 +2892,18 @@ def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
                                "cores": cores, "worker_pid": pid, "worker_creation": creation})
         vacated = True
         draining = False
-        while tree.members():
+        while True:
+            members = _member_snapshot(tree)
+            if members is None:
+                time.sleep(poll_seconds())
+                continue
+            if not members:
+                break
             with Mutex():
                 complete = None
                 draining = draining or process_state(pid, creation) == "absent"
                 if not draining:
-                    conflict = claim_conflicts(cores, background)
+                    conflict = claim_conflicts(cores, background, claim_id)
                     if conflict:
                         complete = tree.set_suspended(True)
                         draining = process_state(pid, creation) == "absent"
@@ -2033,7 +2919,7 @@ def _run_adopted(claim: Path, cores: list[int], priority: str, claim_id: str,
         return 0
     except BaseException:
         tree.kill()
-        while tree.members():
+        while _member_snapshot(tree) != []:
             time.sleep(0.1)
         raise
     finally:
@@ -2059,7 +2945,10 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
     share = slots_dir() / f"share-{digest[:16]}.json"
     with Mutex():
         _check_drain_rollout(live_claims())
-        existing = read_json(share)
+        try:
+            existing = _read_record(share)
+        except ValueError as exc:
+            raise Refused("cannot read the existing core declaration") from exc
         if existing is not None and process_state(existing.get("pid"), existing.get("creation_time")) != "absent":
             raise Refused("this reservation already declared its cores")
         write_json(share, {"schema": SCHEMA, "token_sha256": digest, "cores": sorted(cores), "pid": pid,
@@ -2070,7 +2959,8 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
         deadline = time.monotonic() + vacate_seconds
         while True:  # claims on these cores suspend themselves; wait until each one has
             with Mutex():
-                busy = [c["id"] for c in live_claims() if set(c["cores"]) & set(cores) and c.get("state") != "suspended"]
+                busy = [c["id"] for c in live_claims()
+                        if set(c["cores"]) & set(cores) and c.get("state") != "suspended"]
             if not busy:
                 break
             if time.monotonic() > deadline:
@@ -2091,6 +2981,7 @@ def timed(cores: list[int], command: list[str], cwd: str | None = None,
 
 def submit(options: list[str], command: list[str], log: str) -> dict:
     """Start a detached `run --wait` and return its claim id at once."""
+    load_config(shared="--shared" in options)
     with Mutex():
         _check_drain_rollout(live_claims())
     claim_id = uuid.uuid4().hex
@@ -2782,9 +3673,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.op == "watch-report":
             print(json.dumps(watch_report(args.since, args.until), indent=1))
             return EXIT_OK
-        if args.op in ("run", "submit") and args.shared and not lending_enabled():
-            raise ValueError("shared claims are off on this host: set \"lending\": true in its slots config.json "
-                             "only after every host_slots copy that can queue here is c543e1b4 or later")
         if args.op in ("run", "submit", "adopt"):
             _check_placement(args.core_pool, args.pool_reason, getattr(args, "shared", False),
                              getattr(args, "min_cores", None), args.background, args.op == "adopt",

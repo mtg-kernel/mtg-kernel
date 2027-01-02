@@ -121,11 +121,23 @@ impl CreatureCopyRuleV1 {
     }
 }
 
+/// What the entry copies of the cards that are or were in the game add.
+pub(super) fn creature_grants_in_game(state: &GameState) -> Vec<CreatureGrantV1> {
+    CARD_DEFS
+        .iter()
+        .filter_map(|def| {
+            let rule = crate::popular_w08_v1::copy_entry_rule(def.name)?;
+            any_object_is(state, def.name).then(|| rule.grant())
+        })
+        .collect()
+}
+
 pub(crate) fn creature_grant(state: &GameState, object: ObjectId) -> CreatureGrantV1 {
     if read_state(state).is_none_or(|copies| copies.copy_mods.is_empty())
         || state.objects.get(object).v4.face_down_v1.is_some()
         || crate::standard_cards_v1::active_aegis_copy(state, object)
-        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || (crate::eternal_legacy_e7a_v1::active_copy(state, object)
+            && crate::copy_order_v1::covers_entry_copy(state, object))
     {
         return CreatureGrantV1::default();
     }
@@ -478,7 +490,10 @@ impl CreatureEntryPlanV1 {
                     .get_or_insert_with(Default::default)
                     .vintage
                     .chosen_names
-                    .push((host, named));
+                    .push((
+                        host,
+                        crate::eternal_lurrus_v1::ChosenCardNameV1::Front(named),
+                    ));
             }
         }
         Ok(())
@@ -519,10 +534,10 @@ pub(crate) fn named_creature_entry_matches(
             link.zone_change_count,
             Some,
         ) != Some(physical.card_def)
-        || !state
+        || state
             .objects
             .try_get(donor.object)
-            .is_some_and(|live| live.zone_change_count >= donor.zone_change_count)
+            .is_none_or(|live| live.zone_change_count < donor.zone_change_count)
     {
         return false;
     }

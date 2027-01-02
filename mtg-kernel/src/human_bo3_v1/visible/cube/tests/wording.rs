@@ -1187,3 +1187,46 @@ fn bonus_mana_follows_effective_types_and_the_submitted_pool() {
         1
     );
 }
+
+/// #1651: Urza's Saga keeps its first chapter's tap as a copy of a Scion or
+/// Spawn. The row names the tap, which is what the engine does, and names the
+/// sacrifice once the Saga is tapped. Badgermole Cub adds {G} for the tap only.
+#[test]
+fn issue1651_a_kept_tap_is_not_called_a_sacrifice() {
+    use crate::xmage_graph_v1::tests::saga_as_copy_of;
+    for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+        for (cub, extra) in [(false, ""), (true, " plus {G} from Badgermole Cub")] {
+            let mut state = fixture("Island");
+            let token = put(&mut state, P0, name, Zone::Battlefield);
+            let saga = saga_as_copy_of(&mut state, P0, token);
+            if cub {
+                put(&mut state, P0, "Badgermole Cub", Zone::Battlefield);
+            }
+            let session = Session::from_cube_v1_engine_windows_fixture_state(state);
+            let rows = |session: &Session, start: &str| {
+                let mut rows = offered(session);
+                rows.retain(|row| row.starts_with(start));
+                rows
+            };
+            let label = format!("{name}, Cub {cub}");
+            assert_eq!(rows(&session, "Sacrifice ").len(), 1, "{label}");
+            let taps = rows(&session, "Tap ");
+            let [tap] = &taps[..] else {
+                panic!("{label}: {taps:?}");
+            };
+            assert!(tap.ends_with(&format!(": add 1 {{C}}{extra}")), "{tap}");
+
+            let tapped = choose(&session, tap);
+            let live = tapped.game_state();
+            assert!(live.objects.get(saga).tapped, "{label}");
+            assert_eq!(live.objects.get(saga).zone, Zone::Battlefield, "{label}");
+            let pool = live.players[0].mana_pool;
+            assert_eq!(pool[ManaColor::C.pool_index()], 1, "{label}");
+            assert_eq!(pool[ManaColor::G.pool_index()], u8::from(cub), "{label}");
+            assert!(rows(&tapped, "Tap ").is_empty(), "{label}");
+            let sacrifices = rows(&tapped, "Sacrifice ");
+            assert_eq!(sacrifices.len(), 2, "{label}: {sacrifices:?}");
+            assert!(sacrifices.iter().all(|row| !row.contains("plus")));
+        }
+    }
+}

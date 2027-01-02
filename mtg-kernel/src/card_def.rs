@@ -3798,7 +3798,31 @@ impl CardDef {
             && (!self.mana_ability_choices.is_empty()
                 || self.mana_ability_includes_chosen_color
                 || !self.additional_mana_abilities.is_empty()
-                || !self.restricted_mana_abilities.is_empty())
+                || !self.restricted_mana_abilities.is_empty()
+                || self.missing_mana_color_v1().is_some())
+    }
+
+    /// {C} for the Eldrazi Scion token, whose row names no color for "Sacrifice
+    /// this token: Add {C}" (#1651). Its fields identify it. Every other row
+    /// without a color still makes nothing. This goes when the row is
+    /// corrected.
+    pub(crate) fn missing_mana_color_v1(&self) -> Option<ManaColor> {
+        let ability = self.mana_ability_def?;
+        (self.mana_ability_choices.is_empty()
+            && !self.mana_ability_includes_chosen_color
+            && self.produces_mana.is_empty()
+            && matches!(
+                ability,
+                ManaAbilityDef {
+                    cost: ManaAbilityCostDef::SacrificeSelf,
+                    amount: ManaAbilityAmountDef::Fixed(1),
+                    controller_damage: 0,
+                    max_activations_per_turn: None,
+                }
+            )
+            && self.is_token
+            && self.subtypes.contains(&Subtype::Scion))
+        .then_some(ManaColor::C)
     }
 
     /// Automatic spell-cost payment may only tap sources whose entire printed
@@ -3833,6 +3857,9 @@ impl CardDef {
             }
         }
         for &color in self.mana_ability_choices {
+            out.push(color);
+        }
+        if let Some(color) = self.missing_mana_color_v1() {
             out.push(color);
         }
         if self.mana_ability_includes_chosen_color {
@@ -4486,6 +4513,23 @@ mod tests {
     }
 
     #[test]
+    fn catalog_check_name_lookup_matches_first_definition() {
+        let check = |name: &str| {
+            let first = CARD_DEFS.iter().position(|def| def.name == name);
+            assert_eq!(card_id_by_name(name), first.map(|id| id as u16), "{name:?}");
+        };
+        check("");
+        for def in &CARD_DEFS {
+            check(def.name);
+            check(&format!("{} ", def.name));
+            if let Some((last, _)) = def.name.char_indices().next_back() {
+                check(&def.name[..last]);
+                check(&format!("{}!", &def.name[..last]));
+            }
+        }
+    }
+
+    #[test]
     fn lookup_by_name_round_trips_id() {
         for (i, def) in CARD_DEFS.iter().enumerate() {
             assert_eq!(
@@ -5052,6 +5096,38 @@ mod tests {
         let def = &CARD_DEFS[id as usize];
         assert!(def.is_castable(), "{name}");
         assert_eq!(def.activated_abilities.len(), 2, "{name}");
+    }
+
+    /// The Eldrazi Scion token's row names no color for its mana ability, so
+    /// its {C} comes from the shared definition (#1651). It has to stay the
+    /// only such card. A new row that forgets its color fails here instead of
+    /// making mana. Once the Scion's row is corrected, this goes.
+    #[test]
+    fn issue1651_only_the_scion_gets_a_color_that_its_row_lacks() {
+        let expected = if cfg!(feature = "eternal-fixtures") {
+            vec!["Eldrazi Scion Token"]
+        } else {
+            Vec::new()
+        };
+        let mut no_color = Vec::new();
+        let mut supplied = Vec::new();
+        for def in CARD_DEFS.iter() {
+            if def.mana_ability_def.is_some()
+                && def.mana_ability_choices.is_empty()
+                && !def.mana_ability_includes_chosen_color
+            {
+                no_color.push(def.name);
+            }
+            let colors = def.primary_mana_ability_choices(None);
+            if colors != def.mana_ability_choices {
+                assert_eq!(colors, [ManaColor::C], "{}", def.name);
+                assert!(def.has_mana_ability(), "{}", def.name);
+                assert!(!def.is_automatic_payment_mana_source(), "{}", def.name);
+                supplied.push(def.name);
+            }
+        }
+        assert_eq!(no_color, expected);
+        assert_eq!(supplied, expected);
     }
 
     #[test]

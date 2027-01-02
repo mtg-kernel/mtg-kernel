@@ -141,6 +141,15 @@ pub(crate) fn reference(
     })
 }
 
+/// The public identity of an object with the public definition `printing`,
+/// which was face down if `face_down` is `Some(disguised)`. The definition
+/// alone doesn't say that: a face-up copy of a face-down creature has the same.
+pub(crate) fn shown_identity(printing: u16, face_down: Option<bool>) -> IdentityV1 {
+    face_down.map_or(IdentityV1::Known { card_id: printing }, |disguised| {
+        IdentityV1::FaceDown { disguised }
+    })
+}
+
 /// Whether `reference(state, id, viewer)` is visible with a known identity that `selected` accepts. A known
 /// identity is the object's own card and exists only face up, so the card test runs first and only a face-up
 /// object of a selected card pays for the visibility check. Debug builds compare every answer with the
@@ -687,6 +696,10 @@ pub(crate) fn checked_form(state: &GameState, id: ObjectId) -> Result<FormV1, St
     form_inner(state, id, true)
 }
 fn form_inner(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, String> {
+    crate::continuous_source_frame_v1::with_frame(state, || form_unframed(state, id, checked))
+}
+// The body of the function above, run inside its source-list frame.
+fn form_unframed(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, String> {
     let live = state.objects.get(id);
     let (base_power, base_toughness) = if checked {
         (
@@ -704,14 +717,7 @@ fn form_inner(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, 
     };
     let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, id);
     let removed = crate::continuous_characteristics_v1::removal_timestamp(state, id).is_some();
-    let keyword_bits = (0..u32::BITS).fold(0, |bits, bit| {
-        let keyword = Keywords(1_u32 << bit);
-        if crate::engine::has_effective_keyword(state, id, keyword) {
-            bits | keyword.0
-        } else {
-            bits
-        }
-    });
+    let keyword_bits = crate::engine::effective_keywords(state, id, Keywords(u32::MAX)).0;
     Ok(FormV1 {
         names: crate::engine::effective_names(state, id)
             .into_iter()

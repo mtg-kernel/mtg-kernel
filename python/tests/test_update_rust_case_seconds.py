@@ -49,6 +49,16 @@ class UpdateTests(unittest.TestCase):
         # A failed case keeps no time; a case under a second counts as one.
         self.assertEqual(json.loads(self.table.read_text()), {"kept::case": 7, "new::case": 1, "old::case": 110})
 
+    def test_each_case_uses_the_median_of_its_own_passing_times(self):
+        logs = []
+        for index, seconds in enumerate((10, 200, 12)):
+            path = self.root / f"run_{index}.txt"
+            path.write_text(record("old::case", seconds) + (record("new::case", 7) if index == 1 else ""),
+                            encoding="utf-8")
+            logs.append(str(path))
+        self.assertEqual(self.run_main("--logs", *logs), 0)
+        self.assertEqual(json.loads(self.table.read_text()), {"kept::case": 7, "new::case": 7, "old::case": 12})
+
     def test_logs_without_any_passed_case_change_nothing(self):
         empty = self.root / "empty.txt"
         empty.write_text(record("x::case", 5, "failed"), encoding="utf-8")

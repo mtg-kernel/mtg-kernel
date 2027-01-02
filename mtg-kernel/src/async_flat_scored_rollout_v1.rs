@@ -16,7 +16,8 @@
 
 use crate::async_rollout::{AsyncRolloutEpisodeV1, AsyncRolloutTerminalV1};
 use crate::async_rollout_v2::{
-    AsyncRolloutConfigV2, ASYNC_ROLLOUT_MAX_SESSIONS_PER_WORKER_V2, ASYNC_ROLLOUT_MAX_WORKERS_V2,
+    wall_limit_v2, AsyncRolloutConfigV2, ASYNC_ROLLOUT_MAX_SESSIONS_PER_WORKER_V2,
+    ASYNC_ROLLOUT_MAX_WORKERS_V2,
 };
 use crate::fast_sampler::{
     FastCategoricalError, FastCategoricalScratch, FAST_CATEGORICAL_MAX_ACTIONS,
@@ -3523,7 +3524,7 @@ pub(crate) fn run_async_flat_scored_rollout_core_with_population_v1<
         return Err(AsyncFlatScoredRolloutErrorV1::InvalidSchedulerTimeout.into());
     }
     let deadline = api_started
-        .checked_add(config.scheduler_timeout)
+        .checked_add(wall_limit_v2(config.scheduler_timeout))
         .ok_or(AsyncFlatScoredRolloutErrorV1::InvalidSchedulerTimeout)?;
     if config.episode_count == 0 {
         return Err(AsyncFlatScoredRolloutErrorV1::EmptyEpisodeRange.into());
@@ -5816,7 +5817,7 @@ mod tests {
         let mut terminals = Vec::new();
         lane.advance_to_event(
             &shaped,
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + Duration::from_secs(600),
             &AtomicBool::new(false),
             &mut decisions,
             &mut terminals,

@@ -11,6 +11,7 @@ use super::{
     live_link, read_state, TurnCountV1, AVATAR_OF_BURGEONING_ECHOES, GOLGARI_GRAVE_TROLL,
 };
 use crate::card_def::{CardType, Keywords, CARD_DEFS};
+use crate::eternal_lurrus_v1::ChosenCardNameV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
 use crate::step_bound_v1::BoundCrossedV1;
@@ -181,13 +182,13 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
             .try_get(revoker.object)
             .is_some_and(|live| live.zone_change_count == revoker.zone_change_count)
             && active_named(state, revoker.object, PHYREXIAN_REVOKER)
-            && CARD_DEFS[usize::from(*named)].object_name == name
+            && named.name() == Some(name)
     })
 }
 
-/// The nonland card names `player` may choose for a Phyrexian Revoker: the
-/// names of the nonland objects visible to them, as definition ids in
-/// ascending order, one per name. As with Pithing Needle
+/// The front names `player` may choose for a Phyrexian Revoker: the names of
+/// the nonland objects visible to them, as definition ids in ascending order,
+/// one per name. As with Pithing Needle
 /// (`eternal_lurrus_v1::needle_name_options`), naming a card nobody can see
 /// would have no effect this game, so the choice is limited to these.
 pub(crate) fn revoker_name_options(state: &GameState, player: PlayerId) -> Vec<u16> {
@@ -199,6 +200,27 @@ pub(crate) fn revoker_name_options(state: &GameState, player: PlayerId) -> Vec<u
                 .is_some_and(|def| !def.has_type(CardType::Land))
         })
         .collect()
+}
+
+/// Every nonland card name `player` may choose for a Phyrexian Revoker, in menu
+/// order: the front names, then the back names of Pithing Needle's menu
+/// (`eternal_lurrus_v1::needle_menu`) whose face is no land. A hand adds no
+/// back name.
+fn revoker_menu(state: &GameState, player: PlayerId) -> Vec<ChosenCardNameV1> {
+    let mut menu: Vec<ChosenCardNameV1> = revoker_name_options(state, player)
+        .into_iter()
+        .map(ChosenCardNameV1::Front)
+        .collect();
+    let mut backs = crate::eternal_lurrus_v1::needle_menu(state, player);
+    backs.retain(|named| match *named {
+        ChosenCardNameV1::Front(_) => false,
+        ChosenCardNameV1::Back { back } => CARD_DEFS[usize::from(back)]
+            .transform_face
+            .as_ref()
+            .is_some_and(|face| !face.types.contains(&CardType::Land)),
+    });
+    menu.append(&mut backs);
+    menu
 }
 
 /// The Phyrexian Revoker that just entered and has not chosen a name.
@@ -231,7 +253,7 @@ pub(crate) fn entry_choice_decision(state: &GameState) -> Option<crate::engine::
     Some(crate::engine::Decision::ChooseEffectOption {
         player,
         source: revoker,
-        option_count: u16::try_from(revoker_name_options(state, player).len())
+        option_count: u16::try_from(revoker_menu(state, player).len())
             .unwrap_or(u16::MAX)
             .max(1),
     })
@@ -247,11 +269,11 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         return Ok(false);
     };
     let player = state.objects.get(revoker).controller;
-    let options = revoker_name_options(state, player);
-    let named = options
+    let own_name = ChosenCardNameV1::Front(state.objects.get(revoker).card_def);
+    let named = revoker_menu(state, player)
         .get(usize::from(option))
         .copied()
-        .or_else(|| (option == 0).then(|| state.objects.get(revoker).card_def))
+        .or_else(|| (option == 0).then_some(own_name))
         .ok_or("card name option is out of range")?;
     let link = live_link(state, revoker);
     let names = &mut e7b_state(state).revoker_names;
@@ -260,14 +282,15 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
     Ok(true)
 }
 
-/// The definition whose name a Phyrexian Revoker chose.
+/// The definition whose front name a Phyrexian Revoker chose. `None` if it chose
+/// a back face's name.
 pub fn revoker_name(state: &GameState, revoker: ObjectId) -> Option<u16> {
     let link = live_link(state, revoker);
     read_state(state)?
         .revoker_names
         .iter()
         .find(|(host, _)| *host == link)
-        .map(|(_, named)| *named)
+        .and_then(|(_, named)| named.front())
 }
 
 // ---- Crucible of Worlds ---------------------------------------------------------------
@@ -493,15 +516,19 @@ fn avatar_ability() -> Option<crate::card_def::ActivatedAbilityDef> {
 /// The granted ability of a stack item activated through Avatar of
 /// Burgeoning Echoes: one index past a planeswalker host's printed
 /// abilities. The ability exists on the stack whatever happened to the
-/// Avatar since.
+/// Avatar since. The host may have been a planeswalker with either face up
+/// (Jace, Vryn's Prodigy after it turned over).
 pub(crate) fn granted_avatar_ability_on_stack(
     host: AbilitySourceContractV4,
     ability_index: u8,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
     let def = CARD_DEFS.get(usize::from(host.card_def))?;
-    if usize::from(ability_index) != def.activated_abilities.len()
-        || !def.has_type(CardType::Planeswalker)
-    {
+    let is_planeswalker_def = def.has_type(CardType::Planeswalker)
+        || def
+            .transform_face
+            .as_ref()
+            .is_some_and(|back| back.types.contains(&CardType::Planeswalker));
+    if usize::from(ability_index) != def.activated_abilities.len() || !is_planeswalker_def {
         return None;
     }
     avatar_ability()

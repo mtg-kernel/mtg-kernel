@@ -61,6 +61,42 @@ fn reveal_hand_v4(state: &GameState, viewer: PlayerId) -> Option<Vec<RevealHandM
     Some(facts)
 }
 
+/// The first Show and Tell copy question comes after the public reveal.
+/// Replay must start with an empty opponent ledger and add exactly the
+/// viewer's announced card, if any. No private menu supplies a hand fact.
+fn public_show_answer(state: &GameState, viewer: PlayerId) -> Result<Option<u16>, String> {
+    use crate::linked_aura_operation_v1::{self as linked, GeneralAnswerV36, GeneralChoiceV36};
+    let Some(pending) = &state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+    else {
+        return Ok(None);
+    };
+    if !matches!(&pending.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. }
+        if choice.physical.is_some())
+    {
+        return Ok(None);
+    }
+    let original = &pending.original;
+    let opponent = viewer.opponent();
+    if original.reveal_knowledge_v4.as_ref().is_none_or(|ledger| {
+        ledger[opponent.index()] != crate::reveal_meaning_v3::RevealKnowledgeV3::default()
+    }) || !original.known_hand_cards(opponent, viewer).is_empty()
+    {
+        return Err("Show and Tell started with out-of-view hand facts".into());
+    }
+    linked::validate(state)?;
+    Ok(pending.answers.iter().find_map(|answer| match answer {
+        GeneralAnswerV36::ShowAndTellV1 { choice, selected }
+            if choice.physical.is_none() && choice.player == viewer =>
+        {
+            selected.map(|card| card.card_def)
+        }
+        _ => None,
+    }))
+}
+
 pub(super) fn validate_reveal_knowledge_v4(
     state: &GameState,
     viewer: PlayerId,
@@ -72,11 +108,18 @@ pub(super) fn validate_reveal_knowledge_v4(
     if state.hand_knowledge_by_name_v2 || state.hand_departures_by_name_v1 {
         return Err("reveal-v4 payload carries a legacy hand mode".into());
     }
+    let mut public = crate::reveal_meaning_v3::RevealKnowledgeV3::default();
+    if let Some(name) = public_show_answer(state, viewer)? {
+        crate::reveal_meaning_v3::RevealV3::Present.apply(&mut public, viewer, name);
+    }
+    if knowledge[viewer.opponent().index()] != public {
+        return Err("reveal-v4 payload carries out-of-view hand facts".into());
+    }
     for observer in [PlayerId::P0, PlayerId::P1] {
         for owner in [PlayerId::P0, PlayerId::P1] {
             let mut expected = knowledge[observer.index()].hand(owner).peekable();
             let rows = state.known_hand_cards(observer, owner);
-            if observer != viewer || owner == viewer {
+            if owner == observer {
                 if expected.peek().is_some() || !rows.is_empty() {
                     return Err("reveal-v4 payload carries out-of-view hand facts".into());
                 }
@@ -255,6 +298,10 @@ impl PayloadV1 {
         crate::engine::validate_storm_cast_receipts_v1(&state)?;
         crate::engine::validate_restored_cast_receipts_v1(&mut state)
             .map_err(|(_, error)| format!("payload stack spell: {error}"))?;
+        if let Some(pending) = &state.engine.pending_spell_copy {
+            crate::engine::validate_pending_spell_copy(&state, pending)
+                .map_err(|error| format!("payload spell copy: {error}"))?;
+        }
         let template = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
             0,
             0,

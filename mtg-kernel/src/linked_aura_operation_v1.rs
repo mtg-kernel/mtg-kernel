@@ -18,10 +18,12 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 
 mod hallow_replay;
+mod printed_mox;
 pub(crate) use hallow_replay::{
     legacy_damage_order_v1, legacy_hallow_only_v1, legacy_sphere_order_v1,
     soul_scar_damage_order_v1,
 };
+pub(crate) use printed_mox::paid as printed_mox_paid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationV1 {
@@ -30,6 +32,13 @@ pub enum OperationV1 {
     Event(ProposedEvent),
     Batch(Vec<ProposedEvent>),
     Commit(ProposedEvent),
+    /// [`Self::Commit`] of a permanent that leaves in a simultaneous group, when
+    /// an earlier member has changed whether it has its printed abilities. The
+    /// answer from before the group moved counts (603.10a).
+    CommitLookingBackV1 {
+        event: ProposedEvent,
+        abilities_removed_before: bool,
+    },
     Effect {
         op: crate::effect::EffectOp,
         ctx: Box<crate::effect::ExecCtx>,
@@ -305,6 +314,10 @@ struct RunnerV1 {
         skip_serializing_if = "is_printed_mage_names_v2"
     )]
     mage_names_v2: bool,
+    /// [`owned_only_for_a_held_mage`]: Mox Diamond asks after entry, as it does
+    /// without an owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mox_after_entry: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metamorph_mage_copies: Vec<mage_entry::MetamorphCopyV1>,
     #[cfg(feature = "popular-202612-fixtures")]
@@ -317,6 +330,12 @@ struct RunnerV1 {
         crate::state::AbilitySourceContractV4,
         crate::event::ZoneChangeProposed,
     )>,
+    /// Payments made in this operation whose records say that a permanent was
+    /// face down. The world gets those marks once, when the operation is over
+    /// ([`hold_face_down_payments`]). Never saved, and empty in every borrowed
+    /// copy of the runner.
+    #[serde(skip)]
+    held_face_down_payments: Vec<crate::engine::HeldFaceDownPaymentsV1>,
 }
 
 /// New runners name printed faces unless an answer keeps the legacy list.
@@ -422,6 +441,32 @@ pub(crate) fn clear_runtime_for_graveyard_checkpoint(state: &mut GameState) {
     state.engine.linked_aura_operation_v1.runtime = None;
 }
 
+/// Keeps `held` until the operation that runs `state` is over.
+///
+/// Such an operation can stop at a question. Its save then has the world of
+/// that moment, and loading it runs the operation again and compares the two
+/// worlds. So a mark that an earlier version didn't write must not be in the
+/// world before the operation is over (#1622).
+pub(crate) fn hold_face_down_payments(
+    state: &mut GameState,
+    held: crate::engine::HeldFaceDownPaymentsV1,
+) {
+    if let Some(runner) = &mut state.engine.linked_aura_operation_v1.runtime {
+        runner.held_face_down_payments.push(held);
+    }
+}
+
+/// The running operation as a journal keeps it. What it still holds back is no
+/// part of that: it isn't saved, so the journal would differ from itself after
+/// saving and loading.
+fn borrowed_runner(state: &GameState) -> Option<Box<RunnerV1>> {
+    let mut runner = state.engine.linked_aura_operation_v1.runtime.clone();
+    if let Some(runner) = &mut runner {
+        runner.held_face_down_payments.clear();
+    }
+    runner
+}
+
 /// Borrow the existing enclosing operation of a published entry checkpoint.
 pub(crate) fn pending_original_operation(state: &GameState) -> Option<(&GameState, &OperationV1)> {
     if let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 {
@@ -474,7 +519,7 @@ impl Hash for PandaReplayBorrowV1 {
 }
 pub(crate) fn capture_panda_replay_borrow_v1(state: &GameState) -> PandaReplayBorrowV1 {
     PandaReplayBorrowV1 {
-        runner: state.engine.linked_aura_operation_v1.runtime.clone(),
+        runner: borrowed_runner(state),
     }
 }
 
@@ -494,7 +539,7 @@ impl Hash for EndTurnReplayBorrowV1 {
 }
 pub(crate) fn capture_end_turn_replay_borrow_v1(state: &GameState) -> EndTurnReplayBorrowV1 {
     EndTurnReplayBorrowV1 {
-        runner: state.engine.linked_aura_operation_v1.runtime.clone(),
+        runner: borrowed_runner(state),
     }
 }
 pub(crate) fn with_end_turn_replay_borrow_v1<T>(
@@ -721,10 +766,12 @@ pub(crate) fn with_ravenous_replay_borrow_v51(
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         metamorph_mage_copies: Vec::new(),
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
         original_stack: enclosing.original_stack.clone(),
         original_history_len: enclosing.original_history_len,
@@ -1096,7 +1143,18 @@ fn invoke(state: &mut GameState, operation: &OperationV1) -> Result<Option<Decis
             Ok(None)
         }
         OperationV1::Commit(event) => {
-            crate::event::commit_without_linked_aura_v1(state, event.clone());
+            crate::event::commit_without_linked_aura_v1(state, event.clone(), None);
+            Ok(None)
+        }
+        OperationV1::CommitLookingBackV1 {
+            event,
+            abilities_removed_before,
+        } => {
+            crate::event::commit_without_linked_aura_v1(
+                state,
+                event.clone(),
+                Some(*abilities_removed_before),
+            );
             Ok(None)
         }
     }
@@ -1299,6 +1357,18 @@ pub(crate) fn prepare_hallow_batch(
 }
 
 fn potential_operation(state: &GameState) -> bool {
+    potential_operation_without_a_held_mage(state) || mage_entry::held_in_exile(state)
+}
+
+/// Whether `operation` has an owner only because a permanent holds a Meddling Mage
+/// (#1945). That owner is there for the Mage's question and changes no other one.
+fn owned_only_for_a_held_mage(original: &GameState, operation: &OperationV1) -> bool {
+    mage_entry::held_in_exile(original)
+        && !potential_operation_without_a_held_mage(original)
+        && !operation_has_color_entry(original, operation)
+}
+
+fn potential_operation_without_a_held_mage(state: &GameState) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w08_v1::starcage_links(state)
         || crate::copy_entry_v1::creature_observer_waiting(state)
@@ -1338,6 +1408,7 @@ fn potential_operation(state: &GameState) -> bool {
         })
         || ((!state.stack.is_empty() || state.engine.pending_effect.is_some())
             && mage_entry::potentially_enters(state))
+        || printed_mox::waiting(state)
         || crate::drake_hatcher_v1::custody::relevant(state)
         || potentially_returns_aura(state)
         || crate::fake_your_own_death_v50::death_custody::has_unowned_roots(state)
@@ -1362,7 +1433,9 @@ fn operation_has_color_entry(state: &GameState, operation: &OperationV1) -> bool
             || mage_entry::choice(state, event, 0, true).is_some()
     };
     match operation {
-        OperationV1::Event(event) | OperationV1::Commit(event) => selected(event),
+        OperationV1::Event(event)
+        | OperationV1::Commit(event)
+        | OperationV1::CommitLookingBackV1 { event, .. } => selected(event),
         OperationV1::Batch(events) => events.iter().any(selected),
         _ => false,
     }
@@ -1979,7 +2052,9 @@ fn replay_general_input_v1(
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
+        mox_after_entry: owned_only_for_a_held_mage(original, operation),
         mage_names_v2: mage_names_v2
             .or_else(|| {
                 answers.iter().find_map(|answer| match answer {
@@ -2071,6 +2146,15 @@ fn replay_general_input_v1(
         let mut staged = crate::step_bound_v1::DriverWorldV1::marked_if(driver, &mut staged);
         invoke(&mut staged, operation)
     };
+    // Taken before anything can return: a game that the step limit ends keeps
+    // its runner, and must not keep this list with it.
+    let held_face_down_payments = staged
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_mut()
+        .map(|runner| std::mem::take(&mut runner.held_face_down_payments))
+        .unwrap_or_default();
     // Round 23 (audit finding 8): a crossing string from the invocation is
     // classified against the staged world before its settlement or any
     // checkpoint handling can stand in for it.
@@ -2270,10 +2354,17 @@ fn replay_general_input_v1(
         }
         return Ok((*checkpoint, None));
     }
-    let result = match result {
+    let mut result = match result {
         Ok(result) => result,
         Err(refusal) => refuse_after!(staged, refusal),
     };
+    // The operation is over: no crossing, no question and no refusal. A game
+    // that halted can still come here, because the operation reports a halt as
+    // its decision or only leaves it in the world. It keeps the world it halted
+    // in. Before the journals, so nothing is written after a crossing in them.
+    if staged.engine.halted.is_none() && !matches!(result, Some(Decision::Halted { .. })) {
+        crate::engine::mark_held_payments(&mut staged, &held_face_down_payments, result.as_mut());
+    }
     // Completion journals: each append propagates its crossing, so a
     // crossing at one stops before the next sort or append.
     if let Err(crossed) = complete_entry_journals(&mut staged, &runner) {
@@ -2702,6 +2793,35 @@ pub fn validate(state: &GameState) -> Result<(), String> {
         .unwrap_or(hallow_replay::Order::Expanded)
         .with(marker, || validate_in_order(state, &mut replay))
         .map(|_| ())
+}
+
+/// [`validate`] on a budget of its own that is kept, so that a replay that
+/// reached the step limit is told apart from one that ends in another game
+/// (#1837). [`validate`] refuses both alike.
+pub(crate) fn check_question_v1(state: &GameState) -> crate::graveyard_order_v1::QuestionCheckV1 {
+    use crate::graveyard_order_v1::QuestionCheckV1;
+
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return QuestionCheckV1::StepLimit;
+    }
+    if !has_pending(state) {
+        return QuestionCheckV1::Different;
+    }
+    if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
+        return QuestionCheckV1::Genuine;
+    }
+    let mut replay = ValidationReplayV1(Some(Default::default()));
+    let marker = state.engine.linked_aura_operation_v1.damage_order;
+    let validation = marker
+        .unwrap_or(hallow_replay::Order::Expanded)
+        .with(marker, || validate_in_order(state, &mut replay));
+    if replay.exhausted() {
+        QuestionCheckV1::StepLimit
+    } else if validation.is_ok() {
+        QuestionCheckV1::Genuine
+    } else {
+        QuestionCheckV1::Different
+    }
 }
 
 fn validate_for_driver(state: &mut GameState) -> Result<Option<hallow_replay::Order>, String> {
@@ -3652,17 +3772,21 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     }
 }
 pub(crate) fn needs_event_owner(state: &GameState) -> bool {
+    // Only the catalog fallback is independent of the current game.
+    static CATALOG_OWNER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !locally_owned(state)
         && (has_pending(state)
             || potential_operation(state)
-            || crate::card_def::CARD_DEFS
-                .iter()
-                .enumerate()
-                .any(|(id, _)| {
-                    crate::heraldic_banner_v1::owns_definition(id as u16)
-                        || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
-                        || mage_entry::owns_definition(id as u16)
-                }))
+            || *CATALOG_OWNER.get_or_init(|| {
+                crate::card_def::CARD_DEFS
+                    .iter()
+                    .enumerate()
+                    .any(|(id, _)| {
+                        crate::heraldic_banner_v1::owns_definition(id as u16)
+                            || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                            || mage_entry::owns_definition(id as u16)
+                    })
+            }))
 }
 
 /// Whole-resolution ownership follows the same actual selection as outer
@@ -4162,6 +4286,14 @@ pub(crate) fn resolve_show_and_tell(
             return Ok(true);
         }
     }
+    // Ask the printed cards too, before a copy can discard a land.
+    for &physical in &entrants {
+        if printed_mox::definition(physical.card_def)
+            && !printed_mox::ask(state, physical, physical.owner)?
+        {
+            return Ok(true);
+        }
+    }
     let mut proposals = Vec::new();
     for physical in entrants {
         // A payment or replacement before may be the crossing: no copy clone,
@@ -4181,9 +4313,7 @@ pub(crate) fn resolve_show_and_tell(
             if let Some(copy) = copy.as_mut() {
                 pay_copy_entry_cost(state, copy)?;
                 copy.refresh_show_origin(state);
-                if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                {
+                if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
                     return Err("chosen copy source changed before its entry batch".into());
                 }
                 update_staged_metamorph_mage_copy(state, copy.clone())?;
@@ -4348,6 +4478,18 @@ pub(crate) fn with_copy_resolution<T>(
     result
 }
 
+/// Whether the resolution of `ctx` asks what an entering Metamorph copies. A copy of a spell
+/// doesn't, because it has no paid cast that the saved answer could name.
+pub(crate) fn asks_copy_questions(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()
+        .and_then(|runner| runner.copy_resolution.as_ref())
+        .is_some_and(|scope| scope.ctx.stack_item_id == ctx.stack_item_id)
+}
+
 /// Keep the legacy refusal for a synthetic invocation of the paid Reanimate
 /// effect. Only the native resolving stack row authorizes its copy entrant.
 pub(crate) fn paid_return_authorized(
@@ -4378,6 +4520,14 @@ pub(crate) fn paid_return_authorized(
 /// Prepare the whole roster before replacement effects inspect any member (CR 614.12).
 /// Returning false suspends the enclosing replay without committing the proposal.
 pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    ask_copy_batch(state, events)
+        && printed_mox::prepare(state, events)
+        && pay_copy_batch(state, events)
+}
+
+/// The questions of `prepare_copy_batch`: what each entrant copies, and that permanent's own
+/// entry choice. A caller that decides the destinations itself does it after this.
+pub(crate) fn ask_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
     use crate::state::Zone;
     if !cfg!(feature = "eternal-fixtures") || !events.iter().any(|event|
         matches!(event, ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield)) {
@@ -4434,40 +4584,54 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
             Ok(true) => {}
         }
     }
-    // CR 614.12: pay copy-entry discard costs only after every simultaneous
-    // entrant in the batch has finished its pre-entry choices.
-    for event in events.iter() {
+    true
+}
+
+/// The payments of `prepare_copy_batch`: the land that a copy of Mox Diamond discards. It is due
+/// after the copy choices of every simultaneous entrant, and only for a card that enters.
+/// Containment Priest exiles a copy that would be a creature. It never enters (CR 614.6, 614.12),
+/// so its owner keeps the land.
+pub(crate) fn pay_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    use crate::{copy_entry_v1::EntryAnswer, state::Zone};
+    for event in events {
         let ProposedEvent::ZoneChange(change) = event else {
             continue;
         };
         if change.to_zone != Zone::Battlefield {
             continue;
         }
-        if let Some(mut copy) = metamorph_mage_copy(state, change.object) {
-            // Round 22: a crossing string arrives latched (the guard).
-            if copy.discarded_at.is_none()
-                && (crate::step_bound_v1::is_err_latched_v1(
-                    pay_copy_entry_cost(state, &mut copy),
-                    state,
-                ) || crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                    || crate::step_bound_v1::is_err_latched_v1(
-                        update_staged_metamorph_mage_copy(state, copy),
-                        state,
-                    ))
-            {
-                // A crossing in the copy's discard or its payment receipt
-                // (Mox Diamond) ends the batch at the latch, which the batch
-                // adapter returns: no invalid-continuation halt after it.
-                if crate::step_bound_v1::work_exceeded_v1(state) {
-                    return false;
-                }
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    scope.ctx.source,
-                ));
+        let Some(mut copy) = metamorph_mage_copy(state, change.object) else {
+            continue;
+        };
+        if copy.discarded_at.is_some()
+            || !matches!(copy.entry_answer, Some(EntryAnswer::Discard(Some(_))))
+        {
+            continue;
+        }
+        crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+        if change.to_zone != Zone::Battlefield {
+            continue;
+        }
+        let copied = copy.copied;
+        // Round 22: a crossing string arrives latched (the guard).
+        if crate::step_bound_v1::is_err_latched_v1(pay_copy_entry_cost(state, &mut copy), state)
+            || crate::copy_entry_v1::donor_contract(state, copied.source) != copied
+            || crate::step_bound_v1::is_err_latched_v1(
+                update_staged_metamorph_mage_copy(state, copy),
+                state,
+            )
+        {
+            // A crossing in the copy's discard or its payment receipt
+            // (Mox Diamond) ends the batch at the latch, which the batch
+            // adapter returns: no invalid-continuation halt after it.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
                 return false;
             }
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                copied.source,
+            ));
+            return false;
         }
     }
     true
@@ -4713,11 +4877,9 @@ fn prepare_copy_entry(
         if matches!(checkpoint, GeneralChoiceV36::VialMetamorphV1 { .. }) {
             mage_entry::vial::record_hand_answer(state, &copy)?;
             hook_crossed(state)?;
-            pay_copy_entry_cost(state, &mut copy)?;
         }
         // Validate against the unmodified battlefield before any simultaneous move.
-        if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source) != copy.copied
-        {
+        if crate::copy_entry_v1::donor_contract(state, copy.copied.source) != copy.copied {
             return Err("chosen copy source changed before its entry batch".into());
         }
         stage_metamorph_mage_copy(state, copy)?;
@@ -4956,12 +5118,13 @@ fn pay_copy_entry_cost(
 }
 
 pub(crate) fn copy_declined_discard(state: &GameState, entrant: crate::ids::ObjectId) -> bool {
-    metamorph_mage_copy(state, entrant).is_some_and(|copy| {
-        matches!(
-            copy.entry_answer,
-            Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
-        )
-    })
+    printed_mox::declined(state, entrant)
+        || metamorph_mage_copy(state, entrant).is_some_and(|copy| {
+            matches!(
+                copy.entry_answer,
+                Some(crate::copy_entry_v1::EntryAnswer::Discard(None))
+            )
+        })
 }
 
 fn mage_answer(
@@ -5067,6 +5230,15 @@ fn answer_mage_plan(state: &mut GameState, index: usize) -> Result<bool, String>
     Ok(true)
 }
 
+/// Whether a Meddling Mage would ask for a name although a player has lost. The
+/// game is over then (104.2a), so nobody is asked, and the Mage stays where it is.
+fn mage_asks_after_a_loss(state: &GameState, events: &[ProposedEvent]) -> bool {
+    state.players.iter().any(|player| player.has_lost)
+        && events.iter().any(|event| {
+            mage_entry::choice(state, event, 0, true).is_some_and(|choice| !choice.suppressed)
+        })
+}
+
 /// Capture the complete simultaneous roster before asking any owner.
 /// All choices share APNAP ordering and no entry commits mid-menu.
 pub(crate) fn prepare_entry_colors(
@@ -5096,6 +5268,9 @@ pub(crate) fn prepare_entry_colors(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if !prepare_creature_entries(state, events)? {
+        return Ok(false);
+    }
+    if mage_asks_after_a_loss(state, events) {
         return Ok(false);
     }
     let colors = capture_color_plans(state, events)?;
@@ -6218,6 +6393,7 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         mage_start: None,
         mage_plans: Vec::new(),
         mage_names_v2: true,
+        mox_after_entry: false,
         original_stack: state.stack.clone(),
         original_history_len: state.engine.event_history.len(),
         batch_depth: 0,
@@ -6238,17 +6414,55 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
         #[cfg(feature = "popular-202612-fixtures")]
         creature_entries: Vec::new(),
         copy_resolution: None,
+        held_face_down_payments: Vec::new(),
         show_and_tell_entries: Vec::new(),
     };
     state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
 }
 
+#[cfg(all(test, feature = "popular-202612-fixtures"))]
+mod popular_payment_receipt_tests;
+
 mod genesis_current_slots_v69;
 pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
+
+#[cfg(all(test, feature = "popular-202612-fixtures"))]
+mod popular_held_face_down_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod held_mage_tests;
 
 #[cfg(test)]
 mod runner_serde_tests {
     use super::*;
+
+    #[test]
+    fn catalog_check_owner_matches_plain_walk_across_threads() {
+        let state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        assert!(!locally_owned(&state) && !has_pending(&state) && !potential_operation(&state));
+        let start = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let handles = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    needs_event_owner(&state)
+                })
+            });
+            handles.map(|handle| handle.join().unwrap())
+        });
+        let expected = crate::card_def::CARD_DEFS
+            .iter()
+            .enumerate()
+            .any(|(id, _)| {
+                crate::heraldic_banner_v1::owns_definition(id as u16)
+                    || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                    || mage_entry::owns_definition(id as u16)
+            });
+        assert_eq!(results, [expected; 4]);
+        assert_eq!(needs_event_owner(&state), expected);
+        #[cfg(not(feature = "limited-fdn-fixtures"))]
+        assert!(!expected);
+    }
 
     #[test]
     fn row_departure_binds_to_the_row_and_history_range() {
@@ -6328,7 +6542,7 @@ mod runner_serde_tests {
         }
     }
 
-    fn runner(mage_names_v2: bool) -> RunnerV1 {
+    pub(super) fn runner(mage_names_v2: bool) -> RunnerV1 {
         RunnerV1 {
             hallow_batch: None,
 
@@ -6353,10 +6567,12 @@ mod runner_serde_tests {
             mage_start: None,
             mage_plans: Vec::new(),
             mage_names_v2,
+            mox_after_entry: false,
             metamorph_mage_copies: Vec::new(),
             #[cfg(feature = "popular-202612-fixtures")]
             creature_entries: Vec::new(),
             copy_resolution: None,
+            held_face_down_payments: Vec::new(),
             show_and_tell_entries: Vec::new(),
         }
     }
@@ -6435,6 +6651,10 @@ mod runner_serde_tests {
                 choice: Box::new(choice),
                 used_banner: false,
             }));
+        assert!(needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner(true)));
+        assert!(!needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = None;
         let restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         // Restored, the padded checkpoint is a legacy checkpoint: the answer

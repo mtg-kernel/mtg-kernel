@@ -44,12 +44,22 @@ pub struct PauperFullSeatV1(());
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SeatPriorityWindowsV1 {
-    /// Today's surface exactly.
+    /// Today's surface exactly. It passes a window whose only choice is to plot
+    /// a card (#1708).
     #[default]
     #[serde(rename = "harness-v2")]
     HarnessV2,
     /// A window wherever the seat has a real action, in every step and while
-    /// holding priority, plus mana-only windows that pass the mana test.
+    /// holding priority, plus mana-only windows that pass the mana test. That
+    /// test looks for a castable spell or a usable ability after tapping. It
+    /// doesn't look for a plot or a land to play after tapping, for a payment
+    /// that a resolving spell or ability will ask for, or at what a tap does by
+    /// itself, such as a sacrifice. It can also miss what only a second source
+    /// with the same card, color and cost target opens, if the first one's mana
+    /// leaves no room for it. In builds without the Eternal cards it can miss
+    /// what only an ordinary mana source tapped by hand opens, because
+    /// automatic payment would spend another source on a paid mana ability
+    /// (#1708).
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
@@ -315,7 +325,7 @@ fn activations_v1(
             for &choice in pair_choices.as_slice() {
                 for (index, &first) in candidates.iter().enumerate() {
                     for &second in &candidates[index + 1..] {
-                        let key = (source, choice, [Some(first), Some(second)]);
+                        let key = (source, choice, [Some(first), Some(second)], false);
                         if !seen_keys.contains(&key) {
                             seen_keys.push(key);
                             out.push(ManaActivationV1 {
@@ -332,13 +342,16 @@ fn activations_v1(
             let granted = engine::granted_tap_mana_choices(state, id);
             choices.retain(|color| granted.contains(color));
         }
+        // A copy that still has a granted tap must not stand in for one that
+        // is sacrificed, or the other way round (#1651).
+        let granted = engine::granted_taps_beside_printed_v1(state, id);
         for &choice in &choices {
             let targets = engine::mana_ability_cost_targets_for_choice(player, id, choice, state);
             if !all_sources && targets.is_empty() && autopay.contains(&(id, choice)) {
                 continue;
             }
             if targets.is_empty() {
-                let key = (source, choice, [None, None]);
+                let key = (source, choice, [None, None], granted.contains(&choice));
                 if !seen_keys.contains(&key) {
                     seen_keys.push(key);
                     #[cfg(feature = "popular-202612-fixtures")]
@@ -364,7 +377,7 @@ fn activations_v1(
                 }
             } else {
                 for &target in &targets {
-                    let key = (source, choice, [Some(target), None]);
+                    let key = (source, choice, [Some(target), None], false);
                     if !seen_keys.contains(&key) {
                         seen_keys.push(key);
                         out.push(ManaActivationV1 {
@@ -417,7 +430,8 @@ fn activations_v1(
 /// applied with `engine::step` to a clone of the state and the next decision
 /// is computed with `engine::advance_until_decision`. Sources of the same card
 /// that are neither attacking nor blocking are grouped by color and cost-target object
-/// (for a two-object cost, by color and the pair of objects tapped).
+/// (for a two-object cost, by color and the pair of objects tapped), and by
+/// whether a granted tap makes the mana instead of the card's own ability.
 /// Attackers and blockers are tried individually. States already seen are
 /// skipped. Past [`MANA_TEST_ACTIVATION_CAP_V1`]
 /// activations the answer is "enables" (the window is offered).

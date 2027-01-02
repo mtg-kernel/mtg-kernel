@@ -570,3 +570,150 @@ fn phyrexian_processor_that_paid_nothing_makes_minions_that_die() {
         "a 0/0 Minion dies"
     );
 }
+
+mod records_survive_phasing {
+    use super::*;
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::observe_policy_v5;
+    use mtg_kernel::state::object_is_phased_out;
+
+    fn main_of(state: &mut GameState, player: PlayerId) {
+        pass_until(state, |game| {
+            game.active_player == player && game.step == Step::Main1
+        });
+    }
+
+    // Zero missed upkeeps means the opponent casts Charm in their own
+    // main phase. Otherwise it spans a turn boundary before phasing in.
+    fn through_phasing(
+        state: &mut GameState,
+        owner: PlayerId,
+        artifact: ObjectId,
+        missed: u8,
+        reload: bool,
+    ) {
+        let other = owner.opponent();
+        if missed == 0 {
+            main_of(state, other);
+        }
+        for round in 1..=missed.max(1) {
+            if missed > 0 {
+                act(state, Action::Pass);
+            }
+            let charm = put(state, other, "Vision Charm", Zone::Hand);
+            pool(state, other, &[ManaColor::U], 0);
+            cast(state, charm, &[]);
+            act(state, Action::ChooseSpellMode(2));
+            choose_target(state, Target::Object(artifact));
+            settled(state);
+            assert!(object_is_phased_out(state, artifact));
+            if missed > 0 {
+                if round == missed {
+                    while state.players[other.index()].hand.len() < 5 {
+                        put(state, other, "Island", Zone::Hand);
+                    }
+                }
+                main_of(state, other);
+                assert_eq!(life(state, other), 20);
+                assert!(object_is_phased_out(state, artifact));
+            }
+            if reload {
+                *state = restored(state);
+            }
+            main_of(state, owner);
+            assert_eq!(zone(state, artifact), Zone::Battlefield);
+            let loaded = restored(state);
+            for viewer in [owner, other] {
+                let view = |game: &GameState| {
+                    observe_policy_v5(game, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1).unwrap()
+                };
+                assert_eq!(view(state), view(&loaded));
+            }
+        }
+    }
+
+    #[test]
+    fn black_vise_remembers_only_its_chosen_player_after_vision_charm() {
+        for owner in [P0, P1] {
+            let other = owner.opponent();
+            for missed in 0..=2 {
+                for reload in [false, true] {
+                    let mut state = islands();
+                    state.active_player = owner;
+                    state.priority_player = owner;
+                    let vise = put(&mut state, owner, "Black Vise", Zone::Hand);
+                    pool(&mut state, owner, &[], 1);
+                    cast(&mut state, vise, &[]);
+                    settled(&mut state);
+                    through_phasing(&mut state, owner, vise, missed, reload);
+                    while state.players[other.index()].hand.len() < 6 {
+                        put(&mut state, other, "Island", Zone::Hand);
+                    }
+                    assert_eq!(state.players[other.index()].hand.len(), 6);
+                    main_of(&mut state, other);
+                    assert_eq!(life(&state, other), 18);
+                    assert_eq!(life(&state, owner), 20);
+                }
+            }
+        }
+    }
+
+    fn cast_processor(state: &mut GameState, owner: PlayerId, processor: ObjectId, amount: u16) {
+        let options = u16::try_from(life(state, owner) + 1).unwrap();
+        pool(state, owner, &[], 4);
+        cast(state, processor, &[]);
+        match settle(state) {
+            Some(Decision::ChooseEffectOption {
+                player,
+                source,
+                option_count,
+            }) => assert_eq!((player, source, option_count), (owner, processor, options)),
+            other => panic!("expected the life payment, got {other:?}"),
+        }
+        act(state, Action::ChooseEffectOption(amount));
+        settled(state);
+        assert_eq!(processor_payment(state, processor), Some(i32::from(amount)));
+    }
+
+    fn make_minion(state: &mut GameState, owner: PlayerId, processor: ObjectId) -> ObjectId {
+        pool(state, owner, &[], 4);
+        act(state, Action::ActivateAbility(processor, 0));
+        settled(state);
+        *state.players[owner.index()].battlefield.last().unwrap()
+    }
+
+    #[test]
+    fn processor_keeps_its_payment_through_vision_charm_but_not_chain_of_vapor() {
+        for owner in [P0, P1] {
+            let other = owner.opponent();
+            for missed in 0..=2 {
+                for reload in [false, true] {
+                    let mut state = islands();
+                    state.active_player = owner;
+                    state.priority_player = owner;
+                    let processor = put(&mut state, owner, "Phyrexian Processor", Zone::Hand);
+                    cast_processor(&mut state, owner, processor, 5);
+                    through_phasing(&mut state, owner, processor, missed, reload);
+                    assert_eq!(processor_payment(&state, processor), Some(5));
+                    assert_eq!(life(&state, owner), 15);
+                    let old = make_minion(&mut state, owner, processor);
+                    assert_eq!(power_toughness(&state, old), (5, 5));
+
+                    act(&mut state, Action::Pass);
+                    let chain = put(&mut state, other, "Chain of Vapor", Zone::Hand);
+                    pool(&mut state, other, &[ManaColor::U], 0);
+                    cast(&mut state, chain, &[Target::Object(processor)]);
+                    settled(&mut state);
+                    assert_eq!(zone(&state, processor), Zone::Hand);
+                    cast_processor(&mut state, owner, processor, 2);
+                    assert_eq!(life(&state, owner), 13);
+                    let new = make_minion(&mut state, owner, processor);
+                    assert_eq!(power_toughness(&state, new), (2, 2));
+                    assert_eq!(power_toughness(&state, old), (5, 5));
+                    main_of(&mut state, other);
+                    assert_eq!(read_state(&state).unwrap().payments.len(), 1);
+                }
+            }
+        }
+    }
+}

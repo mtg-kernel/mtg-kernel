@@ -47,12 +47,13 @@ pub(super) fn validate(
     {
         return Err("spell copy continuation changed".into());
     }
-    if !crate::engine::copy_snapshot_prefix_can_complete(
+    if !crate::engine::copy_prefix_can_complete_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &choice.targets,
         &choice.contracts,
+        crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
     )? {
         return Err("copy retarget prefix has no legal final assignment".into());
     }
@@ -64,11 +65,13 @@ pub(super) fn candidates(
     pending: &EffectContinuation,
     choice: &CopyTargetChoice,
 ) -> Result<Vec<EffectTargetCandidate>, String> {
-    Ok(crate::engine::copy_snapshot_replacement_targets(
+    let scope = crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell);
+    Ok(crate::engine::copy_replacement_targets_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &choice.targets,
+        scope,
     )?
     .into_iter()
     .map(|target| {
@@ -79,12 +82,13 @@ pub(super) fn candidates(
             StackTargetContractV4::try_capture(state, target)
                 .ok_or("a copy target records no source")?,
         );
-        crate::engine::copy_snapshot_prefix_can_complete(
+        crate::engine::copy_prefix_can_complete_in_scope(
             state,
             &choice.spell,
             pending.ctx.controller,
             &targets,
             &contracts,
+            scope,
         )
         .map(|possible| possible.then_some(target))
     })
@@ -103,6 +107,21 @@ pub(super) fn candidates(
         target,
     })
     .collect())
+}
+/// Whether a saved menu holds exactly the `expected` candidates, each as
+/// often as expected, in any order.
+pub(super) fn same_candidates(
+    menu: &[EffectTargetCandidate],
+    expected: &[EffectTargetCandidate],
+) -> bool {
+    let count = |list: &[EffectTargetCandidate], candidate: &EffectTargetCandidate| {
+        list.iter().filter(|other| *other == candidate).count()
+    };
+    menu == expected
+        || (menu.len() == expected.len()
+            && menu
+                .iter()
+                .all(|candidate| count(menu, candidate) == count(expected, candidate)))
 }
 pub(super) fn stage(
     state: &mut GameState,
@@ -142,12 +161,13 @@ pub(super) fn stage(
             })
             .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
         } else {
-            crate::engine::materialize_copy_snapshot(
+            crate::engine::materialize_copy_in_scope(
                 state,
                 &choice.spell,
                 pending.ctx.controller,
                 choice.targets,
                 choice.contracts,
+                crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
             )
             .map_err(crate::step_bound_v1::StopV1::into_native_v1)?;
             #[cfg(feature = "popular-202612-fixtures")]
@@ -219,11 +239,12 @@ pub(super) fn can_keep(
     let mut contracts = choice.contracts.clone();
     targets.push(choice.spell.targets[i]);
     contracts.push(choice.spell.v4.target_contracts[i]);
-    crate::engine::copy_snapshot_prefix_can_complete(
+    crate::engine::copy_prefix_can_complete_in_scope(
         state,
         &choice.spell,
         pending.ctx.controller,
         &targets,
         &contracts,
+        crate::engine::copy_target_scope_v1(&pending.resolving_item, &choice.spell),
     )
 }

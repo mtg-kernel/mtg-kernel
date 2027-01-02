@@ -54,6 +54,7 @@ pub(crate) mod targets;
 use crate::card_def::{
     card_id_by_name, mana_colors_mask, CardType, Subtype, Supertype, TargetSpec, CARD_DEFS,
 };
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, PlayerRef,
 };
@@ -89,7 +90,7 @@ const SAHEELI_TARGET: TargetSpec = TargetSpec::StandardV1(
 /// Spider-Man: Spider, Human, Hero), overridden name and base P/T (Superior
 /// Spider-Man), and Phantasmal Image's granted becomes-target sacrifice
 /// triggered ability.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct C8bCopyModsV1 {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -108,6 +109,10 @@ pub struct C8bCopyModsV1 {
     pub added_legendary: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_vigilance: bool,
+    /// The copied permanent was Reflection of Kiki-Jiki's token, or a copy of
+    /// it, whose haste is one of its copiable values (707.9a).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_haste: bool,
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
@@ -116,7 +121,40 @@ pub struct C8bCopyModsV1 {
     pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
+/// `added_haste` counts only when it is set, so every other copy keeps its
+/// state hash.
+impl std::hash::Hash for C8bCopyModsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.added_artifact.hash(state);
+        self.added_subtypes.hash(state);
+        self.override_name.hash(state);
+        self.base_pt.hash(state);
+        self.illusion_sacrifice.hash(state);
+        self.added_creature.hash(state);
+        self.added_legendary.hash(state);
+        self.added_vigilance.hash(state);
+        #[cfg(feature = "popular-202612-fixtures")]
+        self.creature_grant_v1.hash(state);
+        if self.added_haste {
+            b"added-haste/v1".hash(state);
+        }
+    }
+}
+
 impl C8bCopyModsV1 {
+    /// Only the haste of Reflection of Kiki-Jiki's token.
+    fn haste() -> Self {
+        Self {
+            added_haste: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether they change more than the haste.
+    pub(crate) fn shows(&self) -> bool {
+        !self.is_empty() && *self != Self::haste()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "popular-202612-fixtures")]
         if !self.creature_grant_v1.is_empty() {
@@ -130,6 +168,7 @@ impl C8bCopyModsV1 {
             && !self.added_creature
             && !self.added_legendary
             && !self.added_vigilance
+            && !self.added_haste
     }
 
     pub(crate) fn merge_subtypes(&mut self, extra: &[Subtype]) {
@@ -192,6 +231,16 @@ pub struct C8bDeathCopyLkiV1 {
     pub copied_nightmare_v1: bool,
 }
 
+/// What Phantasmal Image `host` may copy, if other cards entered with it: the
+/// creatures that were on the battlefield before them. Saved only while its
+/// question is open and only if the battlefield now shows another list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageOfferV1 {
+    pub host: ObjectLinkV4,
+    pub creatures: Vec<ObjectLinkV4>,
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -215,6 +264,8 @@ pub struct C8bStateV1 {
     pub death_lki: Vec<C8bDeathCopyLkiV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_token_mods: Option<C8bCopyModsV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_offers_v1: Vec<ImageOfferV1>,
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub creature_offers_v1: Vec<crate::copy_entry_v1::CreatureOfferV1>,
@@ -232,6 +283,7 @@ impl C8bStateV1 {
             && self.saheeli_copies.is_empty()
             && self.death_lki.is_empty()
             && self.pending_token_mods.is_none()
+            && self.image_offers_v1.is_empty()
     }
 }
 
@@ -247,6 +299,10 @@ impl std::hash::Hash for C8bStateV1 {
             self.saheeli_copies.hash(state);
             self.death_lki.hash(state);
             self.pending_token_mods.hash(state);
+            if !self.image_offers_v1.is_empty() {
+                b"image-copy-offers/v1".hash(state);
+                self.image_offers_v1.hash(state);
+            }
             #[cfg(feature = "popular-202612-fixtures")]
             if !self.creature_offers_v1.is_empty() {
                 b"creature-copy-offers/v1".hash(state);
@@ -584,6 +640,16 @@ pub(crate) fn current_copy_mods(state: &GameState, link: ObjectLinkV4) -> Option
 
 use crate::copy_entry_v1::{capture_battlefield_copiable_values, CopiableValuesV1};
 
+/// The generic ward players see follows the card `live` now shows, as when a
+/// permanent enters. A face-down permanent keeps showing its own until it is
+/// turned face up.
+pub(crate) fn show_copied_ward(live: &mut crate::state::GameObject) {
+    if live.v4.face_down_v1.is_none() {
+        live.v4.ward_generic =
+            crate::state::ObjectStateV4::from_card_def(live.card_def).ward_generic;
+    }
+}
+
 /// Installs `(card_def, face_index, mods)` onto battlefield permanent `host`
 /// without changing its zone, counters, damage, attachments, or summoning
 /// sickness.
@@ -608,14 +674,13 @@ pub(crate) fn apply_copied_characteristics(
         is_creature_face
             || !Subtype::from_stable_id(id).is_some_and(Subtype::is_native_creature_type)
     }));
-    #[cfg(feature = "popular-202612-fixtures")]
-    if !mods.creature_grant_v1.is_empty() {
-        if face_index == 0 && def.changeling {
-            subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
-        }
-        if state.objects.get(host).v4.copied_nightmare_v1 {
-            subtypes.push(Subtype::Nightmare.stable_id());
-        }
+    // A changeling's types are not in its printed list. Neither is the Nightmare
+    // type that a token copy can have.
+    if face_index == 0 && def.changeling {
+        subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
+    }
+    if is_creature_face && state.objects.get(host).v4.copied_nightmare_v1 {
+        subtypes.push(Subtype::Nightmare.stable_id());
     }
     subtypes.sort_unstable();
     subtypes.dedup();
@@ -630,6 +695,7 @@ pub(crate) fn apply_copied_characteristics(
     live.v4.face_index = face_index;
     live.v4.effective_color_mask = colors;
     live.v4.effective_subtype_ids = subtypes;
+    show_copied_ward(live);
 
     let copy_mods = &mut c8b_state(state).copy_mods;
     copy_mods.retain(|(existing, _)| *existing != link);
@@ -652,7 +718,7 @@ pub(crate) fn apply_copied_entry_effects(
     let enters_tapped = if crate::copy_entry_v1::creature_grant(state, host).is_empty() {
         enters_tapped
     } else {
-        event::copied_creature_enters_tapped_v1(state, host)
+        event::copied_creature_enters_tapped_v1(state, host, None)
     };
     if enters_tapped {
         state.objects.get_mut(host).tapped = true;
@@ -692,19 +758,120 @@ enum EntryCopyKind {
     FrozenCreature,
 }
 
-fn phantasmal_image_candidates(state: &GameState, entering: ObjectId) -> Vec<ObjectId> {
+/// The creatures of both players, P0's first.
+fn creatures_on_battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
-        .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
-        .filter(|&object| {
-            object != entering
-                && state
-                    .objects
-                    .try_get(object)
-                    .is_some_and(|live| live.zone == Zone::Battlefield)
+        .flat_map(move |seat| state.players[seat.index()].battlefield.iter().copied())
+        .filter(move |&object| {
+            state
+                .objects
+                .try_get(object)
+                .is_some_and(|live| live.zone == Zone::Battlefield)
                 && crate::engine::object_has_type(state, object, CardType::Creature)
         })
-        .collect()
+}
+
+/// What Phantasmal Image may copy: the list saved for it, or else every other
+/// creature.
+fn phantasmal_image_candidates(state: &GameState, entering: ObjectId) -> Vec<ObjectId> {
+    let host = live_link(state, entering);
+    let saved = read_state(state)
+        .and_then(|c8b| c8b.image_offers_v1.iter().find(|offer| offer.host == host));
+    match saved {
+        Some(offer) => offer
+            .creatures
+            .iter()
+            .filter(|&&link| link_live_in(state, link, Zone::Battlefield))
+            .map(|link| link.object)
+            .collect(),
+        None => creatures_on_battlefield(state)
+            .filter(|&object| object != entering)
+            .collect(),
+    }
+}
+
+/// The creatures on the battlefield before a batch in which Phantasmal Image
+/// enters. A player chooses what it copies before it enters (CR 614.12a), so
+/// nothing that enters with it is on its list, and nothing that becomes a
+/// creature only through that.
+pub(crate) struct ImageRosterV1 {
+    log_start: usize,
+    creatures: Vec<ObjectLinkV4>,
+}
+
+impl ImageRosterV1 {
+    pub(crate) fn capture(state: &GameState, batch: &[ProposedEvent]) -> Option<Self> {
+        let enters = |entry: &ProposedEvent| {
+            let card_def = match entry {
+                ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield => {
+                    state.objects.get(change.object).card_def
+                }
+                ProposedEvent::CreateToken(token) => token.token_def,
+                _ => return false,
+            };
+            CARD_DEFS[usize::from(card_def)].name == PHANTASMAL_IMAGE
+        };
+        // Alone, Image sees the same battlefield. Under Dress Down it has no
+        // ability to copy with.
+        if batch.len() < 2
+            || !batch.iter().any(enters)
+            || crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(state, None).is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            log_start: state.engine.event_log.len(),
+            creatures: creatures_on_battlefield(state)
+                .map(|object| live_link(state, object))
+                .collect(),
+        })
+    }
+
+    /// Notes the list for each Image that has entered, if it isn't the one that
+    /// the battlefield shows now. Without any creature nothing is asked.
+    pub(crate) fn publish(self, state: &mut GameState) {
+        for at in self.log_start..state.engine.event_log.len() {
+            let object = match state.engine.event_log[at] {
+                CommittedEvent::ZoneChange {
+                    object,
+                    to: Zone::Battlefield,
+                    ..
+                }
+                | CommittedEvent::CreateToken { object, .. } => object,
+                _ => continue,
+            };
+            let is_image = state.objects.try_get(object).is_some_and(|live| {
+                live.zone == Zone::Battlefield
+                    && live.v4.face_down_v1.is_none()
+                    && CARD_DEFS
+                        .get(usize::from(live.card_def))
+                        .is_some_and(|def| def.name == PHANTASMAL_IMAGE)
+            });
+            if !is_image {
+                continue;
+            }
+            let host = live_link(state, object);
+            let creatures = self
+                .creatures
+                .iter()
+                .copied()
+                .filter(|&link| link_live_in(state, link, Zone::Battlefield))
+                .collect::<Vec<_>>();
+            let shown = phantasmal_image_candidates(state, object)
+                .into_iter()
+                .map(|creature| live_link(state, creature));
+            if shown.eq(creatures.iter().copied()) {
+                continue;
+            }
+            let c8b = c8b_state(state);
+            if creatures.is_empty() {
+                c8b.entry_answered.push(host);
+            } else {
+                c8b.image_offers_v1.push(ImageOfferV1 { host, creatures });
+            }
+        }
+    }
 }
 
 fn superior_spider_man_candidates(state: &GameState) -> Vec<ObjectId> {
@@ -842,7 +1009,9 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         ),
     };
     let host_link = live_link(state, entering);
-    c8b_state(state).entry_answered.push(host_link);
+    let c8b = c8b_state(state);
+    c8b.entry_answered.push(host_link);
+    c8b.image_offers_v1.retain(|offer| offer.host != host_link);
     #[cfg(feature = "popular-202612-fixtures")]
     if matches!(kind, EntryCopyKind::FrozenCreature) {
         crate::copy_entry_v1::answer_creature_copy(state, host_link, chosen)?;
@@ -873,7 +1042,7 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         EntryCopyKind::FrozenCreature => unreachable!("frozen offer already consumed"),
         EntryCopyKind::PhantasmalImage => {
             let chosen_link = live_link(state, chosen);
-            let Some(values) = capture_battlefield_copiable_values(state, chosen) else {
+            let Some(values) = crate::copy_entry_v1::copied_values(state, chosen) else {
                 return Ok(true);
             };
             let mut mods = values.mods;
@@ -1025,6 +1194,48 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
         || c8b.saheeli_copies.iter().any(|copy| copy.host == link)
 }
 
+/// Whether battlefield permanent `object` entered as a copy through Phantasmal
+/// Image's ability or one like it, even if a newer copy covers that.
+pub(crate) fn entered_as_copy(state: &GameState, object: ObjectId) -> bool {
+    let Some(c8b) = read_state(state) else {
+        return false;
+    };
+    let link = live_link(state, object);
+    c8b.permanent_copies.iter().any(|copy| copy.host == link)
+}
+
+/// Whether the saved exceptions of `object` belong to the way it entered: as a
+/// copy, or as a token. Those of any other permanent come from Thespian's Stage's
+/// ability or, until cleanup, from Saheeli's.
+pub(crate) fn has_entry_exceptions(state: &GameState, object: ObjectId) -> bool {
+    state.objects.get(object).v4.is_token
+        || entered_as_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+}
+
+/// `host` has just become a copy of a land through Thespian's Stage's ability,
+/// and that land has the exceptions `mods` of an earlier copy effect. The Stage
+/// has them too (CR 707.2). A permanent that entered as a copy, or a token, gets
+/// only the card: nothing in a save would tell these exceptions from its own.
+pub(crate) fn install_stage_exceptions(state: &mut GameState, host: ObjectId, mods: C8bCopyModsV1) {
+    if mods.is_empty() || has_entry_exceptions(state, host) {
+        return;
+    }
+    let live = state.objects.get(host);
+    let (card_def, face_index) = (live.card_def, live.v4.face_index);
+    apply_copied_characteristics(state, host, card_def, face_index, mods);
+}
+
+/// Another copy with no end replaces Stage's on `object`: what the older one had
+/// copied besides the card is gone.
+pub(crate) fn end_stage_exceptions(state: &mut GameState, object: ObjectId) {
+    let link = live_link(state, object);
+    if current_copy_mods(state, link).is_some() && !has_entry_exceptions(state, object) {
+        let copy_mods = &mut c8b_state(state).copy_mods;
+        copy_mods.retain(|(existing, _)| *existing != link);
+    }
+}
+
 fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link))
 }
@@ -1059,12 +1270,9 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
         object,
         zone_change_count: live.zone_change_count,
     };
-    if !has_saheeli_copy_link(state, link)
-        && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
-    {
-        return None;
-    }
+    // Only the newest copy's exceptions apply.
     current_copy_mods(state, link)
+        .filter(|_| !crate::copy_order_v1::covers_entry_copy(state, object))
 }
 
 /// Whether `object` has `CardType::Artifact` added in Layer 1 by a C8b copy
@@ -1086,6 +1294,44 @@ pub(crate) fn adds_creature(state: &GameState, object: ObjectId) -> bool {
 pub(crate) fn adds_vigilance(state: &GameState, object: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures")
         && active_copy_mods(state, object).is_some_and(|mods| mods.added_vigilance)
+}
+
+/// Whether `object` has haste in Layer 1 by copying Reflection of Kiki-Jiki's
+/// token or a copy of it.
+pub(crate) fn adds_haste(state: &GameState, object: ObjectId) -> bool {
+    (cfg!(feature = "eternal-fixtures")
+        && crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object))
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
+}
+
+/// Battlefield permanent `object` copied the haste of Reflection of
+/// Kiki-Jiki's token. Its other exceptions of a copy effect stay.
+pub(crate) fn note_copied_haste(state: &mut GameState, object: ObjectId) {
+    let link = live_link(state, object);
+    let copy_mods = &mut c8b_state(state).copy_mods;
+    match copy_mods.iter_mut().find(|(host, _)| *host == link) {
+        Some((_, mods)) => mods.added_haste = true,
+        None => copy_mods.push((link, C8bCopyModsV1::haste())),
+    }
+}
+
+/// Runs `create`, which creates token copies of a permanent with the exceptions
+/// `mods`. The tokens have them before anything sees them enter.
+pub(crate) fn with_token_mods<T>(
+    state: &mut GameState,
+    mods: C8bCopyModsV1,
+    create: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    if mods.is_empty() {
+        return create(state);
+    }
+    c8b_state(state).pending_token_mods = Some(mods);
+    let created = create(state);
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        eternal.c8b.pending_token_mods = None;
+    }
+    created
 }
 
 /// Layer 1 copy-added Legendary supertype propagated from an Absorbing Man
@@ -1138,7 +1384,14 @@ pub(crate) fn copy_base_power_toughness(state: &GameState, object: ObjectId) -> 
 
 /// Captures last-known copiable values immediately before a nontoken Vaultborn
 /// Tyrant dies (before any `end_copy_before_departure` unwinds a copy).
-pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone: Zone) {
+/// `abilities_removed_before`: whether it had lost its abilities before the
+/// first member of its group moved, if that was asked (603.10a).
+pub(crate) fn before_departure(
+    state: &mut GameState,
+    object: ObjectId,
+    to_zone: Zone,
+    abilities_removed_before: Option<bool>,
+) {
     if !cfg!(feature = "eternal-fixtures") || to_zone != Zone::Graveyard {
         return;
     }
@@ -1154,7 +1407,9 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone:
     {
         return;
     }
-    if !crate::continuous_characteristics_v1::printed_abilities_active(state, object) {
+    if abilities_removed_before.unwrap_or_else(|| {
+        !crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+    }) {
         return;
     }
     let link = live_link(state, object);
@@ -1172,6 +1427,24 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone:
     let records = &mut c8b_state(state).death_lki;
     records.retain(|existing| existing.source != link);
     records.push(lki);
+}
+
+/// Saheeli's copy on battlefield permanent `host` has ended. Its exceptions
+/// go, and what they and the copy had covered applies again.
+pub(crate) fn finish_saheeli_copy(
+    state: &mut GameState,
+    host: ObjectLinkV4,
+    prev_mods: Option<C8bCopyModsV1>,
+) {
+    let copy_mods = &mut c8b_state(state).copy_mods;
+    copy_mods.retain(|(existing, _)| *existing != host);
+    if let Some(prev) = prev_mods {
+        if !prev.is_empty() {
+            copy_mods.push((host, prev));
+        }
+    }
+    crate::copy_entry_v1::set_covered_by_saheeli(state, host.object, false);
+    crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, host.object);
 }
 
 /// Unwinds any temporary Saheeli copy immediately before `object` leaves the
@@ -1197,15 +1470,7 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
         obj.v4.effective_color_mask = saved.color_mask;
         obj.v4.effective_subtype_ids = saved.subtype_ids;
         obj.v4.face_index = saved.face_index;
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != link);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((link, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, object);
+        finish_saheeli_copy(state, link, saved.prev_mods);
     }
 }
 
@@ -1214,7 +1479,9 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
 /// Absorbing Man copies unwind), so it arrives in its new zone as its physical
 /// card.
 pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") || read_state(state).is_none_or(C8bStateV1::is_empty) {
+    if !cfg!(feature = "standard-magezero-fixtures")
+        || read_state(state).is_none_or(C8bStateV1::is_empty)
+    {
         return;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -1240,6 +1507,7 @@ pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object:
     let c8b = c8b_state(state);
     c8b.copy_mods.retain(|(host, _)| *host != link);
     c8b.entry_answered.retain(|answered| *answered != link);
+    c8b.image_offers_v1.retain(|offer| offer.host != link);
     #[cfg(feature = "popular-202612-fixtures")]
     c8b.creature_offers_v1.retain(|row| row.host != link);
 }
@@ -1284,6 +1552,12 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     if !cfg!(feature = "eternal-fixtures") || read_state(state).is_none_or(C8bStateV1::is_empty) {
         return;
     }
+    let hosts: Vec<ObjectLinkV4> = read_state(state)
+        .map(|c8b| c8b.saheeli_copies.iter().map(|copy| copy.host).collect())
+        .unwrap_or_default();
+    for host in hosts {
+        crate::copy_order_v1::end(state, host, CopyKindV1::Saheeli);
+    }
     let copies = std::mem::take(&mut c8b_state(state).saheeli_copies);
     for saved in copies {
         // A phased-out host's copy still ends (702.26e): it phases in as
@@ -1297,15 +1571,8 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
         obj.v4.effective_color_mask = saved.color_mask;
         obj.v4.effective_subtype_ids = saved.subtype_ids;
         obj.v4.face_index = saved.face_index;
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != saved.host);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((saved.host, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, saved.host.object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, saved.host.object);
+        show_copied_ward(obj);
+        finish_saheeli_copy(state, saved.host, saved.prev_mods);
     }
     if read_state(state).is_some_and(|c8b| !c8b.death_lki.is_empty()) {
         let keep: Vec<bool> = read_state(state)
@@ -1323,18 +1590,32 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     }
 }
 
+/// Whether a permanent that enters as this card can enter as a copy of another
+/// one: Phantasmal Image, Superior Spider-Man or Mockingbird.
+pub(crate) fn enters_as_a_copy(card_def: u16) -> bool {
+    CARD_DEFS.get(usize::from(card_def)).is_some_and(|def| {
+        matches!(def.name, PHANTASMAL_IMAGE | SUPERIOR_SPIDER_MAN)
+            || crate::copy_entry_v1::has_creature_copy_rule(def.name)
+    })
+}
+
 /// Applies staged copiable modifications (`pending_token_mods`) to a newly
 /// created token inside `event.rs` BEFORE entry counters and entry observers
 /// run, so Doubling Season extra tokens receive the same mods and entry
 /// triggers see the final types, subtypes, name, and base P/T.
 pub(crate) fn apply_pending_token_mods(state: &mut GameState, object: ObjectId) {
-    if !cfg!(feature = "eternal-fixtures") {
+    if !cfg!(feature = "standard-magezero-fixtures") {
         return;
     }
     let Some(mods) = read_state(state).and_then(|c8b| c8b.pending_token_mods.clone()) else {
         return;
     };
     if mods.is_empty() {
+        return;
+    }
+    // Haste changes nothing about how the token looks.
+    if mods == C8bCopyModsV1::haste() {
+        note_copied_haste(state, object);
         return;
     }
     let Some(live) = state.objects.try_get(object) else {
@@ -1441,10 +1722,7 @@ pub(crate) fn unattach_illegal_bestow(state: &mut GameState) -> bool {
                 .attachments
                 .retain(|attachment| *attachment != id);
         }
-        let aura_link = live_link(state, id);
-        let extra = current_copy_mods(state, aura_link)
-            .map(|mods| mods.added_subtypes)
-            .unwrap_or_default();
+        let extra = copy_added_subtypes(state, id);
         let live = state.objects.get_mut(id);
         live.v4.attached_to = None;
         let def = &CARD_DEFS[usize::from(live.card_def)];
@@ -1595,15 +1873,20 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     if !t0_legal || !t1_legal {
         return;
     }
-    let Some(values) = capture_battlefield_copiable_values(state, copied_perm) else {
+    let Some(values) = crate::copy_entry_v1::copied_values(state, copied_perm) else {
         return;
     };
     let host_link = live_link(state, target_artifact);
     let model_link = live_link(state, copied_perm);
-    let already_saved = read_state(state)
-        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == host_link));
     let own_def = state.objects.get(target_artifact).card_def;
-    if !already_saved {
+    // Layer 1 changes the card, not an animation that already resolved.
+    // A second copy must not replace the first animation's source.
+    let host = state.objects.get_mut(target_artifact);
+    if host.v4.animation_timestamp.is_some() && CARD_DEFS[usize::from(own_def)].animation.is_some()
+    {
+        host.v4.animation_source_v1.get_or_insert(own_def);
+    }
+    if !crate::copy_order_v1::start(state, host_link, CopyKindV1::Saheeli) {
         crate::eternal_pauper_pf2c_v1::save_saheeli_prototype(state, target_artifact);
         let prev_mods = current_copy_mods(state, host_link);
         let live = state.objects.get(target_artifact);
@@ -1620,6 +1903,8 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     }
     let mut mods = values.mods;
     mods.added_artifact = true;
+    // First, so that a Nightmare type from beneath doesn't stay.
+    crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     apply_copied_characteristics(
         state,
         target_artifact,
@@ -1627,7 +1912,6 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
         values.face_index,
         mods,
     );
-    crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     if values.prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, target_artifact);
     } else {
@@ -1738,7 +2022,7 @@ fn try_execute(op: &C8bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         C8bOpV1::SpringheartPayAndCopyV1 { host } => {
             let paid = crate::engine::pay_effect_mana(ctx.controller, &[ManaColor::G], 1, state)?;
             let created = if paid && link_live_in(state, *host, Zone::Battlefield) {
-                if let Some(values) = capture_battlefield_copiable_values(state, host.object) {
+                if let Some(values) = crate::copy_entry_v1::copied_values(state, host.object) {
                     let producer = ctx
                         .ability_source_contract
                         .unwrap_or_else(|| AbilitySourceContractV4::capture(state, ctx.source));

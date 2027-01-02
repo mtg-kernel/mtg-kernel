@@ -428,10 +428,11 @@ fn spell_controller(state: &GameState, spell: ObjectId) -> Option<PlayerId> {
 }
 
 /// The printed name a permanent shows: its land face's name for a modal
-/// double-faced card showing it. Face-down permanents have none.
+/// double-faced card showing it. Face-down permanents and their face-up copies
+/// have none.
 fn shown_name(state: &GameState, object: ObjectId) -> Option<&'static str> {
     let live = state.objects.try_get(object)?;
-    if live.v4.face_down_v1.is_some() {
+    if live.v4.face_down_v1.is_some() || crate::copy_entry_v1::is_face_down_form(live.card_def) {
         return None;
     }
     let def = CARD_DEFS.get(live.card_def as usize)?;
@@ -1504,18 +1505,16 @@ fn try_drive(
             Ok(true)
         }
         E9bOpV1::OswaldSearchV1 => {
-            let paid = continuation
-                .ctx
-                .paid_cost_refs
-                .iter()
-                .find(|paid| {
-                    CARD_DEFS
-                        .get(paid.card_def as usize)
-                        .is_some_and(|def| def.has_type(CardType::Artifact))
-                })
-                .and_then(|paid| CARD_DEFS.get(paid.card_def as usize))
-                .map(|def| def.mana_value);
-            let Some(mana_value) = paid else {
+            // The cost took an artifact. If its card is none, the payment says
+            // what the permanent was: a copy, or one that another effect made
+            // an artifact (Liquimetal Coating). A payment of an older save may
+            // name only the card. Then an artifact card counts, or a permanent
+            // that was face down.
+            let paid = continuation.ctx.paid_cost_refs.iter().find(|paid| {
+                let last = paid.permanent_v1.0.or_else(|| paid.card_characteristics());
+                !paid.face_down_v1.is_empty() || last.is_some_and(|last| last.artifact)
+            });
+            let Some(mana_value) = paid.and_then(|paid| paid.mana_value()) else {
                 return Ok(false);
             };
             push_frame(

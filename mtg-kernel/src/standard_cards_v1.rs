@@ -2650,6 +2650,13 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             }
             try_gain_control(state, object, ctx.controller)?;
             if ctx.x_value >= 5 {
+                if token_copy_form(state, object).is_none() {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ctx.source,
+                    ));
+                    return Ok(());
+                }
                 try_create_token_copy(state, object, ctx.controller)?;
             }
         }
@@ -2710,7 +2717,10 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
-            event::propose_and_commit(state, ProposedEvent::tap(object));
+            // A tapped permanent can't become tapped again (Eternal builds).
+            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(object).tapped) {
+                event::propose_and_commit(state, ProposedEvent::tap(object));
+            }
             let live = state.objects.get(object);
             if live.tapped && live.zone == Zone::Battlefield {
                 let incarnation = (object, live.zone_change_count);
@@ -2899,22 +2909,17 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
+            let Some((definition, face)) = token_copy_form(state, object) else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return Ok(());
+            };
             if crate::doubling_season_v48::requires_successor(state)
                 || (cfg!(feature = "eternal-fixtures")
                     && crate::eternal_cube_c9c_v1::token_doubler_count(state, ctx.controller) > 0)
             {
-                let live = state.objects.get(object);
-                let (definition, face) = if live.v4.face_down_v1.is_some() {
-                    let Some(anonymous) = crate::card_def::card_id_by_name(
-                        crate::self_reflection_v1::ANONYMOUS_BLUEPRINT,
-                    )
-                    .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id)) else {
-                        return Ok(());
-                    };
-                    (anonymous, 0)
-                } else {
-                    (live.card_def, live.v4.face_index)
-                };
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
                 });
@@ -2931,7 +2936,7 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         copied_nightmare_v1: copied_nightmare,
                         #[cfg(feature = "popular-202612-fixtures")]
                         creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
-                        haste_until_end_of_turn: true,
+                        // Its haste comes with the delayed sacrifice.
                         sacrifice_at_end_step: Some(source),
                         copied_end_step_sacrifices_v1: match event::copiable_token_abilities_v1(
                             state, object,
@@ -2942,9 +2947,33 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         ..Default::default()
                     });
                 }
-                return event::try_propose_and_commit_batch(state, vec![proposal]);
+                let prototyped =
+                    crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object);
+                if prototyped {
+                    crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+                }
+                let mut exceptions = crate::copy_entry_v1::copiable_exceptions(state, object);
+                // It has its own haste already.
+                exceptions.added_haste = false;
+                let created =
+                    crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+                        event::try_propose_and_commit_batch(state, vec![proposal])
+                    });
+                if prototyped {
+                    crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+                }
+                return created;
             }
-            if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
+            // In Standard the only copy modifier is haste, which Reflection
+            // already records with its delayed sacrifice below.
+            let created = if !cfg!(feature = "eternal-fixtures")
+                && crate::copy_entry_v1::copiable_haste(state, object)
+            {
+                create_staged_token_copy(state, object, ctx.controller, false)?
+            } else {
+                try_create_token_copy(state, object, ctx.controller)?
+            };
+            if let Some(token) = created {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
@@ -3031,7 +3060,10 @@ pub(crate) fn try_gain_control(
     crate::full_text_v1::record_control_gained(state, object)?;
     // Echo is owed by whoever controls the creature since their last upkeep.
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    {
+        crate::eternal_premodern_p2b_v1::control_changed(state, object);
+        crate::eternal_premodern_p2d_v1::control_changed(state, object, player);
+    }
     // A suspend cast's haste ends with its caster's control (wave S1e).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_sideboard_s1e_v1::control_changed(state, object);
@@ -3056,15 +3088,14 @@ pub(crate) fn try_create_token_copy(
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
-    if !crate::linked_aura_operation_v1::locally_owned(state)
+    if !is_face_down_permanent(state, original)
+        && !crate::linked_aura_operation_v1::locally_owned(state)
         && (crate::heraldic_banner_v1::owns_definition(state.objects.get(original).card_def)
             || crate::banner_of_kinship_v1::entry::owns_entry_definition(
                 state.objects.get(original).card_def,
             ))
     {
-        if state.objects.get(original).zone != Zone::Battlefield
-            || state.objects.get(original).v4.face_down_v1.is_some()
-        {
+        if state.objects.get(original).zone != Zone::Battlefield {
             return Ok(None);
         }
         let source = crate::state::AbilitySourceContractV4::capture(state, original);
@@ -3109,9 +3140,72 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     original: ObjectId,
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
+    let exceptions = crate::copy_entry_v1::copiable_exceptions(state, original);
+    let shows_exceptions = exceptions.shows();
+    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, original);
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+    }
+    let created = crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+        create_staged_token_copy(state, original, controller, shows_exceptions)
+    });
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+    }
+    created
+}
+
+/// Whether `object` is face down on the battlefield. A permanent that has left copies as it
+/// last was there (CR 608.2h), also if its card is now face down in exile.
+fn is_face_down_permanent(state: &GameState, object: ObjectId) -> bool {
+    let live = state.objects.get(object);
+    live.zone == Zone::Battlefield && live.v4.face_down_v1.is_some()
+}
+
+/// The definition and face of a token copy of `original`. A face-down permanent copies as a
+/// creature without a name, never as the hidden card (CR 707.2, 708.2a). Without a token of its
+/// own for that, the catalog's face-down form serves, face up. A disguised permanent also has
+/// ward {2}, which `create_staged_token_copy` adds in Standard. `None` if neither fits.
+fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
+    if !is_face_down_permanent(state, original) {
+        let live = state.objects.get(original);
+        return Some((live.card_def, live.v4.face_index));
+    }
+    crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
+        .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
+        .or_else(|| {
+            crate::copy_entry_v1::face_down_copy_values(state, original)
+                .map(|values| values.card_def)
+        })
+        .or_else(|| crate::copy_entry_v1::disguised_copy_form(state.objects.get(original)))
+        .map(|nameless| (nameless, 0))
+}
+
+/// A copy of a disguised creature, or of such a copy, has its ward {2} (CR 702.168a).
+fn give_disguise_ward(state: &mut GameState, token: Option<ObjectId>, warded: bool) {
+    if let Some(token) = token.filter(|_| warded) {
+        state.objects.get_mut(token).v4.ward_generic = 2;
+    }
+}
+
+/// The token is created with the face it copies (CR 707.8a). It never turns over.
+/// `shows_exceptions` tells whether the copy effects on `original` added more than haste.
+fn create_staged_token_copy(
+    state: &mut GameState,
+    original: ObjectId,
+    controller: PlayerId,
+    shows_exceptions: bool,
+) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
-    let live = state.objects.get(original);
-    let (card_def, face) = (live.card_def, live.v4.face_index);
+    let Some((card_def, face)) = token_copy_form(state, original) else {
+        // A card that didn't ask first must not go on without its token.
+        state.engine.halted = Some((
+            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+            original,
+        ));
+        return Ok(None);
+    };
+    let warded = crate::copy_entry_v1::has_disguise_ward(state.objects.get(original));
     let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
         return Ok(None);
     };
@@ -3131,20 +3225,9 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
         || copied_abilities != 0
         || copied_nightmare
         || has_grant
+        || shows_exceptions
+        || (face != 0 && CARD_DEFS[usize::from(card_def)].transform_face.is_some())
     {
-        let (card_def, face) = if live.v4.face_down_v1.is_some() {
-            let Some(anonymous) =
-                crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
-            else {
-                return Ok(None);
-            };
-            if !crate::self_reflection_v1::anonymous_blueprint_is_exact(anonymous) {
-                return Ok(None);
-            }
-            (anonymous, 0)
-        } else {
-            (card_def, face)
-        };
         let mut proposal = ProposedEvent::create_token(card_def, controller);
         if let ProposedEvent::CreateToken(token) = &mut proposal {
             token.entry_face_index = (face != 0).then_some(face);
@@ -3161,7 +3244,7 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
         event::try_propose_and_commit_batch(state, vec![proposal])?;
         #[cfg(test)]
         step_bound_v1::late_writes_v1::note_if_crossed(state, "token copy batch receipt lookup");
-        return Ok(state
+        let created = state
             .engine
             .event_history
             .range_v2(start..)
@@ -3169,7 +3252,9 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
             .find_map(|event| match event {
                 CommittedEvent::CreateToken { object, .. } => Some(*object),
                 _ => None,
-            }));
+            });
+        give_disguise_ward(state, created, warded);
+        return Ok(created);
     }
     let start = state.engine.event_log.len();
     event::try_propose_and_commit(state, ProposedEvent::create_token(card_def, controller))?;
@@ -3183,14 +3268,8 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
         });
     if let Some(token) = created {
         state.objects.get_mut(token).v4.is_token = true;
-        if face != 0 && CARD_DEFS[card_def as usize].transform_face.is_some() {
-            event::try_propose_and_commit(state, ProposedEvent::transform_in_place(token, face))?;
-        }
-        // The copy's entry face is part of its creation: Staff of the
-        // Storyteller (Vintage Cube wave C3c) reads its creature status now.
-        #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_cube_c3c_v1::token_face_initialized(state, token);
     }
+    give_disguise_ward(state, created, warded);
     Ok(created)
 }
 
@@ -3494,7 +3573,17 @@ pub(crate) fn trigger_matches(
         }
         StandardTriggerV1::AegisAttached => false, // captured by attach_object_exact
         StandardTriggerV1::ControllerPrecombatMain => {
-            matches!(events[index],CommittedEvent::BeginningPrecombatMainV1{active_player} if active_player == state.objects.get(source).controller)
+            // The caller skips the zone, face and ability checks, because
+            // this kind of condition also covers departures. Both cards with
+            // this trigger print it on the front face of a permanent.
+            let live = state.objects.get(source);
+            matches!(
+                events[index],
+                CommittedEvent::BeginningPrecombatMainV1 { active_player }
+                    if active_player == live.controller
+            ) && live.zone == Zone::Battlefield
+                && live.v4.face_index == 0
+                && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
         }
         StandardTriggerV1::CastArtifactOrCreatureUsingSourceMana => {
             let CommittedEvent::SpellCast { spell, controller } = events[index] else {
@@ -3892,9 +3981,46 @@ pub(crate) fn activation_allowed(
     }
 }
 
+/// Whether `def` is a land card with a basic land type. All mana of such a card
+/// comes with its types (305.6), as a test checks for every one.
+pub(crate) fn has_basic_land_type(def: &CardDef) -> bool {
+    def.is_land
+        && def.subtypes.iter().any(|subtype| {
+            matches!(
+                subtype,
+                Subtype::Plains
+                    | Subtype::Island
+                    | Subtype::Swamp
+                    | Subtype::Mountain
+                    | Subtype::Forest
+            )
+        })
+}
+
+/// Whether the land card `object` lost the mana of its own abilities with its land
+/// types (305.6). Swift Reconfiguration made it a Vehicle (205.1a). That is all the
+/// mana such a card has, and no other rule in `mana_abilities_active` but the lock
+/// is about one. Mana that an effect grants it isn't part of this. The card is
+/// asked first, because that is cheap and enough for every other permanent. A copy
+/// keeps its mana for now, see `shows_its_own_front`.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn mana_left_with_land_types(
+    state: &GameState,
+    object: ObjectId,
+    def: &CardDef,
+) -> bool {
+    has_basic_land_type(def)
+        && !crate::engine::object_has_type(state, object, CardType::Land)
+        && crate::eternal_legacy_e8a_v1::statics::shows_its_own_front(state, object)
+}
+
 /// Whether `object`'s mana abilities exist on the face it shows.
 pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &CardDef) -> bool {
     if activations_locked(state, object) {
+        return false;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if mana_left_with_land_types(state, object, def) {
         return false;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -4440,6 +4566,18 @@ fn aura_enters_battlefield(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 /// Ward amounts `host` gains from this module's Auras attached to it
 /// ("Enchanted permanent has ward {N}").
 pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
+    granted_wards_after(state, host, None)
+}
+
+/// `granted_wards`, only those whose source is later than `after` (613.7).
+pub(crate) fn granted_wards_after(
+    state: &GameState,
+    host: ObjectId,
+    after: Option<u64>,
+) -> Vec<u8> {
+    let is_later = |source: ObjectId| {
+        after.is_none_or(|after| state.objects.get(source).v4.layer_timestamp > Some(after))
+    };
     let Some(host_live) = state.objects.try_get(host) else {
         return Vec::new();
     };
@@ -4455,14 +4593,14 @@ pub(crate) fn granted_wards(state: &GameState, host: ObjectId) -> Vec<u8> {
             if aura.zone != Zone::Battlefield || aura.v4.attached_to != Some(link) {
                 return None;
             }
-            granted_ward_of(CARD_DEFS[aura.card_def as usize].name)
+            granted_ward_of(CARD_DEFS[aura.card_def as usize].name).filter(|_| is_later(attached))
         })
         .collect::<Vec<_>>();
     // Innkeeper's Talent level 2: "Permanents you control with counters on
     // them have ward {1}."
     if host_live.zone == Zone::Battlefield && has_counters(state, host) {
-        let classes = controlled_classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
-        wards.extend((0..classes).map(|_| 1));
+        let talents = classes_at(state, host_live.controller, INNKEEPERS_TALENT, 2);
+        wards.extend(talents.filter(|&talent| is_later(talent)).map(|_| 1));
     }
     wards
 }
@@ -4566,6 +4704,10 @@ fn controller_end_step(
         && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
 }
 
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+#[path = "controlled_boost_tests.rs"]
+mod controlled_boost_tests;
+
 /// Power and toughness this module's static abilities give `object`:
 /// Warleader's Call's and a solved Case of the Gateway Express's anthems,
 /// and the Construct token's "+1/+1 for each artifact you control".
@@ -4578,17 +4720,20 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
         return (0, 0);
     }
     let controller = live.controller;
-    let emblem_boost = if crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
-        || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps)
+    let emblems = ninja_emblems(state).map_or(0, |counts| counts[controller.index()]);
+    let emblem_boost = if emblems != 0
+        && (crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
+            || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps))
     {
-        i128::from(ninja_emblems(state).map_or(0, |counts| counts[controller.index()]))
+        i128::from(emblems)
     } else {
         0
     };
+    let construct = CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN;
     let mut boost = (emblem_boost, emblem_boost);
     let mut artifacts = 0_i128;
     for &id in &state.players[controller.index()].battlefield {
-        if crate::engine::object_has_type(state, id, CardType::Artifact) {
+        if construct && crate::engine::object_has_type(state, id, CardType::Artifact) {
             artifacts += 1;
         }
         let name = CARD_DEFS[state.objects.get(id).card_def as usize].name;
@@ -4612,9 +4757,7 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             boost.0 += 1;
         }
     }
-    if CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN
-        && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
-    {
+    if construct && crate::continuous_characteristics_v1::printed_abilities_active(state, object) {
         boost.0 += artifacts;
         boost.1 += artifacts;
     }
@@ -4854,16 +4997,25 @@ pub fn gain_level_three() -> EffectOp {
 /// Whether `player` controls a permanent showing a Class at `level` or
 /// higher with functioning abilities, counted once per such Class.
 fn controlled_classes_at(state: &GameState, player: PlayerId, name: &str, level: u8) -> u32 {
-    let count = state.players[player.index()]
+    u32::try_from(classes_at(state, player, name, level).count()).unwrap_or(u32::MAX)
+}
+
+/// The Classes that `controlled_classes_at` counts.
+fn classes_at<'a>(
+    state: &'a GameState,
+    player: PlayerId,
+    name: &'a str,
+    level: u8,
+) -> impl Iterator<Item = ObjectId> + 'a {
+    state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| {
+        .copied()
+        .filter(move |&id| {
             CARD_DEFS[state.objects.get(id).card_def as usize].name == name
                 && class_level(state, id) >= level
                 && crate::continuous_characteristics_v1::printed_abilities_active(state, id)
         })
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Innkeeper's Talent level 3: "If you would put one or more counters on a
@@ -5246,7 +5398,49 @@ pub(crate) fn discard_chosen(
     count
 }
 
-/// Whether `object` is a token copy that has haste from its copy effect.
+/// Whether `link` is or was a token that Reflection of Kiki-Jiki created. Sneak
+/// Attack marks its creature in the same list, but that is a card.
+pub(crate) fn is_reflection_token(state: &GameState, link: crate::state::ObjectLinkV4) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .hasty_copies
+            .contains(&(link.object, link.zone_change_count))
+    }) && state
+        .objects
+        .try_get(link.object)
+        .is_some_and(|live| live.v4.is_token)
+}
+
+/// Whether another copy covers the haste that Reflection of Kiki-Jiki's token
+/// `object` was created with. The token may be a copy of a card that itself
+/// enters as a copy (Phantasmal Image). That copy effect applies after
+/// Reflection's and replaces its ability (CR 613.2a, 707.9e). `None` if an
+/// older save has two or more copies on it without their order.
+pub(crate) fn reflection_haste_is_covered(state: &GameState, object: ObjectId) -> Option<bool> {
+    if crate::eternal_cube_c8b_v1::entered_as_copy(state, object) {
+        return Some(true);
+    }
+    crate::copy_order_v1::copies(state, object).map(|copies| !copies.is_empty())
+}
+
+/// Whether Reflection of Kiki-Jiki created a token in this game.
+pub(crate) fn has_had_reflection_token(state: &GameState) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard.hasty_copies.iter().any(|&(object, _)| {
+            state
+                .objects
+                .try_get(object)
+                .is_some_and(|live| live.v4.is_token)
+        })
+    })
+}
+
+/// Whether `object` has haste from Reflection of Kiki-Jiki or Sneak Attack.
+/// Reflection's token is a copy "except it has haste". That is part of the
+/// token's own copiable values (CR 707.9), so another copy effect on the token
+/// covers it, and an effect that removes its abilities removes it. Sneak
+/// Attack's creature is a card that gained haste, and it keeps it. An older
+/// save without the order of its copies keeps it too.
 #[cfg(feature = "standard-magezero-fixtures")]
 pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
     let Some(standard) = state.standard_v1.as_ref() else {
@@ -5257,6 +5451,11 @@ pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
             && standard
                 .hasty_copies
                 .contains(&(object, live.zone_change_count))
+            && !(live.v4.is_token
+                && (reflection_haste_is_covered(state, object) == Some(true)
+                    || !crate::continuous_characteristics_v1::printed_abilities_active(
+                        state, object,
+                    )))
     })
 }
 
@@ -5398,7 +5597,7 @@ pub(crate) fn repurposing_bay_filter(ctx: &ExecCtx) -> Option<crate::effect::Lib
     let [sacrificed] = ctx.paid_cost_refs.as_slice() else {
         return None;
     };
-    let mana_value = CARD_DEFS.get(sacrificed.card_def as usize)?.mana_value;
+    let mana_value = sacrificed.mana_value()?;
     Some(crate::effect::LibraryCardFilter::ArtifactWithManaValue(
         mana_value.checked_add(1)?,
     ))
@@ -5853,6 +6052,45 @@ pub(crate) fn active_aegis_copy(state: &GameState, object: ObjectId) -> bool {
     })
 }
 
+/// Whether a copy effect applies to `object` now, whether it entered as a copy or
+/// became one.
+pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
+    active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || crate::eternal_cube_c8b_v1::active_copy(state, object)
+        || crate::eternal_cube_c8c_v1::active_copy(state, object)
+}
+
+/// Whether the copies recorded for `object` leave open which card it is, although
+/// none runs now:
+/// - It was a copy in this stay. With the saved order of its copies (`copy_order_v1`)
+///   its card is known, but this still says "open". So a Vehicle that was a copy once
+///   keeps `main`'s behavior until it leaves, in new games too. The reason is a game
+///   from an older save without that order (#1211). There, when Shifting Woodland's
+///   copy ends, a lasting copy made by Thespian's Stage's ability ends with it,
+///   although it shouldn't, and afterwards nothing tells the two games apart.
+/// - It shows another card than its own. Only a game from an older save gets there.
+///   When two copies overlap in it and the earlier one ends first, the later one puts
+///   back what the earlier one had made of the permanent. The game doesn't correct
+///   that, also not when the permanent leaves and comes back. The first definition
+///   recorded for `object`, in this stay or an earlier one, is its own card: each copy
+///   records what it replaces before what it brings.
+///
+/// This may only keep a new rule from applying. It never says what `object` has.
+pub(crate) fn copies_leave_its_card_open(state: &GameState, object: ObjectId) -> bool {
+    let (Some(live), Some(standard)) = (state.objects.try_get(object), &state.standard_v1) else {
+        return false;
+    };
+    let mut recorded = standard
+        .copied_card_defs
+        .iter()
+        .filter(|&&(id, _, _)| id == object);
+    let own = recorded.clone().next().map(|&(_, _, own)| own);
+    own.is_some_and(|own| own != live.card_def)
+        || recorded.any(|&(_, stay, _)| stay == live.zone_change_count)
+}
+
 /// Recover the physical definition in older, noncast saves without an exile-departure receipt.
 /// Metamorph's as-entry copy is always the bottom layer. Later Aegis and Curie
 /// records can retain intermediate forms, so ambiguous or contradictory evidence refuses.
@@ -5893,6 +6131,38 @@ pub(crate) fn archived_copy_printing(
         .then_some(card_def);
     }
     let key = (host.object, host.zone_change_count);
+    let physical = match crate::copy_order_v1::lowest_printing(state, host) {
+        Some(printing) => printing,
+        None => unordered_copy_printing(state, host)?.unwrap_or(live_definition),
+    };
+    let first = state.standard_v1.as_ref().and_then(|s| {
+        s.copied_card_defs
+            .iter()
+            .find(|&&(id, generation, _)| (id, generation) == key)
+    });
+    first
+        .is_none_or(|&(_, _, definition)| definition == physical)
+        .then_some(physical)
+}
+
+/// The definition of `object` as its own card, beneath every copy effect on
+/// it. If an older save's records can't tell, the one it shows.
+pub(crate) fn printing_beneath_copies(state: &GameState, object: ObjectId) -> u16 {
+    let live = state.objects.get(object);
+    let host = crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: live.zone_change_count,
+    };
+    archived_copy_printing(state, host, live.card_def).unwrap_or(live.card_def)
+}
+
+/// What the one copy on `host` without a saved order was made over, `Some(None)`
+/// if there is no copy. `None` if several copies disagree.
+fn unordered_copy_printing(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<Option<u16>> {
+    let key = (host.object, host.zone_change_count);
     let aegis = state
         .standard_v1
         .as_ref()
@@ -5924,15 +6194,7 @@ pub(crate) fn archived_copy_printing(
     if permanent.next().is_some() || matches!((aegis, saved), (Some(a), Some(b)) if a != b) {
         return None;
     }
-    let physical = aegis.or(saved).unwrap_or(live_definition);
-    let first = state.standard_v1.as_ref().and_then(|s| {
-        s.copied_card_defs
-            .iter()
-            .find(|&&(id, generation, _)| (id, generation) == key)
-    });
-    first
-        .is_none_or(|&(_, _, definition)| definition == physical)
-        .then_some(physical)
+    Some(aegis.or(saved))
 }
 
 /// Definition of a copied permanent immediately before this departure.
@@ -6078,6 +6340,31 @@ pub(crate) fn aegis_copy_candidates(
         .collect()
 }
 
+/// The cards the choice offers: those Assimilation Aegis's own ability
+/// exiled. A permanent that is or was also an Agatha's Soul Cauldron marks the
+/// cards that ability exiled as well, but they belong to that ability
+/// (CR 607.2a). Only the Aegis's exile leaves a linked record.
+pub(crate) fn aegis_choice_candidates(
+    state: &GameState,
+    ctx: &ExecCtx,
+    host: crate::state::ObjectLinkV4,
+    timestamp: u64,
+) -> Vec<EffectObjectBinding> {
+    let mut candidates = aegis_copy_candidates(state, ctx, host, timestamp);
+    candidates.retain(|chosen| {
+        ctx.ability_source_contract.is_some_and(|source| {
+            state.engine.linked_exile_records.iter().any(|record| {
+                record.source.source == source.source
+                    && record.source.zone_change_count == source.zone_change_count
+                    && record.source.card_def == source.card_def
+                    && record.exiled == chosen.object
+                    && record.exiled_zone_change_count == chosen.expected_zone_change_count
+            })
+        })
+    });
+    candidates
+}
+
 pub(crate) fn apply_aegis_copy(
     state: &mut GameState,
     ctx: &ExecCtx,
@@ -6090,6 +6377,14 @@ pub(crate) fn apply_aegis_copy(
     }
     let source = ctx.ability_source_contract.expect("validated Aegis source");
     let copied = state.objects.get(chosen.object).card_def;
+    let kind = crate::copy_order_v1::CopyKindV1::Aegis {
+        aegis: crate::state::ObjectLinkV4 {
+            object: source.source,
+            zone_change_count: source.zone_change_count,
+        },
+        attachment_timestamp: timestamp,
+    };
+    crate::copy_order_v1::start(state, host, kind);
     let live = state.objects.get_mut(host.object);
     let record = AegisCopyV1 {
         aegis: (source.source, source.zone_change_count),
@@ -6111,7 +6406,7 @@ pub(crate) fn apply_aegis_copy(
     live.v4.face_index = 0;
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
-    live.v4.ward_generic = base.ward_generic;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     live.v4.copied_nightmare_v1 = false;
     let standard = state.standard_v1.get_or_insert_with(Default::default);
     standard.aegis_copies.push(record);
@@ -6191,12 +6486,141 @@ pub(crate) fn find_had_card_def<T>(
     })
 }
 
+/// The Assimilation Aegis copies on `host`, oldest first.
+pub(crate) fn aegis_copy_kinds(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Vec<crate::copy_order_v1::CopyKindV1> {
+    state
+        .standard_v1
+        .iter()
+        .flat_map(|standard| &standard.aegis_copies)
+        .filter(|copy| copy.host == (host.object, host.zone_change_count))
+        .map(|copy| crate::copy_order_v1::CopyKindV1::Aegis {
+            aegis: crate::state::ObjectLinkV4 {
+                object: copy.aegis.0,
+                zone_change_count: copy.aegis.1,
+            },
+            attachment_timestamp: copy.attachment_timestamp,
+        })
+        .collect()
+}
+
+/// The definition the oldest Assimilation Aegis copy on `host` saved.
+pub(crate) fn first_aegis_printing(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<u16> {
+    let index = aegis_copy_index(state, host, 0)?;
+    Some(state.standard_v1.as_ref()?.aegis_copies[index].card_def)
+}
+
+/// Where Assimilation Aegis copy number `rank` on `host` is in the list.
+fn aegis_copy_index(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+) -> Option<usize> {
+    state
+        .standard_v1
+        .as_ref()?
+        .aegis_copies
+        .iter()
+        .enumerate()
+        .filter(|(_, copy)| copy.host == (host.object, host.zone_change_count))
+        .nth(rank)
+        .map(|(index, _)| index)
+}
+
+/// Removes that copy's record. Returns how the creature looked before it, and
+/// whether the creature was a Nightmare in addition.
+pub(crate) fn take_aegis_copy(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+) -> Option<(crate::copy_order_v1::SavedLookV1, bool)> {
+    let index = aegis_copy_index(state, host, rank)?;
+    let record = state.standard_v1.as_mut()?.aegis_copies.remove(index);
+    let look = crate::copy_order_v1::SavedLookV1 {
+        card_def: record.card_def,
+        name: record.name,
+        face_index: record.face_index,
+        color_mask: record.color_mask,
+        subtype_ids: record.subtype_ids,
+        ward_generic: Some(record.ward_generic),
+    };
+    Some((look, record.copied_nightmare_v1))
+}
+
+/// That copy now saves `look`, with `ward` unless its own stays.
+pub(crate) fn give_aegis_copy(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+    look: crate::copy_order_v1::SavedLookV1,
+    ward: Option<u16>,
+) {
+    let Some(index) = aegis_copy_index(state, host, rank) else {
+        return;
+    };
+    let Some(standard) = state.standard_v1.as_mut() else {
+        return;
+    };
+    let record = &mut standard.aegis_copies[index];
+    record.card_def = look.card_def;
+    record.name = look.name;
+    record.face_index = look.face_index;
+    record.color_mask = look.color_mask;
+    record.subtype_ids = look.subtype_ids;
+    if let Some(ward) = ward {
+        record.ward_generic = ward;
+    }
+}
+
+/// An Assimilation Aegis copy on battlefield permanent `host` ended. The Aegis
+/// copy that now has number `rank` saves whether the creature was a Nightmare.
+/// Without one, the creature is that again.
+pub(crate) fn pass_on_aegis_nightmare(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+    nightmare: bool,
+    record_layer: bool,
+) {
+    if let Some(index) = aegis_copy_index(state, host, rank) {
+        if let Some(standard) = state.standard_v1.as_mut() {
+            standard.aegis_copies[index].copied_nightmare_v1 = nightmare;
+        }
+        return;
+    }
+    let live = state.objects.get_mut(host.object);
+    let prior = std::mem::replace(&mut live.v4.copied_nightmare_v1, nightmare);
+    if record_layer {
+        crate::effect::harvester_v1::record_layer(state, host.object, prior);
+    }
+}
+
 /// Ends the copy at `index`: a later copy of the same creature inherits the
 /// values it saved; otherwise the creature gets them back.
 fn end_aegis_copy(state: &mut GameState, index: usize) {
     end_aegis_copy_inner(state, index, true);
 }
 fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool) {
+    let Some(standard) = state.standard_v1.as_ref() else {
+        return;
+    };
+    let host = standard.aegis_copies[index].host;
+    let rank = standard.aegis_copies[..index]
+        .iter()
+        .filter(|copy| copy.host == host)
+        .count();
+    let host = crate::state::ObjectLinkV4 {
+        object: host.0,
+        zone_change_count: host.1,
+    };
+    if crate::copy_order_v1::end_aegis(state, host, rank, !record_layer) {
+        return;
+    }
     let Some(standard) = state.standard_v1.as_mut() else {
         return;
     };
@@ -6228,7 +6652,12 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
     live.v4.effective_color_mask = record.color_mask;
     live.v4.effective_subtype_ids = record.subtype_ids;
     let prior_nightmare = live.v4.copied_nightmare_v1;
-    live.v4.ward_generic = record.ward_generic;
+    if live.v4.face_down_v1.is_some() {
+        live.v4.ward_generic = record.ward_generic;
+    } else {
+        // The record may be from before the creature was turned face up.
+        crate::eternal_cube_c8b_v1::show_copied_ward(live);
+    }
     live.v4.copied_nightmare_v1 = record.copied_nightmare_v1;
     if record_layer {
         crate::effect::harvester_v1::record_layer(state, record.host.0, prior_nightmare);
@@ -6304,7 +6733,9 @@ fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 }
 
 /// The creature cards exiled with the Agatha's Soul Cauldron `player`
-/// controls, in object order.
+/// controls, in object order. A card with a linked record was exiled by
+/// another ability of that permanent, for example while it was an
+/// Assimilation Aegis (CR 607.2a).
 fn cauldron_exiled_creature_cards(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
     let cauldrons = controlled_cauldrons(state, player);
     if cauldrons.is_empty() {
@@ -6321,6 +6752,9 @@ fn cauldron_exiled_creature_cards(state: &GameState, player: PlayerId) -> Vec<Ob
                     .v4
                     .exiled_by
                     .is_some_and(|link| cauldrons.contains(&link))
+                && !state.engine.linked_exile_records.iter().any(|record| {
+                    record.exiled == id && record.exiled_zone_change_count == live.zone_change_count
+                })
                 && (CARD_DEFS[live.card_def as usize].has_type(CardType::Creature)
                     || (cfg!(feature = "eternal-fixtures")
                         && crate::eternal_cube_c9c_v1::is_grist_card(
@@ -6590,6 +7024,9 @@ pub(crate) fn activate_cauldron_mana(
     crate::engine::pay_creature_tap(state, player, source, ability.cost, colors.first().copied())?;
     event::try_propose_and_commit(state, ProposedEvent::tap(source))?;
     event::try_propose_and_commit(state, ProposedEvent::mana_add(player, colors))?;
+    // Badgermole Cub and the other triggers on this tap (106.12a, 605.4a).
+    #[cfg(feature = "eternal-fixtures")]
+    crate::engine::observe_payment_tap(state, player, source, false)?;
     note_cauldron_activation(state, grant);
     state.engine.priority_passes = [false, false];
     state.engine.mana_ability_activations += 1;
@@ -6713,6 +7150,19 @@ pub(crate) fn is_crewed_creature(state: &GameState, object: ObjectId) -> bool {
                     .crewed_creatures
                     .contains(&(object, live.zone_change_count))
             })
+    })
+}
+/// Whether `object` was crewed this turn in its stay `zone_change_count` on the
+/// battlefield, also if it has left since.
+pub(crate) fn was_crewed_this_turn(
+    state: &GameState,
+    object: ObjectId,
+    zone_change_count: u32,
+) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .crewed_creatures
+            .contains(&(object, zone_change_count))
     })
 }
 /// Only a resolved Crew effect on this battlefield incarnation can
@@ -7186,17 +7636,21 @@ mod cauldron_payment_tests {
                 Pip::Colored(ManaColor::C)
             ]
         );
+        // The planner the engine uses for an activation of `source`.
+        let plan_for = |state: &GameState| {
+            crate::mana::plan_activation_mana_v1(&transformed, 0, PlayerId::P0, state, source, &[])
+        };
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 3;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 0);
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].life = 2;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 2);
         state.players[0].life = 1;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
     }
 }

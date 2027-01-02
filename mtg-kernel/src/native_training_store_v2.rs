@@ -3272,6 +3272,10 @@ mod windows_publisher_tests {
 
     #[test]
     #[cfg(feature = "limited-fdn-fixtures")]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "needs a catalog the training Store admits: default or Limited (#1171)"
+    )]
     fn publish_rejects_prior_fdn_batch_prepared_families_before_mutating_any_store_files() {
         use crate::native_training_store_run_v2::test_fixture_bytes_fdn_prepared_families_v1;
         let store = TestStoreV2::with_skeleton("prior-fdn-prepared_families");

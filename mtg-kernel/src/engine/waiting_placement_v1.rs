@@ -20,6 +20,10 @@ impl QueueV1 {
         &self.0
     }
 
+    pub(super) fn as_mut_slice(&mut self) -> &mut [PendingTrigger] {
+        &mut self.0
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

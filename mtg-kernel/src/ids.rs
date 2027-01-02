@@ -179,6 +179,7 @@ impl<T> Arena<T> {
         id
     }
 
+    #[inline]
     pub fn get(&self, id: ObjectId) -> &T {
         &self.items[id.0 as usize]
     }
@@ -190,6 +191,7 @@ impl<T> Arena<T> {
         &mut Arc::make_mut(&mut self.items)[id.0 as usize]
     }
 
+    #[inline]
     pub fn try_get(&self, id: ObjectId) -> Option<&T> {
         self.items.get(id.0 as usize)
     }
@@ -251,6 +253,32 @@ impl<T: Clone> std::ops::IndexMut<ObjectId> for Arena<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_reads_match_the_backing_vector_across_detachment() {
+        fn check(arena: &Arena<u16>) {
+            for (index, value) in arena.items.iter().enumerate() {
+                let id = ObjectId(index as u32);
+                assert!(std::ptr::eq(arena.get(id), value));
+                assert!(std::ptr::eq(arena.try_get(id).unwrap(), value));
+            }
+            for index in [arena.items.len() as u32, u32::MAX] {
+                let id = ObjectId(index);
+                assert_eq!(arena.try_get(id), arena.items.get(index as usize));
+                assert!(std::panic::catch_unwind(|| arena.get(id)).is_err());
+            }
+        }
+        let mut arena = Arena::new();
+        check(&arena);
+        let first = arena.push(10);
+        arena.push(20);
+        let shared = arena.clone();
+        check(&arena);
+        arena[first] = 30;
+        arena.push(40);
+        check(&arena);
+        check(&shared);
+    }
 
     #[test]
     fn ids_assigned_in_push_order() {

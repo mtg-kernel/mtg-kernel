@@ -28,9 +28,9 @@ jobs:
       - run: npm test
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
-      - run: node --test web/play/save.test.mjs
+      - run: node --test web/play/save.test.mjs web/play/sw.test.mjs
       - run: python3 -m unittest discover -s site/scripts -p 'test_assemble.py'
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps chromium webkit
         working-directory: viewer
       - run: npm run test:browser
         working-directory: viewer
@@ -51,6 +51,8 @@ jobs:
           node web/engine/smoke.mjs "$RUNNER_TEMP/live-pages/engine"
           node web/play/smoke.mjs "$RUNNER_TEMP/live-pages/play"
           node web/play/browser.mjs "$RUNNER_TEMP/live-pages"
+          node web/play/update.mjs "$RUNNER_TEMP/live-pages"
+          node web/play/update.mjs "$RUNNER_TEMP/live-pages" webkit
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

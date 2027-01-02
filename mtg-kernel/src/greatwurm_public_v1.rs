@@ -238,14 +238,6 @@ fn incarnation(source: AbilitySourceContractV4) -> IncarnationV72 {
     }
 }
 
-fn identity(printing: u16) -> IdentityV1 {
-    match card_def::CARD_DEFS[usize::from(printing)].name {
-        "Face-down creature" => IdentityV1::FaceDown { disguised: true },
-        "Face-down card" => IdentityV1::FaceDown { disguised: false },
-        _ => IdentityV1::Known { card_id: printing },
-    }
-}
-
 fn public_payments(state: &GameState) -> Result<Vec<PaymentV1>, String> {
     receipts::debits(state)?
         .into_iter()
@@ -276,7 +268,10 @@ fn public_payments(state: &GameState) -> Result<Vec<PaymentV1>, String> {
                             controller: row.controller.into(),
                             zone: binding.expected_zone,
                         },
-                        identity: identity(row.public_printing),
+                        identity: public::shown_identity(
+                            row.public_printing,
+                            row.original_face_down,
+                        ),
                         kind: row.unit.kind,
                         original_count: row.before,
                         remaining_count: row.after,

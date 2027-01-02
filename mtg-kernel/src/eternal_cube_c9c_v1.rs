@@ -548,6 +548,48 @@ pub(crate) fn token_doubler_count(state: &GameState, controller: PlayerId) -> us
     count_active_controlled(state, controller, ELSPETH)
 }
 
+/// `token_doubler_count` just before history row `at`. A permanent's first
+/// recorded move from there on shows whether it was on the battlefield then,
+/// and who controlled it as it left. History records no change of control and
+/// no loss of abilities in place, so those are read as they last were.
+pub(crate) fn token_doubler_count_before(
+    state: &GameState,
+    controller: PlayerId,
+    at: usize,
+) -> usize {
+    if !cfg!(feature = "eternal-fixtures") {
+        return 0;
+    }
+    let mut moved = std::collections::BTreeSet::new();
+    let mut count = 0;
+    for row in state.engine.event_history.range_v2(at..).iter() {
+        let CommittedEvent::ZoneChange {
+            object,
+            from,
+            controller_before,
+            ..
+        } = *row
+        else {
+            continue;
+        };
+        let left = moved.insert(object)
+            && from == Zone::Battlefield
+            && controller_before == controller
+            && state.objects.try_get(object).is_some_and(|card| {
+                CARD_DEFS
+                    .get(usize::from(card.card_def))
+                    .is_some_and(|def| def.name == ELSPETH)
+            });
+        count += usize::from(left);
+    }
+    let stayed = battlefield_objects(state).into_iter().filter(|object| {
+        !moved.contains(object)
+            && state.objects.get(*object).controller == controller
+            && active_named(state, *object, ELSPETH)
+    });
+    count + stayed.count()
+}
+
 /// Expands every `ProposedEvent::CreateToken` in `events` by `2^n`, where `n`
 /// is the number of active Elspeth, Storm Slayer permanents controlled by that
 /// token's controller on the pre-event battlefield (CR 614.1, 614.12).

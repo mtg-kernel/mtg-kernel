@@ -839,7 +839,10 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
         }
         E6aOpV1::TapTargetV1 => {
             if let Some(object) = bound_battlefield_target(ctx, state, 0) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
+                // A tapped creature can't become tapped again.
+                if !state.objects.get(object).tapped {
+                    event::propose_and_commit(state, ProposedEvent::tap(object));
+                }
             }
         }
         E6aOpV1::UntapTargetV1 => {
@@ -851,7 +854,11 @@ pub(crate) fn execute(op: &E6aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(object) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
                 return;
             };
-            if event::try_propose_and_commit(state, ProposedEvent::tap(object)).is_err() {
+            // A tapped creature can't become tapped again, but metalcraft
+            // still exiles it.
+            if !state.objects.get(object).tapped
+                && event::try_propose_and_commit(state, ProposedEvent::tap(object)).is_err()
+            {
                 return;
             }
             let artifacts = state.players[ctx.controller.index()]

@@ -307,15 +307,21 @@ impl Builder {
         let def = CARD_DEFS
             .get(usize::from(card.card_db_id))
             .ok_or(Error::UnresolvedReference)?;
-        if matches!(def.name, "Face-down creature" | "Face-down card") {
+        let nameless = self.face_up_forms.contains(card);
+        if !nameless && matches!(def.name, "Face-down creature" | "Face-down card") {
             return Err(Error::UnsupportedObservation);
         }
+        let name = if nameless {
+            String::new()
+        } else {
+            crate::rl::card_name(card.card_db_id)
+        };
         let kind = if card.zone == Zone::Battlefield {
             "PERMANENT"
         } else {
             "CARD"
         };
-        let n = self.entity(kind, &crate::rl::card_name(card.card_db_id))?;
+        let n = self.entity(kind, &name)?;
         self.leaf(
             n,
             &format!("{:?}", card.zone).to_ascii_uppercase(),

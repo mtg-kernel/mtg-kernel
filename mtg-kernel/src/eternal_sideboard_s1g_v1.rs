@@ -35,7 +35,9 @@ use crate::eternal_legacy_e9a_v1::TurnV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
-use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::state::{
+    battlefield_incarnation_holds, AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone,
+};
 use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
@@ -731,7 +733,10 @@ pub(crate) fn delayed_triggers(
 /// As each turn begins the stack is empty, so the records of incarnations
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
-/// left the stack.
+/// left the stack. A phased-out Spirit or Alpine Moon hasn't left (702.26d): the
+/// one stays a Spirit, and the other keeps its name. A permanent that only became
+/// a copy of Alpine Moon loses the name: a copy until end of turn no longer is one
+/// then, and Absorbing Man can be a new copy next.
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -739,11 +744,22 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     if s1g.is_empty() {
         return;
     }
+    let is_absorbing_man = |moon: ObjectLinkV4| {
+        state.eternal_v1.as_ref().is_some_and(|eternal| {
+            let mut copies = eternal.c8c.absorbing_copies.iter();
+            copies.any(|copy| copy.host == moon)
+        })
+    };
     let alpine_names = s1g
         .alpine_names
         .iter()
         .copied()
-        .filter(|&(moon, _)| link_live_in(state, moon, Zone::Battlefield))
+        .filter(|&(moon, _)| {
+            link_live_in(state, moon, Zone::Battlefield)
+                || (battlefield_incarnation_holds(state, moon)
+                    && Some(state.objects.get(moon.object).card_def) == static_ids().alpine_moon
+                    && !is_absorbing_man(moon))
+        })
         .collect::<Vec<_>>();
     let vacuum_exiles = s1g
         .vacuum_exiles
@@ -757,7 +773,7 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .spirits
         .iter()
         .copied()
-        .filter(|&(entry, _)| link_live_in(state, entry, Zone::Battlefield))
+        .filter(|&(entry, _)| battlefield_incarnation_holds(state, entry))
         .collect::<Vec<_>>();
     let honey_triggered = s1g
         .honey_triggered
@@ -885,7 +901,13 @@ pub(crate) fn execute(op: &S1gOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 halt(state, ctx.source);
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+            // A crossing at the exile ends the ability before the card is
+            // recorded with this Vacuum.
+            if event::try_propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile))
+                .is_err()
+            {
+                return;
+            }
             let exiled = state
                 .objects
                 .try_get(card)

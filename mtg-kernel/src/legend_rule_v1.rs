@@ -56,6 +56,10 @@ impl PendingLegendRuleV1 {
         &self.waiting_triggers
     }
 
+    pub(crate) fn waiting_triggers_mut(&mut self) -> &mut [PendingTrigger] {
+        &mut self.waiting_triggers
+    }
+
     pub(crate) fn saved_references(
         &self,
     ) -> (
@@ -163,7 +167,9 @@ fn prepare(state: &GameState, waiting: &[PendingTrigger]) -> PreparedPassV1 {
         let invalid_aura = if crate::graveyard_order_v1::enabled(state) {
             trigger::invalid_sba_aura(state, id, object)
         } else {
-            definition.attachment.is_some()
+            // As in `invalid_sba_aura`, a face-down card is no Aura.
+            object.v4.face_down_v1.is_none()
+                && definition.attachment.is_some()
                 && !object.v4.attached_to.is_some_and(|host_link| {
                     state.objects.try_get(host_link.object).is_some_and(|host| {
                         host.zone == Zone::Battlefield

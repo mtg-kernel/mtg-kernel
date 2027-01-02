@@ -144,6 +144,7 @@ struct Reading {
 
 impl Scorer {
     fn read(&mut self, game: &FastActorSessionV1) -> Reading {
+        assert_shared_observation_v1(game);
         let mut rows = OwnedV1::default();
         let decision = game
             .encode_current_flat_scoring_decision_owned_v9(

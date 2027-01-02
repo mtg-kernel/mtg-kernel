@@ -82,6 +82,7 @@ PATH_RULES: list[tuple[tuple[str, ...], str]] = [
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
       "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
       "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py",
@@ -101,7 +102,7 @@ SCOPES: dict[str, dict] = {
     "w5-tools": {"jobs": [],
                  "summary": "nothing in ci.yml: w5-tools.yml runs its Linux (Python 3.11) and Windows unit jobs and "
                             "the cgroup acceptance on these paths"},
-    "python": {"jobs": ["python-env-build", "python-tests"],
+    "python": {"jobs": ["python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"],
                "summary": "the Python test binaries and shards, Linux and Windows"},
     "rules-limited": {"jobs": ["rust-quality", "limited-build", "rust-limited-groups"],
                       "summary": "formatting and Clippy, the shared Limited build and every Limited group, Linux "
@@ -285,14 +286,20 @@ def training_reference_gaps(root=None) -> tuple[list[str], list[str]]:
     return gaps, sorted(set(TRAINING_REFERENCE_EXCLUSIONS) - referenced)
 
 
-# Trainer changes also need these rows, which run on a node, never in CI.
+# Trainer changes also need these rows (TRAINER_RULE has the one exception). They run on a node, never in CI.
 BIT_IDENTITY_ROWS = [
     "the 10-game main-chain recipe", "the 60-game recipe", "the pilot recipe with mulligans",
     "the pilot recipe with mulligans and priority windows",
 ]
 BIT_IDENTITY_BUILDS = "on the znver5 build and on the portable build, and on native arm64 when Mac arms use that build"
 TRAINER_RULE = ("A trainer pull request without those rows linked is not mergeable under the merge rule, "
-                "whatever CI says.")
+                "whatever CI says. One exception: all four recipes build the trainer with default features. If a "
+                "change cannot reach those builds or the way the recipes run them, the rows would compare a program "
+                "with itself. Then the maintainer who runs the rows may link a written finding instead. It names the "
+                "exact head and base and shows, for every build of the rows, that the code with its dependencies, the "
+                "embedded data, the compiler and linker settings, and the recipes' launchers, arguments and inputs "
+                "are the same. The recorded commit, tree and driver-source digests may differ if the finding shows that "
+                "those differences do not affect execution, validation or the results compared by any recipe.")
 RULES_NOTE = ("Engine rules and card changes that alter play are never bit-identical by scope: they run the rules "
               "groups (the whole set, or rules-limited), and, if a running lineage's trainer would pick them up, "
               "need a declaration.")
@@ -324,6 +331,7 @@ RUST_RELEVANT_RULES: list[tuple[tuple[str, ...], bool]] = [
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
       "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
       "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py", "python/tools/limited_muldrotha_session_v12.py",
@@ -391,8 +399,7 @@ def trainer_record() -> str:
     rows = "; ".join(BIT_IDENTITY_ROWS)
     return (f"Trainer scope: CI runs formatting, Clippy and the trainer library tests only (a local run covers "
             f"formatting, workspace Clippy and the library tests; the feature Clippy runs stay in the hosted "
-            f"rust-quality job). The bit-identity rows "
-            f"go with every trainer change and run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
+            f"rust-quality job). The bit-identity rows run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
             f"{TRAINER_RULE}")
 
 

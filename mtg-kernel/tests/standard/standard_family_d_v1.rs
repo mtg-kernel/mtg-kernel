@@ -2134,6 +2134,421 @@ fn make_disappear_casualty_can_sacrifice_a_transformed_incubator() {
     assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
 }
 
+/// P0's Mishra's Foundry as an artifact creature until end of turn.
+fn animated_foundry(state: &mut GameState) -> ObjectId {
+    let foundry = put(state, PlayerId::P0, "Mishra's Foundry", Zone::Battlefield);
+    add_mana(state, PlayerId::P0, &[], 2);
+    next(state);
+    crate::issue_v1::step(state, Action::ActivateAbility(foundry, 0)).unwrap();
+    settled(state);
+    assert_eq!(power_toughness(state, foundry), (2, 2));
+    foundry
+}
+
+/// `state` and what a save of it restores.
+fn live_and_reloaded(state: GameState) -> [GameState; 2] {
+    let reloaded = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    [state, reloaded]
+}
+
+/// Casualty resolves and copies Make Disappear, still aimed at `burst`.
+fn casualty_copies(state: GameState, burst: ObjectId) {
+    for mut state in live_and_reloaded(state) {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
+        next(&mut state);
+        assert!(state.stack[2].is_copy);
+        assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
+    }
+}
+
+/// P0 casts Troublemaker Ouphe and sacrifices `paid` for bargain. Returns
+/// P1's Great Furnace, which the Ouphe may exile.
+fn bargain_for_an_ouphe(state: &mut GameState, paid: ObjectId) -> ObjectId {
+    let furnace = put(state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+    let ouphe = put(state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(state, PlayerId::P0, &[ManaColor::G], 1);
+    assert!(castable(state, ouphe));
+    crate::issue_v1::step(state, Action::CastSpell(ouphe)).unwrap();
+    for _ in 0..3 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(paid),
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        crate::issue_v1::step(state, action).unwrap();
+    }
+    assert_ne!(state.objects.get(paid).zone, Zone::Battlefield);
+    assert_eq!(state.stack.len(), 1);
+    furnace
+}
+
+/// The Ouphe enters bargained and exiles `furnace`.
+fn ouphe_exiles(state: GameState, furnace: ObjectId) {
+    for mut state in live_and_reloaded(state) {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseTargets { .. })
+        ));
+        let target = Action::ChooseTarget(Target::Object(furnace));
+        crate::issue_v1::step(&mut state, target).unwrap();
+        settled(&mut state);
+        assert_eq!(state.objects.get(furnace).zone, Zone::Exile);
+    }
+}
+
+/// Whether the game stops before the stack is empty.
+fn halts(mut state: GameState) -> bool {
+    for _ in 0..50 {
+        let action = match engine::advance_until_decision(&mut state) {
+            Decision::Halted { .. } => return true,
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return false,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        if crate::issue_v1::step(&mut state, action).is_err() {
+            return true;
+        }
+    }
+    panic!("the stack never emptied");
+}
+
+/// A save of `state` in which the payment of the spell at `spell` on the
+/// stack is changed stops the game, whatever the change. `needs_stats`:
+/// whether the payment also needs the last stats of what was sacrificed.
+fn check_changed_payments(state: &GameState, spell: usize, needs_stats: bool) {
+    let halts_after = |change: &dyn Fn(&mut GameState)| {
+        let mut saved = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+        change(&mut saved);
+        halts(saved)
+    };
+    assert_eq!(state.stack[spell].v4.paid_cost_refs.len(), 1);
+    assert!(!halts_after(&|_| {}));
+    assert!(halts_after(&|s| {
+        s.stack[spell].v4.paid_cost_refs[0].controller = PlayerId::P1
+    }));
+    assert!(halts_after(&|s| {
+        let paid = s.stack[spell].v4.paid_cost_refs[0];
+        s.stack[spell].v4.paid_cost_refs.push(paid);
+    }));
+    assert!(halts_after(&|s| {
+        s.stack[spell].v4.paid_cost_refs[0].zone = Zone::Hand
+    }));
+    assert!(halts_after(&|s| {
+        s.stack[spell].v4.paid_cost_refs[0].visible_to_mask = 0b01
+    }));
+    let without_stats = halts_after(&|s| s.creature_stats_lki_v1 = None);
+    assert_eq!(without_stats, needs_stats);
+    // The stats of another stay on the battlefield prove nothing.
+    let others_stats = halts_after(&|s| {
+        for stats in s.creature_stats_lki_v1.iter_mut().flatten() {
+            stats.source.zone_change_count += 1;
+        }
+    });
+    assert_eq!(others_stats, needs_stats);
+}
+
+/// P0's Assimilation Aegis exiles P1's Yotian Frontliner and is attached to
+/// P0's Monastery Swiftspear, which becomes a copy of that artifact creature.
+fn swiftspear_as_an_artifact(state: &mut GameState) -> ObjectId {
+    let swiftspear = put(
+        state,
+        PlayerId::P0,
+        "Monastery Swiftspear",
+        Zone::Battlefield,
+    );
+    aegis_makes_a_frontliner(state, swiftspear);
+    swiftspear
+}
+
+/// P0's Assimilation Aegis exiles P1's Yotian Frontliner and is attached to
+/// P0's `host`, which becomes a copy of that artifact creature.
+fn aegis_makes_a_frontliner(state: &mut GameState, host: ObjectId) {
+    aegis_copies(state, host, "Yotian Frontliner");
+}
+
+/// P0's Assimilation Aegis exiles P1's creature `name` and is attached to P0's
+/// `host`, which becomes a copy of it.
+fn aegis_copies(state: &mut GameState, host: ObjectId, name: &str) {
+    let original = put(state, PlayerId::P1, name, Zone::Battlefield);
+    let aegis = put(state, PlayerId::P0, "Assimilation Aegis", Zone::Hand);
+    add_mana(state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
+    assert!(castable(state, aegis));
+    crate::issue_v1::step(state, Action::CastSpell(aegis)).unwrap();
+    choose_once(state, original);
+    assert_eq!(state.objects.get(original).zone, Zone::Exile);
+    add_mana(state, PlayerId::P0, &[], 2);
+    next(state);
+    crate::issue_v1::step(state, Action::ActivateAbility(aegis, 0)).unwrap();
+    choose_once(state, host);
+    assert_eq!(state.objects.get(host).name, name);
+}
+
+/// Resolves the stack and chooses `target` for the one targeted ability.
+fn choose_once(state: &mut GameState, target: ObjectId) {
+    let mut target = Some(Target::Object(target));
+    while let Some(decision) = settle(state) {
+        assert!(
+            matches!(decision, Decision::ChooseTargets { .. }),
+            "{decision:?}"
+        );
+        let action = target
+            .take()
+            .map_or(Action::FinishEffectSelection, Action::ChooseTarget);
+        crate::issue_v1::step(state, action).unwrap();
+    }
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_for_casualty() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let burst = make_disappear_a_burn_with(&mut state, true);
+    assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+    casualty_copies(state, burst);
+}
+
+#[test]
+fn issue1621_an_attacking_land_pays_for_casualty() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    attack_with(&mut state, vec![foundry]);
+    assert!(state.objects.get(foundry).tapped);
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass {
+            player: PlayerId::P0,
+            ..
+        }
+    ));
+    crate::issue_v1::step(&mut state, Action::Pass).unwrap();
+    next(&mut state);
+    let burst = make_disappear_a_burn_with(&mut state, true);
+    assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+    casualty_copies(state, burst);
+}
+
+/// A Foundry whose animation has ended is only a land. Neither cost is
+/// offered with it.
+#[test]
+fn issue1621_a_land_that_is_no_longer_a_creature_pays_for_nothing() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let turn = state.turn;
+    pass_until(&mut state, |s| s.turn == turn + 1 && s.step == Step::Main1);
+    let mut casualty = state.clone();
+    make_disappear_a_burn_with(&mut casualty, true);
+    assert_eq!(casualty.stack.len(), 2, "no casualty trigger");
+    assert_eq!(casualty.objects.get(foundry).zone, Zone::Battlefield);
+
+    pass_until(&mut state, |s| s.turn == turn + 2 && s.step == Step::Main1);
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    cast(&mut state, ouphe, &[]);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.len(), 1);
+    assert!(state.stack[0].v4.paid_cost_refs.is_empty());
+    assert_eq!(state.objects.get(foundry).zone, Zone::Battlefield);
+}
+
+/// Reflection of Kiki-Jiki is the back face of Fable of the Mirror-Breaker,
+/// whose front face is no creature.
+#[test]
+fn issue1621_a_creature_back_face_pays_for_casualty() {
+    let mut state = ready();
+    let fable = put(
+        &mut state,
+        PlayerId::P0,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::transform_in_place(fable, 1),
+    );
+    let burst = make_disappear_a_burn_with(&mut state, true);
+    assert_eq!(state.objects.get(fable).zone, Zone::Graveyard);
+    check_changed_payments(&state, 1, false);
+    casualty_copies(state, burst);
+}
+
+#[test]
+fn issue1621_a_changed_casualty_payment_stops_the_game() {
+    for printed_creature in [true, false] {
+        let mut state = ready();
+        if printed_creature {
+            make_disappear_a_burn(&mut state, true);
+        } else {
+            animated_foundry(&mut state);
+            make_disappear_a_burn_with(&mut state, true);
+        }
+        assert_eq!(state.stack.len(), 3);
+        check_changed_payments(&state, 1, !printed_creature);
+    }
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_for_bargain() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let furnace = bargain_for_an_ouphe(&mut state, foundry);
+    // The eternal catalog keeps no record of all it can make an artifact.
+    check_changed_payments(&state, 0, !cfg!(feature = "eternal-fixtures"));
+    ouphe_exiles(state, furnace);
+}
+
+/// A copy pays with the types it copied, and its card shows none of them
+/// once it has left. The history still says what it was a copy of.
+#[test]
+fn issue1621_a_copy_of_an_artifact_creature_pays_for_bargain() {
+    let mut state = ready();
+    let swiftspear = swiftspear_as_an_artifact(&mut state);
+    let furnace = bargain_for_an_ouphe(&mut state, swiftspear);
+    assert_eq!(state.objects.get(swiftspear).name, "Monastery Swiftspear");
+    check_changed_payments(&state, 0, false);
+    ouphe_exiles(state, furnace);
+}
+
+/// A token that is neither an artifact nor an enchantment, and an artifact
+/// land that is no creature.
+#[test]
+fn issue1621_printed_bargain_payments_need_no_stats() {
+    for name in ["Fable Goblin Shaman Token", "Great Furnace"] {
+        let mut state = ready();
+        let paid = put(&mut state, PlayerId::P0, name, Zone::Battlefield);
+        let furnace = bargain_for_an_ouphe(&mut state, paid);
+        check_changed_payments(&state, 0, false);
+        ouphe_exiles(state, furnace);
+    }
+}
+
+/// P0's `host` is a copy of the Enduring creature `name` and dies. The copied
+/// trigger, which returns it, still waits.
+fn dies_as(state: &mut GameState, host: &str, name: &str) -> ObjectId {
+    let creature = put(state, PlayerId::P0, host, Zone::Battlefield);
+    if host == "Soulstone Sanctuary" {
+        // It becomes a creature for good.
+        add_mana(state, PlayerId::P0, &[], 4);
+        next(state);
+        crate::issue_v1::step(state, Action::ActivateAbility(creature, 0)).unwrap();
+        settled(state);
+        assert_eq!(power_toughness(state, creature), (3, 3));
+    }
+    aegis_copies(state, creature, name);
+    move_to(state, creature, Zone::Graveyard);
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, creature);
+    creature
+}
+
+fn move_to(state: &mut GameState, object: ObjectId, zone: Zone) {
+    mtg_kernel::event::propose_and_commit(
+        state,
+        mtg_kernel::event::ProposedEvent::zone_change(object, zone),
+    );
+    assert_eq!(state.objects.get(object).zone, zone);
+}
+
+/// The returned card is an enchantment and nothing else. Its card doesn't show
+/// that once it has been sacrificed (#1664).
+#[test]
+fn issue1664_a_card_that_came_back_as_an_enchantment_pays_for_bargain() {
+    use mtg_kernel::card_def::CardType;
+    for (host, name) in [
+        ("Monastery Swiftspear", "Enduring Innocence"),
+        ("Monastery Swiftspear", "Enduring Curiosity"),
+        ("Soulstone Sanctuary", "Enduring Innocence"),
+    ] {
+        let mut state = ready();
+        let returned = dies_as(&mut state, host, name);
+        settled(&mut state);
+        let live = state.objects.get(returned);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.name, host);
+        for (card_type, expected) in [
+            (CardType::Enchantment, true),
+            (CardType::Creature, false),
+            (CardType::Artifact, false),
+            (CardType::Land, false),
+        ] {
+            assert_eq!(
+                engine::object_has_type(&state, returned, card_type),
+                expected,
+                "{host}, {card_type:?}"
+            );
+        }
+        let furnace = bargain_for_an_ouphe(&mut state, returned);
+        assert_eq!(state.objects.get(returned).zone, Zone::Graveyard);
+        // It left as no creature, so its last stats aren't what proves it.
+        check_changed_payments(&state, 0, false);
+        ouphe_exiles(state, furnace);
+    }
+}
+
+/// The same card comes back by another effect, as a plain creature. Bargain
+/// doesn't offer it. The history has the same moves as above: once while the
+/// copied trigger waits, which then does nothing, and once after the
+/// enchantment has died and Dread Return has brought the card back. A library
+/// test checks that a save can't name it as the payment either.
+#[test]
+fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
+    use mtg_kernel::card_def::CardType;
+    for died_twice in [false, true] {
+        let mut state = ready();
+        let swiftspear = dies_as(&mut state, "Monastery Swiftspear", "Enduring Innocence");
+        if died_twice {
+            settled(&mut state);
+            move_to(&mut state, swiftspear, Zone::Graveyard);
+            settled(&mut state);
+            assert_eq!(state.objects.get(swiftspear).zone, Zone::Graveyard);
+            let dread_return = put(&mut state, PlayerId::P0, "Dread Return", Zone::Hand);
+            let mana = [ManaColor::B, ManaColor::B];
+            add_mana(&mut state, PlayerId::P0, &mana, 2);
+            cast(&mut state, dread_return, &[Target::Object(swiftspear)]);
+        } else {
+            move_to(&mut state, swiftspear, Zone::Battlefield);
+        }
+        settled(&mut state);
+        let live = state.objects.get(swiftspear);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert!(!live.v4.enduring_enchantment_v1);
+        assert!(engine::object_has_type(
+            &state,
+            swiftspear,
+            CardType::Creature
+        ));
+        put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
+        let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+        add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+        assert!(castable(&mut state, ouphe));
+        crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+        // Two other permanents can pay. With only one the game takes it.
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectOption { .. }
+        ));
+        crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+            panic!("bargain asks what to sacrifice");
+        };
+        let names: Vec<&str> = candidates
+            .iter()
+            .map(|&id| state.objects.get(id).name.as_str())
+            .collect();
+        assert_eq!(names, ["Assimilation Aegis", "Great Furnace"]);
+        let swiftspear = Action::ChooseCostTarget(swiftspear);
+        assert!(crate::issue_v1::step(&mut state, swiftspear).is_err());
+    }
+}
+
 #[test]
 fn make_disappear_with_casualty_copies_itself() {
     let mut state = ready();
@@ -2850,8 +3265,10 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
         choice.record.semantic,
         mtg_kernel::rl::ActionSemanticV1::TurnFaceUp { .. }
     )));
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
     crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
     assert!(state.objects.get(bloom).v4.face_down_v1.is_none());
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
     assert_eq!(state.priority_player, PlayerId::P0);
     assert_eq!(
         state.stack.len(),
@@ -2891,6 +3308,54 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
     assert!(state.objects.get(first).tapped);
     assert_eq!(state.objects.get(second).zone, Zone::Hand);
     assert_eq!(state.players[0].life, 18);
+}
+/// Assimilation Aegis exiled another Bloom-Kin. The disguised one it equips
+/// keeps ward 2 until it is turned face up, and has no ward afterwards.
+#[test]
+fn disguised_creature_turned_up_under_an_aegis_has_no_ward_after_the_aegis_leaves() {
+    let mut state = ready();
+    let name = "Flourishing Bloom-Kin";
+    // Face up, it is 0/0 without a Forest.
+    for player in [PlayerId::P0, PlayerId::P1] {
+        put(&mut state, player, "Forest", Zone::Battlefield);
+    }
+    let exiled = put(&mut state, PlayerId::P1, name, Zone::Battlefield);
+    let bloom = disguised_bloom(&mut state);
+    let aegis = put(&mut state, PlayerId::P0, "Assimilation Aegis", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(exiled))).unwrap();
+    settled(&mut state);
+    assert_eq!(state.objects.get(exiled).zone, Zone::Exile);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::W; 2], 0);
+    next(&mut state);
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    if let Decision::ChooseTargets { .. } = next(&mut state) {
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(bloom))).unwrap();
+    }
+    settled(&mut state);
+    assert!(state.objects.get(bloom).attachments.contains(&aegis));
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 4);
+    next(&mut state);
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
+    // The library has no Forest to find.
+    while let Some(decision) = settle(&mut state) {
+        assert!(matches!(decision, Decision::ChooseEffectTargets { .. }));
+        crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
+    }
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(aegis, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(state.objects.get(exiled).zone, Zone::Battlefield);
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
 }
 fn glyph_on_clue(state: &mut GameState) -> ObjectId {
     let clue = put(state, PlayerId::P0, "Clue Token", Zone::Battlefield);
@@ -3191,5 +3656,324 @@ fn tersa_threshold_rechecks_on_resolution_and_permission_expires_at_cleanup() {
             assert!(state.engine.exile_play_permissions.is_empty());
             assert_eq!(state.exile.len(), 1);
         }
+    }
+}
+
+// ---- Token copies beside an optional cost (#1646) ----------------------------------
+
+/// P0's Reflection of Kiki-Jiki copies P0's `original`. Returns the token.
+fn copied_by_the_reflection(state: &mut GameState, original: ObjectId) -> ObjectId {
+    let fable = put(
+        state,
+        PlayerId::P0,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    mtg_kernel::event::propose_and_commit(
+        state,
+        mtg_kernel::event::ProposedEvent::transform_in_place(fable, 1),
+    );
+    settled(state);
+    let before = state.players[0].battlefield.clone();
+    add_mana(state, PlayerId::P0, &[], 1);
+    next(state);
+    crate::issue_v1::step(state, Action::ActivateAbility(fable, 0)).unwrap();
+    choose_once(state, original);
+    let made = state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| !before.contains(id))
+        .collect::<Vec<_>>();
+    let [copy] = made[..] else {
+        panic!("one token: {made:?}");
+    };
+    let token = state.objects.get(copy);
+    assert!(token.v4.is_token);
+    assert_eq!(token.card_def, state.objects.get(original).card_def);
+    assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
+    copy
+}
+
+/// P0 casts `spell` with its optional cost paid by `paid`, or without it.
+/// Every permanent of `offered` must be a choice for the payment.
+fn cast_with_optional_cost(
+    state: &mut GameState,
+    spell: ObjectId,
+    target: Option<ObjectId>,
+    paid: Option<ObjectId>,
+    offered: &[ObjectId],
+) {
+    // Without the fix the game stops here.
+    assert!(castable(state, spell));
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
+    for _ in 0..5 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { .. } => {
+                Action::ChooseEffectOption(u16::from(paid.is_some()))
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                for permanent in offered {
+                    assert!(candidates.contains(permanent), "{candidates:?}");
+                }
+                Action::ChooseCostTarget(paid.unwrap())
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target.unwrap())),
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        crate::issue_v1::step(state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+    if let Some(paid) = paid {
+        assert_ne!(state.objects.get(paid).zone, Zone::Battlefield);
+    }
+}
+
+/// P1 casts Burst Lightning at P0 and passes. Returns it and P0's Make
+/// Disappear, with the mana for it.
+fn burn_to_counter(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let counter = put(state, PlayerId::P0, "Make Disappear", Zone::Hand);
+    let burst = put(state, PlayerId::P1, "Burst Lightning", Zone::Hand);
+    add_mana(state, PlayerId::P1, &[ManaColor::R], 0);
+    state.priority_player = PlayerId::P1;
+    cast(state, burst, &[Target::Player(PlayerId::P0)]);
+    next(state);
+    crate::issue_v1::step(state, Action::Pass).unwrap();
+    add_mana(state, PlayerId::P0, &[ManaColor::U], 1);
+    (burst, counter)
+}
+
+/// Make Disappear beside a token copy of Llanowar Elves: without casualty,
+/// and with the original or the copy as the payment.
+#[test]
+fn issue1646_make_disappear_beside_a_token_copy() {
+    for paying in ["nothing", "the original", "the copy"] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let copy = copied_by_the_reflection(&mut state, elves);
+        let paid = match paying {
+            "nothing" => None,
+            "the original" => Some(elves),
+            _ => Some(copy),
+        };
+        let (burst, counter) = burn_to_counter(&mut state);
+        cast_with_optional_cost(&mut state, counter, Some(burst), paid, &[elves, copy]);
+        if paid.is_some() {
+            check_changed_payments(&state, 1, false);
+            casualty_copies(state, burst);
+        } else {
+            assert_eq!(state.stack.len(), 2, "no casualty trigger");
+            assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+            for state in live_and_reloaded(state) {
+                assert!(!halts(state));
+            }
+        }
+    }
+}
+
+/// Troublemaker Ouphe beside a token copy of Llanowar Elves, without bargain
+/// and with the copy as the payment, which it is as a token.
+#[test]
+fn issue1646_troublemaker_ouphe_beside_a_token_copy() {
+    for with_copy in [false, true] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let copy = copied_by_the_reflection(&mut state, elves);
+        let relic = put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
+        let theirs = put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+        let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+        add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+        let paid = with_copy.then_some(copy);
+        cast_with_optional_cost(&mut state, ouphe, None, paid, &[copy, relic]);
+        if with_copy {
+            assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 1);
+            ouphe_exiles(state, theirs);
+        } else {
+            assert!(state.stack[0].v4.paid_cost_refs.is_empty());
+            for mut state in live_and_reloaded(state) {
+                settled(&mut state);
+                assert_eq!(state.objects.get(ouphe).zone, Zone::Battlefield);
+                assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+            }
+        }
+    }
+}
+
+/// Only what the menu offers can pay: not the original, which is neither a
+/// token nor an artifact, not P1's permanent, and not a copy that has left or
+/// that a changed save no longer marks as a token.
+#[test]
+fn issue1646_only_an_offered_permanent_pays_beside_a_token_copy() {
+    let mut state = ready();
+    let elves = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let copy = copied_by_the_reflection(&mut state, elves);
+    let relic = put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
+    let theirs = put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    assert!(castable(&mut state, ouphe));
+    crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+    assert!(matches!(
+        next(&mut state),
+        Decision::ChooseEffectOption { .. }
+    ));
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+        panic!("the payment for bargain");
+    };
+    assert!(candidates.contains(&copy) && candidates.contains(&relic));
+    assert!(!candidates.contains(&elves) && !candidates.contains(&theirs));
+
+    let pays = |state: &GameState, paid: ObjectId| {
+        crate::issue_v1::step(&mut state.clone(), Action::ChooseCostTarget(paid)).is_ok()
+    };
+    for state in live_and_reloaded(state) {
+        assert!(pays(&state, copy) && pays(&state, relic));
+        assert!(!pays(&state, elves) && !pays(&state, theirs));
+        let mut unmarked = state.clone();
+        unmarked.objects.get_mut(copy).v4.is_token = false;
+        assert!(!pays(&unmarked, copy) && pays(&unmarked, relic));
+        let mut left = state;
+        mtg_kernel::event::propose_and_commit(
+            &mut left,
+            mtg_kernel::event::ProposedEvent::zone_change(copy, Zone::Graveyard),
+        );
+        assert!(!pays(&left, copy) && pays(&left, relic));
+    }
+}
+
+/// The Reflection copies an animated Mishra's Foundry. The token is only a
+/// land, so nothing but being a token makes it a payment for bargain. After the
+/// sacrifice its card shows none of that. A save that says a nontoken land was
+/// sacrificed is still refused, also if it marks that land as a token and the
+/// real one was the same card. In the eternal catalog any permanent may have
+/// been an artifact, so nothing is refused there.
+#[test]
+fn issue1646_a_token_that_is_only_a_land_pays_for_bargain() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let copy = copied_by_the_reflection(&mut state, foundry);
+    for card_type in [
+        mtg_kernel::card_def::CardType::Creature,
+        mtg_kernel::card_def::CardType::Artifact,
+    ] {
+        assert!(!engine::object_has_type(&state, copy, card_type));
+    }
+    let furnace = bargain_for_an_ouphe(&mut state, copy);
+    if !cfg!(feature = "eternal-fixtures") {
+        let [_, mut nontoken] = live_and_reloaded(state.clone());
+        nontoken.objects.get_mut(copy).v4.is_token = false;
+        assert!(halts(nontoken));
+        let [_, mut other] = live_and_reloaded(state.clone());
+        let marked = put(
+            &mut other,
+            PlayerId::P0,
+            "Mishra's Foundry",
+            Zone::Graveyard,
+        );
+        other.objects.get_mut(marked).v4.is_token = true;
+        other.objects.get_mut(marked).zone_change_count = 1;
+        other.stack[0].v4.paid_cost_refs[0].object = marked;
+        assert!(halts(other));
+    }
+    ouphe_exiles(state, furnace);
+}
+
+/// A token card that isn't marked as a token, and copies nothing, is no legal
+/// permanent. It is still refused.
+#[test]
+fn issue1646_an_unmarked_token_is_still_refused() {
+    let mut state = ready();
+    let goblin = put(
+        &mut state,
+        PlayerId::P0,
+        "Fable Goblin Shaman Token",
+        Zone::Battlefield,
+    );
+    assert!(!bargain_stops(state.clone()), "as it should be");
+    state.objects.get_mut(goblin).v4.is_token = false;
+    assert!(bargain_stops(state));
+}
+
+/// Whether the game stops as P0 casts Troublemaker Ouphe.
+fn bargain_stops(mut state: GameState) -> bool {
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    let offered = matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&ouphe)
+    );
+    !offered
+        || crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).is_err()
+        || matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::Halted { .. }
+        )
+}
+
+/// An ordinary card that a save marks as a token was never created as one. It
+/// is still refused, also beside a real token copy of the same card.
+#[test]
+fn issue1646_a_card_only_marked_as_a_token_is_still_refused() {
+    for beside_a_copy in [false, true] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        if beside_a_copy {
+            copied_by_the_reflection(&mut state, elves);
+        }
+        for state in live_and_reloaded(state) {
+            assert!(!bargain_stops(state.clone()), "as it should be");
+            let mut marked = state;
+            marked.objects.get_mut(elves).v4.is_token = true;
+            assert!(bargain_stops(marked));
+        }
+    }
+}
+
+/// Assimilation Aegis makes the token show another card than the one it was
+/// created as. It is still that token.
+#[test]
+fn issue1646_a_token_copy_that_became_another_copy_pays_both_costs() {
+    let mut state = ready();
+    let elves = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let copy = copied_by_the_reflection(&mut state, elves);
+    aegis_makes_a_frontliner(&mut state, copy);
+    let token = state.objects.get(copy);
+    assert!(token.v4.is_token);
+    assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
+    for mut state in live_and_reloaded(state) {
+        let mut bargain = state.clone();
+        let furnace = bargain_for_an_ouphe(&mut bargain, copy);
+        ouphe_exiles(bargain, furnace);
+        let (burst, counter) = burn_to_counter(&mut state);
+        let target = Some(burst);
+        cast_with_optional_cost(&mut state, counter, target, Some(copy), &[elves, copy]);
+        casualty_copies(state, burst);
     }
 }

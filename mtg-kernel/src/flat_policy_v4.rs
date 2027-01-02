@@ -20,9 +20,13 @@ use crate::flat_policy_v3::{
     FlatDecisionLocalLibraryV3, FlatFinalizedChosenCreatureCostV3, FlatPendingCastObjectCostV3,
     FlatPendingChosenCreatureCostV3, FlatQueuedWardPaymentV3, FlatWardPaymentV3,
 };
+use crate::policy_observation_v6::ObservationV6;
 pub use crate::policy_observation_v7::HistoricalSourceContextV7;
 use crate::rl::StackItemKindV2;
-use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3};
+use crate::rl_session::{
+    FastActorDecisionV1, FastActorSessionV1, FlatActionDecisionBindingV3,
+    FlatActionDecisionSliceErrorV1,
+};
 
 pub const FLAT_POLICY_TYPED_LAYOUT_VERSION_V4: u32 = 4;
 pub const FLAT_SCORER_PACKET_VERSION_V4: u32 = 4;
@@ -117,6 +121,18 @@ pub(crate) struct FlatDecisionEncoderV4 {
     pub(crate) common: FlatDecisionEncoderV2,
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    static OBSERVATIONS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many observations V4 scores on this thread have built themselves since
+/// the last call.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) fn take_observations_built_v1() -> usize {
+    OBSERVATIONS_BUILT.with(|count| count.replace(0))
+}
+
 impl FastActorSessionV1 {
     /// V4 sibling of `encode_current_flat_scoring_decision_owned_v3`,
     /// reachable (compiles, callable, tested) from the same
@@ -128,22 +144,53 @@ impl FastActorSessionV1 {
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
+        self.encode_observed_flat_scoring_decision_owned_v4(expected, None, encoder, buffers)
+    }
+
+    /// [`Self::encode_current_flat_scoring_decision_owned_v4`] for a caller
+    /// that may already have this decision's `flat_policy_observation_v4`.
+    pub(crate) fn encode_observed_flat_scoring_decision_owned_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+        encoder: &mut FlatDecisionEncoderV4,
+        buffers: &mut FlatScoringOwnedBuffersV2<'_>,
+    ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
         crate::rl::scoring_extensions_v4::during_score(
             self.game_state(),
             crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
             self.is_cube_v1(),
-            || self.build_flat_scoring_decision_v4(expected, encoder, buffers),
+            || self.build_flat_scoring_decision_v4(expected, observation, encoder, buffers),
         )
+    }
+
+    /// The observation the V4 scorer family encodes: the caller's, or a new
+    /// one. Building it describes every visible card, the largest part of a
+    /// score, so a caller that already has it hands it on.
+    pub(crate) fn scorer_observation_v4(
+        &self,
+        expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
+    ) -> Result<ObservationV6, FlatActionDecisionSliceErrorV1> {
+        match observation {
+            Some(observation) => Ok(observation),
+            None => {
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                OBSERVATIONS_BUILT.with(|count| count.set(count.get() + 1));
+                self.flat_policy_observation_v4(expected)
+            }
+        }
     }
 
     fn build_flat_scoring_decision_v4(
         &self,
         expected: FastActorDecisionV1,
+        observation: Option<ObservationV6>,
         encoder: &mut FlatDecisionEncoderV4,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV4, FlatDecisionErrorV2> {
-        if self.is_cube_v1() {
-            let observation = self.flat_policy_observation_v4(expected)?;
+        let observation = if self.is_cube_v1() {
+            let observation = self.scorer_observation_v4(expected, observation)?;
             if observation.projection.public_shroud.is_some() {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
@@ -185,10 +232,14 @@ impl FastActorSessionV1 {
             if observation.extensions != cube_v6 || cube_v7_frozen_rows != frozen_v7 {
                 return Err(FlatDecisionErrorV2::ObservationContract);
             }
-        }
-        let mut decision = encoder
-            .common
-            .build_scoring_owned_v4(self, expected, buffers)?;
+            Some(observation)
+        } else {
+            observation
+        };
+        let mut decision =
+            encoder
+                .common
+                .build_scoring_owned_v4(self, expected, observation, buffers)?;
         // FlatV7: the London facts of a pregame decision; None in-game.
         decision.extensions.london_pregame = self
             .flat_london_pregame_v7()
@@ -298,6 +349,7 @@ mod tests {
             let rebuilt = session
                 .build_flat_scoring_decision_v4(
                     expected,
+                    None,
                     &mut FlatDecisionEncoderV4::default(),
                     &mut control.buffers(),
                 )
@@ -802,6 +854,197 @@ mod tests {
         tensorizer.set_state_digest_v1(true);
         tensorizer.fill(view, &mut tensor, &mut pairing).unwrap();
         (tensor, pairing)
+    }
+
+    /// `actor` sacrifices a permanent for the bargain of Beseech the Mirror.
+    /// Returns the games where `actor` and then the opponent has priority, and
+    /// the permanent.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_bargained(
+        actor: PlayerId,
+        owner: PlayerId,
+        paid: &str,
+    ) -> ([crate::state::GameState; 2], crate::ids::ObjectId) {
+        use crate::engine::{self, Action, Decision};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
+        use crate::state::Zone;
+
+        let mut state = ready_state_with_turn_authority(actor);
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Island", "Forest", "Mountain", "Swamp"] {
+                put(&mut state, player, name, Zone::Library);
+            }
+            // Each player keeps a response, so that no pass is forced.
+            put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            state.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        }
+        let paid = put(&mut state, owner, paid, Zone::Battlefield);
+        if owner != actor {
+            state.players[owner.index()].battlefield.clear();
+            state.players[actor.index()].battlefield.push(paid);
+            state.objects.get_mut(paid).controller = actor;
+        }
+        let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 4;
+        engine::advance_until_decision(&mut state);
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(beseech)).unwrap();
+        loop {
+            let action = match engine::advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(paid),
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.priority_player, actor);
+        let mut passed = state.clone();
+        engine::issue_and_step_for_test(&mut passed, Action::Pass).unwrap();
+        engine::advance_until_decision(&mut passed);
+        assert_eq!(passed.priority_player, actor.opponent());
+        ([state, passed], paid)
+    }
+
+    /// The object and relation rows that the first flat encoder shows to
+    /// `viewer`, who has priority.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_first_rows(
+        state: &crate::state::GameState,
+        viewer: PlayerId,
+    ) -> (
+        Vec<crate::flat_policy_v1::FlatObjectCoreV1>,
+        Vec<crate::flat_policy_v1::FlatRelationV1>,
+    ) {
+        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatScoringOwnedBuffersV1};
+
+        // The first encoder reads only a session of its own version.
+        let template = FastActorSessionV1::reset_with_limits(23, 91, 10_000, 10_000);
+        let session =
+            FastActorSessionV1::import_infoset_with_surface_v1(&template, state.clone(), 0, None);
+        let FastActorResponseV1::Decision(current) = session.current_response() else {
+            panic!("expected a decision");
+        };
+        assert_eq!(current.acting_player as usize, viewer.index());
+        let (mut objects, mut relations) = (Vec::new(), Vec::new());
+        session
+            .encode_current_flat_scoring_decision_owned_v1(
+                current,
+                &mut FlatDecisionEncoderV1::default(),
+                &mut FlatScoringOwnedBuffersV1 {
+                    objects: &mut objects,
+                    relations: &mut relations,
+                    object_subtypes: &mut Vec::new(),
+                    ability_uses: &mut Vec::new(),
+                    goads: &mut Vec::new(),
+                    completed_dungeons: &mut Vec::new(),
+                    effect_subtype_changes: &mut Vec::new(),
+                    context_path_elements: &mut Vec::new(),
+                    actions: &mut Vec::new(),
+                    action_refs: &mut Vec::new(),
+                },
+            )
+            .unwrap();
+        (objects, relations)
+    }
+
+    /// How many paid cards both flat encoders show to `viewer`. A card that is
+    /// still where the payment put it has a single row, so this counts the
+    /// relations from a spell to its payment.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_paid_relations(state: &crate::state::GameState, viewer: PlayerId) -> [usize; 2] {
+        use crate::flat_policy_v1::FlatRelationRoleV1;
+        use crate::flat_policy_v2::FlatRelationRoleV2;
+
+        let (_, first) = issue1654_first_rows(state, viewer);
+        let mut encoder = FlatDecisionEncoderV4::default();
+        let (second, _) = issue567_encode(state.clone(), viewer, &mut encoder);
+        let first = first
+            .iter()
+            .filter(|relation| relation.role == FlatRelationRoleV1::PaidCost);
+        let second = second
+            .relations
+            .iter()
+            .filter(|relation| relation.role == FlatRelationRoleV2::PaidCost);
+        [first.count(), second.count()]
+    }
+
+    /// Blightsteel Colossus pays for a spell and is shuffled into a library
+    /// (#1654). No observation, tensor or flat row tells either player where it
+    /// is, also after a reload and after its owner drew a card. The name starts
+    /// with issue567, because CI runs those tests with these cards.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue567_a_payment_shuffled_into_a_library_stays_hidden() {
+        use crate::event::{propose_and_commit, ProposedEvent};
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        use crate::rl::{observe_policy_v5, observe_policy_v6, observe_v2};
+        use crate::state::{GameState, Zone};
+        use crate::surface_v2::HarnessSurfaceV2;
+
+        // Everything `viewer` is shown while they have priority.
+        let shown = |state: &GameState, viewer: PlayerId| {
+            let surface = PolicySurfaceV5::new();
+            let harness = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+            let v5 = observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let v6 = observe_policy_v6(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let rows = issue1654_first_rows(state, viewer);
+            let mut encoder = FlatDecisionEncoderV4::default();
+            let tensor = issue567_tensor(state.clone(), viewer, &mut encoder);
+            let text = [
+                serde_json::to_string(&harness).unwrap(),
+                serde_json::to_string(&v5).unwrap(),
+                serde_json::to_string(&v6).unwrap(),
+            ];
+            (text, rows, tensor)
+        };
+        let reload = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for owner in [PlayerId::P0, PlayerId::P1] {
+                // A payment in a graveyard is shown to both.
+                let (public, _) = issue1654_bargained(actor, owner, "Great Furnace");
+                for (state, viewer) in public.iter().zip([actor, actor.opponent()]) {
+                    assert_eq!(issue1654_paid_relations(state, viewer), [1, 1]);
+                }
+
+                let (hidden, colossus) = issue1654_bargained(actor, owner, "Blightsteel Colossus");
+                for (state, viewer) in hidden.iter().zip([actor, actor.opponent()]) {
+                    assert_eq!(state.objects.get(colossus).zone, Zone::Library);
+                    assert_eq!(issue1654_paid_relations(state, viewer), [0, 0]);
+                    let seen = shown(state, viewer);
+                    for text in &seen.0 {
+                        assert!(!text.contains(&format!("\"arena_id\":{},", colossus.0)));
+                    }
+                    assert!(seen == shown(&reload(state), viewer), "after a reload");
+
+                    // The Colossus at each place of the library, and what the
+                    // other player sees once its owner drew the top card.
+                    let mut after_draw = Vec::new();
+                    for place in 0..state.players[owner.index()].library.len() {
+                        let mut other = state.clone();
+                        let library = &mut other.players[owner.index()].library;
+                        library.retain(|&card| card != colossus);
+                        library.insert(place, colossus);
+                        assert!(seen == shown(&other, viewer), "place {place}");
+                        if viewer != owner {
+                            propose_and_commit(&mut other, ProposedEvent::draw(owner));
+                            let drawn = other.objects.get(colossus).zone == Zone::Hand;
+                            assert_eq!(drawn, place == 0);
+                            for state in [reload(&other), other] {
+                                after_draw.push(shown(&state, viewer));
+                            }
+                        }
+                    }
+                    for view in &after_draw {
+                        assert!(*view == after_draw[0], "after a draw");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

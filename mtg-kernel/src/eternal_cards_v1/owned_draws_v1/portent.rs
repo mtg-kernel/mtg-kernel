@@ -1,4 +1,5 @@
 //! Paid Portent resolution, next-upkeep publication and its owned draw.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{record, JournalV1 as DrawJournalV1};
 use crate::card_def::CARD_DEFS;
 use crate::effect::{EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp};
@@ -197,6 +198,57 @@ fn bound_digest(state: &GameState, paid_at: usize, paid: [u8; 32]) -> [u8; 32] {
         })
         .last()
         .unwrap_or(paid)
+}
+/// Only the last hash of a waiting Portent counts (`bound_digest`), and that
+/// of a delayed trigger while it waits.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    at: usize,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Published, Retargeted};
+    let (item, stored) = match row {
+        Paid {
+            item, stack_sha256, ..
+        } => (
+            last_binding(worlds.native, at, at).then_some(*item),
+            stack_sha256,
+        ),
+        Retargeted {
+            paid_at,
+            stack_sha256,
+        } => {
+            let Some(Paid { item, .. }) = journal(worlds.native, *paid_at) else {
+                return Err("a retargeted Portent lost its payment".into());
+            };
+            let last = last_binding(worlds.native, *paid_at, at);
+            (last.then_some(item), stack_sha256)
+        }
+        Published {
+            item, stack_sha256, ..
+        } => (Some(*item), stack_sha256),
+        _ => return Ok(()),
+    };
+    let (Paid { stack_sha256, .. }
+    | Retargeted { stack_sha256, .. }
+    | Published { stack_sha256, .. }) = new
+    else {
+        return Err("an export changed a Portent entry".into());
+    };
+    *stack_sha256 = match item.and_then(|item| worlds.waiting(item)) {
+        Some(waiting) => rebuilt(*stored, waiting.map(digest))?,
+        None => [0; 32],
+    };
+    Ok(())
+}
+/// Whether the entry `at` holds the hash that counts for the Portent paid at
+/// `paid_at`.
+fn last_binding(state: &GameState, paid_at: usize, at: usize) -> bool {
+    let retargets = rows(state).filter(
+        |(_, row)| matches!(row, JournalV1::Retargeted { paid_at: paid, .. } if *paid == paid_at),
+    );
+    retargets.map(|(at, _)| at).last().unwrap_or(paid_at) == at
 }
 /// The paid cast a live stack row still binds before a native retarget
 /// changes it. `None` for every other row, including a paid row that no

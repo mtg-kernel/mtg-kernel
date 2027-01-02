@@ -985,6 +985,31 @@ def _games(records: dict[int, dict[str, Any]]) -> dict[str, int]:
             "halted": sum(g["scores"] is None for g in games)}
 
 
+def _report_pods(read: str, sets: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Pair records with plans across the whole read, including plans with no result."""
+    records: dict[int, dict[str, Any]] = {}
+    plans: dict[int, dict[str, Any]] = {}
+    pilots: set[int] = set()
+    for s in sets:
+        if read != "d13":
+            records.update(s["records"])
+            plans.update(s["plans"])
+            continue
+
+        # D13 reuses the same draft indices for every pilot. Give each planned pod
+        # a report-local key, leaving the original indices for _read_d13's paired comparisons.
+        ordinals = {plan["mark"]["ordinal"] for plan in s["plans"].values()}
+        if len(ordinals) != 1 or pilots.intersection(ordinals):
+            raise ReadError("D13 requires one set per distinct pilot ordinal")
+        pilots.update(ordinals)
+        for pod, plan in s["plans"].items():
+            key = len(plans)
+            plans[key] = plan
+            if pod in s["records"]:
+                records[key] = s["records"][pod]
+    return records, plans
+
+
 def _scoped_games(read: str, records: dict[int, dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
     """Games belonging to `read`'s own denominator. For (b'), only the stated-arm games (games_y)."""
     if read != "b_prime":
@@ -1073,7 +1098,8 @@ def _halts_and_lengths(read: str, records: dict[int, dict[str, Any]], plans: dic
                 src = att["last_action_source"]
                 src_key = "null" if src is None else str(src)
                 by_last_source[src_key] = by_last_source.get(src_key, 0) + 1
-                if src is not None:
+                # A panic can retain the last source for diagnostics without charging the card.
+                if src is not None and att["end"]["kind"] != "panic":
                     by_card_charged[src] = by_card_charged.get(src, 0) + 1
             else:
                 dec = att["decisions"]
@@ -1472,39 +1498,35 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
         "read": read, "family": family, "look": look, "declaration_sha256": decl_sha,
         "a6_sha256": declaration["a6_sha256"], "namespace": namespace, "sets": [_set_info(s) for s in sets],
     }
+    records, plans = _report_pods(read, sets)
     voids = [s["void"] for s in sets if s["void"]]
     if voids:
         reason = voids[0]
         next_step = "attempt_ends" if "infrastructure failure" in reason else "technical recovery (A6.7)"
-        records_all: dict[int, dict[str, Any]] = {}
-        plans_all: dict[int, dict[str, Any]] = {}
-        for s in sets:
-            records_all.update(s["records"])
-            plans_all.update(s["plans"])
-        scoped_void = _scoped_games(read, records_all)
+        scoped_void = _scoped_games(read, records)
         g_counts = _games_from_scoped(scoped_void)
         if read == "b_prime":
             planned_games = sum(
-                len(pair["games_y"]) for p in plans_all.values() for pair in p["paired_builds"]
+                len(pair["games_y"]) for p in plans.values() for pair in p["paired_builds"]
             )
         else:
-            planned_games = sum(len(p["games"]) for p in plans_all.values())
+            planned_games = sum(len(p["games"]) for p in plans.values())
         g_counts["planned"] = planned_games
         g_counts["unplayed"] = planned_games - g_counts["played"]
-        a2_3, a2_1_warn = _halts_and_lengths(read, records_all, plans_all, scoped_void)
+        a2_3, a2_1_warn = _halts_and_lengths(read, records, plans, scoped_void)
         report.update(verdict="void", void=reason, next=next_step, games=g_counts,
                       a2_3=a2_3, a2_1_warning=a2_1_warn)
         _add_m5_pilot_path(report, sets)
         if read in SIZED_GATE:
             # A6.18 precedence 1 (D11.8 item 4): a void probe supplies no count, never the cap; round 3 (item 4):
             # its recorded observations are still reported, by scoring.
-            report["sizing"], void_units = void_probe_sizing(read, family, records_all, plans_all, reason)
+            report["sizing"], void_units = void_probe_sizing(read, family, records, plans, reason)
             report["count"] = report["sizing"]["drop"]
             if read == "size_c" and void_units:
                 report["diagnostics"] = _c_diagnostics(void_units)
         if read == "dose":
             report["provenance"] = _dose_provenance(
-                namespace, section, sets, plans_all, d0_sha256, shakedown_manifest
+                namespace, section, sets, plans, d0_sha256, shakedown_manifest
             )
         return report
 
@@ -1552,11 +1574,6 @@ def run_read(declaration: dict[str, Any], decl_sha: str, read: str, look: int,
             raise ReadError(f"the probe has {section['units']} units in one set")
         level = section["level"]
 
-    records: dict[int, dict[str, Any]] = {}
-    plans: dict[int, dict[str, Any]] = {}
-    for s in sets:
-        records.update(s["records"])
-        plans.update(s["plans"])
     report["units"] = {"kind": "pair" if read_plans.FAMILIES[family]["layout"] == "a" else "cluster",
                        "first": units.start, "end": units.stop}
     if level is not None:

@@ -636,21 +636,119 @@ fn card_name(state: &GameState, id: ObjectId) -> &str {
     state
         .objects
         .try_get(id)
-        .map_or("Null", |o| o.name.as_str())
+        .map_or("Null", |o| match o.name.as_str() {
+            // A face-up copy of a face-down creature has no name.
+            crate::copy_entry_v1::FACE_DOWN_FORM => "",
+            name => name,
+        })
+}
+
+/// The name of a definition that a face-up object shows. The form of a
+/// face-down creature is then a copy of one, and has no name.
+fn shown_name(card_def: u16) -> &'static str {
+    if crate::copy_entry_v1::is_face_down_form(card_def) {
+        ""
+    } else {
+        CARD_DEFS[usize::from(card_def)].name
+    }
+}
+
+/// The name of a face-down object if `viewer` may not look at its card
+/// (406.3, 708.5; #1724), as the ordinary view names it. Otherwise `None`.
+fn hidden_name(state: &GameState, viewer: PlayerId, id: ObjectId) -> Option<&'static str> {
+    let face = state.objects.try_get(id)?.v4.face_down_v1?;
+    (face.lookers & (1 << viewer.index()) == 0).then_some(if face.disguised {
+        "Face-down creature"
+    } else {
+        "Face-down card"
+    })
+}
+
+/// `hidden_name` for the object as it was in `zone` with
+/// `zone_change_count`. A face-down spell that became a permanent is still
+/// hidden. A face-down spell or permanent that went anywhere else was
+/// revealed (708.9), so its name stays, whatever its card does later.
+fn hidden_name_at(
+    state: &GameState,
+    viewer: PlayerId,
+    id: ObjectId,
+    zone: Zone,
+    zone_change_count: u32,
+) -> Option<&'static str> {
+    let live = state.objects.try_get(id)?;
+    let resolved = zone == Zone::Stack
+        && live.zone == Zone::Battlefield
+        && zone_change_count.checked_add(1) == Some(live.zone_change_count);
+    if live.zone_change_count == zone_change_count || resolved {
+        hidden_name(state, viewer, id)
+    } else {
+        None
+    }
+}
+
+/// `hidden_name` for the source of a stack object.
+fn hidden_source_name(
+    state: &GameState,
+    viewer: PlayerId,
+    item: &StackItem,
+) -> Option<&'static str> {
+    let (zone, count) = match (&item.v4.ability_source_contract, &item.v4.source_contract) {
+        (Some(ability), _) => (ability.zone, ability.zone_change_count),
+        (None, Some(spell)) => (spell.zone, spell.zone_change_count),
+        (None, None) => return hidden_name(state, viewer, item.source),
+    };
+    hidden_name_at(state, viewer, item.source, zone, count)
+}
+
+/// The name of an object for `viewer`.
+fn seen_name(state: &GameState, viewer: PlayerId, id: ObjectId) -> &str {
+    hidden_name(state, viewer, id).unwrap_or_else(|| card_name(state, id))
+}
+
+fn seen_source_name<'a>(state: &'a GameState, viewer: PlayerId, item: &StackItem) -> &'a str {
+    if left_as_face_up_form(state, item) {
+        return "";
+    }
+    hidden_source_name(state, viewer, item).unwrap_or_else(|| card_name(state, item.source))
+}
+
+/// Whether the source of an ability was a face-up copy of a face-down creature
+/// and has left since. The ability keeps the nameless source that it had
+/// (113.7a), but the card has its own name again. The saved source of a
+/// permanent that was itself face down has its real definition.
+fn left_as_face_up_form(state: &GameState, item: &StackItem) -> bool {
+    item.v4.ability_source_contract.is_some_and(|source| {
+        crate::copy_entry_v1::is_face_down_form(source.card_def)
+            && state
+                .objects
+                .try_get(source.source)
+                .is_some_and(|live| live.zone_change_count != source.zone_change_count)
+    })
+}
+
+/// The name of an activated ability. A granted ability's index counts the
+/// printed abilities before it, so a hidden card's index is left out.
+fn activated_sub(name: &str, index: u8, hidden: bool) -> String {
+    if hidden {
+        format!("{name}#activated")
+    } else {
+        format!("{name}#activated{index}")
+    }
 }
 
 /// The substitute for the rules text of the ability an object is using now
 /// (XMage `source.getRule()`): `card#spell`, `card#activated i`,
 /// `card#triggered`, by what the kernel has pending or on the stack.
-fn rule_sub(state: &GameState, id: ObjectId) -> String {
-    let name = card_name(state, id);
+fn rule_sub(state: &GameState, viewer: PlayerId, id: ObjectId) -> String {
+    let name = seen_name(state, viewer, id);
     if let Some(a) = state
         .engine
         .pending_activation
         .as_ref()
         .filter(|a| a.source == id)
     {
-        return format!("{name}#activated{}", a.ability_index);
+        let hidden = hidden_name(state, viewer, id).is_some();
+        return activated_sub(name, a.ability_index, hidden);
     }
     if state
         .engine
@@ -668,18 +766,19 @@ fn rule_sub(state: &GameState, id: ObjectId) -> String {
         .filter(|i| i.source == id)
         .or_else(|| state.stack.iter().rev().find(|i| i.source == id));
     match item {
-        Some(item) => stack_rule_sub(state, item),
+        Some(item) => stack_rule_sub(state, viewer, item),
         None => name.to_string(),
     }
 }
 
-fn stack_rule_sub(state: &GameState, item: &StackItem) -> String {
-    let name = card_name(state, item.source);
+fn stack_rule_sub(state: &GameState, viewer: PlayerId, item: &StackItem) -> String {
+    let name = seen_source_name(state, viewer, item);
     match item.kind {
         StackItemKind::Spell => format!("{name}#spell"),
-        StackItemKind::ActivatedAbility => format!(
-            "{name}#activated{}",
-            item.v4.activated_ability_index.unwrap_or(0)
+        StackItemKind::ActivatedAbility => activated_sub(
+            name,
+            item.v4.activated_ability_index.unwrap_or(0),
+            hidden_source_name(state, viewer, item).is_some(),
         ),
         StackItemKind::TriggeredAbility => format!("{name}#triggered"),
         StackItemKind::MadnessOffer => format!("{name}#madness"),
@@ -782,7 +881,7 @@ fn target_spec_text(state: &GameState, source: ObjectId) -> String {
     spec.map_or_else(|| "target".to_string(), |s| format!("{s:?}"))
 }
 
-fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
+fn classify(state: &GameState, viewer: PlayerId, decision: &Decision) -> DecisionInfo {
     use DecisionTypeV1 as T;
     let info = |ty, text: String, source: Option<ObjectId>, option_kind| DecisionInfo {
         ty,
@@ -793,7 +892,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let target = |source: ObjectId, name: String| {
         info(
             T::ChooseTarget,
-            format!("{}:Choose a target:{name}", rule_sub(state, source)),
+            format!("{}:Choose a target:{name}", rule_sub(state, viewer, source)),
             Some(source),
             "",
         )
@@ -801,7 +900,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let use_ = |kind: &str, source: ObjectId| {
         info(
             T::ChooseUse,
-            format!("{kind}:{}", rule_sub(state, source)),
+            format!("{kind}:{}", rule_sub(state, viewer, source)),
             Some(source),
             "",
         )
@@ -809,7 +908,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let choice = |kind: &'static str, source: Option<ObjectId>| {
         let text = source.map_or_else(
             || kind.to_string(),
-            |s| format!("{kind}:{}", rule_sub(state, s)),
+            |s| format!("{kind}:{}", rule_sub(state, viewer, s)),
         );
         info(T::MakeChoice, text, None, kind)
     };
@@ -855,7 +954,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
                     engine::DiscardResume::FinishActivation { source, .. } => Some(*source),
                     _ => None,
                 });
-            let rule = source.map_or_else(|| "Null".into(), |s| rule_sub(state, s));
+            let rule = source.map_or_else(|| "Null".into(), |s| rule_sub(state, viewer, s));
             info(
                 T::ChooseTarget,
                 format!("{rule}:Choose a target:card to discard"),
@@ -897,7 +996,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
         }
         Decision::ChooseFullRangeCastXValueV59 { spell, .. } => info(
             T::ChooseNum,
-            format!("choose num for {}", rule_sub(state, *spell)),
+            format!("choose num for {}", rule_sub(state, viewer, *spell)),
             None,
             "Number",
         ),
@@ -1232,7 +1331,7 @@ fn primary_mana_colors(def: &CardDef) -> Vec<ManaColor> {
     if (def.mana_ability)().is_some() {
         return def.produces_mana.to_vec();
     }
-    Vec::new()
+    def.missing_mana_color_v1().into_iter().collect()
 }
 
 fn mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
@@ -1564,7 +1663,7 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
     };
     CardT {
         name: name.to_string(),
-        def_name: Leaf::plain(def.name),
+        def_name: Leaf::plain(shown_name(card_def)),
         types: type_leaves,
         printed_mask: crate::card_def::mana_colors_mask(def.colors_for_face(face)),
         subtypes: def
@@ -1578,6 +1677,31 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
         mana,
         chosen_mana,
         tail: tail.into_iter().map(AbB::done).collect(),
+    }
+}
+
+/// The encoding of a face-down object that the deciding player may not look
+/// at: no printed fact. A permanent is a creature (708.2a), and so is a spell
+/// that is cast face down (708.2, 708.4). A card in exile has no
+/// characteristics (406.3a).
+fn hidden_template(name: &str, zone: Zone) -> CardT {
+    let types: &[&str] = if matches!(zone, Zone::Stack | Zone::Battlefield) {
+        &["PermanentType", "CREATURE"]
+    } else {
+        &[]
+    };
+    CardT {
+        name: name.to_string(),
+        def_name: Leaf::plain(name),
+        types: types.iter().map(|text| Leaf::plain(text)).collect(),
+        printed_mask: 0,
+        subtypes: Vec::new(),
+        mana_value: Leaf::numeric("ManaValue", 0),
+        symbols: Vec::new(),
+        head: Vec::new(),
+        mana: Vec::new(),
+        chosen_mana: Vec::new(),
+        tail: Vec::new(),
     }
 }
 
@@ -1766,18 +1890,32 @@ impl<'a> Enc<'a> {
         &CARD_DEFS[self.s.objects.get(id).card_def as usize]
     }
 
+    /// `Some` if the deciding player may not look at this face-down object.
+    fn hidden(&self, id: ObjectId) -> Option<&'static str> {
+        hidden_name(self.s, self.decider, id)
+    }
+
+    /// The object's name for the deciding player.
+    fn name(&self, id: ObjectId) -> &'a str {
+        seen_name(self.s, self.decider, id)
+    }
+
     /// The cached static encoding of an object's definition, face and name.
     fn template(&self, id: ObjectId) -> std::rc::Rc<CardT> {
         let o = self.s.objects.get(id);
+        if let Some(name) = self.hidden(id) {
+            return std::rc::Rc::new(hidden_template(name, o.zone));
+        }
+        let name = card_name(self.s, id);
         let key = (o.card_def, o.v4.face_index);
         let cached = TEMPLATE_CACHE.with(|on| on.get());
         if cached {
             let hit = TEMPLATES.with(|t| t.borrow().get(&key).cloned());
-            if let Some(t) = hit.filter(|t| t.name == o.name) {
+            if let Some(t) = hit.filter(|t| t.name == name) {
                 return t;
             }
         }
-        let t = std::rc::Rc::new(card_template(o.card_def, o.v4.face_index, &o.name));
+        let t = std::rc::Rc::new(card_template(o.card_def, o.v4.face_index, name));
         if cached {
             TEMPLATES.with(|map| map.borrow_mut().insert(key, t.clone()));
         }
@@ -1789,6 +1927,7 @@ impl<'a> Enc<'a> {
         let s = self.s;
         let o = s.objects.get(id);
         let def = self.def(id);
+        let hidden = self.hidden(id).is_some();
         let controller = if o.zone == Zone::Battlefield || o.zone == Zone::Stack {
             o.controller
         } else {
@@ -1797,6 +1936,8 @@ impl<'a> Enc<'a> {
         let can = &self.can[controller.index()];
         let keywords = if o.zone == Zone::Battlefield {
             engine::effective_keywords(s, id, Keywords(KEYWORDS.iter().fold(0, |m, k| m | k.0 .0)))
+        } else if hidden {
+            Keywords::NONE
         } else {
             def.keywords_for_face(o.v4.face_index)
         };
@@ -1834,7 +1975,7 @@ impl<'a> Enc<'a> {
             .collect();
         out.extend(t.head.iter().map(instance));
         out.extend(t.mana.iter().map(instance));
-        if def.mana_ability_includes_chosen_color {
+        if def.mana_ability_includes_chosen_color && !hidden {
             if let Some(chosen) = o.v4.chosen_color {
                 out.extend(
                     t.chosen_mana
@@ -1907,7 +2048,10 @@ impl<'a> Enc<'a> {
         for leaf in &t.types {
             self.g.leaf(leaf, parent, "static");
         }
-        let mask = if o.zone == Zone::Battlefield {
+        let mask = if o.zone == Zone::Battlefield && self.hidden(id).is_some() {
+            // The stored mask is the card's. This one respects "face down".
+            engine::object_color_mask(self.s, id)
+        } else if o.zone == Zone::Battlefield {
             o.v4.effective_color_mask
         } else {
             t.printed_mask
@@ -1964,11 +2108,21 @@ impl<'a> Enc<'a> {
         }
     }
 
+    /// A creature-type change keeps noncreature subtypes from the base
+    /// object. On a hidden manifest that base may still say Island or
+    /// Forest. Remove it before applying the public type changes and grants.
+    fn subtypes_after_hidden_upgrade(&self, id: ObjectId) -> Vec<u16> {
+        let mut visible = self.s.clone();
+        visible.objects.get_mut(id).v4.effective_subtype_ids.clear();
+        engine::effective_subtype_ids(&visible, id)
+    }
+
     /// `processPermBattlefield`.
     fn process_permanent(&mut self, id: ObjectId, player: PlayerId, parent: JavaUuid) {
         let s = self.s;
         let o = s.objects.get(id);
         let def = self.def(id);
+        let hidden = self.hidden(id);
         self.process_card_in_zone(id, Zone::Battlefield, parent);
         let t = self.template(id);
         self.g.leaf(&t.def_name, parent, "static");
@@ -1980,23 +2134,32 @@ impl<'a> Enc<'a> {
                 self.g.leaf(&card_type_leaves()[i], parent, "NONE");
             }
         }
-        if def.changeling {
+        if def.changeling && hidden.is_none() {
             for &st in def.subtypes_for_face(o.v4.face_index) {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
         } else {
-            for st in engine::effective_subtype_ids(s, id)
-                .into_iter()
-                .filter_map(Subtype::from_stable_id)
+            let subtypes = if hidden.is_some()
+                && o.v4
+                    .creature_upgrade
+                    .as_ref()
+                    .is_some_and(|u| u.creature_types.is_some())
+                && !o.v4.effective_subtype_ids.is_empty()
             {
+                self.subtypes_after_hidden_upgrade(id)
+            } else {
+                engine::effective_subtype_ids(s, id)
+            };
+            for st in subtypes.into_iter().filter_map(Subtype::from_stable_id) {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
         }
-        self.colors(
-            crate::card_def::mana_colors_mask(def.colors),
-            parent,
-            "static",
-        );
+        let printed = if hidden.is_some() {
+            0
+        } else {
+            crate::card_def::mana_colors_mask(def.colors)
+        };
+        self.colors(printed, parent, "static");
         // every ability of the permanent (the zone's ones are already there)
         for ab in self.abilities(id, &t) {
             if self.ability_node(&ab, parent) {
@@ -2008,7 +2171,7 @@ impl<'a> Enc<'a> {
                 .try_get(attached)
                 .is_some_and(|a| a.zone == Zone::Battlefield)
             {
-                let name = card_name(s, attached);
+                let name = self.name(attached);
                 self.g.node(
                     NodeType::Permanent,
                     name,
@@ -2028,7 +2191,7 @@ impl<'a> Enc<'a> {
             .collect();
         if !linked.is_empty() {
             let key = linked_zone_key(id, o.zone_change_count);
-            let zone_name = format!("{} - Exile", def.name);
+            let zone_name = format!("{} - Exile", hidden.unwrap_or(shown_name(o.card_def)));
             if self
                 .g
                 .node(NodeType::Zone, &zone_name, key, parent, "exiled")
@@ -2080,7 +2243,7 @@ impl<'a> Enc<'a> {
                         .map(|(b, _)| *b),
                 );
                 for blocker in blockers {
-                    let name = card_name(s, blocker);
+                    let name = self.name(blocker);
                     self.g.node(
                         NodeType::Permanent,
                         name,
@@ -2117,7 +2280,8 @@ impl<'a> Enc<'a> {
                 } else {
                     NodeType::Card
                 };
-                self.g.node(ty, &obj.name, object_key(o), parent, edge);
+                let name = self.name(o);
+                self.g.node(ty, name, object_key(o), parent, edge);
             }
             TargetKey::Player(p) => {
                 self.g.node(
@@ -2130,7 +2294,7 @@ impl<'a> Enc<'a> {
             }
             TargetKey::Stack(id) => {
                 if let Some(item) = s.stack.iter().find(|i| i.v4.stack_item_id == id) {
-                    let name = stack_object_name(s, item);
+                    let name = stack_object_name(s, self.decider, item);
                     self.g
                         .node(NodeType::StackObject, &name, stack_key(id), parent, edge);
                 }
@@ -2141,7 +2305,7 @@ impl<'a> Enc<'a> {
 
     fn process_exile_cards(&mut self, cards: &[ObjectId], parent: JavaUuid) {
         for &c in cards {
-            let name = card_name(self.s, c);
+            let name = self.name(c);
             self.g
                 .node(NodeType::Card, name, object_key(c), parent, "NONE");
             self.process_card_in_zone(c, Zone::Exile, object_key(c));
@@ -2181,9 +2345,10 @@ impl<'a> Enc<'a> {
         sources.dedup();
         for (source, zcc) in sources {
             let key = linked_zone_key(source, zcc);
+            let hidden = hidden_name_at(s, self.decider, source, Zone::Battlefield, zcc);
             let name = format!(
                 "{} - Exile",
-                CARD_DEFS[s.objects.get(source).card_def as usize].name
+                hidden.unwrap_or(shown_name(s.objects.get(source).card_def))
             );
             self.g.node(NodeType::Zone, &name, key, parent, "NONE");
             let cards: Vec<ObjectId> = linked
@@ -2361,7 +2526,7 @@ impl<'a> Enc<'a> {
         for id in permanents {
             self.g.node(
                 NodeType::Permanent,
-                card_name(s, id),
+                self.name(id),
                 object_key(id),
                 bf,
                 "NONE",
@@ -2419,14 +2584,16 @@ impl<'a> Enc<'a> {
             .numeric("StackSize", s.stack.len() as i32, stack_zone);
         for (depth, item) in s.stack.iter().rev().enumerate() {
             let k = stack_key(item.v4.stack_item_id);
-            let name = stack_object_name(s, item);
+            let name = stack_object_name(s, self.decider, item);
             self.g
                 .node(NodeType::StackObject, &name, k, stack_zone, "NONE");
             self.g.numeric("Depth", depth as i32 + 1, k);
             if item.controller == self.decider {
                 self.g.feat(lit!("isController"), k, "NONE");
             }
+            let hidden = hidden_source_name(s, self.decider, item).is_some();
             if let Some(live) = s.objects.try_get(item.source) {
+                let source_name = seen_source_name(s, self.decider, item);
                 // An ability survives its source changing zones. Keep the public
                 // identity on the stack, without linking to a later incarnation
                 // or inspecting its current abilities (e.g. Snap + Brainstorm).
@@ -2437,15 +2604,15 @@ impl<'a> Enc<'a> {
                 });
                 if current && !matches!(live.zone, Zone::Hand | Zone::Library) {
                     let id = object_key(item.source);
-                    if self.g.node(NodeType::Card, &live.name, id, k, "NONE") {
+                    if self.g.node(NodeType::Card, source_name, id, k, "NONE") {
                         self.process_card_in_zone(item.source, live.zone, id);
                     }
                 } else {
                     let id = key_fmt(format_args!("stack-source:{}", item.v4.stack_item_id.0));
-                    self.g.node(NodeType::Card, &live.name, id, k, "NONE");
+                    self.g.node(NodeType::Card, source_name, id, k, "NONE");
                 }
             }
-            self.g.feature(&stack_rule_sub(s, item), k);
+            self.g.feature(&stack_rule_sub(s, self.decider, item), k);
             // a spell being cast shows the targets chosen so far
             let pending = s.engine.pending_cast.as_ref().filter(|c| {
                 c.spell == item.source
@@ -2484,9 +2651,12 @@ impl<'a> Enc<'a> {
                                 "stack-target:{}:{i}",
                                 item.v4.stack_item_id.0
                             ));
+                            CARD_DEFS.get(card_def as usize)?;
+                            let hidden =
+                                hidden_name_at(s, self.decider, object, zone, zone_change_count);
                             self.g.node(
                                 NodeType::Card,
-                                CARD_DEFS.get(card_def as usize)?.name,
+                                hidden.unwrap_or(shown_name(card_def)),
                                 id,
                                 k,
                                 &format!("TARGET@{i}"),
@@ -2502,21 +2672,23 @@ impl<'a> Enc<'a> {
                 self.g.numeric(&format!("{paid:?}_CostTag"), 1, k);
             }
             let def = &CARD_DEFS[s.objects.get(item.source).card_def as usize];
-            if item.kind == StackItemKind::Spell && def.cost.x_count > 0 {
+            // Neither {X} nor modes of a card that may not be looked at.
+            let printed_spell = item.kind == StackItemKind::Spell && !hidden;
+            if printed_spell && def.cost.x_count > 0 {
                 self.g.numeric("X_CostTag", i32::from(item.v4.x_value), k);
             }
             let modes = 1
                 + usize::from(def.mode2.is_some())
                 + usize::from(def.mode3.is_some())
                 + def.additional_modes.len();
-            if item.kind == StackItemKind::Spell && modes > 1 {
+            if printed_spell && modes > 1 {
                 let mut effects = Vec::new();
                 effect_leaves(def.printed_mode_effect(item.mode_chosen), &mut effects);
                 for e in effects {
                     self.g.feature(&e, k);
                 }
             }
-            let x = if item.kind == StackItemKind::Spell && def.cost.x_count > 0 {
+            let x = if printed_spell && def.cost.x_count > 0 {
                 i32::from(item.v4.x_value)
             } else {
                 0
@@ -2539,10 +2711,10 @@ fn cost_text_or_mana(c: &CostComponent) -> String {
 }
 
 /// `StackObject.toString()`: a spell is its spell ability's `Cast X`.
-fn stack_object_name(s: &GameState, item: &StackItem) -> String {
+fn stack_object_name(s: &GameState, viewer: PlayerId, item: &StackItem) -> String {
     match item.kind {
-        StackItemKind::Spell => format!("Cast {}", card_name(s, item.source)),
-        _ => stack_rule_sub(s, item),
+        StackItemKind::Spell => format!("Cast {}", seen_source_name(s, viewer, item)),
+        _ => stack_rule_sub(s, viewer, item),
     }
 }
 
@@ -2632,10 +2804,37 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
             _,
         ) => CandKey::Invalid,
+        // Even when the viewer can see the printed card, a tap on its
+        // public stand-in cannot refer to the printed mana ability.
+        (
+            Some(Action::ActivateManaAbility(o) | Action::ActivateManaAbilityChoice(o, _)),
+            S::ActivateManaAbility { source, .. },
+        ) if source.card_db_id != state.objects.get(*o).card_def => CandKey::Invalid,
+        // The same goes for a granted tap beside a mana ability of the card's
+        // own (#1651). Pointing to the card's ability would name the wrong one.
+        (Some(Action::ActivateManaAbilityChoice(o, color)), _)
+            if engine::granted_taps_beside_printed_v1(state, *o).contains(color) =>
+        {
+            CandKey::Invalid
+        }
         (Some(Action::ActivateManaAbilityChoice(o, color)), _)
         | (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {
             CandKey::Key(mana_key(*o, *color))
+        }
+        // An action without a color can be either one. A replacement can change
+        // the mana it makes, so the engine names the ability.
+        (
+            Some(Action::ActivateManaAbility(o)),
+            S::ActivateManaAbility {
+                mana_choice: Some(made),
+                ..
+            },
+        ) if !engine::granted_taps_beside_printed_v1(state, *o).is_empty() => {
+            match engine::mana_action_ability_v1(state, *o, *made) {
+                Some((ability, false)) => CandKey::Key(mana_key(*o, ability)),
+                _ => CandKey::Invalid,
+            }
         }
         (Some(Action::ActivateManaAbility(o)), _) => {
             let def = &CARD_DEFS[state.objects.get(*o).card_def as usize];
@@ -2870,7 +3069,7 @@ pub(crate) fn encode_decision_v1(
     pending_micro(state, surface, actor, &mut micro);
     let mut info = combat_inclusion_v1(state, surface, decision, &mut micro, &mut overlay)
         .unwrap_or_else(|| match decision {
-            PolicyDecisionV5::Surface(SurfaceDecision::Decision(d)) => classify(state, d),
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(d)) => classify(state, actor, d),
             _ => DecisionInfo {
                 ty: DecisionTypeV1::MakeChoice,
                 text: "Blockers".into(),
@@ -2955,7 +3154,7 @@ pub(crate) fn encode_decision_v1(
                     .map(ObjectId)
                     .find(|&o| object_key(o) == *k)
                 {
-                    let name = card_name(state, id);
+                    let name = enc.name(id);
                     if enc.g.node(NodeType::Card, name, *k, root, "OptionPile") {
                         enc.process_card(id, *k);
                     }
@@ -2966,7 +3165,7 @@ pub(crate) fn encode_decision_v1(
     if let Some(source) = info.source.filter(|&s| state.objects.try_get(s).is_some()) {
         enc.g.node(
             NodeType::Card,
-            card_name(state, source),
+            enc.name(source),
             object_key(source),
             root,
             "DecisionSource",
@@ -3090,8 +3289,14 @@ fn decision_source(d: &Decision) -> Option<ObjectId> {
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod face_down_tests;
+
+#[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
+mod ordinary_graph_tests;
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An effect purpose's leaf is its kind plus stable fields: the same for
@@ -3211,6 +3416,382 @@ mod tests {
         assert!(serde_json::to_string(&player)
             .unwrap()
             .contains("turn_tallies_v1"));
+    }
+
+    /// Warping Wail makes a Scion. Its mana action has to name the Scion's
+    /// own ability in the graph, or there is no graph at all (#1651). The
+    /// Eldrazi Spawn token does the same.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_scions_mana_action_names_its_ability_node() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        const SCION: &str = "Eldrazi Scion Token";
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let spawn = put(&mut state, actor, "Eldrazi Spawn Token", Zone::Battlefield);
+            let wail = put(&mut state, actor, "Warping Wail", Zone::Hand);
+            let colorless = ManaColor::C.pool_index();
+            state.players[actor.index()].mana_pool[colorless] = 2;
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(wail)).unwrap();
+            // Resolving the spell makes the token and asks for priority again,
+            // so look for the token only at that decision.
+            loop {
+                let action = match engine::advance_until_decision(&mut state) {
+                    Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(2),
+                    Decision::CastSpellOrPass { player, .. } if state.stack.is_empty() => {
+                        assert_eq!(player, actor);
+                        break;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    other => panic!("{actor:?}: {other:?}"),
+                };
+                engine::issue_and_step_for_test(&mut state, action).unwrap();
+            }
+            let battlefield = &state.players[actor.index()].battlefield;
+            let scions: Vec<ObjectId> = battlefield
+                .iter()
+                .copied()
+                .filter(|&id| CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == SCION)
+                .collect();
+            let [scion] = scions[..] else {
+                panic!("{actor:?}: {scions:?}");
+            };
+
+            for (made, token) in (1..).zip([scion, spawn]) {
+                let name = CARD_DEFS[usize::from(state.objects.get(token).card_def)].name;
+                let ability = format!("{name}#mana:C");
+                let encode = |state: &mut GameState| {
+                    let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                        engine::advance_until_decision(state),
+                    ));
+                    let candidates =
+                        crate::rl::core_policy_action_candidates_v5(&decision, state).unwrap();
+                    let row = candidates.iter().position(|candidate| {
+                        matches!(
+                            &candidate.semantic,
+                            ActionSemanticV1::ActivateManaAbility { source, .. }
+                                if source.arena_id == token.0
+                        )
+                    });
+                    let surface = PolicySurfaceV5::new();
+                    let graph =
+                        encode_decision_v1(state, &surface, actor, &decision, &candidates, true)
+                            .unwrap_or_else(|| panic!("{actor:?}, {name}: no graph"));
+                    assert_eq!(graph.candidates.len(), candidates.len());
+                    (row, graph)
+                };
+                let (row, graph) = encode(&mut state);
+                let row = row.unwrap_or_else(|| panic!("{actor:?}, {name}: not offered"));
+                let CandidateV1::Node(node) = graph.candidates[row] else {
+                    panic!("{actor:?}, {name}: {:?}", graph.candidates[row]);
+                };
+                let names = &graph.debug.as_ref().unwrap().node_names;
+                assert_eq!(names[node as usize], "ABILITY");
+                let edges = graph.edge_parent.iter().zip(&graph.edge_child);
+                assert!(
+                    edges
+                        .filter(|(&parent, _)| parent == node as i32)
+                        .any(|(_, &child)| names[child as usize] == ability),
+                    "{actor:?}, {name}"
+                );
+
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(token))
+                    .unwrap();
+                assert_eq!(state.players[actor.index()].mana_pool[colorless], made);
+                let (row, graph) = encode(&mut state);
+                assert_eq!(row, None, "{actor:?}, {name}: paid once");
+                assert!(!graph.debug.unwrap().node_names.contains(&ability));
+            }
+        }
+    }
+
+    /// Urza's Saga after its first chapter, as a copy of `original` until the
+    /// end of the turn. It can still use the chapter's "{T}: Add {C}" (#1651).
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn saga_as_copy_of(
+        state: &mut GameState,
+        actor: PlayerId,
+        original: ObjectId,
+    ) -> ObjectId {
+        land_as_copy_of(state, actor, "Urza's Saga", original)
+    }
+
+    /// Takes `action` with `targets` and lets it resolve.
+    #[cfg(feature = "eternal-fixtures")]
+    fn play_out(state: &mut GameState, action: Action, targets: &[ObjectId]) {
+        use crate::state::Target;
+        let mut targets = targets.iter().copied().map(Target::Object);
+        engine::issue_and_step_for_test(state, action).unwrap();
+        loop {
+            let next = match engine::advance_until_decision(state) {
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(targets.next().unwrap()),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(targets.next().unwrap())
+                }
+                // Multiversal Passage's basic land type, then its two life.
+                // The last options are Forest and to pay.
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    Action::ChooseEffectOption(option_count - 1)
+                }
+                Decision::CastSpellOrPass { .. }
+                    if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+                {
+                    break;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                other => panic!("{other:?}"),
+            };
+            engine::issue_and_step_for_test(state, next).unwrap();
+        }
+        assert_eq!(targets.next(), None);
+    }
+
+    /// `land`, played this turn, as a copy of `original` until the end of the
+    /// turn: Liquimetal Coating makes it an artifact, Saheeli makes the copy,
+    /// and Tuktuk Rubblefort gives it haste. Multiversal Passage enters
+    /// untapped as a Forest.
+    #[cfg(feature = "eternal-fixtures")]
+    fn land_as_copy_of(
+        state: &mut GameState,
+        actor: PlayerId,
+        land: &str,
+        original: ObjectId,
+    ) -> ObjectId {
+        use crate::policy_observation_v6::tests::put;
+        let land = put(state, actor, land, Zone::Hand);
+        let coating = put(state, actor, "Liquimetal Coating", Zone::Battlefield);
+        put(state, actor, "Tuktuk Rubblefort", Zone::Battlefield);
+        let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        for color in [ManaColor::C, ManaColor::U, ManaColor::R] {
+            state.players[actor.index()].mana_pool[color.pool_index()] = 1;
+        }
+        play_out(state, Action::PlayLand(land), &[]);
+        play_out(state, Action::ActivateAbility(coating, 0), &[land]);
+        play_out(state, Action::CastSpell(saheeli), &[]);
+        play_out(
+            state,
+            Action::ActivateAbility(saheeli, 0),
+            &[land, original],
+        );
+        let live = state.objects.get(land);
+        assert_eq!(live.card_def, state.objects.get(original).card_def);
+        assert!(!live.tapped);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        land
+    }
+
+    /// The graphs of `state`, live and reloaded, and where each one points for
+    /// the `color` action of `source`. `implicit` is the action without a color.
+    #[cfg(feature = "eternal-fixtures")]
+    fn mana_row_graphs(
+        state: &GameState,
+        actor: PlayerId,
+        source: ObjectId,
+        color: ManaColor,
+        implicit: bool,
+    ) -> [Option<(CandidateV1, XmageGraphV1)>; 2] {
+        let saved = serde_json::to_vec(state).unwrap();
+        [state.clone(), serde_json::from_slice(&saved).unwrap()].map(|mut state| {
+            let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                engine::advance_until_decision(&mut state),
+            ));
+            let candidates =
+                crate::rl::core_policy_action_candidates_v5(&decision, &state).unwrap();
+            let expected = if implicit {
+                Action::ActivateManaAbility(source)
+            } else {
+                Action::ActivateManaAbilityChoice(source, color)
+            };
+            let row = candidates
+                .iter()
+                .position(|candidate| {
+                    matches!(
+                        (&candidate.policy_action, &candidate.semantic),
+                        (
+                            PolicyActionV5::Surface(SurfaceAction::Action(action)),
+                            ActionSemanticV1::ActivateManaAbility {
+                                mana_choice: Some(made),
+                                ..
+                            },
+                        ) if *action == expected && *made == color
+                    )
+                })
+                .unwrap_or_else(|| panic!("{actor:?}: no {color:?}"));
+            let surface = PolicySurfaceV5::new();
+            let [quiet, named] = [false, true].map(|debug| {
+                encode_decision_v1(&state, &surface, actor, &decision, &candidates, debug)
+            });
+            assert_eq!(quiet.is_some(), named.is_some(), "{actor:?}");
+            named.map(|graph| (graph.candidates[row], graph))
+        })
+    }
+
+    /// Each graph from `mana_row_graphs` exists and points to an ability with
+    /// this leaf.
+    #[cfg(feature = "eternal-fixtures")]
+    #[track_caller]
+    fn check_row_ability(
+        graphs: [Option<(CandidateV1, XmageGraphV1)>; 2],
+        leaf: &str,
+        label: &str,
+    ) {
+        for graph in graphs {
+            let (candidate, graph) = graph.unwrap_or_else(|| panic!("{label}: no graph"));
+            let CandidateV1::Node(node) = candidate else {
+                panic!("{label}: {candidate:?}");
+            };
+            let names = &graph.debug.as_ref().unwrap().node_names;
+            let mut edges = graph.edge_parent.iter().zip(&graph.edge_child);
+            assert!(
+                edges.any(|(&parent, &child)| parent == node as i32
+                    && names[child as usize] == leaf),
+                "{label}"
+            );
+        }
+    }
+
+    /// Urza's Saga keeps its first chapter's tap as a copy of a Scion or
+    /// Spawn. The graph has no node for that tap, so there is no graph while
+    /// the mana action uses it. Afterwards the action is the copied sacrifice.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_kept_tap_gives_no_graph_until_it_is_used() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+                let mut state = ready_state_for(actor);
+                let token = put(&mut state, actor, name, Zone::Battlefield);
+                let saga = saga_as_copy_of(&mut state, actor, token);
+                let label = format!("{actor:?}, {name}");
+                for source in [saga, token] {
+                    let graphs = mana_row_graphs(&state, actor, source, ManaColor::C, true);
+                    assert!(graphs.iter().all(Option::is_none), "{label}");
+                }
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(saga))
+                    .unwrap();
+                assert!(state.objects.get(saga).tapped, "{label}");
+                for source in [saga, token] {
+                    let graphs = mana_row_graphs(&state, actor, source, ManaColor::C, true);
+                    check_row_ability(graphs, &format!("{name}#mana:C"), &label);
+                }
+            }
+        }
+    }
+
+    /// Yavimaya lets Ancient Tomb be tapped for {G}. The graph has no node for
+    /// that tap and must not name the Tomb's own ability instead. With 254
+    /// colorless mana only {G} fits, so the action names no color.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_granted_tap_gives_no_graph() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for (colorless, implicit) in [(0, false), (254, true)] {
+                let mut state = ready_state_for(actor);
+                let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
+                state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = colorless;
+                let graphs = mana_row_graphs(&state, actor, tomb, ManaColor::G, implicit);
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {colorless}");
+            }
+        }
+    }
+
+    /// Abundant Growth gives Ancient Tomb five taps, so this decision has no
+    /// graph. With one, the action of the Mountain under Spreading Seas would
+    /// point to its {R}, although it makes {U}.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_granted_taps_bring_no_graph_for_another_land() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+            let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+            let growth = put(&mut state, actor, "Abundant Growth", Zone::Hand);
+            let seas = put(&mut state, actor, "Spreading Seas", Zone::Hand);
+            // Each Aura draws a card.
+            for _ in 0..2 {
+                put(&mut state, actor, "Lightning Bolt", Zone::Library);
+            }
+            for color in [ManaColor::G, ManaColor::U, ManaColor::C] {
+                state.players[actor.index()].mana_pool[color.pool_index()] = 1;
+            }
+            play_out(&mut state, Action::CastSpell(growth), &[tomb]);
+            play_out(&mut state, Action::CastSpell(seas), &[mountain]);
+            assert!(!state.objects.get(tomb).tapped, "{actor:?}");
+            for (source, color, implicit) in
+                [(tomb, ManaColor::R, false), (mountain, ManaColor::U, true)]
+            {
+                let graphs = mana_row_graphs(&state, actor, source, color, implicit);
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {color:?}");
+            }
+        }
+    }
+
+    /// Multiversal Passage stays a Forest as a copy of a Scion or Spawn. It has
+    /// lost the copied sacrifice, so its only mana is the Forest's {G}, and no
+    /// graph may name the sacrifice for it.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_copy_with_only_a_granted_tap_gives_no_graph() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+                let mut state = ready_state_for(actor);
+                let token = put(&mut state, actor, name, Zone::Battlefield);
+                let passage = land_as_copy_of(&mut state, actor, "Multiversal Passage", token);
+                let graphs = mana_row_graphs(&state, actor, passage, ManaColor::G, true);
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {name}");
+            }
+        }
+    }
+
+    /// A replacement changes the mana that a row records, but not the ability
+    /// that it uses. With 255 green mana Azorius Chancery can't be tapped for
+    /// Yavimaya's {G}, and Damping Sphere turns its own {W}{U} into {C}. With
+    /// an empty pool and Contamination, its row is the granted tap, for {B},
+    /// so there is no graph.
+    ///
+    /// The pool is set by hand. In play, 31 Elves on both battlefields give it:
+    /// seven Forests, then four Priests of Titania for 31 each, tapped twice
+    /// with the help of four Quirion Rangers. 7 + 8 * 31 = 255.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_replaced_tap_names_only_the_cards_own_ability() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for (replacement, green, made) in [
+                ("Damping Sphere", 255, ManaColor::C),
+                ("Contamination", 0, ManaColor::B),
+            ] {
+                let mut state = ready_state_for(actor);
+                let land = put(&mut state, actor, "Azorius Chancery", Zone::Battlefield);
+                for name in ["Yavimaya, Cradle of Growth", replacement] {
+                    put(&mut state, actor.opponent(), name, Zone::Battlefield);
+                }
+                state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = green;
+                let label = format!("{actor:?}, {replacement}");
+                let graphs = mana_row_graphs(&state, actor, land, made, true);
+                if replacement == "Damping Sphere" {
+                    check_row_ability(graphs, "Azorius Chancery#mana:W", &label);
+                } else {
+                    assert!(graphs.iter().all(Option::is_none), "{label}");
+                }
+
+                // The same row adds that one mana.
+                let mut pool = state.players[actor.index()].mana_pool;
+                pool[made.pool_index()] += 1;
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land))
+                    .unwrap();
+                assert_eq!(state.players[actor.index()].mana_pool, pool, "{label}");
+            }
+        }
     }
 
     #[test]

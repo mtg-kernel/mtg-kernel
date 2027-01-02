@@ -860,17 +860,16 @@ fn prune_influence(state: &mut GameState) {
 // ---- Fractured Identity -------------------------------------------------------------
 
 /// The copiable values of `object` (a permanent on the battlefield), as
-/// Extravagant Replication reads them. A face-down permanent copies as the
-/// anonymous creature blueprint.
+/// Extravagant Replication reads them. A face-down permanent gives the form
+/// without a name, never its card (CR 707.2, 708.2a). A disguised one also has
+/// ward {2}, which that form lacks, so the spell refuses it.
 fn copy_template(state: &GameState, object: ObjectId) -> Result<CopyTemplateV1, String> {
     let live = state.objects.get(object);
     if live.v4.face_down_v1.is_some() {
-        let anonymous =
-            crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
-                .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
-                .ok_or("anonymous copy blueprint absent")?;
+        let form = crate::copy_entry_v1::face_down_copy_values(state, object)
+            .ok_or("a copied face-down permanent has ward")?;
         return Ok(CopyTemplateV1 {
-            card_def: anonymous,
+            card_def: form.card_def,
             face_index: 0,
             copied_end_step_sacrifices_v1: 0,
             copied_nightmare_v1: false,
@@ -1021,19 +1020,33 @@ fn drive_fractured_identity(
     let victim_controller = state.objects.get(target).controller;
     // The copiable values as the permanent last existed on the battlefield.
     let template = copy_template(state, target)?;
+    let exceptions = crate::copy_entry_v1::copiable_exceptions(state, target);
+    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, target);
     event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))?;
     if state.engine.halted.is_some() {
         return Ok(false);
     }
-    // "Each player other than its controller": the one opponent.
-    stage_copy(
-        state,
-        continuation,
-        &template,
-        victim_controller.opponent(),
-        Vec::new(),
-        path,
-    )
+    // The template doesn't save these two, so an Aura's copy that waits for its
+    // host loses them. Such an Aura needs more than one card: Mycosynth Lattice or
+    // Liquimetal Coating makes an Aura an artifact, and Saheeli copies that one.
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+    }
+    let staged = crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+        // "Each player other than its controller": the one opponent.
+        stage_copy(
+            state,
+            continuation,
+            &template,
+            victim_controller.opponent(),
+            Vec::new(),
+            path,
+        )
+    });
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+    }
+    staged
 }
 
 // ---- Memory Jar ---------------------------------------------------------------------

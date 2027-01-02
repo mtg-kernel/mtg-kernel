@@ -33,6 +33,7 @@ pub(crate) mod fixed;
 pub(crate) mod knowledge;
 pub(crate) mod portent;
 pub(crate) mod rooms;
+pub(crate) mod row_hashes;
 pub(crate) mod staged;
 pub(crate) mod standstill;
 
@@ -600,6 +601,19 @@ pub(crate) fn try_record(
         .push(CommittedEvent::EternalOwnedDrawV1 {
             journal: Box::new(journal),
         })
+}
+
+/// A suspended draw checks its start row against the resolving item again
+/// after import. Only that row and its source share the live reference. A
+/// second target of Flame of Anor is not the source.
+pub(crate) fn active_draw_source(state: &GameState) -> Option<(usize, ObjectId)> {
+    let pending = state.engine.pending_effect.as_ref()?;
+    let (active, started, _) = progress(state, pending)?;
+    let source = match started.source {
+        SourceV1::Spell(spell) | SourceV1::FlameOfAnor { spell, .. } => spell.source,
+        SourceV1::Ability(ability) => ability.source,
+    };
+    Some((active.started_at, source))
 }
 
 pub(crate) fn has_started(state: &GameState, item: StackItemId) -> bool {
@@ -1248,11 +1262,12 @@ pub(crate) fn initial_hand_len(state: &GameState, player: PlayerId, start: usize
 
 fn validate_native_progress(
     state: &GameState,
-    ctx: &ExecCtx,
+    pending: &EffectContinuation,
     progress: ProgressV1,
     started: StartedV1,
     attempts: u32,
 ) -> Result<(), String> {
+    let ctx = &pending.ctx;
     if matches!(
         started.instruction,
         InstructionV1::Room {
@@ -1323,12 +1338,14 @@ fn validate_native_progress(
     if total != Some(started.total) {
         return Err("Eternal draw changed its original count".into());
     }
+    let activated = matches!(started.instruction, InstructionV1::FixedRoot { .. })
+        && pending.resolving_item.kind == StackItemKind::ActivatedAbility;
     let reconstruct_starting_hand = match started.instruction {
         InstructionV1::JewelCombat
         | InstructionV1::Outcome { .. }
         | InstructionV1::StagedRootV1 { .. } => true,
         InstructionV1::FixedRoot { player, count, .. } => {
-            eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
+            activated || eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
         }
         _ => false,
     };
@@ -1351,6 +1368,14 @@ fn validate_native_progress(
         );
         if attempts - started.total != extra {
             return Err("Eternal draw changed its original Riddler adjustment".into());
+        }
+        // Each attempt puts at most one card into the drawer's hand.
+        let gained = state.players[drawer.index()]
+            .hand
+            .len()
+            .saturating_sub(hand_len);
+        if activated && gained > progress.completed as usize {
+            return Err("Eternal draw lost a completed attempt".into());
         }
     }
     let completed = completed_attempts(&state.engine.event_history[tail..], progress.started_at);
@@ -1539,7 +1564,7 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     }
     let (progress, started, attempts) =
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
-    validate_native_progress(state, &pending.ctx, progress, started, attempts)?;
+    validate_native_progress(state, pending, progress, started, attempts)?;
     let (path, remaining) = match dredge::draw_stage(pending) {
         Some(stage) => stage,
         // The staged next attempt waits for a miracle reveal.
