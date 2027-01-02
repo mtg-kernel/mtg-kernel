@@ -24095,34 +24095,96 @@ fn casts_face_down_from_hand(def: &card_def::CardDef) -> bool {
 /// engine picks an only possible mode, kicker or X itself and pays in the same
 /// advance, so a choice that is still open there may be made by now.
 fn unpaid_row_shows_announcement(state: &GameState, item: &StackItem, cast: &PendingCast) -> bool {
+    cast.targets_chosen.is_empty()
+        && payment_announcement(state, item, cast).is_some_and(|row| row.is_shown_by(item))
+}
+
+/// Only complete announcements of the same visible form can use the
+/// ordinary stack projection. Omen and bestow have their own characteristics.
+fn payment_announcement(
+    state: &GameState,
+    item: &StackItem,
+    cast: &PendingCast,
+) -> Option<AnnouncedRowV1> {
     let object = state.objects.get(item.source);
     let def = &card_def::CARD_DEFS[object.card_def as usize];
-    let Some(staged_method) = item.v4.cast_method else {
-        return false;
-    };
-    let (Some(mode), Some(kicked)) = (cast.mode_chosen, cast.kicked) else {
-        return false;
-    };
-    if cast.cast_mode.is_none()
-        || cast.selected_x_v59().is_none()
-        || cast.optional_additional_cost_paid.is_none()
-        || (crate::eternal_premodern_p2b_v1::is_thornscape(def)
-            && cast.thornscape_white_kicker_v1.is_none())
-    {
-        return false;
+    cast.cast_mode?;
+    let method = finalized_cast_method(cast, item.v4.cast_method?, def);
+    cast.selected_x_v59()?;
+    cast.optional_additional_cost_paid?;
+    if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
+        cast.thornscape_white_kicker_v1?;
     }
-    let cast_method = finalized_cast_method(cast, staged_method, def);
-    // A Disguise card is face down from the start. A normal cast turns it up.
-    let face_is_right = !casts_face_down_from_hand(def)
-        || object.v4.face_down_v1.is_some() == (cast_method == CastMethodV4::Alternative);
-    // These two have targets or characteristics of their own.
-    let own_form = matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow);
-    face_is_right
-        && !own_form
-        && cast.targets_chosen.is_empty()
-        && selected_spell_target_spec(def, mode, kicked)
-            .is_some_and(|spec| pending_cast_targeting_is_complete(cast, spec))
-        && AnnouncedRowV1::of(cast, cast_method, def).is_shown_by(item)
+    if matches!(method, CastMethodV4::Omen | CastMethodV4::Bestow)
+        || (casts_face_down_from_hand(def)
+            && object.v4.face_down_v1.is_some() != (method == CastMethodV4::Alternative))
+    {
+        return None;
+    }
+    let spec = selected_spell_target_spec(def, cast.mode_chosen?, cast.kicked?)?;
+    pending_cast_targeting_is_complete(cast, spec).then(|| AnnouncedRowV1::of(cast, method, def))
+}
+
+/// A display copy for the December exile question. The real stack row stays
+/// unpaid until the last answer. Never derive targets from their current
+/// zones, or publish a paid-cost reference before payment completes.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn public_payment_row(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<Option<StackItem>, String> {
+    if item.kind != StackItemKind::Spell
+        || item.is_copy
+        || crate::linked_aura_operation_v1::pending_exile_order(state).is_none()
+    {
+        return Ok(None);
+    }
+    let Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(cast)) =
+        mandatory_cast_cost_v1::cast_in_payment(state, item)?
+    else {
+        return Ok(None);
+    };
+    if unpaid_row_shows_announcement(state, item, cast) {
+        return Ok(None);
+    }
+    validate_spell_stack_source(state, item)?;
+    let mut cast = cast.clone();
+    // An automatic mode was chosen within the advance. Use the same quote
+    // on the original world, while every candidate payment is still present.
+    if cast.mode_chosen.is_none() {
+        let (original, _) =
+            replay_owned_spell_row_v1(state, item.source).ok_or("payment lost its original row")?;
+        let def = &card_def::CARD_DEFS[usize::from(cast.source_contract.card_def)];
+        if !has_spell_form_choice(def)
+            || original.engine.spellbench_neutral_v1.choices
+            || cast.kicked.is_none()
+            || has_printed_second_form(def)
+        {
+            return Ok(None);
+        }
+        let meter = crate::step_bound_v1::PreviewMeterV1::detached();
+        let modes = payable_pending_spell_modes(def, &cast, original, &meter);
+        if meter.crossed() || modes.len() != 1 {
+            return Ok(None);
+        }
+        cast.mode_chosen = Some(modes[0]);
+    }
+    let Some(announcement) = payment_announcement(state, item, &cast) else {
+        return Ok(None);
+    };
+    // The public row has no field for an optional additional cost.
+    if announcement.optional_additional_cost_paid.is_some() {
+        return Ok(None);
+    }
+    let mut shown = item.clone();
+    shown.targets = cast.targets_chosen;
+    shown.v4.target_contracts = cast.target_contracts;
+    shown.mode_chosen = announcement.mode_chosen;
+    shown.kicked = announcement.kicked;
+    shown.v4.battlemage_kickers_v1.0 = announcement.battlemage_kickers;
+    shown.v4.x_value = announcement.x_value;
+    shown.v4.cast_method = Some(announcement.cast_method);
+    Ok(Some(shown))
 }
 
 pub(crate) fn finalized_cast_method(

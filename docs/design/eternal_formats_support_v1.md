@@ -225,8 +225,17 @@ New, each built once in the first wave that needs it:
   trigger is pushed directly to the pending triggers. Animate Dead enters enchanting a
   graveyard card (an SBA exemption) and its entry trigger returns and attaches it.
   Life from the Loam's dredge 3 is E7b's dredge (`eternal_vintage_e7b_v1::dredge`), and
-  Sphere of Resistance's tax shares E7b's spell-tax hook; Mox Diamond's land discard is
-  an entry-choice decision, just after it enters. Suspend (Gaea's
+  Sphere of Resistance's tax shares E7b's spell-tax hook. A printed Mox Diamond
+  asks for a land before it moves, including when Phelia returns it from exile.
+  Tinker and Urza's Saga record the selected card in a search frame. When
+  that frame resumes, the Mox is still in the library for the discard
+  question. Only the chooser gets a reference to it, without its position.
+  The controller can discard a land to let it enter. Otherwise it goes
+  straight to its owner's graveyard or stays there.
+  Only replacement effects already present can change that destination.
+  Token copies of Mox Diamond created by Fractured Identity still enter
+  before their controller gets the discard question.
+  Suspend (Gaea's
   Will) and Arena of Glory's exert mana are no-stack actions offered as ability 0;
   Arena's {R}{R} goes to the restricted pool so a creature spell paid with it gains
   haste. Manifest dread puts a face-down 2/2 without ward. Improvise is the convoke

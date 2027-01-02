@@ -1442,6 +1442,9 @@ pub(crate) fn public_menu(state: &GameState, viewer: PlayerId) -> Option<PublicM
         .linked_aura_operation_v1
         .pending_meddling_mage_v1
         .as_ref()?;
+    if printed_mox_menu(state).is_some() {
+        return None;
+    }
     if let Choice::CopyEntryOptionV1 { choice, .. } = &checkpoint.choice {
         let (step, can_decline) = match choice.options.first()? {
             EntryAnswer::Color(_) => (PublicStepV1::Color, false),
@@ -1520,11 +1523,12 @@ pub(crate) fn flat_requires_successor(state: &GameState) -> bool {
     flat_pending_requires_successor(state) || flat_history_requires_successor(state)
 }
 
-/// The pending part of [`flat_requires_successor`]: an entry checkpoint other
-/// than Show and Tell's private hand stage.
+/// Show and Tell's private hand stage and a printed Mox both have their
+/// own ordinary menus. Neither offers a copy or a choice of name.
 pub(crate) fn flat_pending_requires_successor(state: &GameState) -> bool {
     use crate::linked_aura_operation_v1::GeneralChoiceV36;
-    state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
+    printed_mox_menu(state).is_none()
+        && state.engine.linked_aura_operation_v1.pending_meddling_mage_v1.as_ref().is_some_and(
         |p| !matches!(&p.choice, GeneralChoiceV36::ShowAndTellV1 { choice, .. } if choice.physical.is_none()))
 }
 
@@ -1562,6 +1566,39 @@ pub struct Requirement {
     pub(crate) copied: AbilitySourceContractV4,
     pub(crate) player: PlayerId,
     pub(crate) options: Vec<EntryAnswer>,
+}
+
+pub(crate) fn mox_options(state: &GameState, player: PlayerId) -> Vec<EntryAnswer> {
+    std::iter::once(EntryAnswer::Discard(None))
+        .chain(
+            crate::eternal_legacy_e7a_v1::hand_land_cards(state, player)
+                .into_iter()
+                .map(|land| {
+                    EntryAnswer::Discard(Some(AbilitySourceContractV4::capture(state, land)))
+                }),
+        )
+        .collect()
+}
+
+/// A printed Mox uses its own entry text, so both contracts name the same
+/// physical card. A Metamorph's donor is a different object on the battlefield.
+pub(crate) fn printed_mox_menu(state: &GameState) -> Option<&Requirement> {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let pending = state
+        .engine
+        .linked_aura_operation_v1
+        .pending_meddling_mage_v1
+        .as_ref()?;
+    let GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } = &pending.choice else {
+        return None;
+    };
+    (choice.physical == choice.copied
+        && choice.physical.zone != crate::state::Zone::Battlefield
+        && crate::card_def::CARD_DEFS
+            .get(usize::from(choice.physical.card_def))
+            .is_some_and(|def| def.name == crate::eternal_legacy_e7a_v1::MOX_DIAMOND)
+        && choice.options.first() == Some(&EntryAnswer::Discard(None)))
+    .then_some(choice.as_ref())
 }
 
 fn unsupported_copy_face(
@@ -1643,15 +1680,7 @@ pub(crate) fn requirement(
             .into_iter()
             .map(|ty| EntryAnswer::CreatureType(ty.stable_id()))
             .collect(),
-        "Mox Diamond" => std::iter::once(EntryAnswer::Discard(None))
-            .chain(
-                crate::eternal_legacy_e7a_v1::hand_land_cards(state, player)
-                    .into_iter()
-                    .map(|land| {
-                        EntryAnswer::Discard(Some(AbilitySourceContractV4::capture(state, land)))
-                    }),
-            )
-            .collect(),
+        "Mox Diamond" => mox_options(state, player),
         _ => return Ok(None),
     };
     Ok(Some(Requirement {

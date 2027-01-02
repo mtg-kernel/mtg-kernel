@@ -3719,7 +3719,7 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
             accept_divine,
             accept_conqueror,
             accept_fake,
-            text_mode.complete_source_scope(),
+            text_mode,
             conqueror_proof,
         )?,
         combat: combat_public_v2(state, acting_player)?,
@@ -4574,7 +4574,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
 ) -> Result<ObservationV6> {
     crate::elenda_public_v52::require_legacy_visible(state, Some(acting_player))
         .map_err(RlContractError)?;
-    build_policy_observation_v6(PolicyObservationBuildV5 {
+    let mut observation = build_policy_observation_v6(PolicyObservationBuildV5 {
         state,
         surface,
         acting_player,
@@ -4583,7 +4583,9 @@ pub(crate) fn observe_policy_v6_unhashed_for_flat_policy(
         substep_index,
         substep_count,
         text_mode: ObservationTextModeV2::FlatForbiddenElided,
-    })
+    })?;
+    entry_library_v1(state, acting_player, &mut observation.extensions, false);
+    Ok(observation)
 }
 
 /// Cube always uses flat text. Its observation and both action/scoring
@@ -4634,7 +4636,7 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
     if cube_v1_decision_local_library(state, acting_player, &mut observation.extensions) {
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
+    entry_library_v1(state, acting_player, &mut observation.extensions, true);
     Ok(observation)
 }
 
@@ -6979,11 +6981,13 @@ pub(crate) fn policy_observation_extensions_v6(
     state: &GameState,
     acting_player: PlayerId,
 ) -> Result<PolicyObservationExtensionsV6> {
-    policy_observation_extensions_with_text_v6(
+    let mut extensions = policy_observation_extensions_with_text_v6(
         state,
         acting_player,
         ObservationTextModeV2::FlatForbiddenElided,
-    )
+    )?;
+    entry_library_v1(state, acting_player, &mut extensions, false);
+    Ok(extensions)
 }
 
 pub(crate) fn policy_observation_extensions_cube_v1(
@@ -7012,31 +7016,42 @@ pub(crate) fn policy_observation_extensions_cube_v1(
         (accept_akroma, accept_faebloom, accept_hunter, accept_panda),
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
-    cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
+    entry_library_v1(state, acting_player, &mut extensions, true);
     Ok(extensions)
 }
 
-/// FlatV9's copy entry (C/R addendum v3 A2 C, B38): an admitted copy
-/// entry's Tinker entrant that its chooser does not know is shown to the
-/// chooser alone as a one-card decision-local library, positionless, as a
-/// search card is, so no library depth reaches the encoding. Only inside the
-/// V9 scope, when no decision-local library was built, and when the entrant
-/// is in the chooser's own library with no known-library entry; a known
-/// entrant (Oath of Druids reveals it to both players) keeps its known row.
-fn cube_v9_copy_entry_library_v1(
+/// Keep the entrant selected with a search visible to its chooser alone,
+/// without its library position. Printed Mox Diamond offers its discard
+/// menu in ordinary flat sessions too. Copy entry stays scoped to Cube FlatV9 (B38).
+/// An entrant already visible in known library cards keeps its known row.
+fn entry_library_v1(
     state: &GameState,
     acting_player: PlayerId,
     extensions: &mut PolicyObservationExtensionsV6,
+    cube: bool,
 ) {
-    if !crate::flat_policy_v6::in_v9_scope_v1() || extensions.decision_local_library.is_some() {
+    if extensions.decision_local_library.is_some() {
         return;
     }
-    let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+    let (entrant, chooser) = if let Some(menu) = crate::copy_entry_v1::printed_mox_menu(state) {
+        let card = menu.physical;
+        if card.zone != Zone::Library
+            || state.objects.try_get(card.source).is_none()
+            || crate::state::AbilitySourceContractV4::capture(state, card.source) != card
+        {
+            return;
+        }
+        (card, menu.player)
+    } else if cube && crate::flat_policy_v6::in_v9_scope_v1() {
+        let Some(authority) = crate::flat_policy_v6::copy_entry_authority_v1(state) else {
+            return;
+        };
+        (authority.entrant, authority.chooser)
+    } else {
         return;
     };
-    let entrant = authority.entrant;
     if entrant.zone != Zone::Library
-        || authority.chooser != acting_player
+        || chooser != acting_player
         || entrant.owner != acting_player
         || state.library_knowledge[acting_player.index()][acting_player.index()]
             .iter()
@@ -15812,7 +15827,7 @@ fn stack_public_conqueror_v49_fake_v50(
     accept_divine: bool,
     accept_conqueror: bool,
     accept_fake: bool,
-    prepared_scope: Option<CommonProjectionScopeV42>,
+    text_mode: ObservationTextModeV2,
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
 ) -> Result<Vec<StackItemPublicV2>> {
     if let Some(proof) = conqueror_proof {
@@ -15824,6 +15839,19 @@ fn stack_public_conqueror_v49_fake_v50(
         .iter()
         .enumerate()
         .map(|(stack_index, item)| {
+            #[cfg(feature = "popular-202612-fixtures")]
+            if text_mode == ObservationTextModeV2::PublicShroudV5Artifact {
+                if let Some(row) =
+                    crate::engine::public_payment_row(state, item).map_err(RlContractError)?
+                {
+                    return stack_item_public_v2_from_frozen(
+                        state,
+                        acting_player,
+                        stack_index as u32,
+                        &row,
+                    );
+                }
+            }
             stack_item_public_conqueror_v49_fake_v50(
                 state,
                 acting_player,
@@ -15833,7 +15861,7 @@ fn stack_public_conqueror_v49_fake_v50(
                 accepted_sources,
                 (accept_divine, accept_conqueror),
                 accept_fake,
-                prepared_scope,
+                text_mode.complete_source_scope(),
                 conqueror_proof,
             )
         })

@@ -896,7 +896,8 @@ fn predecessor_v1(session: &FastActorSessionV1) -> OutcomeV1 {
     }
 }
 
-/// The zero-instance controls' digests on the base of this change, by label.
+/// The zero-instance controls' digests by label. Mox Diamond includes the
+/// pre-entry question from #1764. All other controls retain their base digests.
 const PINNED_ZERO_DIGESTS_V1: &[(&str, &str)] = &[
     (
         "zero-flash-plain-p0",
@@ -916,11 +917,11 @@ const PINNED_ZERO_DIGESTS_V1: &[(&str, &str)] = &[
     ),
     (
         "zero-mox-diamond-land-p0",
-        "aadea24212cc6a436b2ec76a2cb58929547c5eba6917820c9845653975670d11",
+        "0a8f270508f6c7de2bf84516c5295c6ca5e2ed247383da29fac28c5568477968",
     ),
     (
         "zero-mox-diamond-land-p1",
-        "aadea24212cc6a436b2ec76a2cb58929547c5eba6917820c9845653975670d11",
+        "0a8f270508f6c7de2bf84516c5295c6ca5e2ed247383da29fac28c5568477968",
     ),
     (
         "zero-single-legend-p0",
@@ -1394,7 +1395,7 @@ fn brainstorm_plain_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// Zero instances: Mox Diamond's own entry, discarding a land.
+/// Mox Diamond offers a land discard. Row zero declines it.
 fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let mox = put(&mut state, actor, "Mox Diamond", Zone::Hand);
@@ -1404,15 +1405,20 @@ fn mox_diamond_land_v1(actor: PlayerId) -> RunV1 {
     run.pass_until("Mox Diamond's entry", |menu| {
         effect_source_v1(menu) == Some(mox)
     });
+    let source = run.state().objects.get(mox);
+    assert_eq!(source.zone, Zone::Stack);
+    let generation = source.zone_change_count;
+    run.answer(0);
     run.settle(|_, _| None);
+    let result = run.state().objects.get(mox);
+    assert_eq!(result.zone, Zone::Graveyard);
+    assert_eq!(result.zone_change_count, generation + 1);
     run
 }
 
-/// Round-1 A4 control: Tinker puts Mox Diamond onto the battlefield while the
-/// actor holds no land card. Tinker's effect has finished when Mox Diamond's
-/// single-option entry is issued (no effect is suspended), so the menu is Mox
-/// Diamond's own: a base success that carries no interposed marker. The base
-/// matrix check requires both.
+/// Tinker selects Mox Diamond with no land in hand. The discard menu
+/// belongs to the selected Mox and carries no interposed marker. Declining
+/// moves the card directly from the library to the graveyard (#1764).
 fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let tinker = put(&mut state, actor, "Tinker", Zone::Hand);
@@ -1433,8 +1439,18 @@ fn tinker_mox_diamond_without_lands_v1(actor: PlayerId) -> RunV1 {
     run.expect("Mox Diamond's single-option entry", |menu| {
         options_of_v1(menu, mox, 1)
     });
+    let source = run.state().objects.get(mox);
+    assert_eq!(source.zone, Zone::Library);
+    let generation = source.zone_change_count;
     run.answer(0);
     run.settle(|_, _| None);
+    let result = run.state().objects.get(mox);
+    assert_eq!(result.zone, Zone::Graveyard);
+    assert_eq!(result.zone_change_count, generation + 1);
+    // The decline now resolves before Tinker finishes (step 5).
+    assert!(run.state().players[actor.index()]
+        .graveyard
+        .ends_with(&[mox, tinker]));
     run
 }
 
